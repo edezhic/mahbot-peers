@@ -1194,7 +1194,9 @@ pub(crate) fn an_unpermitted_peer_is_refused_before_its_body_is_read() -> Result
         .map_err(|error| format!("the refusal did not come back: {error}"))?;
         let answer = actions::decode_answer(&bytes).str_err()?;
         match answer {
-            ActionAnswer::Refused { step: Step::Right } => {}
+            ActionAnswer::Refused {
+                step: Step::Right, ..
+            } => {}
             other => {
                 return Err(format!(
                     "an unpermitted peer with an unsent body was answered `{other:?}`, not a \

@@ -21,3 +21,5 @@
 pub mod access;
 #[path = "../../src/durable.rs"]
 pub mod durable;
+#[path = "../../src/retry.rs"]
+pub mod retry;

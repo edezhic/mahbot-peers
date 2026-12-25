@@ -14,6 +14,7 @@ use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig, IdleTimeout, Runtime};
 
 use crate::identity::Identity;
+use crate::retry::{Retry, io_retry};
 use crate::tls::{self, PeerPolicy, Refusal};
 
 pub use rustls::Error as TlsError;
@@ -311,9 +312,31 @@ impl From<rustls::Error> for TransportError {
 }
 
 impl TransportError {
-    /// The host's to correct: a transport it passed. A socket or TLS failure is the moment's.
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
     #[must_use]
-    pub const fn person_can_help(&self) -> bool {
-        false
+    pub fn retry(&self) -> Retry {
+        match self {
+            Self::Io(source) => io_retry(source),
+            Self::Tls(_)
+            | Self::IdleTimeout
+            | Self::IdleTimeoutTooShort { .. }
+            | Self::KeepAliveNotPositive { .. }
+            | Self::KeepAliveNotBelowIdle { .. } => Retry::Never,
+        }
+    }
+
+    /// A permanent socket failure is a person's to repair; a busy socket, a TLS failure, and a
+    /// transport configuration the host passed are not.
+    #[must_use]
+    pub fn person_can_help(&self) -> bool {
+        match self {
+            Self::Io(_) => matches!(self.retry(), Retry::Never),
+            Self::Tls(_)
+            | Self::IdleTimeout
+            | Self::IdleTimeoutTooShort { .. }
+            | Self::KeepAliveNotPositive { .. }
+            | Self::KeepAliveNotBelowIdle { .. } => false,
+        }
     }
 }

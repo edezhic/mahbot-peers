@@ -5,7 +5,8 @@
 //! seconds) and `0x04` the body. Fields are `[tag][len u32 big-endian][body]`, wide enough for a
 //! four-mebibyte body; unknown tags are refused. An answer is `mahbot-peer-answer`: `0x01` the
 //! status (1 taken, 2 refused, 3 throttled, 4 unreadable, 5 already taken, 6 refused by the
-//! product), `0x02` the delay, in the shared short field framing.
+//! product), `0x02` the delay for a throttle and `0x03` the five-byte retry for a refusal, in the
+//! shared short field framing.
 
 use crate::peer::FORM;
 use crate::peer::MIN_THROTTLE_WAIT;
@@ -16,6 +17,7 @@ use crate::peer::messages::{
 use crate::peer::record::Timestamp;
 use crate::peer::stream::FRAME_HEADER_BYTES;
 use crate::peer::tlv;
+use crate::retry::Retry;
 
 pub(super) const MESSAGE_MAGIC: &[u8] = b"mahbot-peer-message";
 
@@ -31,6 +33,7 @@ mod message_tag {
 mod answer_tag {
     pub const STATUS: u8 = 0x01;
     pub const RETRY_AFTER: u8 = 0x02;
+    pub const RETRY: u8 = 0x03;
 }
 
 const MESSAGE_OVERHEAD: usize =
@@ -112,20 +115,23 @@ pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(32);
     bytes.extend_from_slice(ANSWER_MAGIC);
     bytes.push(FORM);
-    let (status, delay) = match answer {
-        Answer::Taken => (1, None),
-        Answer::Refused => (2, None),
+    let (status, delay, retry) = match answer {
+        Answer::Taken => (1, None, None),
+        Answer::Refused { retry } => (2, None, Some(retry.wire_bytes())),
         Answer::Throttled { retry_after } => {
             let seconds = u32::try_from(retry_after.as_secs()).unwrap_or(u32::MAX);
-            (3, Some(seconds.to_be_bytes()))
+            (3, Some(seconds.to_be_bytes()), None)
         }
-        Answer::Unreadable => (4, None),
-        Answer::AlreadyTaken => (5, None),
-        Answer::RefusedByProduct => (6, None),
+        Answer::Unreadable => (4, None, None),
+        Answer::AlreadyTaken => (5, None, None),
+        Answer::RefusedByProduct => (6, None, None),
     };
     tlv::put_short(&mut bytes, answer_tag::STATUS, &[status]);
     if let Some(delay) = delay {
         tlv::put_short(&mut bytes, answer_tag::RETRY_AFTER, &delay);
+    }
+    if let Some(retry) = retry {
+        tlv::put_short(&mut bytes, answer_tag::RETRY, &retry);
     }
     bytes
 }
@@ -134,6 +140,7 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<Answer, MessageError> {
     let rest = tlv::open_form(bytes, ANSWER_MAGIC).map_err(frame)?;
     let mut status = None;
     let mut retry_after = None;
+    let mut retry = None;
     for field in tlv::Fields::new(rest) {
         let (tag, field) = field.map_err(field_error)?;
         match tag {
@@ -144,12 +151,20 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<Answer, MessageError> {
             answer_tag::RETRY_AFTER => {
                 retry_after = Some(tlv::duration_of(tag, field).map_err(field_error)?);
             }
+            answer_tag::RETRY => {
+                retry = Some(
+                    Retry::from_wire(field)
+                        .ok_or_else(|| field_fault(tag, "is not a five-byte retry"))?,
+                );
+            }
             _ => return Err(field_fault(tag, "is not a field this build reads")),
         }
     }
     match status.ok_or_else(|| field_fault(answer_tag::STATUS, "is missing"))? {
         1 => Ok(Answer::Taken),
-        2 => Ok(Answer::Refused),
+        2 => Ok(Answer::Refused {
+            retry: retry.ok_or_else(|| field_fault(answer_tag::RETRY, "is missing"))?,
+        }),
         3 => Ok(Answer::Throttled {
             retry_after: retry_after
                 .ok_or_else(|| field_fault(answer_tag::RETRY_AFTER, "is missing"))?

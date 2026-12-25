@@ -31,6 +31,7 @@ use crate::hex;
 use crate::identity::PeerId;
 use crate::identity::access::Insecurity;
 use crate::private::{self, PrivateFileError, Staging};
+use crate::retry::{Retry, io_retry};
 
 /// `<64 hex>.lock` per peer, or one `lock` for a directory whose files a removal takes away and
 /// whose fresh-peer journal creation it guards.
@@ -41,6 +42,26 @@ pub(crate) enum Fault {
     Io { path: PathBuf, source: io::Error },
     Insecure { path: PathBuf, reason: Insecurity },
     Busy(PeerId),
+}
+
+impl Fault {
+    pub(crate) fn retry(&self) -> Retry {
+        match self {
+            Self::RootMissing(_) => Retry::Never,
+            Self::Io { source, .. } => io_retry(source),
+            Self::Insecure { reason, .. } => reason.retry(),
+            Self::Busy(_) => Retry::Now,
+        }
+    }
+
+    pub(crate) fn person_can_help(&self) -> bool {
+        match self {
+            Self::RootMissing(_) => false,
+            Self::Io { .. } => matches!(self.retry(), Retry::Never),
+            Self::Insecure { reason, .. } => reason.person_can_help(),
+            Self::Busy(_) => true,
+        }
+    }
 }
 
 impl fmt::Display for Fault {
@@ -295,10 +316,14 @@ impl Files {
     }
 
     fn sweep_fault(&self, fault: &Fault) -> private::SweepFailure {
-        private::SweepFailure::other(format!(
-            "the leftover temporary file(s) in {} could not be swept: {fault}",
-            self.dir.display()
-        ))
+        private::SweepFailure::other(
+            format!(
+                "the leftover temporary file(s) in {} could not be swept: {fault}",
+                self.dir.display()
+            ),
+            fault.retry(),
+            fault.person_can_help(),
+        )
     }
 }
 

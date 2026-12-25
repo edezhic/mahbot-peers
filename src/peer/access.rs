@@ -9,6 +9,7 @@ use std::fmt;
 use crate::identity::Fingerprint;
 use crate::peer::record::{MAX_DURATION, Timestamp};
 use crate::peer::tlv;
+use crate::retry::Retry;
 
 /// Bounded so a peer cannot grow a record with one field, and so a label shown to a person stays a
 /// label.
@@ -769,6 +770,13 @@ impl fmt::Display for FactError {
 impl std::error::Error for FactError {}
 
 impl FactError {
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
+    #[must_use]
+    pub const fn retry(&self) -> Retry {
+        Retry::Never
+    }
+
     /// A fact of another version is one a person mends by running the build that wrote it; the
     /// other faults are bytes this build does not read at all.
     #[must_use]
@@ -778,6 +786,13 @@ impl FactError {
 }
 
 impl LabelError {
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
+    #[must_use]
+    pub const fn retry(&self) -> Retry {
+        Retry::Never
+    }
+
     /// A label is a name the host passed, so no person's act gives this machine a different one:
     /// the host corrects it.
     #[must_use]

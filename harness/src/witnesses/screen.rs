@@ -5,7 +5,8 @@ use std::time::Duration;
 use mahbot_peers::internals::peer::screen::{clear_live_views, seed_live_view};
 use mahbot_peers::peer::{
     Act, Capability, Direction, Label, MAX_IN_FLIGHT_BYTES, MAX_VIEWS, MIN_INTERVAL,
-    MIN_THROTTLE_WAIT, Pair, PersonName, Refusal, View, ViewOutcome, ViewRefusal, ViewState, Want,
+    MIN_THROTTLE_WAIT, Pair, PersonName, Refusal, Retry, View, ViewOutcome, ViewRefusal, ViewState,
+    Want,
 };
 
 use crate::clock::block_on;
@@ -523,12 +524,16 @@ pub(crate) fn capture_refuses_per_peer_and_view() -> Result<(), String> {
             .write_audit(b"not an audit")
             .str_err()?;
         let unauthorised = start_view(&scaffold, &left_runner).await?;
-        if !matches!(unauthorised, Err(ViewRefusal::Unauthorised)) {
+        if !matches!(unauthorised, Err(ViewRefusal::Unauthorised { .. })) {
             return Err(format!(
                 "a view whose audit log is malformed answered {unauthorised:?}, not unauthorised"
             ));
         }
-        if !ViewRefusal::Unauthorised.person_can_help() {
+        if !(ViewRefusal::Unauthorised {
+            retry: Retry::Never,
+        })
+        .person_can_help()
+        {
             return Err("an unauthorised view refusal claims a person cannot mend it".to_owned());
         }
         // One view from before the audit faults, one from the restored log.

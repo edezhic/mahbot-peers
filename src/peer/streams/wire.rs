@@ -2,7 +2,8 @@
 //! Layout: magic, one form byte, body length u32 big-endian, then `[tag][len u16][body]`.
 //! Request tag `0x01` capability (one byte); answer tags `0x01` status (1 allowed, 2 refused,
 //! 3 slow down, 4 malformed, 5 unauthorised, 6 refused by the product, 7 too many live streams),
-//! `0x02` step, `0x03` retry seconds.
+//! `0x02` step, `0x03` retry seconds, `0x04` retry (a refusal carries both `0x02` step and
+//! `0x04` retry, and an unauthorised answer carries `0x04`).
 //! Only the request opens a stream; a tag or status this build does not write is refused.
 
 use std::time::Duration;
@@ -11,6 +12,7 @@ use crate::peer::MIN_THROTTLE_WAIT;
 use crate::peer::access::Capability;
 use crate::peer::refusal::Step;
 use crate::peer::tlv;
+use crate::retry::Retry;
 
 use super::STREAM_THROTTLE_CAP;
 
@@ -43,6 +45,7 @@ mod answer_tag {
     pub const STATUS: u8 = 0x01;
     pub const STEP: u8 = 0x02;
     pub const RETRY_AFTER: u8 = 0x03;
+    pub const RETRY: u8 = 0x04;
 }
 
 /// Closed set: a status this build does not write is refused, never guessed.
@@ -59,10 +62,10 @@ mod status {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Answer {
     Allowed,
-    Refused { step: Step },
+    Refused { step: Step, retry: Retry },
     SlowDown { retry_after: Duration },
     Malformed,
-    Unauthorised,
+    Unauthorised { retry: Retry },
     RefusedByProduct,
     TooManyStreams,
 }
@@ -95,8 +98,9 @@ pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
     let mut body = Vec::new();
     let status = match answer {
         Answer::Allowed => status::ALLOWED,
-        Answer::Refused { step } => {
+        Answer::Refused { step, retry } => {
             tlv::put_short(&mut body, answer_tag::STEP, &[step.as_byte()]);
+            tlv::put_short(&mut body, answer_tag::RETRY, &retry.wire_bytes());
             status::REFUSED
         }
         Answer::SlowDown { retry_after } => {
@@ -105,7 +109,10 @@ pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
             status::SLOW_DOWN
         }
         Answer::Malformed => status::MALFORMED,
-        Answer::Unauthorised => status::UNAUTHORISED,
+        Answer::Unauthorised { retry } => {
+            tlv::put_short(&mut body, answer_tag::RETRY, &retry.wire_bytes());
+            status::UNAUTHORISED
+        }
         Answer::RefusedByProduct => status::PRODUCT_REFUSED,
         Answer::TooManyStreams => status::TOO_MANY_STREAMS,
     };
@@ -119,6 +126,7 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Option<Answer> {
     let mut status = None;
     let mut step = None;
     let mut retry = None;
+    let mut retry_kind = None;
     let mut seen = tlv::Seen::default();
     for field in tlv::Fields::new(body) {
         let (tag, value) = field.ok()?;
@@ -127,17 +135,21 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Option<Answer> {
             answer_tag::STATUS => status = tlv::one_byte(value),
             answer_tag::STEP => step = Some(Step::from_byte(tlv::one_byte(value)?)?),
             answer_tag::RETRY_AFTER => retry = Some(tlv::duration_of(tag, value).ok()?),
+            answer_tag::RETRY => retry_kind = Some(Retry::from_wire(value)?),
             _ => return None,
         }
     }
     Some(match status? {
         status::ALLOWED => Answer::Allowed,
-        status::REFUSED => Answer::Refused { step: step? },
+        status::REFUSED => Answer::Refused {
+            step: step?,
+            retry: retry_kind?,
+        },
         status::SLOW_DOWN => Answer::SlowDown {
             retry_after: retry?.clamp(MIN_THROTTLE_WAIT, STREAM_THROTTLE_CAP),
         },
         status::MALFORMED => Answer::Malformed,
-        status::UNAUTHORISED => Answer::Unauthorised,
+        status::UNAUTHORISED => Answer::Unauthorised { retry: retry_kind? },
         status::PRODUCT_REFUSED => Answer::RefusedByProduct,
         status::TOO_MANY_STREAMS => Answer::TooManyStreams,
         _ => return None,

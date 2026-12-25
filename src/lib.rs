@@ -14,6 +14,7 @@ pub mod identity;
 mod net;
 pub mod peer;
 mod private;
+mod retry;
 mod tls;
 // The one wording of a version disagreement, shared by the peer protocol and the beacon.
 mod version;

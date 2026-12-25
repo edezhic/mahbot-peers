@@ -46,6 +46,7 @@ use crate::peer::transfer::{
 };
 use crate::peer::wake::Gate;
 use crate::private::Staging;
+use crate::retry::{Retry, io_retry};
 
 /// How often the cadence runs: thirty seconds, so a stopped peer's queue and a lapsed right are
 /// noticed within half a minute.
@@ -329,11 +330,23 @@ impl std::error::Error for TempDirError {
 }
 
 impl TempDirError {
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
+    #[must_use]
+    pub fn retry(&self) -> Retry {
+        match self {
+            Self::Missing { .. } | Self::DifferentFilesystem { .. } => Retry::Never,
+            Self::Refused(refusal) => refusal.retry(),
+            Self::Io { source, .. } => io_retry(source),
+        }
+    }
+
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
-            Self::Missing { .. } | Self::DifferentFilesystem { .. } | Self::Io { .. } => false,
+            Self::Missing { .. } | Self::DifferentFilesystem { .. } => false,
             Self::Refused(refusal) => refusal.person_can_help(),
+            Self::Io { .. } => matches!(self.retry(), Retry::Never),
         }
     }
 }
@@ -583,13 +596,14 @@ fn join_trouble(previous: Option<Refusal>, error: Refusal) -> Refusal {
     let Some(previous) = previous else {
         return error;
     };
+    let retry = previous.retry().merge(error.retry());
+    let can_help = previous.person_can_help() || error.person_can_help();
     let detail = |refusal: Refusal| match refusal {
-        Refusal::Layer { detail } => detail,
+        Refusal::Layer { detail, .. } | Refusal::Momentary { detail, .. } => detail,
         other => other.to_string(),
     };
-    Refusal::Layer {
-        detail: format!("{}; {}", detail(previous), detail(error)),
-    }
+    let detail = format!("{}; {}", detail(previous), detail(error));
+    crate::peer::refusal::split(retry, can_help, &detail)
 }
 
 fn audit_damage(audit: &AuditLog) -> impl Iterator<Item = Refusal> + '_ {
@@ -634,12 +648,19 @@ fn sweep_trouble(failures: Vec<crate::private::SweepFailure>) -> Option<Refusal>
     if failures.is_empty() {
         return None;
     }
+    let retry = failures
+        .iter()
+        .map(crate::private::SweepFailure::retry)
+        .fold(Retry::Now, Retry::merge);
+    let can_help = failures
+        .iter()
+        .any(crate::private::SweepFailure::person_can_help);
     let detail = failures
         .into_iter()
         .map(|failure| failure.to_string())
         .collect::<Vec<_>>()
         .join("; ");
-    Some(Refusal::Layer { detail })
+    Some(crate::peer::refusal::split(retry, can_help, &detail))
 }
 
 struct Layers {
@@ -2014,6 +2035,26 @@ fn stop_cause(
 }
 
 impl MachineError {
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
+    #[must_use]
+    pub fn retry(&self) -> Retry {
+        match self {
+            Self::Identity(error) => error.retry(),
+            Self::Root(error) => error.retry(),
+            Self::TempDir(error) => error.retry(),
+            Self::Limits(error) => error.retry(),
+            Self::Record(error) => error.retry(),
+            Self::Audit(error) => error.retry(),
+            Self::Messages(error) => error.retry(),
+            Self::Actions(error) => error.retry(),
+            Self::Catalogue(error) => error.retry(),
+            Self::Rights(error) => error.retry(),
+            Self::Transport(error) => error.retry(),
+            Self::Folders(error) => error.retry(),
+        }
+    }
+
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {

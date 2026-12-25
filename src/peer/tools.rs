@@ -30,6 +30,7 @@ use crate::peer::rights::{Admission, Floor, Rights, RightsError, Supplies};
 use crate::peer::stream;
 use crate::peer::tlv;
 use crate::peer::window::Windows;
+use crate::retry::Retry;
 
 pub const MAX_TOOL_NAME_BYTES: usize = 32;
 
@@ -314,24 +315,30 @@ pub enum Listing {
     Catalogue(Catalogue),
     /// Neither a binding nor a claim has reached the receiver; the caller may ask again.
     NotReady,
-    /// The pair could not be reached: no connection was ready within the reach budget, the request
-    /// or its answer did not complete, or an answer arrived that this build does not read.
+    /// The pair could not be reached: no connection was ready within the reach budget, or the
+    /// request or its answer did not complete.
     NotReached,
+    /// An answer arrived that this build does not read; nothing was taken.
+    Unreadable,
     SlowDown {
         /// How long until the receiver's window turns or local capacity has room, at least
         /// `MIN_THROTTLE_WAIT`.
         retry_after: Duration,
     },
-    /// The receiving machine refused it at this step; the step is all the sender is told. A request
-    /// arrives on an adopted connection, so a good pair is refused at [`Step::Right`] or
-    /// [`Step::Floor`], and [`Step::Authenticate`] only when the record stopped vouching for it.
+    /// The receiving machine refused it at this step and with this retry; the step and retry are
+    /// all the sender is told. A request arrives on an adopted connection, so a good pair is
+    /// refused at [`Step::Right`] or [`Step::Floor`], and [`Step::Authenticate`] only when the
+    /// record stopped vouching for it.
     Refused {
         step: Step,
+        retry: Retry,
     },
     /// The receiving machine's product refused the listing; a person cannot mend it.
     RefusedByProduct,
-    /// The receiving machine could not record its decision; a person cannot mend it.
-    Unauthorised,
+    /// The receiving machine could not record its decision.
+    Unauthorised {
+        retry: Retry,
+    },
 }
 
 impl Listing {
@@ -343,18 +350,32 @@ impl Listing {
         }
     }
 
+    /// Whether trying the same listing again later, with nobody changing anything, may succeed, and
+    /// the shortest relative wait the library knows; `None` when the answer is not a failure.
+    #[must_use]
+    pub fn retry(&self) -> Option<Retry> {
+        match self {
+            Self::Catalogue(_) => None,
+            Self::NotReady => Some(Retry::Later),
+            Self::NotReached => Some(Retry::Now),
+            Self::SlowDown { retry_after } => Some(Retry::After(*retry_after)),
+            Self::Refused { retry, .. } | Self::Unauthorised { retry } => Some(*retry),
+            Self::RefusedByProduct | Self::Unreadable => Some(Retry::Never),
+        }
+    }
+
     /// Whether a person's act can change this: `None` when the answer is not a failure, a refusal's
     /// step when it is, and true for a pair not yet named.
     #[must_use]
     pub fn person_can_help(&self) -> Option<bool> {
         match self {
             Self::Catalogue(_) => None,
-            Self::Refused { step } => Some(step.person_can_help()),
-            Self::NotReady => Some(true),
+            Self::Refused { step, .. } => Some(step.person_can_help()),
+            Self::NotReady | Self::Unauthorised { .. } => Some(true),
             Self::RefusedByProduct
-            | Self::Unauthorised
             | Self::NotReached
-            | Self::SlowDown { .. } => Some(false),
+            | Self::SlowDown { .. }
+            | Self::Unreadable => Some(false),
         }
     }
 }
@@ -446,9 +467,11 @@ impl Tools {
             let _round = traffic.round();
             offer(&*self.runtime, traffic.connection(), deadline).await
         };
-        let Some(answer) = offered else {
+        let answer = match offered {
+            Offered::Answer(answer) => answer,
+            Offered::Unreadable => return Ok(Listing::Unreadable),
             // The request or answer did not complete: nothing was taken, so nothing is held.
-            return Ok(Listing::NotReached);
+            Offered::NotReached => return Ok(Listing::NotReached),
         };
         // Only an answered catalogue means the receiver served the request; others took nothing.
         if matches!(answer, Listing::Catalogue(_)) {
@@ -511,7 +534,7 @@ impl Tools {
                         stream::write_reply(
                             &*self.runtime,
                             send,
-                            &wire::unauthorised(),
+                            &wire::unauthorised(error.retry()),
                             stream::REQUEST_BUDGET,
                         )
                         .await;
@@ -533,19 +556,24 @@ impl Tools {
                 }
             }
             Admission::Unbound => (wire::not_ready(), None),
-            Admission::Refused(refusal) => (wire::refused(refusal.wire_step()), None),
+            Admission::Refused(refusal) => {
+                (wire::refused(refusal.wire_step(), refusal.retry()), None)
+            }
         };
         stream::write_reply(&*self.runtime, send, &answer, stream::REQUEST_BUDGET).await;
         Ok(())
     }
 }
 
-/// Offer one listing and read the answer; `None` on any failure, and nothing may have run.
-async fn offer(
-    runtime: &dyn Runtime,
-    connection: &Connection,
-    deadline: Instant,
-) -> Option<Listing> {
+/// What one listing offer produced: an answer, an answer this build cannot read, or none.
+enum Offered {
+    Answer(Listing),
+    Unreadable,
+    NotReached,
+}
+
+/// Offer one listing and read the answer; nothing may have run on any failure.
+async fn offer(runtime: &dyn Runtime, connection: &Connection, deadline: Instant) -> Offered {
     let bytes = stream::exchange(
         runtime,
         connection,
@@ -558,12 +586,22 @@ async fn offer(
         stream::Exchange::Sent {
             answer: Some(bytes),
         }
-        | stream::Exchange::Answered(bytes) => wire::decode_listing(&bytes),
-        stream::Exchange::Sent { answer: None } | stream::Exchange::NotSent => None,
+        | stream::Exchange::Answered(bytes) => match wire::decode_listing(&bytes) {
+            Some(listing) => Offered::Answer(listing),
+            None => Offered::Unreadable,
+        },
+        stream::Exchange::Sent { answer: None } | stream::Exchange::NotSent => Offered::NotReached,
     }
 }
 
 impl ToolError {
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed:
+    /// a catalogue the host declared stays as declared.
+    #[must_use]
+    pub const fn retry(&self) -> Retry {
+        Retry::Never
+    }
+
     /// Whether a person's act can change this: a catalogue the host declared is the host's to fix.
     #[must_use]
     pub const fn person_can_help(&self) -> bool {
@@ -572,6 +610,13 @@ impl ToolError {
 }
 
 impl ToolNameError {
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed:
+    /// a name the host declared stays as declared.
+    #[must_use]
+    pub const fn retry(&self) -> Retry {
+        Retry::Never
+    }
+
     /// Whether a person's act can change this: a tool name the host declared is the host's to fix.
     #[must_use]
     pub const fn person_can_help(&self) -> bool {

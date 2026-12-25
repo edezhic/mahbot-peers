@@ -4,7 +4,8 @@
 //! key, holding the queue, the taken identifiers and the receipts; `MESSAGE_RETENTION` drops a
 //! queued message and `TAKEN_RETENTION` ages identifiers and receipts. A message is delivered at
 //! least once: `Deliveries::deliver` runs before the identifier is recorded; only a remembered one
-//! suppresses, and a product's refusal drops it at the sender with a refusal row. The right and
+//! suppresses, and a product's refusal drops it at the sender with a refusal row while a refusal a
+//! retry may pass keeps it queued. The right and
 //! the floor are settled before the budget; an offered body is then charged to the peer's shared
 //! in-flight budget before it is read, and a body the budget cannot hold is answered `Throttled`
 //! with the shortest retry wait.
@@ -27,6 +28,7 @@ use crate::beacon::{sleep, timeout};
 use crate::hex;
 use crate::identity::Fingerprint;
 use crate::identity::access::Insecurity;
+use crate::peer::MIN_THROTTLE_WAIT;
 use crate::peer::access::{Pair, Right};
 use crate::peer::audit::{Act, AuditError, AuditLog, DropReason, Dropped, Entry, RefusedReason};
 use crate::peer::budget::{BUDGET_RETRY, Budget, Direction};
@@ -40,6 +42,7 @@ use crate::peer::stream;
 use crate::peer::sweep::Due;
 use crate::peer::window::Windows;
 use crate::private::Staging;
+use crate::retry::{Retry, io_retry};
 
 /// The magic the durable queue file opens with.
 pub(crate) const QUEUE_MAGIC: &[u8] = b"mahbot-peer-messages";
@@ -266,8 +269,11 @@ pub enum Answer {
     Taken,
     /// The identifier is one this machine took before; only the peer can say so.
     AlreadyTaken,
-    /// The receiver decided against it: its rights or floor; the class is all the sender is told.
-    Refused,
+    /// The receiver decided against it: its rights or floor; the class is all the sender is told,
+    /// and `retry` says whether asking again later may pass.
+    Refused {
+        retry: Retry,
+    },
     /// The receiving machine's product refused it; the sender drops the message and audits it.
     RefusedByProduct,
     Throttled {
@@ -275,6 +281,7 @@ pub enum Answer {
         /// `MIN_THROTTLE_WAIT`.
         retry_after: Duration,
     },
+    /// The frame was not one this build reads; nothing was taken.
     Unreadable,
 }
 
@@ -737,7 +744,18 @@ impl Messages {
                 traffic.took();
                 None
             }
-            Some(Answer::Refused) => Some(RefusedReason::Rights),
+            // A refusal a retry may pass keeps the message queued; a permanent one drops and
+            // audits it.
+            Some(Answer::Refused { retry }) if retry.possible() => {
+                if let Some(wait) = retry.wait()
+                    && !wait.is_zero()
+                {
+                    let until = now.plus(wait.clamp(MIN_THROTTLE_WAIT, MESSAGE_WINDOW));
+                    self.throttled().insert(*peer, until);
+                }
+                return Ok(false);
+            }
+            Some(Answer::Refused { .. }) => Some(RefusedReason::Rights),
             Some(Answer::RefusedByProduct) => Some(RefusedReason::Product),
             Some(Answer::Unreadable) => Some(RefusedReason::Unreadable),
             // Nothing left the queue: the peer asked this machine to wait, or no answer came.
@@ -846,19 +864,26 @@ impl Messages {
         .await
         {
             Ok(head) => head,
-            // A closed frame that cannot be read whole, including an empty stream, is answered
-            // `unreadable`; a stream that merely stalled is left unanswered.
-            Err(stream::FrameFault::Malformed | stream::FrameFault::Lost) => {
+            // A frame whose bytes this build does not read is answered `unreadable`; a stream
+            // that was lost or stalled is left unanswered, so the sender keeps its copy.
+            Err(stream::FrameFault::Malformed) => {
                 return reply(&*self.runtime, send, &Answer::Unreadable).await;
             }
-            Err(stream::FrameFault::NotReached) => return Ok(()),
+            Err(stream::FrameFault::Lost | stream::FrameFault::NotReached) => return Ok(()),
         };
         // The right and the floor are settled before the budget, so a peer without "write to me"
         // gets the ordinary refusal whatever the budget holds.
         let allowed = match self.rights.may_take_message(&peer, &*self.floor, now) {
             Ok(Admission::Allowed { pair, right, .. }) => (pair, right),
-            Ok(Admission::Refused(_)) => {
-                return reply(&*self.runtime, send, &Answer::Refused).await;
+            Ok(Admission::Refused(refusal)) => {
+                return reply(
+                    &*self.runtime,
+                    send,
+                    &Answer::Refused {
+                        retry: refusal.retry(),
+                    },
+                )
+                .await;
             }
             Ok(Admission::Unbound) => return Ok(()),
             Err(error) => return Err(error.into()),
@@ -883,10 +908,10 @@ impl Messages {
         .await
         {
             Ok(bytes) => bytes,
-            Err(stream::FrameFault::Malformed | stream::FrameFault::Lost) => {
+            Err(stream::FrameFault::Malformed) => {
                 return reply(&*self.runtime, send, &Answer::Unreadable).await;
             }
-            Err(stream::FrameFault::NotReached) => return Ok(()),
+            Err(stream::FrameFault::Lost | stream::FrameFault::NotReached) => return Ok(()),
         };
         let Ok(message) = Message::decode(&bytes) else {
             return reply(&*self.runtime, send, &Answer::Unreadable).await;
@@ -1009,22 +1034,45 @@ pub enum MessageError {
 }
 
 impl MessageError {
-    /// Whether this is a fault of the moment another attempt may pass: a path unreachable this
-    /// instant, a queue another writer holds, and each carried refusal's rule. Not a mistyped root.
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
     #[must_use]
-    pub fn deferrable(&self) -> bool {
+    pub fn retry(&self) -> Retry {
+        match self {
+            Self::Io { source, .. } => io_retry(source),
+            Self::Insecure { reason, .. } => reason.retry(),
+            Self::Full { .. } | Self::Delivery { .. } => Retry::Later,
+            Self::Refused(refusal) => refusal.retry(),
+            Self::Busy { .. } | Self::Random => Retry::Now,
+            Self::Record(error) => error.retry(),
+            Self::Audit(error) => error.retry(),
+            Self::Rights(error) => error.retry(),
+            Self::RootMissing { .. }
+            | Self::Malformed { .. }
+            | Self::Missing { .. }
+            | Self::TooLarge { .. }
+            | Self::Body { .. }
+            | Self::Frame { .. } => Retry::Never,
+        }
+    }
+
+    /// Whether this is a fault of the moment another attempt may pass: a path unreachable this
+    /// instant, a queue another writer holds, a retryable refusal, and each carried error's rule.
+    /// Not a mistyped root.
+    #[must_use]
+    pub(crate) fn deferrable(&self) -> bool {
         match self {
             Self::Io { .. } | Self::Busy { .. } => true,
             Self::Record(error) => error.deferrable(),
             Self::Audit(error) => error.deferrable(),
             Self::Rights(error) => error.deferrable(),
+            Self::Refused(refusal) => refusal.retry().possible(),
             Self::Insecure { reason, .. } => !reason.person_can_help(),
             Self::Malformed { .. }
             | Self::Missing { .. }
             | Self::TooLarge { .. }
             | Self::Full { .. }
             | Self::RootMissing { .. }
-            | Self::Refused(_)
             | Self::Body { .. }
             | Self::Delivery { .. }
             | Self::Frame { .. }
@@ -1188,10 +1236,10 @@ impl From<RightsError> for MessageError {
 }
 
 impl MessageError {
-    /// Whether a person's act can change this: a carried refusal's or malformation's rule. A fault
-    /// of the moment is the machine's to retry, a frame the peer's build's, and a missing root, an
-    /// oversized body or full queue, a panicked delivery and missing randomness are not a person's
-    /// to repair.
+    /// Whether a person's act can change this: a carried refusal's or malformation's rule. A
+    /// permission, read-only, full-disk or wrong-kind I/O fault is a person's to repair, a busy or
+    /// temporary one is not, a frame is the peer's build's, and a missing root, an oversized body,
+    /// a panicked delivery and missing randomness are not a person's to repair.
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
@@ -1201,19 +1249,28 @@ impl MessageError {
             Self::Rights(error) => error.person_can_help(),
             Self::Insecure { reason, .. } => reason.person_can_help(),
             Self::Malformed { reason, .. } => reason.person_can_help(),
-            Self::Missing { .. } => true,
+            Self::Missing { .. }
+            | Self::TooLarge { .. }
+            | Self::Full { .. }
+            | Self::Busy { .. } => true,
+            Self::Io { .. } => matches!(self.retry(), Retry::Never),
             Self::Frame { .. }
             | Self::Delivery { .. }
             | Self::Random
             | Self::RootMissing { .. }
-            | Self::Body { .. }
-            | Self::Full { .. } => false,
-            _ => !self.deferrable(),
+            | Self::Body { .. } => false,
         }
     }
 }
 
 impl MessageMalformed {
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed:
+    /// a fault of a queue's bytes stays a fault.
+    #[must_use]
+    pub const fn retry(&self) -> Retry {
+        Retry::Never
+    }
+
     /// Whether a person's act can change this: every fault of a queue's bytes is a person's.
     #[must_use]
     pub const fn person_can_help(&self) -> bool {

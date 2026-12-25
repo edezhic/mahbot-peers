@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 use crate::durable;
 use crate::identity::access::{self, Insecurity, Opening};
+use crate::retry::{Retry, io_retry};
 
 /// The number of random alphanumeric characters `tempfile` appends to a private temporary.
 const TEMP_SUFFIX_LEN: usize = 6;
@@ -303,29 +304,49 @@ pub(crate) fn read_capped(file: File, max: u64) -> io::Result<(Vec<u8>, Option<u
 #[derive(Debug)]
 pub(crate) struct SweepFailure {
     detail: String,
+    retry: Retry,
+    person_can_help: bool,
 }
 
 impl SweepFailure {
     pub(crate) fn file(path: &Path, source: &io::Error) -> Self {
+        let retry = io_retry(source);
         Self {
             detail: format!(
                 "the leftover temporary file {} could not be removed: {source}",
                 path.display()
             ),
+            retry,
+            person_can_help: retry == Retry::Never,
         }
     }
 
     pub(crate) fn scan(dir: &Path, source: &io::Error) -> Self {
+        let retry = io_retry(source);
         Self {
             detail: format!(
                 "the directory {} could not be read for leftover temporary files: {source}",
                 dir.display()
             ),
+            retry,
+            person_can_help: retry == Retry::Never,
         }
     }
 
-    pub(crate) fn other(detail: String) -> Self {
-        Self { detail }
+    pub(crate) fn other(detail: String, retry: Retry, person_can_help: bool) -> Self {
+        Self {
+            detail,
+            retry,
+            person_can_help,
+        }
+    }
+
+    pub(crate) fn retry(&self) -> Retry {
+        self.retry
+    }
+
+    pub(crate) fn person_can_help(&self) -> bool {
+        self.person_can_help
     }
 }
 

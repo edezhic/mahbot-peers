@@ -14,8 +14,9 @@ use std::time::Duration;
 use mahbot_peers::peer::{
     Account, Act, ActionAnswer, ActionId, Binding, Capability, Catalogue, Envelope, Instance,
     Issuer, Label, Listing, Listings, MAX_ACTION_BODY_BYTES, MessageError, Opening, Outcome, Pair,
-    Peer, PersonName, Recovery, Refusal, RefusedReason, Registration, RightsError, Standing, Step,
-    Tool, Transfer, TransferFailure, TransferName, TransferOutcome, TransferState, TunnelReason,
+    Peer, PersonName, Recovery, Refusal, RefusedReason, Registration, Retry, RightsError, Standing,
+    Step, Tool, Transfer, TransferFailure, TransferName, TransferOutcome, TransferState,
+    TunnelReason,
 };
 #[cfg(unix)]
 use mahbot_peers::peer::{Confirmation, Person};
@@ -1196,6 +1197,14 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
         Refusal::NotPaired,
         Refusal::TrustWithdrawn,
         Refusal::Closed,
+        Refusal::Version {
+            spoken: 1,
+            theirs: 2,
+        },
+        Refusal::BeaconVersion {
+            spoken: 1,
+            theirs: 2,
+        },
         Refusal::RecordUnusable {
             detail: "a record another writer holds".to_owned(),
         },
@@ -1206,6 +1215,7 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
         },
         Refusal::Layer {
             detail: "a layer decision a person repairs".to_owned(),
+            retry: Retry::Never,
         },
         Refusal::BeaconFull {
             cause: "no room".to_owned(),
@@ -1213,11 +1223,25 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
         Refusal::Tunnel {
             reason: TunnelReason::AtCapacity,
         },
+        Refusal::Nowhere,
     ];
     for reason in &decided_by_a_person {
         if !reason.person_can_help() {
             return Err(format!(
                 "{reason} is a person's to change, and the vocabulary says it is not"
+            ));
+        }
+        let retry = match reason {
+            Refusal::BeaconFull { .. }
+            | Refusal::Tunnel {
+                reason: TunnelReason::AtCapacity,
+            } => Retry::Later,
+            _ => Retry::Never,
+        };
+        if reason.retry() != retry {
+            return Err(format!(
+                "{reason} answers retry {:?}, not {retry:?}",
+                reason.retry()
             ));
         }
     }
@@ -1239,6 +1263,7 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
         },
         Refusal::Momentary {
             detail: "a lock".to_owned(),
+            retry: Retry::Now,
         },
         Refusal::Failed {
             detail: "a queue this build cannot read".to_owned(),
@@ -1256,7 +1281,6 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
             capability: Capability::WORK,
         },
         Refusal::FloorBroken,
-        Refusal::Nowhere,
     ];
     for reason in &decided_by_the_world {
         if reason.person_can_help() {
@@ -1265,6 +1289,49 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
                  change it"
             ));
         }
+        let retry = match reason {
+            Refusal::Momentary { .. } => Retry::Now,
+            Refusal::Failed { .. }
+            | Refusal::Floor { .. }
+            | Refusal::NotSupplied { .. }
+            | Refusal::FloorBroken => Retry::Never,
+            _ => Retry::Now,
+        };
+        if reason.retry() != retry {
+            return Err(format!(
+                "{reason} answers retry {:?}, not {retry:?}",
+                reason.retry()
+            ));
+        }
+    }
+    let layer = Refusal::Layer {
+        detail: "a lock another writer holds".to_owned(),
+        retry: Retry::Now,
+    };
+    if !layer.person_can_help() {
+        return Err(
+            "a layer decision retryable now is a person's to change, and it says it is not"
+                .to_owned(),
+        );
+    }
+    if layer.retry() != Retry::Now {
+        return Err(format!(
+            "a layer decision retryable now answers retry {:?}, not now",
+            layer.retry()
+        ));
+    }
+    let waited = Refusal::Momentary {
+        detail: "a full queue".to_owned(),
+        retry: Retry::After(Duration::from_secs(5)),
+    };
+    if waited.person_can_help() {
+        return Err("a fault of the moment is answered as a person's to change".to_owned());
+    }
+    if waited.retry() != Retry::After(Duration::from_secs(5)) {
+        return Err(format!(
+            "a moment with a named wait answers retry {:?}, not the wait",
+            waited.retry()
+        ));
     }
     block_on(async {
         let unpaired = SeamPair::registered().await?;
@@ -1655,7 +1722,9 @@ pub(crate) fn a_machine_without_an_executor_refuses_work_at_grant_and_at_use() -
         )
         .await?;
         match &listing {
-            Ok(Listing::Refused { step: Step::Floor }) => {
+            Ok(Listing::Refused {
+                step: Step::Floor, ..
+            }) => {
                 let refusal = Refusal::NotSupplied {
                     capability: Capability::WORK,
                 };
@@ -1685,7 +1754,9 @@ pub(crate) fn a_machine_without_an_executor_refuses_work_at_grant_and_at_use() -
         )
         .await?;
         match &answer {
-            Ok(ActionAnswer::Refused { step: Step::Floor }) => {
+            Ok(ActionAnswer::Refused {
+                step: Step::Floor, ..
+            }) => {
                 let refusal = Refusal::NotSupplied {
                     capability: Capability::WORK,
                 };
@@ -1856,7 +1927,10 @@ pub(crate) fn a_file_moves_through_the_seam() -> Result<(), String> {
         if !matches!(
             state,
             TransferState::Failed {
-                failure: TransferFailure::Refused { step: Step::Floor }
+                failure: TransferFailure::Refused {
+                    step: Step::Floor,
+                    ..
+                }
             }
         ) {
             return Err(format!(
@@ -2230,7 +2304,8 @@ async fn wait_registered(sim: &Sim, runner: &Runner) -> Result<(), String> {
     .await
 }
 
-/// A deferrable record fault reads as `Momentary`, not `RecordUnusable`: a retry outlasts it.
+/// A records directory that is gone reads as `Momentary`, not `RecordUnusable`: it is a fault of
+/// the moment a retry outlasts.
 pub(crate) fn a_momentary_record_fault_reads_as_momentary() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::registered().await?;
@@ -2466,12 +2541,13 @@ pub(crate) fn a_product_refuses_a_tool_listing() -> Result<(), String> {
         )
         .await?;
         match &unauthorised {
-            Ok(Listing::Unauthorised) => {
+            Ok(Listing::Unauthorised { retry }) => {
                 if unauthorised
                     .as_ref()
                     .ok()
                     .and_then(Listing::person_can_help)
-                    != Some(false)
+                    != Some(true)
+                    || *retry != Retry::Never
                 {
                     return Err(
                         "an unauthorised listing does not answer as an unauthorised refusal"

@@ -3,8 +3,9 @@
 //! Layout: magic, one form byte, body length u32 big-endian, then `[tag][len u16][body]`; a
 //! picture's body is the capture's bytes, which nothing here reads.
 //! Request tags `0x01` bytes, `0x02` every ms; answer `0x01` status, `0x02`/`0x03` size and
-//! interval, `0x04` retry ms, `0x05` step, `0x06` view id; end `0x01` reason, `0x02` moment in
-//! whole seconds.
+//! interval, `0x04` retry ms, `0x05` step, `0x06` view id, `0x07` retry (a refusal or an
+//! unauthorised answer carries it); end `0x01` reason, `0x02` moment in whole seconds, `0x03`
+//! retry (an unauthorised end carries it).
 //! Status 13 is refused by the product; only the request opens a stream; a tag, status or reason
 //! this build does not write is refused.
 //! The decoders take a body already stripped from its frame, unlike the whole-frame decoders of
@@ -13,7 +14,9 @@
 use std::time::Duration;
 
 use crate::peer::record::Timestamp;
-use crate::peer::{MIN_THROTTLE_WAIT, Step, stream, tlv};
+use crate::peer::refusal::Step;
+use crate::peer::{MIN_THROTTLE_WAIT, stream, tlv};
+use crate::retry::Retry;
 
 use super::{SCREEN_START_WINDOW, ViewId, Want};
 
@@ -50,11 +53,13 @@ mod answer_tag {
     pub const RETRY: u8 = 0x04;
     pub const STEP: u8 = 0x05;
     pub const VIEW: u8 = 0x06;
+    pub const RETRY_KIND: u8 = 0x07;
 }
 
 mod end_tag {
     pub const REASON: u8 = 0x01;
     pub const AT: u8 = 0x02;
+    pub const RETRY_KIND: u8 = 0x03;
 }
 
 /// Closed set. 3 is retired — a machine with no capture answers `NO_SCREEN` — and 7 is retired
@@ -97,6 +102,7 @@ pub(super) enum Answer {
     },
     Refused {
         step: Step,
+        retry: Retry,
     },
     RefusedByProduct,
     NoScreen,
@@ -107,7 +113,9 @@ pub(super) enum Answer {
     },
     TooManyViews,
     /// An audit entry the view needs could not be written, or the record is not decidable.
-    Unauthorised,
+    Unauthorised {
+        retry: Retry,
+    },
     Unreadable,
     /// The screen supply panicked instead of answering; the machine itself is not at fault.
     Failed,
@@ -131,7 +139,9 @@ pub(super) enum End {
     Locked,
     NoScreen,
     NotPermitted,
-    Unauthorised,
+    Unauthorised {
+        retry: Retry,
+    },
 }
 
 /// The size and the interval are the clamped values; the watched machine re-clamps a received
@@ -169,8 +179,9 @@ pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
             tlv::put_short(&mut body, answer_tag::VIEW, view.as_bytes());
             status::ALLOWED
         }
-        Answer::Refused { step } => {
+        Answer::Refused { step, retry } => {
             tlv::put_short(&mut body, answer_tag::STEP, &[step.as_byte()]);
+            tlv::put_short(&mut body, answer_tag::RETRY_KIND, &retry.wire_bytes());
             status::REFUSED
         }
         Answer::NoScreen => status::NO_SCREEN,
@@ -182,7 +193,10 @@ pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
         }
         Answer::TooManyViews => status::TOO_MANY_VIEWS,
         Answer::RefusedByProduct => status::PRODUCT_REFUSED,
-        Answer::Unauthorised => status::UNAUTHORISED,
+        Answer::Unauthorised { retry } => {
+            tlv::put_short(&mut body, answer_tag::RETRY_KIND, &retry.wire_bytes());
+            status::UNAUTHORISED
+        }
         Answer::Unreadable => status::UNREADABLE,
         Answer::Failed => status::FAILED,
     };
@@ -196,6 +210,7 @@ pub(super) fn decode_answer(body: &[u8]) -> Option<Answer> {
     let mut every = None;
     let mut retry = None;
     let mut step = None;
+    let mut retry_kind = None;
     let mut view = None;
     for field in tlv::Fields::new(body) {
         let (tag, value) = field.ok()?;
@@ -205,6 +220,7 @@ pub(super) fn decode_answer(body: &[u8]) -> Option<Answer> {
             answer_tag::EVERY => every = Some(tlv::u32_of(tag, value).ok()?),
             answer_tag::RETRY => retry = Some(tlv::u32_of(tag, value).ok()?),
             answer_tag::STEP => step = Some(Step::from_byte(tlv::one_byte(value)?)?),
+            answer_tag::RETRY_KIND => retry_kind = Some(Retry::from_wire(value)?),
             answer_tag::VIEW => view = Some(ViewId(value.try_into().ok()?)),
             _ => return None,
         }
@@ -217,7 +233,10 @@ pub(super) fn decode_answer(body: &[u8]) -> Option<Answer> {
             ),
             view: view?,
         },
-        status::REFUSED => Answer::Refused { step: step? },
+        status::REFUSED => Answer::Refused {
+            step: step?,
+            retry: retry_kind?,
+        },
         status::NO_SCREEN => Answer::NoScreen,
         status::LOCKED => Answer::Locked,
         status::NOT_PERMITTED => Answer::NotPermitted,
@@ -227,7 +246,7 @@ pub(super) fn decode_answer(body: &[u8]) -> Option<Answer> {
         },
         status::TOO_MANY_VIEWS => Answer::TooManyViews,
         status::PRODUCT_REFUSED => Answer::RefusedByProduct,
-        status::UNAUTHORISED => Answer::Unauthorised,
+        status::UNAUTHORISED => Answer::Unauthorised { retry: retry_kind? },
         status::UNREADABLE => Answer::Unreadable,
         status::FAILED => Answer::Failed,
         _ => return None,
@@ -236,22 +255,25 @@ pub(super) fn decode_answer(body: &[u8]) -> Option<Answer> {
 
 pub(super) fn encode_end(end: &End) -> Vec<u8> {
     let mut body = Vec::new();
-    let (code, at) = match end {
-        End::StoppedByWatch => (reason::STOPPED_BY_WATCH, None),
-        End::CaptureFailed => (reason::CAPTURE_FAILED, None),
-        End::NoPicture => (reason::NO_PICTURE, None),
-        End::RightWithdrawn { at } => (reason::RIGHT_WITHDRAWN, Some(*at)),
-        End::RightEnded { at } => (reason::RIGHT_ENDED, Some(*at)),
-        End::Rebound => (reason::REBOUND, None),
-        End::PairGone => (reason::PAIR_GONE, None),
-        End::Locked => (reason::LOCKED, None),
-        End::NoScreen => (reason::NO_SCREEN, None),
-        End::NotPermitted => (reason::NOT_PERMITTED, None),
-        End::Unauthorised => (reason::UNAUTHORISED, None),
+    let (code, at, retry) = match end {
+        End::StoppedByWatch => (reason::STOPPED_BY_WATCH, None, None),
+        End::CaptureFailed => (reason::CAPTURE_FAILED, None, None),
+        End::NoPicture => (reason::NO_PICTURE, None, None),
+        End::RightWithdrawn { at } => (reason::RIGHT_WITHDRAWN, Some(*at), None),
+        End::RightEnded { at } => (reason::RIGHT_ENDED, Some(*at), None),
+        End::Rebound => (reason::REBOUND, None, None),
+        End::PairGone => (reason::PAIR_GONE, None, None),
+        End::Locked => (reason::LOCKED, None, None),
+        End::NoScreen => (reason::NO_SCREEN, None, None),
+        End::NotPermitted => (reason::NOT_PERMITTED, None, None),
+        End::Unauthorised { retry } => (reason::UNAUTHORISED, None, Some(*retry)),
     };
     tlv::put_short(&mut body, end_tag::REASON, &[code]);
     if let Some(at) = at {
         tlv::put_short(&mut body, end_tag::AT, &at.unix_seconds().to_be_bytes());
+    }
+    if let Some(retry) = retry {
+        tlv::put_short(&mut body, end_tag::RETRY_KIND, &retry.wire_bytes());
     }
     tlv::framed(END_MAGIC, &body)
 }
@@ -259,15 +281,17 @@ pub(super) fn encode_end(end: &End) -> Vec<u8> {
 pub(super) fn decode_end(body: &[u8]) -> Option<End> {
     let mut reason = None;
     let mut at = None;
+    let mut retry = None;
     for field in tlv::Fields::new(body) {
         let (tag, value) = field.ok()?;
         match tag {
             end_tag::REASON => reason = Some(tlv::one_byte(value)?),
             end_tag::AT => at = Some(Timestamp::from_unix_seconds(tlv::u64_of(tag, value).ok()?)),
+            end_tag::RETRY_KIND => retry = Some(Retry::from_wire(value)?),
             _ => return None,
         }
     }
-    Some(match reason? {
+    let end = match reason? {
         reason::STOPPED_BY_WATCH => End::StoppedByWatch,
         reason::CAPTURE_FAILED => End::CaptureFailed,
         reason::NO_PICTURE => End::NoPicture,
@@ -278,9 +302,13 @@ pub(super) fn decode_end(body: &[u8]) -> Option<End> {
         reason::LOCKED => End::Locked,
         reason::NO_SCREEN => End::NoScreen,
         reason::NOT_PERMITTED => End::NotPermitted,
-        reason::UNAUTHORISED => End::Unauthorised,
+        reason::UNAUTHORISED => End::Unauthorised { retry: retry? },
         _ => return None,
-    })
+    };
+    if retry.is_some() && !matches!(end, End::Unauthorised { .. }) {
+        return None;
+    }
+    Some(end)
 }
 
 pub(super) fn frame_header(length: usize) -> Vec<u8> {

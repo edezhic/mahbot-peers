@@ -3,9 +3,11 @@
 //! An action is `mahbot-peer-action`, one form byte, the body's four-byte length, then `0x01` the
 //! identifier (16 bytes), `0x02` the kind (1 command, 2 tool call), `0x03` the body and `0x04` the
 //! tool's name. An answer is `mahbot-peer-action-answer` with the same header: `0x01` the status
-//! (1-14), `0x02` the step, `0x03` the result and `0x04` the delay in seconds. Fields are
-//! `[tag][len u32 big-endian][body]`, wide enough for a four-mebibyte body or result; unknown tags
-//! refused. Elsewhere on the peer wire, fields keep the short `u16` framing.
+//! (1-14), `0x02` the step, `0x03` the result, `0x04` the delay in seconds and `0x05` the
+//! five-byte retry (a refusal or an unrecorded answer carries it). Fields are
+//! `[tag][len u32 big-endian][body]`, wide enough for a four-mebibyte
+//! body or result; unknown tags refused. Elsewhere on the peer wire, fields keep the short `u16`
+//! framing.
 
 use crate::peer::FramingFault;
 use crate::peer::MIN_THROTTLE_WAIT;
@@ -17,6 +19,7 @@ use crate::peer::rights::Step;
 use crate::peer::stream::FRAME_HEADER_BYTES;
 use crate::peer::tlv::{self, FieldError};
 use crate::peer::tools::{MAX_TOOL_NAME_BYTES, check_name};
+use crate::retry::Retry;
 
 pub(super) const ACTION_MAGIC: &[u8] = b"mahbot-peer-action";
 
@@ -34,11 +37,12 @@ mod answer_tag {
     pub const STEP: u8 = 0x02;
     pub const RESULT: u8 = 0x03;
     pub const RETRY_AFTER: u8 = 0x04;
+    pub const RETRY: u8 = 0x05;
 }
 
 const ACTION_OVERHEAD: usize = ACTION_MAGIC.len() + FRAME_HEADER_BYTES + 4 * tlv::WIDE_HEADER_BYTES;
 
-const ANSWER_OVERHEAD: usize = ANSWER_MAGIC.len() + FRAME_HEADER_BYTES + 4 * tlv::WIDE_HEADER_BYTES;
+const ANSWER_OVERHEAD: usize = ANSWER_MAGIC.len() + FRAME_HEADER_BYTES + 5 * tlv::WIDE_HEADER_BYTES;
 
 // The magic, the form and every field around a full body or result fit the margin over the cap.
 const _: () = assert!(
@@ -46,7 +50,7 @@ const _: () = assert!(
         <= super::MAX_ACTION_FRAME_BYTES - super::MAX_ACTION_BODY_BYTES
 );
 const _: () =
-    assert!(ANSWER_OVERHEAD + 1 + 1 + 4 <= super::ACTION_ANSWER_BYTES - super::MAX_RESULT_BYTES);
+    assert!(ANSWER_OVERHEAD + 1 + 1 + 5 <= super::ACTION_ANSWER_BYTES - super::MAX_RESULT_BYTES);
 
 pub(super) fn encode_action(action: &Action) -> Vec<u8> {
     let body = action.body();
@@ -126,26 +130,32 @@ pub(super) fn decode_action(bytes: &[u8]) -> Result<Action, ActionError> {
 }
 
 pub(super) fn encode_answer(answer: &ActionAnswer) -> Vec<u8> {
-    let (status, step, result, delay) = match answer {
-        ActionAnswer::Ran { result } => (1, None, Some(result.as_slice()), None),
-        ActionAnswer::RanNotCarried => (2, None, None, None),
-        ActionAnswer::AlreadyExecuted => (3, None, None, None),
-        ActionAnswer::NotRun => (4, None, None, None),
-        ActionAnswer::Refused { step } => (5, Some(step.as_byte()), None, None),
-        ActionAnswer::NotReady => (6, None, None, None),
-        ActionAnswer::Unsupported => (7, None, None, None),
-        ActionAnswer::Unknown => (8, None, None, None),
+    let (status, step, result, delay, retry) = match answer {
+        ActionAnswer::Ran { result } => (1, None, Some(result.as_slice()), None, None),
+        ActionAnswer::RanNotCarried => (2, None, None, None, None),
+        ActionAnswer::AlreadyExecuted => (3, None, None, None, None),
+        ActionAnswer::NotRun => (4, None, None, None, None),
+        ActionAnswer::Refused { step, retry } => (
+            5,
+            Some(step.as_byte()),
+            None,
+            None,
+            Some(retry.wire_bytes()),
+        ),
+        ActionAnswer::NotReady => (6, None, None, None, None),
+        ActionAnswer::Unsupported => (7, None, None, None, None),
+        ActionAnswer::Unknown => (8, None, None, None, None),
         ActionAnswer::SlowDown { retry_after } => {
             let seconds = u32::try_from(retry_after.as_secs()).unwrap_or(u32::MAX);
-            (9, None, None, Some(seconds.to_be_bytes()))
+            (9, None, None, Some(seconds.to_be_bytes()), None)
         }
-        ActionAnswer::MemoryFull => (10, None, None, None),
-        ActionAnswer::NotRecorded => (11, None, None, None),
-        ActionAnswer::Busy => (12, None, None, None),
-        ActionAnswer::Unreadable => (13, None, None, None),
-        ActionAnswer::NoSuchTool => (14, None, None, None),
+        ActionAnswer::MemoryFull => (10, None, None, None, None),
+        ActionAnswer::NotRecorded { retry } => (11, None, None, None, Some(retry.wire_bytes())),
+        ActionAnswer::Busy => (12, None, None, None, None),
+        ActionAnswer::Unreadable => (13, None, None, None, None),
+        ActionAnswer::NoSuchTool => (14, None, None, None, None),
     };
-    let mut bytes = Vec::with_capacity(ANSWER_OVERHEAD + result.map_or(0, <[u8]>::len) + 1 + 1 + 4);
+    let mut bytes = Vec::with_capacity(ANSWER_OVERHEAD + result.map_or(0, <[u8]>::len) + 1 + 1 + 5);
     tlv::open_frame(&mut bytes, ANSWER_MAGIC);
     tlv::put_wide(&mut bytes, answer_tag::STATUS, &[status]);
     if let Some(step) = step {
@@ -157,6 +167,9 @@ pub(super) fn encode_answer(answer: &ActionAnswer) -> Vec<u8> {
     if let Some(delay) = delay {
         tlv::put_wide(&mut bytes, answer_tag::RETRY_AFTER, &delay);
     }
+    if let Some(retry) = retry {
+        tlv::put_wide(&mut bytes, answer_tag::RETRY, &retry);
+    }
     tlv::close_frame(&mut bytes, ANSWER_MAGIC);
     bytes
 }
@@ -167,6 +180,7 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<ActionAnswer, ActionError> {
     let mut step = None;
     let mut result = None;
     let mut retry_after = None;
+    let mut retry = None;
     for field in tlv::Fields::wide(rest) {
         let (tag, field) = field.map_err(field_error)?;
         match tag {
@@ -191,6 +205,12 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<ActionAnswer, ActionError> {
             answer_tag::RETRY_AFTER => {
                 retry_after = Some(tlv::duration_of(tag, field).map_err(field_error)?);
             }
+            answer_tag::RETRY => {
+                retry = Some(
+                    Retry::from_wire(field)
+                        .ok_or_else(|| field_fault(tag, "is not a retry this build reads"))?,
+                );
+            }
             _ => return Err(field_fault(tag, "is not a field this build reads")),
         }
     }
@@ -203,6 +223,7 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<ActionAnswer, ActionError> {
         4 => Ok(ActionAnswer::NotRun),
         5 => Ok(ActionAnswer::Refused {
             step: step.ok_or_else(|| field_fault(answer_tag::STEP, "is missing"))?,
+            retry: retry.ok_or_else(|| field_fault(answer_tag::RETRY, "is missing"))?,
         }),
         6 => Ok(ActionAnswer::NotReady),
         7 => Ok(ActionAnswer::Unsupported),
@@ -213,7 +234,9 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<ActionAnswer, ActionError> {
                 .clamp(MIN_THROTTLE_WAIT, ACTION_WINDOW),
         }),
         10 => Ok(ActionAnswer::MemoryFull),
-        11 => Ok(ActionAnswer::NotRecorded),
+        11 => Ok(ActionAnswer::NotRecorded {
+            retry: retry.ok_or_else(|| field_fault(answer_tag::RETRY, "is missing"))?,
+        }),
         12 => Ok(ActionAnswer::Busy),
         13 => Ok(ActionAnswer::Unreadable),
         14 => Ok(ActionAnswer::NoSuchTool),

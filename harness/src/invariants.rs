@@ -352,7 +352,7 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "workspace.every_failure_answers_person_can_help",
-        claim: "every host-reachable type whose name marks it as a failure — `*Error`, `*Refusal`, `*Failure`, `*Malformed`, `*Reason` — or as an outcome or reason a state answer carries answers `person_can_help`, so the one question about failure has one place to ask it. The one type that does not is `FramingFault`, the vocabulary a message or action frame and a queue or action memory are worded in: who mends one is its carrier's question — the peer's build for bytes that arrived, a person for a file on this machine's own root — so the carriers answer and the shared vocabulary states the rule instead",
+        claim: "every host-reachable type whose name marks it as a failure — `*Error`, `*Refusal`, `*Failure`, `*Malformed`, `*Reason` — or as an outcome or reason a state answer carries answers both `person_can_help` (whether a person's act can change it) and `retry` (whether trying again later with nobody changing anything may succeed, and the shortest relative wait), so the two questions about failure have one place to ask them. `Step` answers `person_can_help` alone, because the precise `Retry` travels beside it in every answer that carries a step. `FramingFault` answers neither, the vocabulary a message or action frame and a queue or action memory are worded in: who mends one is its carrier's question — the peer's build for bytes that arrived, a person for a file on this machine's own root — so the carriers answer and the shared vocabulary states the rule instead",
         scope: &["src/"],
         control: "pub enum SomethingError { One }\npub enum OtherError { Two }\nimpl OtherError {\n    fn person_can_help(&self) -> bool { true }\n}\n",
         check: every_failure_answers_person_can_help,
@@ -729,21 +729,33 @@ fn public_enums_are_marked(source: &Source) -> Vec<Finding> {
     findings
 }
 
-/// The failure types a host can reach must answer whether a person's act changes the failure.
+/// The failure types a host can reach must answer whether a person's act changes the failure, and
+/// every public failure answers whether a retry may help.
 fn every_failure_answers_person_can_help(source: &Source) -> Vec<Finding> {
     let Some(found) = reachable_types_in(source) else {
         return Vec::new();
     };
     let mut findings = Vec::new();
     for (index, name, _) in &found.types {
+        if answers_the_person_question_only(name) {
+            if !declares_method(&found.lines, name, "fn person_can_help") {
+                findings.push(source.finding(
+                    index + 1,
+                    format!("`{name}` is a failure type with no `fn person_can_help`"),
+                ));
+            }
+            continue;
+        }
         if !answers_the_person_question(name) {
             continue;
         }
-        if !declares_person_can_help(&found.lines, name) {
-            findings.push(source.finding(
-                index + 1,
-                format!("`{name}` is a failure type with no `person_can_help`"),
-            ));
+        for method in ["fn person_can_help", "fn retry"] {
+            if !declares_method(&found.lines, name, method) {
+                findings.push(source.finding(
+                    index + 1,
+                    format!("`{name}` is a failure type with no `{method}`"),
+                ));
+            }
         }
     }
     findings
@@ -796,7 +808,7 @@ fn type_name(rest: &str) -> String {
         .collect()
 }
 
-fn declares_person_can_help(lines: &[&str], name: &str) -> bool {
+fn declares_method(lines: &[&str], name: &str, method: &str) -> bool {
     let header = format!("impl {name} {{");
     for (index, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
@@ -809,7 +821,7 @@ fn declares_person_can_help(lines: &[&str], name: &str) -> bool {
             if held_trimmed == "}" && held.len() - held_trimmed.len() == indent {
                 break;
             }
-            if held_trimmed.contains("fn person_can_help") {
+            if held_trimmed.contains(method) {
                 return true;
             }
         }
@@ -827,8 +839,14 @@ fn answers_the_person_question(name: &str) -> bool {
         || name.ends_with("Reason")
         || matches!(
             name,
-            "Insecurity" | "Step" | "ActionAnswer" | "Listing" | "TransferLimit" | "ViewOutcome"
+            "Insecurity" | "ActionAnswer" | "Listing" | "TransferLimit" | "ViewOutcome"
         )
+}
+
+/// The answer that states whether a person's act changes the refusal but not whether a retry may
+/// help: `Step` is the coarse wire step, and the precise `Retry` travels beside it.
+fn answers_the_person_question_only(name: &str) -> bool {
+    matches!(name, "Step")
 }
 
 fn no_external_processes(source: &Source) -> Vec<Finding> {

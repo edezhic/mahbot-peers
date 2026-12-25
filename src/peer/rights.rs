@@ -23,6 +23,7 @@ use crate::peer::record::{
     Locked, MAX_DURATION, PeerRecord, RecordError, RecordStore, Timestamp, Untrusted,
 };
 use crate::peer::store::Locking;
+use crate::retry::Retry;
 
 pub use crate::peer::refusal::Step;
 
@@ -114,7 +115,7 @@ pub(crate) enum Recheck {
 pub(crate) enum RecheckOutcome {
     Standing(Recheck),
     Deferred,
-    Unauthorised,
+    Unauthorised(Retry),
 }
 
 impl RecheckOutcome {
@@ -122,7 +123,7 @@ impl RecheckOutcome {
         match result {
             Ok(recheck) => Self::Standing(recheck),
             Err(error) if error.deferrable() => Self::Deferred,
-            Err(_) => Self::Unauthorised,
+            Err(error) => Self::Unauthorised(error.retry()),
         }
     }
 }
@@ -1279,17 +1280,31 @@ impl RightsError {
         }
     }
 
-    /// The name and the rule are `RecordError::deferrable`'s: the two refusals this layer carries
-    /// defer exactly when the refusal inside them does. Every decision it makes itself is
-    /// not deferrable.
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
     #[must_use]
-    pub fn deferrable(&self) -> bool {
+    pub fn retry(&self) -> Retry {
+        match self {
+            Self::Record(error) => error.retry(),
+            Self::Audit(error) => error.retry(),
+            Self::Refused(refusal) | Self::Paced(refusal) => refusal.retry(),
+            Self::NotWithdrawn { .. }
+            | Self::NoSuchRight { .. }
+            | Self::NotSupplied { .. }
+            | Self::TermTooLong { .. } => Retry::Never,
+        }
+    }
+
+    /// The crate's internal retry rule: a paced read is retried, a retryable refusal may pass, and
+    /// the rest follow `RecordError::deferrable`.
+    #[must_use]
+    pub(crate) fn deferrable(&self) -> bool {
         match self {
             Self::Record(error) => error.deferrable(),
             Self::Paced(_) => true,
             Self::Audit(error) => error.deferrable(),
-            Self::Refused(_)
-            | Self::NotWithdrawn { .. }
+            Self::Refused(refusal) => refusal.retry().possible(),
+            Self::NotWithdrawn { .. }
             | Self::NoSuchRight { .. }
             | Self::NotSupplied { .. }
             | Self::TermTooLong { .. } => false,
@@ -1363,8 +1378,8 @@ impl fmt::Debug for Rights {
 }
 
 impl RightsError {
-    /// A fault `deferrable` calls the moment's is the machine's to retry; everything else is a
-    /// person's to repair.
+    /// Whether a person's act can change this: a refusal or a record follows its own answer, and
+    /// the rest are a person's to repair.
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
@@ -1372,7 +1387,7 @@ impl RightsError {
             Self::Record(error) => error.person_can_help(),
             Self::Audit(error) => error.person_can_help(),
             Self::NotWithdrawn { .. } | Self::NotSupplied { .. } => false,
-            _ => !self.deferrable(),
+            Self::NoSuchRight { .. } | Self::TermTooLong { .. } => true,
         }
     }
 }

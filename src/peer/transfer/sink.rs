@@ -19,6 +19,7 @@ use crate::peer::transfer::{
     TransferName, TransferOutcome,
 };
 use crate::private;
+use crate::retry::{Retry, io_retry};
 
 pub const UNFINISHED_DIR: &str = ".unfinished";
 
@@ -613,11 +614,23 @@ fn sink_error(path: &Path, error: private::PrivateFileError) -> SinkError {
 }
 
 impl SinkError {
-    /// A destination a person chose is a person's to repair; an I/O fault at it is the moment's.
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
+    #[must_use]
+    pub fn retry(&self) -> Retry {
+        match self {
+            Self::Io { source, .. } => io_retry(source),
+            Self::Insecure { reason, .. } => reason.retry(),
+        }
+    }
+
+    /// A destination a person chose is a person's to repair; an I/O fault a person can repair —
+    /// permission, a read-only filesystem, a full disk, a path of the wrong kind — is too, while a
+    /// busy or temporary one is not.
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
-            Self::Io { .. } => false,
+            Self::Io { source, .. } => matches!(io_retry(source), Retry::Never),
             Self::Insecure { reason, .. } => reason.person_can_help(),
         }
     }

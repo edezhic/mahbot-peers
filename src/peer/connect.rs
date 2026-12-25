@@ -576,6 +576,7 @@ impl RecordRead {
 fn unreadable(error: &RecordError) -> NotTrustedCause {
     NotTrustedCause::Unreadable {
         detail: error.to_string(),
+        retry: error.retry(),
     }
 }
 
@@ -2658,6 +2659,7 @@ impl Connections {
             ConnectFailure::RecordUnreadable {
                 peer: *peer,
                 detail,
+                retry: error.retry(),
             }
         } else {
             ConnectFailure::Deferred {

@@ -1553,22 +1553,31 @@ fn answer_bytes(status: u8) -> Vec<u8> {
     bytes
 }
 
+fn refused_after(seconds: u32) -> Vec<u8> {
+    let mut bytes = answer_bytes(2);
+    let [a, b, c, d] = seconds.to_be_bytes();
+    bytes.extend_from_slice(&field(0x03, &[3, a, b, c, d]));
+    bytes
+}
+
 struct HandDriven {
     laptop: Machine,
     managed: Managed,
     messages: Messaging,
     peer: Fingerprint,
     envelope: Envelope,
+    connection: Connection,
     offer: quinn::SendStream,
 }
 
 impl HandDriven {
-    async fn answer(&mut self, status: u8) -> Result<(), String> {
-        self.offer
-            .write_all(&answer_bytes(status))
-            .await
-            .str_err()?;
+    async fn answer_raw(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.offer.write_all(bytes).await.str_err()?;
         self.offer.finish().str_err()
+    }
+
+    async fn answer(&mut self, status: u8) -> Result<(), String> {
+        self.answer_raw(&answer_bytes(status)).await
     }
 }
 
@@ -1607,6 +1616,7 @@ async fn hand_driven_sender(
             messages,
             peer,
             envelope,
+            connection,
             offer,
         },
         endpoint,
@@ -2567,6 +2577,57 @@ pub(crate) fn a_refused_or_dropped_message_leaves_no_receipt() -> Result<(), Str
             .is_empty()
         {
             return Err("a message the far side refused left a receipt".to_owned());
+        }
+        let (mut sending, _endpoint) =
+            hand_driven_sender(&sim, &beacon, b"refused for now").await?;
+        sending.answer_raw(&refused_after(2)).await?;
+        let mut next = within(
+            &sim,
+            Duration::from_secs(120),
+            next_offer(&sending.connection),
+        )
+        .await??;
+        if sending
+            .messages
+            .messages
+            .pending(&sending.peer)
+            .str_err()?
+            .len()
+            != 1
+        {
+            return Err("a retryable refusal dropped the message instead of keeping it".to_owned());
+        }
+        if !sending
+            .messages
+            .messages
+            .receipts(&sending.peer)
+            .str_err()?
+            .is_empty()
+        {
+            return Err("a retryable refusal left a receipt".to_owned());
+        }
+        if audit_acts(&sending.laptop.audit()?)?
+            .iter()
+            .any(|act| matches!(act, Act::MessageRefused { .. }))
+        {
+            return Err("a retryable refusal wrote a MessageRefused row".to_owned());
+        }
+        next.write_all(&answer_bytes(ANSWER_TAKEN))
+            .await
+            .str_err()?;
+        next.finish().str_err()?;
+        let taken = sim
+            .clock()
+            .advance_until(Duration::from_secs(120), Duration::from_secs(1), || {
+                sending
+                    .messages
+                    .messages
+                    .receipts(&sending.peer)
+                    .is_ok_and(|receipts| !receipts.is_empty())
+            })
+            .await;
+        if !taken {
+            return Err("the retried message was not taken after the refusal wait".to_owned());
         }
         let (main, laptop) = paired_machines(&sim)?;
         let idle = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;

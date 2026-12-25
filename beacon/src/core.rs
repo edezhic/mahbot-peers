@@ -24,8 +24,8 @@ pub const REGISTRATION_TTL: Duration = Duration::from_secs(120);
 pub const TUNNEL_CONSENT: Duration = Duration::from_secs(5);
 
 /// A connection's introduction budget: a ceremony sends a handful of flights in quick succession, so
-/// a burst is allowed; a connection past it is answered as if the addressee had no registration, so
-/// nothing is stored or relayed.
+/// a burst is allowed; a connection past it is refused `Slow` with a wait, so nothing is stored or
+/// relayed.
 pub const INTRODUCE_BURST: u32 = 16;
 
 pub const INTRODUCE_PER_SECOND: u32 = 4;
@@ -182,8 +182,8 @@ impl Registry {
                 let Some(target) = self.entries.get(&to).map(|entry| entry.connection) else {
                     return Action::Reply(Response::UnknownPeer(to));
                 };
-                if !self.introductions.take(connection, now) {
-                    return Action::Reply(Response::UnknownPeer(to));
+                if let Err(retry_after) = self.introductions.take_or_wait(connection, now) {
+                    return Action::Reply(Response::Refused(Refusal::Slow { retry_after }));
                 }
                 Action::Deliver {
                     connection: target,

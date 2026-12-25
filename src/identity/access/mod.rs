@@ -8,6 +8,8 @@ use std::fmt;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+use crate::retry::Retry;
+
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -51,6 +53,16 @@ impl Insecurity {
     #[must_use]
     pub fn fact(&self) -> &str {
         &self.fact
+    }
+
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
+    #[must_use]
+    pub const fn retry(&self) -> Retry {
+        match self.verdict {
+            Verdict::Reachable => Retry::Never,
+            Verdict::Unjudged => Retry::Now,
+        }
     }
 
     #[must_use]
@@ -459,6 +471,13 @@ impl RootRefusal {
     #[must_use]
     pub fn remedy(&self) -> Option<Remedy> {
         self.reason.remedy(&self.path)
+    }
+
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
+    #[must_use]
+    pub const fn retry(&self) -> Retry {
+        self.reason.retry()
     }
 
     #[must_use]

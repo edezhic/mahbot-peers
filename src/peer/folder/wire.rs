@@ -5,10 +5,12 @@
 //! `0x07` want, `0x08` folder; ops are a closed set from `1` list to `10` list-folders.
 //! Answer tags `0x01` status, `0x02` step, `0x03` retry seconds, `0x04` one listing entry
 //! (`0x01` name, `0x02` size, `0x03` digest), `0x05` raw bytes, `0x06` eof, `0x07` offset,
-//! `0x08` length, `0x09` digest, `0x0a` one folder name; statuses are a closed set from `1`
-//! allowed to `20` refused-by-product.
+//! `0x08` length, `0x09` digest, `0x0a` one folder name, `0x0b` retry (a refusal carries both
+//! `0x02` step and `0x0b` retry, and an unauthorised answer carries `0x0b`); statuses are a
+//! closed set from `1` allowed to `20` refused-by-product.
 //! Event tags `0x01` kind (`1` change, `2` end), `0x02` name, `0x03` change (`1` changed,
-//! `2` removed, `3` renamed), `0x04` to, `0x05` reason, `0x06` moment in whole seconds.
+//! `2` removed, `3` renamed), `0x04` to, `0x05` reason, `0x06` moment in whole seconds, `0x07`
+//! retry (an unauthorised end carries it).
 //! A tag, op, status or reason this build does not write is refused, never guessed.
 //! A read's bytes, a listing's entries and a folder-name list repeat their field: one
 //! `[tag][len u16]` field cannot hold a read's bound, so the reader joins repeated byte fields
@@ -22,6 +24,7 @@ use crate::peer::refusal::Step;
 use crate::peer::stream::FRAME_HEADER_BYTES;
 use crate::peer::tlv;
 use crate::peer::transfer::Digest;
+use crate::retry::Retry;
 
 use super::{
     ChangeKind, FOLDER_THROTTLE_CAP, FolderChange, FolderEntry, FolderName, FolderPath,
@@ -138,6 +141,7 @@ mod answer_tag {
     pub const LENGTH: u8 = 0x08;
     pub const DIGEST: u8 = 0x09;
     pub const FOLDERS: u8 = 0x0a;
+    pub const RETRY: u8 = 0x0b;
 }
 
 /// Closed set: a status this build does not write is refused, never guessed.
@@ -171,6 +175,7 @@ mod event_tag {
     pub const TO: u8 = 0x04;
     pub const REASON: u8 = 0x05;
     pub const AT: u8 = 0x06;
+    pub const RETRY: u8 = 0x07;
 }
 
 mod event_kind {
@@ -237,7 +242,7 @@ pub(super) enum Request {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Answer {
     Allowed,
-    Refused { step: Step },
+    Refused { step: Step, retry: Retry },
     RefusedByProduct,
     Read { bytes: Vec<u8>, eof: bool },
     Resume { have: u64 },
@@ -253,7 +258,7 @@ pub(super) enum Answer {
     SlowDown { retry_after: Duration },
     File { length: u64, digest: Digest },
     Limit { retry_after: Option<Duration> },
-    Unauthorised,
+    Unauthorised { retry: Retry },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -276,7 +281,7 @@ pub(super) enum EndReason {
     Rebound,
     PairGone,
     TooMany,
-    Unauthorised,
+    Unauthorised { retry: Retry },
 }
 
 pub(super) fn encode_request(request: &Request) -> Vec<u8> {
@@ -475,8 +480,9 @@ pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
     let mut body = Vec::new();
     let status = match answer {
         Answer::Allowed => status::ALLOWED,
-        Answer::Refused { step } => {
+        Answer::Refused { step, retry } => {
             tlv::put_short(&mut body, answer_tag::STEP, &[step.as_byte()]);
+            tlv::put_short(&mut body, answer_tag::RETRY, &retry.wire_bytes());
             status::REFUSED
         }
         Answer::RefusedByProduct => status::PRODUCT_REFUSED,
@@ -515,7 +521,10 @@ pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
             }
             status::LIMIT
         }
-        Answer::Unauthorised => status::UNAUTHORISED,
+        Answer::Unauthorised { retry } => {
+            tlv::put_short(&mut body, answer_tag::RETRY, &retry.wire_bytes());
+            status::UNAUTHORISED
+        }
     };
     tlv::put_short(&mut body, answer_tag::STATUS, &[status]);
     tlv::framed(ANSWER_MAGIC, &body)
@@ -549,6 +558,7 @@ pub(super) fn decode_reply(bytes: &[u8]) -> Option<Reply> {
     let body = tlv::open_fields(bytes, ANSWER_MAGIC).ok()?;
     let mut status = None;
     let mut step = None;
+    let mut retry = None;
     let mut retry_after = None;
     let mut entries = Vec::new();
     let mut folders = Vec::new();
@@ -569,6 +579,7 @@ pub(super) fn decode_reply(bytes: &[u8]) -> Option<Reply> {
         match tag {
             answer_tag::STATUS => status = Some(tlv::one_byte(body)?),
             answer_tag::STEP => step = Some(Step::from_byte(tlv::one_byte(body)?)?),
+            answer_tag::RETRY => retry = Some(Retry::from_wire(body)?),
             answer_tag::RETRY_AFTER => retry_after = Some(tlv::duration_of(tag, body).ok()?),
             answer_tag::ENTRIES => entries.push(decode_entry(body)?),
             answer_tag::FOLDERS => {
@@ -601,7 +612,10 @@ pub(super) fn decode_reply(bytes: &[u8]) -> Option<Reply> {
             Reply::Folders(folders)
         }
         status::ALLOWED => Reply::Answer(Answer::Allowed),
-        status::REFUSED => Reply::Answer(Answer::Refused { step: step? }),
+        status::REFUSED => Reply::Answer(Answer::Refused {
+            step: step?,
+            retry: retry?,
+        }),
         status::READ => Reply::Answer(Answer::Read {
             bytes: bytes_field.unwrap_or_default(),
             eof: eof?,
@@ -627,7 +641,7 @@ pub(super) fn decode_reply(bytes: &[u8]) -> Option<Reply> {
             retry_after: retry_after.map(bounded),
         }),
         status::PRODUCT_REFUSED => Reply::Answer(Answer::RefusedByProduct),
-        status::UNAUTHORISED => Reply::Answer(Answer::Unauthorised),
+        status::UNAUTHORISED => Reply::Answer(Answer::Unauthorised { retry: retry? }),
         _ => return None,
     })
 }
@@ -697,17 +711,20 @@ pub(super) fn encode_event(event: &Event) -> Vec<u8> {
         }
         Event::End(ending) => {
             tlv::put_short(&mut body, event_tag::KIND, &[event_kind::END]);
-            let (code, at) = match ending {
-                EndReason::RightWithdrawn { at } => (reason::RIGHT_WITHDRAWN, Some(*at)),
-                EndReason::RightEnded { at } => (reason::RIGHT_ENDED, Some(*at)),
-                EndReason::Rebound => (reason::REBOUND, None),
-                EndReason::PairGone => (reason::PAIR_GONE, None),
-                EndReason::TooMany => (reason::TOO_MANY, None),
-                EndReason::Unauthorised => (reason::UNAUTHORISED, None),
+            let (code, at, retry) = match ending {
+                EndReason::RightWithdrawn { at } => (reason::RIGHT_WITHDRAWN, Some(*at), None),
+                EndReason::RightEnded { at } => (reason::RIGHT_ENDED, Some(*at), None),
+                EndReason::Rebound => (reason::REBOUND, None, None),
+                EndReason::PairGone => (reason::PAIR_GONE, None, None),
+                EndReason::TooMany => (reason::TOO_MANY, None, None),
+                EndReason::Unauthorised { retry } => (reason::UNAUTHORISED, None, Some(*retry)),
             };
             tlv::put_short(&mut body, event_tag::REASON, &[code]);
             if let Some(at) = at {
                 tlv::put_short(&mut body, event_tag::AT, &at.unix_seconds().to_be_bytes());
+            }
+            if let Some(retry) = retry {
+                tlv::put_short(&mut body, event_tag::RETRY, &retry.wire_bytes());
             }
         }
     }
@@ -722,6 +739,7 @@ pub(super) fn decode_event(bytes: &[u8]) -> Option<Event> {
     let mut to = None;
     let mut reason = None;
     let mut at = None;
+    let mut retry = None;
     let mut seen = tlv::Seen::default();
     for field in tlv::Fields::new(body) {
         let (tag, body) = field.ok()?;
@@ -739,12 +757,13 @@ pub(super) fn decode_event(bytes: &[u8]) -> Option<Event> {
             event_tag::AT => {
                 at = Some(Timestamp::from_unix_seconds(tlv::u64_of(tag, body).ok()?));
             }
+            event_tag::RETRY => retry = Some(Retry::from_wire(body)?),
             _ => return None,
         }
     }
     match kind? {
         event_kind::CHANGE => {
-            if reason.is_some() || at.is_some() {
+            if reason.is_some() || at.is_some() || retry.is_some() {
                 return None;
             }
             let name = name?;
@@ -776,9 +795,12 @@ pub(super) fn decode_event(bytes: &[u8]) -> Option<Event> {
                 reason::REBOUND => EndReason::Rebound,
                 reason::PAIR_GONE => EndReason::PairGone,
                 reason::TOO_MANY => EndReason::TooMany,
-                reason::UNAUTHORISED => EndReason::Unauthorised,
+                reason::UNAUTHORISED => EndReason::Unauthorised { retry: retry? },
                 _ => return None,
             };
+            if retry.is_some() && !matches!(ending, EndReason::Unauthorised { .. }) {
+                return None;
+            }
             Some(Event::End(ending))
         }
         _ => None,

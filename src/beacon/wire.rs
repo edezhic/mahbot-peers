@@ -17,7 +17,7 @@ use crate::address;
 use super::{BeaconError, Handle, MAX_KEY_BLOB_BYTES, MAX_SEALED_BYTES};
 
 /// The ALPN does not carry it: a change to the message set bumps this number only.
-pub const PROTOCOL_VERSION: u8 = 2;
+pub const PROTOCOL_VERSION: u8 = 3;
 
 /// The largest frame this protocol reads or writes, header included; a bigger announcement is
 /// refused.
@@ -345,7 +345,19 @@ impl Response {
             Self::Delivered => (kind::DELIVERED, Vec::new()),
             Self::UnknownPeer(handle) => (kind::UNKNOWN_PEER, handle.as_bytes().to_vec()),
             Self::Tunneled => (kind::TUNNELED, Vec::new()),
-            Self::Refused(refusal) => (kind::REFUSED, vec![refusal.code()]),
+            Self::Refused(refusal) => {
+                let millis = match refusal {
+                    Refusal::Slow { retry_after } => {
+                        u32::try_from(retry_after.as_nanos().div_ceil(1_000_000))
+                            .unwrap_or(u32::MAX)
+                    }
+                    _ => 0,
+                };
+                let mut body = Vec::with_capacity(5);
+                body.push(refusal.code());
+                body.extend_from_slice(&millis.to_be_bytes());
+                (kind::REFUSED, body)
+            }
         };
         Frame::new(PROTOCOL_VERSION, kind, body).encode()
     }
@@ -384,8 +396,10 @@ impl Response {
                 Self::Tunneled
             }
             kind::REFUSED => {
-                let refusal = Refusal::decode(body.u8()?)?;
+                let code = body.u8()?;
+                let millis = body.u32()?;
                 body.finish()?;
+                let refusal = Refusal::decode(code, Duration::from_millis(u64::from(millis)))?;
                 Self::Refused(refusal)
             }
             other => return Err(BeaconError::UnknownMessage(other)),
@@ -426,8 +440,11 @@ pub enum Refusal {
     UnknownMessage,
     Malformed,
     PayloadTooLarge,
-    /// The exchange did not complete within the beacon's bound.
-    Slow,
+    /// The exchange did not complete within the beacon's bound, or the connection is over its
+    /// share; the sender should wait `retry_after` before trying again.
+    Slow {
+        retry_after: Duration,
+    },
     /// The peer named in a tunnel request is not asking for this machine at this moment.
     TunnelNotAsked,
     TunnelFull,
@@ -443,25 +460,29 @@ impl Refusal {
             Self::UnknownMessage => 2,
             Self::Malformed => 3,
             Self::PayloadTooLarge => 4,
-            Self::Slow => 5,
+            Self::Slow { .. } => 5,
             Self::TunnelNotAsked => 6,
             Self::TunnelFull => 7,
             Self::TunnelCarried => 8,
         }
     }
 
-    const fn decode(code: u8) -> Result<Self, BeaconError> {
-        match code {
-            1 => Ok(Self::VersionMismatch),
-            2 => Ok(Self::UnknownMessage),
-            3 => Ok(Self::Malformed),
-            4 => Ok(Self::PayloadTooLarge),
-            5 => Ok(Self::Slow),
-            6 => Ok(Self::TunnelNotAsked),
-            7 => Ok(Self::TunnelFull),
-            8 => Ok(Self::TunnelCarried),
-            other => Err(BeaconError::UnknownMessage(other)),
+    const fn decode(code: u8, retry_after: Duration) -> Result<Self, BeaconError> {
+        let refusal = match code {
+            1 => Self::VersionMismatch,
+            2 => Self::UnknownMessage,
+            3 => Self::Malformed,
+            4 => Self::PayloadTooLarge,
+            5 => return Ok(Self::Slow { retry_after }),
+            6 => Self::TunnelNotAsked,
+            7 => Self::TunnelFull,
+            8 => Self::TunnelCarried,
+            other => return Err(BeaconError::UnknownMessage(other)),
+        };
+        if retry_after.as_secs() != 0 || retry_after.subsec_nanos() != 0 {
+            return Err(BeaconError::Malformed);
         }
+        Ok(refusal)
     }
 }
 

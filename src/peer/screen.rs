@@ -42,6 +42,7 @@ use crate::peer::rights::{
 use crate::peer::stream;
 use crate::peer::wake::{Signal, cadence};
 use crate::peer::window::Windows;
+use crate::retry::Retry;
 
 use wire::{Answer, End};
 
@@ -300,7 +301,9 @@ pub enum ViewOutcome {
     ScreenLocked,
     ScreenGone,
     NotPermitted,
-    Unauthorised,
+    Unauthorised {
+        retry: Retry,
+    },
     FrameIncomplete,
     /// The viewer's own sink refused a frame, or panicked.
     SinkRefused,
@@ -308,6 +311,35 @@ pub enum ViewOutcome {
 }
 
 impl ViewOutcome {
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
+    #[must_use]
+    pub fn retry(&self) -> Retry {
+        match self {
+            Self::Dropped
+            | Self::PeerGone
+            | Self::Unsent
+            | Self::Unanswered
+            | Self::CaptureFailed
+            | Self::NoPicture
+            | Self::FrameIncomplete
+            | Self::SinkQuiet => Retry::Now,
+            Self::Unauthorised { retry } => *retry,
+            Self::Unknown => Retry::Later,
+            Self::ScreenGone
+            | Self::Stopped
+            | Self::Unreadable
+            | Self::RightWithdrawn { .. }
+            | Self::RightEnded { .. }
+            | Self::Rebound
+            | Self::PairGone
+            | Self::StoppedByWatch
+            | Self::ScreenLocked
+            | Self::NotPermitted
+            | Self::SinkRefused => Retry::Never,
+        }
+    }
+
     /// A pairing, a right, a layer decision and a record this machine will not use are a
     /// person's; the network, the moment and a product's own supply are not.
     #[must_use]
@@ -321,7 +353,7 @@ impl ViewOutcome {
             | Self::StoppedByWatch
             | Self::ScreenLocked
             | Self::NotPermitted
-            | Self::Unauthorised => true,
+            | Self::Unauthorised { .. } => true,
             Self::Dropped
             | Self::PeerGone
             | Self::Unsent
@@ -346,6 +378,7 @@ pub enum ViewRefusal {
     NoSink,
     Refused {
         step: Step,
+        retry: Retry,
     },
     /// The watched machine's product refused the view start; a person cannot mend it.
     RefusedByProduct,
@@ -361,8 +394,10 @@ pub enum ViewRefusal {
         limit: usize,
     },
     /// An audit entry the view needs could not be written, or the record is not decidable. A
-    /// fault of the moment is not this answer: the request is left unanswered.
-    Unauthorised,
+    /// deferrable fault is not this answer: the request is left unanswered.
+    Unauthorised {
+        retry: Retry,
+    },
     Failed,
     /// Nothing came back on a live connection within the start budget.
     Silent,
@@ -376,7 +411,7 @@ impl fmt::Display for ViewRefusal {
         match self {
             Self::NotConnected => f.write_str("the pair has no live connection"),
             Self::NoSink => f.write_str("this machine has nowhere to put a frame"),
-            Self::Refused { step } => write!(f, "the watched machine refused at {step}"),
+            Self::Refused { step, .. } => write!(f, "the watched machine refused at {step}"),
             Self::RefusedByProduct => f.write_str("the watched machine's product refused the view"),
             Self::NoScreen => f.write_str("the watched machine has no screen"),
             Self::Locked => f.write_str("the watched machine's screen is locked"),
@@ -390,7 +425,7 @@ impl fmt::Display for ViewRefusal {
             Self::TooManyViews { limit } => {
                 write!(f, "this peer already holds {limit} live views")
             }
-            Self::Unauthorised => f.write_str("the view could not be authorised"),
+            Self::Unauthorised { .. } => f.write_str("the view could not be authorised"),
             Self::Failed => f.write_str("the watched machine's screen supply failed"),
             Self::Silent => f.write_str("nothing came back from the watched machine"),
             Self::Unreadable => f.write_str("the watched machine answered something unreadable"),
@@ -776,7 +811,7 @@ fn ended(shared: &Shared) -> Option<Ending> {
             ViewOutcome::Rebound => Ending::Word(End::Rebound),
             ViewOutcome::PairGone => Ending::Word(End::PairGone),
             ViewOutcome::StoppedByWatch => Ending::Word(End::StoppedByWatch),
-            ViewOutcome::Unauthorised => Ending::Word(End::Unauthorised),
+            ViewOutcome::Unauthorised { retry } => Ending::Word(End::Unauthorised { retry }),
             _ => Ending::Silence,
         }),
     }
@@ -1030,7 +1065,9 @@ impl Views {
                 send,
                 recv,
             ),
-            Answer::Refused { step } => return Err(ViewRefusal::Refused { step }),
+            Answer::Refused { step, retry } => {
+                return Err(ViewRefusal::Refused { step, retry });
+            }
             Answer::RefusedByProduct => return Err(ViewRefusal::RefusedByProduct),
             Answer::NoScreen => return Err(ViewRefusal::NoScreen),
             Answer::Locked => return Err(ViewRefusal::Locked),
@@ -1041,7 +1078,9 @@ impl Views {
             Answer::TooManyViews => {
                 return Err(ViewRefusal::TooManyViews { limit: MAX_VIEWS });
             }
-            Answer::Unauthorised => return Err(ViewRefusal::Unauthorised),
+            Answer::Unauthorised { retry } => {
+                return Err(ViewRefusal::Unauthorised { retry });
+            }
             Answer::Unreadable => return Err(ViewRefusal::Unreadable),
             Answer::Failed => return Err(ViewRefusal::Failed),
         })
@@ -1164,22 +1203,32 @@ impl Views {
     }
 
     /// Decide one request, and register the view when it is allowed.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the single admission path for a view: every refusal answers and returns"
+    )]
     fn claim(&self, peer: PeerId, want: Want, now: Timestamp) -> Result<Claimed, RightsError> {
         let admission = match self.rights.may_show_screen(&peer, &*self.floor, now) {
             Ok(admission) => admission,
             Err(error) if error.deferrable() => return Err(error),
-            Err(_) => return Ok(Claimed::refused(Answer::Unauthorised)),
+            Err(error) => {
+                return Ok(Claimed::refused(Answer::Unauthorised {
+                    retry: error.retry(),
+                }));
+            }
         };
         let (pair, right) = match admission {
             Admission::Allowed { pair, right, .. } => (pair, right),
             Admission::Refused(refusal) => {
                 return Ok(Claimed::refused(Answer::Refused {
                     step: refusal.wire_step(),
+                    retry: refusal.retry(),
                 }));
             }
             Admission::Unbound => {
                 return Ok(Claimed::refused(Answer::Refused {
                     step: Step::Authenticate,
+                    retry: Retry::Later,
                 }));
             }
         };
@@ -1220,7 +1269,9 @@ impl Views {
                 if error.deferrable() {
                     return Err(error);
                 }
-                return Ok(Claimed::refused(Answer::Unauthorised));
+                return Ok(Claimed::refused(Answer::Unauthorised {
+                    retry: error.retry(),
+                }));
             }
             return Ok(Claimed::refused(Answer::RefusedByProduct));
         }
@@ -1257,7 +1308,9 @@ impl Views {
             if error.deferrable() {
                 return Err(error.into());
             }
-            return Ok(Claimed::refused(Answer::Unauthorised));
+            return Ok(Claimed::refused(Answer::Unauthorised {
+                retry: error.retry(),
+            }));
         }
         self.table().commit_held(Arc::clone(&shared));
         Ok(Claimed {
@@ -1413,7 +1466,7 @@ impl Views {
                         }
                         RecheckOutcome::Standing(Recheck::Rebound) => ViewOutcome::Rebound,
                         RecheckOutcome::Standing(Recheck::Gone) => ViewOutcome::PairGone,
-                        RecheckOutcome::Unauthorised => ViewOutcome::Unauthorised,
+                        RecheckOutcome::Unauthorised(retry) => ViewOutcome::Unauthorised { retry },
                     };
                     if self.conclude(&shared, outcome) {
                         shared.wake().raise();
@@ -1867,19 +1920,37 @@ impl From<End> for ViewOutcome {
             End::Locked => Self::ScreenLocked,
             End::NoScreen => Self::ScreenGone,
             End::NotPermitted => Self::NotPermitted,
-            End::Unauthorised => Self::Unauthorised,
+            End::Unauthorised { retry } => Self::Unauthorised { retry },
         }
     }
 }
 
 impl ViewRefusal {
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
+    #[must_use]
+    pub fn retry(&self) -> Retry {
+        match self {
+            Self::NotConnected | Self::Failed | Self::Silent => Retry::Now,
+            Self::Refused { retry, .. } | Self::Unauthorised { retry } => *retry,
+            Self::TooManyStarts { retry_after } => Retry::After(*retry_after),
+            Self::TooManyViews { .. } | Self::DuplicateId => Retry::Later,
+            Self::NoSink
+            | Self::RefusedByProduct
+            | Self::NoScreen
+            | Self::Locked
+            | Self::NotPermitted
+            | Self::Unreadable => Retry::Never,
+        }
+    }
+
     /// A pairing, a right, a layer decision and a record this machine will not use are a
     /// person's to repair; the rest are not.
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
-            Self::Refused { step } => step.person_can_help(),
-            Self::Unauthorised | Self::Locked | Self::NotPermitted => true,
+            Self::Refused { step, .. } => step.person_can_help(),
+            Self::Unauthorised { .. } | Self::Locked | Self::NotPermitted => true,
             Self::RefusedByProduct
             | Self::NotConnected
             | Self::NoSink

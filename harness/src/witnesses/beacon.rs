@@ -1791,9 +1791,9 @@ pub(crate) fn tunnel_nothing_stored() -> Result<(), String> {
 }
 
 pub(crate) fn wire_tunnel() -> Result<(), String> {
-    if PROTOCOL_VERSION != 2 {
+    if PROTOCOL_VERSION != 3 {
         return Err(format!(
-            "the protocol speaks version {PROTOCOL_VERSION}, not 2"
+            "the protocol speaks version {PROTOCOL_VERSION}, not 3"
         ));
     }
     let machine = detached_identity().map_err(io_error)?;
@@ -1823,15 +1823,44 @@ pub(crate) fn wire_tunnel() -> Result<(), String> {
         Refusal::TunnelNotAsked,
         Refusal::TunnelFull,
         Refusal::TunnelCarried,
+        Refusal::Slow {
+            retry_after: Duration::from_millis(250),
+        },
     ] {
         let answer = Response::Refused(refusal);
         let frame = Frame::parse(&answer.encode()).str_err()?;
+        if frame.body().len() != 5 {
+            return Err(format!(
+                "the refusal {refusal:?} body is {} bytes, not 5",
+                frame.body().len()
+            ));
+        }
         let decoded = Response::decode(&frame).str_err()?;
         if decoded != answer {
             return Err(format!(
                 "the refusal {refusal:?} round-tripped as {decoded:?}"
             ));
         }
+    }
+    let sub_millisecond = Response::Refused(Refusal::Slow {
+        retry_after: Duration::from_micros(250),
+    });
+    let frame = Frame::parse(&sub_millisecond.encode()).str_err()?;
+    match Response::decode(&frame).str_err()? {
+        Response::Refused(Refusal::Slow { retry_after })
+            if retry_after == Duration::from_millis(1) => {}
+        other => {
+            return Err(format!(
+                "a sub-millisecond slow-down round-tripped as {other:?}, not 1 ms"
+            ));
+        }
+    }
+    let mut nonzero_wait = Response::Refused(Refusal::TunnelNotAsked).encode();
+    let millis = nonzero_wait.len() - 4;
+    nonzero_wait[millis..].copy_from_slice(&1u32.to_be_bytes());
+    let frame = Frame::parse(&nonzero_wait).str_err()?;
+    if !matches!(Response::decode(&frame), Err(BeaconError::Malformed)) {
+        return Err("a non-slow refusal with a nonzero wait decoded".to_owned());
     }
     Ok(())
 }
@@ -1971,7 +2000,9 @@ pub(crate) fn the_beacon_limits_one_sender_to_a_stated_rate() -> Result<(), Stri
             introduce(),
         ) {
             Action::Deliver { .. } => delivered += 1,
-            Action::Reply(Response::UnknownPeer(to)) if to == recipient_handle => {
+            Action::Reply(Response::Refused(Refusal::Slow { retry_after }))
+                if retry_after > Duration::ZERO && retry_after <= Duration::from_secs(1) =>
+            {
                 refused += 1;
             }
             other => return Err(format!("an introduction past the burst answered {other:?}")),

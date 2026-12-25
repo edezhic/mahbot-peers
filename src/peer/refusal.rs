@@ -1,6 +1,8 @@
 //! The one vocabulary for a pair that is not working: one spelling per fact, and
-//! `Refusal::person_can_help` says for each whether a person's act can change it. The audit log's
-//! numeric codes are a closed set, one per fact, and are not this type's rendering.
+//! `Refusal::person_can_help` and `Refusal::retry` answer the two independent questions — whether a
+//! person's act can change it, and whether trying again later with nobody changing anything may
+//! succeed, with the shortest relative wait the library knows. The audit log's numeric codes are a
+//! closed set, one per fact, and are not this type's rendering.
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -9,6 +11,7 @@ use crate::identity::Fingerprint;
 use crate::peer::access::Capability;
 use crate::peer::binding::version_disagreement;
 use crate::peer::record::Timestamp;
+use crate::retry::Retry;
 
 /// A refusal is a fact about this machine, about what a connection or an address answered, or about
 /// the far product's decision, never a claim about the peer itself.
@@ -81,10 +84,13 @@ pub enum Refusal {
     /// A retry may mend it; it is not a decision about the peer.
     Momentary {
         detail: String,
+        retry: Retry,
     },
-    /// A person repairs or clears it; it is not a statement about the peer.
+    /// A person repairs or clears it; it is not a statement about the peer, and `retry` says
+    /// whether waiting alone may also pass it.
     Layer {
         detail: String,
+        retry: Retry,
     },
     Failed {
         detail: String,
@@ -124,6 +130,17 @@ impl TunnelReason {
     #[must_use]
     pub const fn person_can_help(self) -> bool {
         matches!(self, Self::AtCapacity)
+    }
+
+    /// Whether trying the tunnel again later, with nobody changing anything, may succeed: a
+    /// capacity limit frees, while a peer that was not asking or a mis-paired tunnel may pair on a
+    /// fresh request.
+    #[must_use]
+    pub const fn retry(self) -> Retry {
+        match self {
+            Self::AtCapacity => Retry::Later,
+            Self::NotAsked | Self::WrongPeer => Retry::Now,
+        }
     }
 }
 
@@ -199,9 +216,10 @@ impl Refusal {
     }
 
     /// True for everything a person decides or repairs — a pairing, a trust, a right, a record this
-    /// machine will not use, a layer decision, a beacon with no room — and false for the network, a
-    /// beacon that cannot be reached, a moment, this machine's own supplies, a configuration the
-    /// host passed and the host's floor.
+    /// machine will not use, a layer decision, a beacon with no room, a pair with nowhere to dial
+    /// that a person gives a beacon or an address — and false for the network, a beacon that cannot
+    /// be reached, a moment, this machine's own supplies, a configuration the host passed and the
+    /// host's floor.
     #[must_use]
     pub const fn person_can_help(&self) -> bool {
         match self {
@@ -215,7 +233,8 @@ impl Refusal {
             | Self::RightWithdrawn { .. }
             | Self::RightEnded { .. }
             | Self::NoRight { .. }
-            | Self::Layer { .. } => true,
+            | Self::Layer { .. }
+            | Self::Nowhere => true,
             Self::Tunnel { reason } => reason.person_can_help(),
             Self::NotAuthenticated
             | Self::NoPath { .. }
@@ -228,9 +247,41 @@ impl Refusal {
             | Self::NotSupplied { .. }
             | Self::FloorBroken
             | Self::Failed { .. }
-            | Self::Nowhere
             | Self::UnknownFolder
             | Self::Product => false,
+        }
+    }
+
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
+    #[must_use]
+    pub const fn retry(&self) -> Retry {
+        match self {
+            Self::Momentary { retry, .. } | Self::Layer { retry, .. } => *retry,
+            Self::NotAuthenticated
+            | Self::WrongKey { .. }
+            | Self::NoPath { .. }
+            | Self::BeaconUnreachable { .. }
+            | Self::Lost { .. }
+            | Self::TunnelLost { .. } => Retry::Now,
+            Self::BeaconFull { .. } => Retry::Later,
+            Self::Tunnel { reason } => reason.retry(),
+            Self::Version { .. }
+            | Self::BeaconVersion { .. }
+            | Self::NotPaired
+            | Self::TrustWithdrawn
+            | Self::Closed
+            | Self::RecordUnusable { .. }
+            | Self::RightWithdrawn { .. }
+            | Self::RightEnded { .. }
+            | Self::NoRight { .. }
+            | Self::Floor { .. }
+            | Self::NotSupplied { .. }
+            | Self::FloorBroken
+            | Self::Failed { .. }
+            | Self::Nowhere
+            | Self::UnknownFolder
+            | Self::Product => Retry::Never,
         }
     }
 }
@@ -321,8 +372,8 @@ impl fmt::Display for Refusal {
             }
             // The reasons name the beacon themselves, so this says which stage answered.
             Self::Tunnel { reason } => write!(f, "the tunnel did not come up: {reason}"),
-            Self::Momentary { detail } => write!(f, "a fault of the moment: {detail}"),
-            Self::Layer { detail } => write!(f, "a layer of this machine refused: {detail}"),
+            Self::Momentary { detail, .. } => write!(f, "a fault of the moment: {detail}"),
+            Self::Layer { detail, .. } => write!(f, "a layer of this machine refused: {detail}"),
             Self::Failed { detail } => write!(f, "a fault no person's act changes: {detail}"),
             Self::Nowhere => f.write_str(crate::peer::recovery::NOWHERE),
             Self::UnknownFolder => f.write_str("this machine exposes no folder by that name"),
@@ -333,13 +384,21 @@ impl fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
+fn unreadable_record(detail: String, retry: Retry) -> Refusal {
+    if retry == Retry::Never {
+        Refusal::RecordUnusable { detail }
+    } else {
+        Refusal::Layer { detail, retry }
+    }
+}
+
 pub(crate) fn from_not_trusted(cause: crate::peer::recovery::NotTrustedCause) -> Refusal {
     use crate::peer::recovery::NotTrustedCause;
     match cause {
         NotTrustedCause::NoRecord => Refusal::NotPaired,
         NotTrustedCause::Closed => Refusal::Closed,
         NotTrustedCause::Withdrawn => Refusal::TrustWithdrawn,
-        NotTrustedCause::Unreadable { detail } => Refusal::RecordUnusable { detail },
+        NotTrustedCause::Unreadable { detail, retry } => unreadable_record(detail, retry),
     }
 }
 
@@ -361,14 +420,18 @@ pub(crate) fn from_connect(failure: crate::peer::recovery::ConnectFailure) -> Re
             answered: vec![(address, presented)],
         },
         ConnectFailure::NotTrusted { cause, .. } => from_not_trusted(cause),
-        ConnectFailure::Deferred { detail, .. } => Refusal::Momentary { detail },
-        ConnectFailure::RecordUnreadable { detail, .. } => Refusal::RecordUnusable { detail },
+        ConnectFailure::Deferred { detail, .. } => Refusal::Momentary {
+            detail,
+            retry: Retry::Now,
+        },
+        ConnectFailure::RecordUnreadable { detail, retry, .. } => unreadable_record(detail, retry),
         ConnectFailure::Ended { address, cause, .. } => Refusal::Lost { address, cause },
         ConnectFailure::TunnelEnded { cause, .. } => Refusal::TunnelLost { cause },
         ConnectFailure::TunnelRefused { reason, .. } => Refusal::Tunnel { reason },
         // A status and not a refusal, in the one sentence every place that words it uses.
         ConnectFailure::Carried => Refusal::Momentary {
             detail: crate::peer::recovery::CARRIED.to_owned(),
+            retry: Retry::Now,
         },
         ConnectFailure::Nowhere { .. } => Refusal::Nowhere,
     }
@@ -410,21 +473,17 @@ impl From<crate::peer::record::Untrusted> for Refusal {
     }
 }
 
-/// The one split every layer error and a record error take: a fault of the moment when the error
-/// says a retry can mend it, or a layer decision when it cannot.
-fn split(deferrable: bool, can_help: bool, detail: &impl std::fmt::Display) -> Refusal {
-    if deferrable {
-        Refusal::Momentary {
-            detail: detail.to_string(),
-        }
-    } else if can_help {
-        Refusal::Layer {
-            detail: detail.to_string(),
-        }
+/// The one split every layer error, a record error and startup trouble take: a layer decision when
+/// a person can help (and the retry says whether waiting alone may also pass it), a fault of the
+/// moment when a retry can help and no person can, and a failed fault when neither can.
+pub(crate) fn split(retry: Retry, can_help: bool, detail: &impl std::fmt::Display) -> Refusal {
+    let detail = detail.to_string();
+    if can_help {
+        Refusal::Layer { detail, retry }
+    } else if retry == Retry::Never {
+        Refusal::Failed { detail }
     } else {
-        Refusal::Failed {
-            detail: detail.to_string(),
-        }
+        Refusal::Momentary { detail, retry }
     }
 }
 
@@ -435,7 +494,7 @@ impl From<crate::peer::messages::MessageError> for Refusal {
             MessageError::Refused(refusal) => refusal,
             MessageError::Record(error) => error.into(),
             MessageError::Rights(error) => error.into(),
-            other => split(other.deferrable(), other.person_can_help(), &other),
+            other => split(other.retry(), other.person_can_help(), &other),
         }
     }
 }
@@ -447,7 +506,7 @@ impl From<crate::peer::actions::ActionError> for Refusal {
             ActionError::Refused(refusal) => refusal,
             ActionError::Record(error) => error.into(),
             ActionError::Rights(error) => error.into(),
-            other => split(other.deferrable(), other.person_can_help(), &other),
+            other => split(other.retry(), other.person_can_help(), &other),
         }
     }
 }
@@ -459,7 +518,7 @@ impl From<crate::peer::transfer::TransferError> for Refusal {
             TransferError::Refused(refusal) => refusal,
             TransferError::Record(error) => error.into(),
             TransferError::Rights(error) => error.into(),
-            other => split(other.deferrable(), other.person_can_help(), &other),
+            other => split(other.retry(), other.person_can_help(), &other),
         }
     }
 }
@@ -472,7 +531,7 @@ impl From<crate::peer::folder::FolderError> for Refusal {
             FolderError::Record(error) => error.into(),
             FolderError::Rights(error) => error.into(),
             FolderError::RefusedByProduct => Self::Product,
-            other => split(other.deferrable(), other.person_can_help(), &other),
+            other => split(other.retry(), other.person_can_help(), &other),
         }
     }
 }
@@ -485,7 +544,7 @@ impl From<crate::peer::streams::StreamError> for Refusal {
             StreamError::Record(error) => error.into(),
             StreamError::Rights(error) => error.into(),
             StreamError::RefusedByProduct => Self::Product,
-            other => split(other.deferrable(), other.person_can_help(), &other),
+            other => split(other.retry(), other.person_can_help(), &other),
         }
     }
 }
@@ -497,7 +556,7 @@ impl From<crate::peer::rights::RightsError> for Refusal {
             RightsError::Refused(refusal) | RightsError::Paced(refusal) => refusal,
             RightsError::Record(error) => error.into(),
             RightsError::NotSupplied { capability } => Self::NotSupplied { capability },
-            other => split(other.deferrable(), other.person_can_help(), &other),
+            other => split(other.retry(), other.person_can_help(), &other),
         }
     }
 }
@@ -515,38 +574,30 @@ impl From<crate::peer::connect::RecordFault> for Refusal {
 impl From<crate::peer::record::RecordError> for Refusal {
     fn from(error: crate::peer::record::RecordError) -> Self {
         use crate::peer::record::RecordError;
-        if error.deferrable() {
-            let detail = error.to_string();
-            return if error.person_can_help() {
-                Self::RecordUnusable { detail }
-            } else {
-                Self::Momentary { detail }
-            };
+        let retry = error.retry();
+        match &error {
+            RecordError::TrustWithdrawn { .. } => return Self::TrustWithdrawn,
+            RecordError::Unpaired { .. } => return Self::NotPaired,
+            RecordError::Insecure { .. }
+            | RecordError::Malformed { .. }
+            | RecordError::Unreadable { .. }
+                if retry == Retry::Never =>
+            {
+                return Self::RecordUnusable {
+                    detail: error.to_string(),
+                };
+            }
+            _ => {}
         }
-        if matches!(error, RecordError::TrustWithdrawn { .. }) {
-            return Self::TrustWithdrawn;
-        }
-        if matches!(error, RecordError::Unpaired { .. }) {
-            return Self::NotPaired;
-        }
-        if matches!(
-            error,
-            RecordError::Insecure { .. } | RecordError::Malformed { .. }
-        ) {
-            return Self::RecordUnusable {
-                detail: error.to_string(),
-            };
-        }
-        // The early return above guarantees a non-deferrable error, so the split cannot answer
-        // `Momentary`.
-        split(false, error.person_can_help(), &error)
+        split(retry, error.person_can_help(), &error)
     }
 }
 
 /// A beacon that could not be asked is the fact that says so, one that answered that it has no room
 /// is its own capacity fact, and one that speaks another version is that fact and not an
-/// unreachable service. The status that it already carries the pair and an exchange that did not
-/// finish in its bound are both `Momentary`.
+/// unreachable service. A peer the beacon holds no registration for or does not know, a payload it
+/// did not hand over, a tunnel it already carries, and a payload it could not seal are all
+/// retryable; the slow-down carries its wait.
 impl From<crate::beacon::BeaconError> for Refusal {
     fn from(error: crate::beacon::BeaconError) -> Self {
         use crate::beacon::BeaconError;
@@ -570,9 +621,21 @@ impl From<crate::beacon::BeaconError> for Refusal {
             },
             BeaconError::Refused(BeaconRefusal::TunnelCarried) => Self::Momentary {
                 detail: crate::peer::recovery::CARRIED.to_owned(),
+                retry: Retry::Now,
             },
-            BeaconError::Refused(BeaconRefusal::Slow) => Self::Momentary {
+            BeaconError::Refused(BeaconRefusal::Slow { retry_after }) => Self::Momentary {
                 detail: error.to_string(),
+                retry: Retry::After(*retry_after),
+            },
+            BeaconError::SealFailed => Self::Momentary {
+                detail: error.to_string(),
+                retry: Retry::Now,
+            },
+            BeaconError::NoRegistration(_)
+            | BeaconError::NotDelivered(_)
+            | BeaconError::UnknownPeer(_) => Self::Momentary {
+                detail: error.to_string(),
+                retry: Retry::Later,
             },
             _ => Self::Failed {
                 detail: error.to_string(),

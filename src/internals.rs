@@ -117,7 +117,8 @@ pub mod peer {
         crate::private::staging_scope(root)
     }
 
-    /// A product asks `Refusal::person_can_help`; the rig asserts the step an answer carries.
+    /// A product asks `Refusal::person_can_help` and `Refusal::retry`; the rig asserts the step an
+    /// answer carries.
     #[must_use]
     pub fn refusal_step(refusal: &crate::peer::Refusal) -> crate::peer::Step {
         refusal.wire_step()

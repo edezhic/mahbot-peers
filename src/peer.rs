@@ -1,8 +1,10 @@
 //! The peer layer: one machine runner and one runner per paired peer. Every public name has exactly
 //! one public path — `paths` is the one public submodule and every other is private. `Refusal` is
-//! the one vocabulary for a pair that is not working, and `FramingFault` is the one type that does
-//! not answer `person_can_help` the same way. One version: the number this build writes is read and
-//! anything else is refused, naming both, with no negotiation and no compatibility path.
+//! the one vocabulary for a pair that is not working, and every public failure answers the two
+//! independent questions `person_can_help` and `retry`; `Step` answers `person_can_help` alone,
+//! because the precise `Retry` travels beside it in every answer that carries a step, and
+//! `FramingFault` answers neither. One version: the number this build writes is read and anything
+//! else is refused, naming both, with no negotiation and no compatibility path.
 
 use std::time::Duration;
 
@@ -82,6 +84,7 @@ const _: () = {
 pub(crate) const SWEEP_EVERY: Duration = Duration::from_secs(30);
 
 pub use crate::net::{TlsError, Transport, TransportError};
+pub use crate::retry::Retry;
 pub use access::{
     Account, Binding, Capability, Claim, Fact, FactError, Instance, Issuer, Label, LabelError,
     MAX_LABEL_BYTES, Pair, PersonName, Right, Standing,

@@ -15,8 +15,8 @@ use mahbot_peers::internals::peer::{
     Act, Capability, Catalogue, Deliveries, Digest, Executor, Floor, Held, InboxError, Issuer,
     MAX_PUBLISHED_NAMES, MAX_RUNNING_TRANSFERS, MAX_TRANSFER_BYTES, MAX_TRANSFER_RESUMES,
     MAX_UNFINISHED_BYTES, MIN_THROTTLE_WAIT, Messages, Moment, NoFloor, Offering, Pair,
-    RECOVERY_DIALS, Recovery, Refusal, Route, SILENT_OFFERS, Settled, Sink, Source, Step, Stored,
-    TRANSFER_ANSWER_BUDGET, TRANSFER_CHUNK, TRANSFER_STALL, TRANSFER_START_WINDOW,
+    RECOVERY_DIALS, Recovery, Refusal, Retry, Route, SILENT_OFFERS, Settled, Sink, Source, Step,
+    Stored, TRANSFER_ANSWER_BUDGET, TRANSFER_CHUNK, TRANSFER_STALL, TRANSFER_START_WINDOW,
     TRANSFER_THROTTLE_CAP, TRANSFER_WAIT, Transfer, TransferError, TransferFailure, TransferLimit,
     TransferName, TransferNameError, TransferOutcome, TransferState, Transfers, UNFINISHED_DIR,
     Unfinished,
@@ -1733,7 +1733,13 @@ pub(crate) fn the_receiver_states_its_offset_only_after_the_right() -> Result<()
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let transfer = offer(&duo, &file)?;
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
-        failed(state, TransferFailure::Refused { step: Step::Right })?;
+        failed(
+            state,
+            TransferFailure::Refused {
+                step: Step::Right,
+                retry: Retry::Never,
+            },
+        )?;
         if hashing.held_asks() != 0 {
             return Err(format!(
                 "the sink was asked what it holds {} times for a transfer that was refused",
@@ -1776,7 +1782,13 @@ pub(crate) fn a_withdrawn_right_does_not_stop_a_running_transfer() -> Result<(),
         let other = Generated::new("another-report.pdf", FILE_BYTES);
         let next = offer(&duo, &other)?;
         let state = drive_transfer(&sim, BUDGET, &next).await?;
-        failed(state, TransferFailure::Refused { step: Step::Right })
+        failed(
+            state,
+            TransferFailure::Refused {
+                step: Step::Right,
+                retry: Retry::Never,
+            },
+        )
     })
 }
 
@@ -1810,9 +1822,18 @@ pub(crate) fn a_moved_machine_refuses_the_resume() -> Result<(), String> {
             .str_err()?;
         hashing.accept_burst(usize::MAX);
         let state = drive_transfer_in(&sim, BUDGET, Duration::from_secs(1), &transfer).await?;
-        failed(state, TransferFailure::Refused { step: Step::Right })?;
+        failed(
+            state,
+            TransferFailure::Refused {
+                step: Step::Right,
+                retry: Retry::Never,
+            },
+        )?;
         let refused = Some(TransferState::Failed {
-            failure: TransferFailure::Refused { step: Step::Right },
+            failure: TransferFailure::Refused {
+                step: Step::Right,
+                retry: Retry::Never,
+            },
         });
         let arriving = incoming_state(&duo, &name)?;
         if arriving != refused {
@@ -2407,7 +2428,13 @@ pub(crate) fn a_peer_with_no_sink_is_refused_at_the_floor() -> Result<(), String
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let transfer = offer(&duo, &file)?;
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
-        failed(state, TransferFailure::Refused { step: Step::Floor })?;
+        failed(
+            state,
+            TransferFailure::Refused {
+                step: Step::Floor,
+                retry: Retry::Never,
+            },
+        )?;
         let recorded = refusals(&duo.receiver)?;
         if recorded != 1 {
             return Err(format!(
@@ -2445,7 +2472,13 @@ pub(crate) fn a_peer_with_no_sink_is_refused_at_the_floor() -> Result<(), String
         let second = Generated::new("a-file-with-no-right.bin", FILE_BYTES);
         let transfer = offer(&duo, &second)?;
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
-        failed(state, TransferFailure::Refused { step: Step::Floor })?;
+        failed(
+            state,
+            TransferFailure::Refused {
+                step: Step::Floor,
+                retry: Retry::Never,
+            },
+        )?;
         let after = refusals(&duo.receiver)?;
         if after != recorded + 1 {
             return Err(format!(
@@ -3504,7 +3537,12 @@ pub(crate) fn a_transfer_that_cannot_be_recorded_is_not_run() -> Result<(), Stri
         let next = Generated::new("a-second.bin", FILE_BYTES);
         let blocked = offer(&duo, &next)?;
         let state = drive_transfer(&sim, BUDGET, &blocked).await?;
-        failed(state, TransferFailure::NotRecorded)?;
+        failed(
+            state,
+            TransferFailure::NotRecorded {
+                retry: Retry::Never,
+            },
+        )?;
         if hashing.writes() != writes {
             return Err(format!(
                 "the sink was written {} times for a transfer the receiving machine could not \
@@ -3537,7 +3575,13 @@ pub(crate) fn a_transfer_counts_as_carried_only_once_it_moved() -> Result<(), St
             let file = Generated::new(&format!("a-strike-{round}.bin"), FILE_BYTES);
             let transfer = offer(&refusing, &file)?;
             let state = drive_transfer(&sim, BUDGET, &transfer).await?;
-            failed(state, TransferFailure::Refused { step: Step::Right })?;
+            failed(
+                state,
+                TransferFailure::Refused {
+                    step: Step::Right,
+                    retry: Retry::Never,
+                },
+            )?;
             refusing
                 .sending
                 .managed
@@ -4533,7 +4577,10 @@ pub(crate) fn the_hosts_floor_can_allow_messages_and_refuse_files() -> Result<()
         ended(
             state,
             TransferState::Failed {
-                failure: TransferFailure::Refused { step: Step::Floor },
+                failure: TransferFailure::Refused {
+                    step: Step::Floor,
+                    retry: Retry::Never,
+                },
             },
         )?;
         let audit = duo.receiver.audit()?;
@@ -5495,14 +5542,22 @@ pub(crate) fn a_truncated_answer_is_a_lost_attempt() -> Result<(), String> {
         let (sim, beacon) = world()?;
         let full = answer_frame(&resume_body(0));
         let cut = full[..29].to_vec();
-        // Status 3 is `refused`; 0x04 is which step: 2 is the right.
+        // Status 3 is `refused`; 0x04 is which step: 2 is the right; 0x05 is the retry: code 3
+        // and two seconds.
         let mut refused = Vec::new();
         refused.extend_from_slice(&field(0x01, &[3]));
         refused.extend_from_slice(&field(0x04, &[2]));
+        refused.extend_from_slice(&field(0x05, &[3, 0, 0, 0, 2]));
         let raw = raw_pair(&sim, &beacon, vec![cut, answer_frame(&refused)]).await?;
         let transfer = raw.offer(&Generated::new("a-cut-off.bin", FILE_BYTES))?;
         let state = drive_transfer_in(&sim, BUDGET, Duration::from_secs(1), &transfer).await?;
-        failed(state, TransferFailure::Refused { step: Step::Right })
+        failed(
+            state,
+            TransferFailure::Refused {
+                step: Step::Right,
+                retry: Retry::After(Duration::from_secs(2)),
+            },
+        )
     })
 }
 
@@ -6049,7 +6104,9 @@ pub(crate) fn a_product_refuses_a_transfer_offer() -> Result<(), String> {
         ended(
             state,
             TransferState::Failed {
-                failure: TransferFailure::NotRecorded,
+                failure: TransferFailure::NotRecorded {
+                    retry: Retry::Never,
+                },
             },
         )?;
         let ending = within(&sim, BUDGET, &mut duo.arriving.service)

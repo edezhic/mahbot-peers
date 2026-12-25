@@ -473,7 +473,14 @@ async fn exchange(
             return;
         }
         None => {
-            answer(shared, &mut send, Response::Refused(Refusal::Slow)).await;
+            answer(
+                shared,
+                &mut send,
+                Response::Refused(Refusal::Slow {
+                    retry_after: EXCHANGE_TIMEOUT,
+                }),
+            )
+            .await;
             return;
         }
     };

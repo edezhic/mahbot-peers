@@ -78,6 +78,18 @@ impl<T: Time> Bucket<T> {
         self.spend();
         true
     }
+
+    /// How long until one credit is available: zero when one is ready, otherwise the time to earn
+    /// the missing thousandths at `per_second`.
+    pub(crate) fn wait(&self) -> Duration {
+        if self.ready() {
+            return Duration::ZERO;
+        }
+        let missing = 1000 - self.credits;
+        let per_second = u128::from(self.per_second.max(1));
+        let nanos = u128::from(missing) * 1_000_000 / per_second;
+        Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+    }
 }
 
 /// A bounded table of per-key buckets: the oldest entry goes when a new key arrives at the cap, so
@@ -131,14 +143,19 @@ impl<K: Ord + Copy, T: Time> Bounded<K, T> {
     }
 
     pub fn take(&mut self, key: K, now: T) -> bool {
+        self.take_or_wait(key, now).is_ok()
+    }
+
+    /// Takes one credit or reports how long the caller would wait for one. A refused attempt does
+    /// not refresh the entry, so a sender that keeps being refused stays old and is evicted first.
+    pub fn take_or_wait(&mut self, key: K, now: T) -> Result<(), Duration> {
         let entry = self.entry(key, now);
-        let admitted = entry.0.take(now);
-        // A refused attempt does not refresh the entry, so a sender that keeps being refused
-        // stays old and is evicted first.
-        if admitted {
+        if entry.0.take(now) {
             entry.1 = now;
+            Ok(())
+        } else {
+            Err(entry.0.wait())
         }
-        admitted
     }
 }
 

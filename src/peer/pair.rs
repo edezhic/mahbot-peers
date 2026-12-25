@@ -23,6 +23,7 @@ use crate::peer::presence::{Flights, Presence, TakenOpening};
 use crate::peer::record::{AttemptClaim, RecordError, Timestamp};
 use crate::peer::refusal::Refusal;
 use crate::peer::rights::RightsError;
+use crate::retry::Retry;
 
 pub const COMPARISON_SYMBOLS: usize = 6;
 
@@ -1466,13 +1467,39 @@ impl From<BeaconError> for PairError {
 }
 
 impl PairError {
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
+    #[must_use]
+    pub fn retry(&self) -> Retry {
+        match self {
+            Self::OwnIdentity
+            | Self::Closed { .. }
+            | Self::Malformed(..)
+            | Self::Version { .. }
+            | Self::CommitmentMismatch
+            | Self::BindingMismatch
+            | Self::NotPaired
+            | Self::NoBeacon => Retry::Never,
+            Self::FlightTimeout { .. }
+            | Self::Stale { .. }
+            | Self::AttemptExpired { .. }
+            | Self::WrongAddressee { .. }
+            | Self::WrongSender { .. }
+            | Self::OutOfOrder
+            | Self::Entropy => Retry::Now,
+            Self::Beacon(refusal) => refusal.retry(),
+            Self::Record(error) => error.retry(),
+            Self::Rights(error) => error.retry(),
+        }
+    }
+
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
             Self::Beacon(refusal) => refusal.person_can_help(),
             Self::Record(error) => error.person_can_help(),
             Self::Rights(error) => error.person_can_help(),
-            Self::NotPaired | Self::Closed { .. } | Self::Version { .. } => true,
+            Self::NotPaired | Self::Closed { .. } | Self::Version { .. } | Self::NoBeacon => true,
             Self::OwnIdentity
             | Self::Malformed(..)
             | Self::CommitmentMismatch
@@ -1483,8 +1510,7 @@ impl PairError {
             | Self::AttemptExpired { .. }
             | Self::WrongAddressee { .. }
             | Self::WrongSender { .. }
-            | Self::Entropy
-            | Self::NoBeacon => false,
+            | Self::Entropy => false,
         }
     }
 }

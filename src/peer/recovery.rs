@@ -16,6 +16,7 @@ use crate::identity::{Fingerprint, PeerId};
 use crate::peer::binding::version_disagreement;
 use crate::peer::connect::TRUST_POLL;
 use crate::peer::record::Untrusted;
+use crate::retry::Retry;
 
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,6 +73,7 @@ pub enum ConnectFailure {
     RecordUnreadable {
         peer: Fingerprint,
         detail: String,
+        retry: Retry,
     },
     /// A connection the peer closed at once, inside `KEEPER_SETTLE` and not by a timeout, and one
     /// this machine closed itself, spend a dial; a timeout and one that outlived the window spend
@@ -176,7 +178,7 @@ impl fmt::Display for ConnectFailure {
                 "this machine could not read {peer}'s record this instant — {detail}; \
                  nothing is decided about the peer, and the pair is not refused"
             ),
-            Self::RecordUnreadable { peer, detail } => write!(
+            Self::RecordUnreadable { peer, detail, .. } => write!(
                 f,
                 "{peer}'s record cannot be read — {detail}; the pair is not stopped, and the \
                  record is read again after a growing wait"
@@ -215,6 +217,7 @@ pub enum NotTrustedCause {
     /// A decision: nothing is trusted on a file nobody could read, and the pair is stopped.
     Unreadable {
         detail: String,
+        retry: Retry,
     },
 }
 
@@ -226,7 +229,7 @@ impl fmt::Display for NotTrustedCause {
                 f.write_str("the pair is closed on this machine until a person clears it")
             }
             Self::Withdrawn => f.write_str("a person withdrew this machine's trust in it"),
-            Self::Unreadable { detail } => write!(f, "its record cannot be read — {detail}"),
+            Self::Unreadable { detail, .. } => write!(f, "its record cannot be read — {detail}"),
         }
     }
 }

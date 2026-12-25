@@ -15,9 +15,10 @@ use mahbot_peers::internals::peer::{
     COMPARISON_SYMBOLS, Capability, Confirmation, ConnectFailure, FACT_VERSION, Label, Limits,
     LimitsError, MAX_LABEL_BYTES, MAX_PUSH_SENDERS, MAX_STRANGER_HELD, NotTrustedCause,
     PROTOCOL_VERSION, Pair, Person, PersonName, Presence, RecordError, RecordMalformed,
-    RecordStore, Recovery, SENDER_PUSH_BURST, STRANGER_PUSH_BURST, StopCause, Timestamp,
+    RecordStore, Recovery, Retry, SENDER_PUSH_BURST, STRANGER_PUSH_BURST, StopCause, Timestamp,
     coordination_payload, held_candidates,
 };
+use mahbot_peers::peer::Refusal;
 
 use crate::beacon::TestBeacon;
 use crate::clock::{MockClock, block_on};
@@ -596,7 +597,7 @@ pub(crate) fn a_missing_records_directory_is_a_fault_not_a_decision() -> Result<
     })
 }
 
-pub(crate) fn a_held_record_lock_is_a_fault_not_a_decision() -> Result<(), String> {
+pub(crate) fn a_held_record_lock_is_retryable_and_a_person_helps() -> Result<(), String> {
     block_on(async {
         let (_sim, machine, peer, first) = recorded_pair()?;
         let second = machine.reopen_records()?;
@@ -611,16 +612,27 @@ pub(crate) fn a_held_record_lock_is_a_fault_not_a_decision() -> Result<(), Strin
                 if busy != peer.fingerprint() {
                     return Err("a busy refusal named another peer".to_owned());
                 }
-                if !error.deferrable() {
-                    return Err("a held record lock was not deferrable".to_owned());
+                if error.retry() != Retry::Now {
+                    return Err("a held record lock was not retryable now".to_owned());
+                }
+                if !error.person_can_help() {
+                    return Err("a held record lock was not person-helpable".to_owned());
+                }
+                match Refusal::from(error) {
+                    Refusal::Layer {
+                        retry: Retry::Now, ..
+                    } => {}
+                    other => {
+                        return Err(format!("a held record lock converted to {other:?}"));
+                    }
                 }
             }
             other => return Err(format!("a held record lock answers {other:?}")),
         }
         match second.forget_address(&peer.fingerprint(), wrong, NOW.plus(Duration::from_secs(1))) {
             Err(error @ RecordError::Busy { .. }) => {
-                if !error.deferrable() {
-                    return Err("a disproof a held lock delayed was not deferrable".to_owned());
+                if error.retry() != Retry::Now {
+                    return Err("a disproof a held lock delayed was not retryable now".to_owned());
                 }
             }
             other => return Err(format!("a held record lock answers {other:?}")),
@@ -673,8 +685,8 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         let held = machine.storage().lock_record().map_err(io_error)?;
         match store.forget_address(&peer.fingerprint(), worked, disproved_at) {
             Err(error @ RecordError::Busy { .. }) => {
-                if !error.deferrable() {
-                    return Err("a disproof a held lock delayed was not deferrable".to_owned());
+                if error.retry() != Retry::Now {
+                    return Err("a disproof a held lock delayed was not retryable now".to_owned());
                 }
             }
             other => return Err(format!("a held record lock answers {other:?}")),

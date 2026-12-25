@@ -18,7 +18,8 @@ use mahbot_peers::peer::{
     Listing, Listings, MAX_FETCH_DESTINATIONS, MAX_FILE_READ_BYTES, MAX_FOLDER_NAME_BYTES,
     MAX_FOLDERS, MAX_IN_FLIGHT_BYTES, MAX_LIVE_STREAMS, MAX_TRANSFER_BYTES, MAX_WATCH_QUEUE,
     MAX_WATCHES, MIN_INTERVAL, MIN_THROTTLE_WAIT, MachineError, OnStale, Pair, PersonName, Read,
-    Recovery, Refusal, Step, Stream, StreamError, StreamHandler, TransferOutcome, Transport, Want,
+    Recovery, Refusal, Retry, Step, Stream, StreamError, StreamHandler, TransferOutcome, Transport,
+    Want,
 };
 
 use crate::actions::Executions;
@@ -31,7 +32,7 @@ use crate::runner::{Runner, Supplies};
 use crate::sim::{Sim, poll_until, within};
 use crate::streams::Accepted;
 
-use super::support::{StrErr, audit_acts};
+use super::support::{StrErr, audit_acts, io_error};
 
 const BUDGET: Duration = Duration::from_secs(120);
 
@@ -671,7 +672,10 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
         let listed = duo.list_folder(&folder_name()).await?;
         if !matches!(
             listed,
-            Err(FolderError::RefusedByPeer { step: Step::Right })
+            Err(FolderError::RefusedByPeer {
+                step: Step::Right,
+                ..
+            })
         ) {
             return Err(format!("a listing with no right answered {listed:?}"));
         }
@@ -686,7 +690,10 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
             .await?;
         if !matches!(
             written,
-            Err(FolderError::RefusedByPeer { step: Step::Right })
+            Err(FolderError::RefusedByPeer {
+                step: Step::Right,
+                ..
+            })
         ) {
             return Err(format!("a write with no right answered {written:?}"));
         }
@@ -695,14 +702,20 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
             .await?;
         if !matches!(
             fetched,
-            Err(FolderError::RefusedByPeer { step: Step::Right })
+            Err(FolderError::RefusedByPeer {
+                step: Step::Right,
+                ..
+            })
         ) {
             return Err(format!("a fetch with no right answered {fetched:?}"));
         }
         let watched = duo.watch_folder(&folder_name()).await?;
         if !matches!(
             watched,
-            Err(FolderError::RefusedByPeer { step: Step::Right })
+            Err(FolderError::RefusedByPeer {
+                step: Step::Right,
+                ..
+            })
         ) {
             return Err(format!("a watch with no right answered {watched:?}"));
         }
@@ -741,7 +754,10 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
         let denied = duo.delete_file(&folder_name(), &name).await?;
         if !matches!(
             denied,
-            Err(FolderError::RefusedByPeer { step: Step::Right })
+            Err(FolderError::RefusedByPeer {
+                step: Step::Right,
+                ..
+            })
         ) {
             return Err(format!("a delete under TAKE_FILES answered {denied:?}"));
         }
@@ -1264,7 +1280,10 @@ pub(crate) fn stream_is_gated_and_withdrawn() -> Result<(), String> {
         let refused = duo.stream(Capability::TAKE_FILES).await?;
         if !matches!(
             refused,
-            Err(StreamError::RefusedByPeer { step: Step::Right })
+            Err(StreamError::RefusedByPeer {
+                step: Step::Right,
+                ..
+            })
         ) {
             return Err(format!("an ungranted stream answered {refused:?}"));
         }
@@ -1343,6 +1362,17 @@ pub(crate) fn stream_is_gated_and_withdrawn() -> Result<(), String> {
         {
             return Err("a stream ceiling refusal said a person can help".to_owned());
         }
+        // A receiver whose record cannot be read answers an unauthorised refusal carrying its
+        // retry over the wire.
+        let hidden = duo.right.storage().remove_records_dir().map_err(io_error)?;
+        let unrecorded = duo.stream(Capability::TAKE_FILES).await?;
+        hidden.restore().map_err(io_error)?;
+        if !matches!(unrecorded, Err(StreamError::Unauthorised { retry }) if retry == Retry::Now) {
+            return Err(format!(
+                "a stream whose receiver could not read its record answered {unrecorded:?}, not an \
+                 unauthorised refusal retryable now"
+            ));
+        }
         Ok(())
     })
 }
@@ -1353,7 +1383,10 @@ pub(crate) fn stream_without_supply_is_unsupplied() -> Result<(), String> {
         let refused = duo.stream(Capability::TAKE_FILES).await?;
         if !matches!(
             refused,
-            Err(StreamError::RefusedByPeer { step: Step::Floor })
+            Err(StreamError::RefusedByPeer {
+                step: Step::Floor,
+                ..
+            })
         ) {
             return Err(format!("a streamless machine answered {refused:?}"));
         }
@@ -1661,7 +1694,10 @@ pub(crate) fn folder_name_listing_is_gated_and_audited() -> Result<(), String> {
         let refused = duo.list_folders().await?;
         if !matches!(
             &refused,
-            Err(FolderError::RefusedByPeer { step: Step::Right })
+            Err(FolderError::RefusedByPeer {
+                step: Step::Right,
+                ..
+            })
         ) {
             return Err(format!("list_folders with no right answered {refused:?}"));
         }
@@ -1715,7 +1751,10 @@ pub(crate) fn unknown_folder_refuses_and_is_audited() -> Result<(), String> {
         let unauthorised = duo.list_folder(&missing).await?;
         if !matches!(
             &unauthorised,
-            Err(FolderError::RefusedByPeer { step: Step::Right })
+            Err(FolderError::RefusedByPeer {
+                step: Step::Right,
+                ..
+            })
         ) {
             return Err(format!(
                 "an unauthorised unknown-folder listing answered {unauthorised:?}"
@@ -2151,10 +2190,18 @@ pub(crate) fn the_watch_ceiling_is_machine_wide() -> Result<(), String> {
             }
         }
         let refused = duo.watch_folder(&folder_name()).await?;
-        if !matches!(&refused, Err(FolderError::Limit { .. })) {
-            return Err(format!(
-                "a watch past the machine-wide ceiling answered {refused:?}"
-            ));
+        let error = match refused {
+            Err(error @ FolderError::Limit { retry_after: None }) => error,
+            other => {
+                return Err(format!(
+                    "a watch past the machine-wide ceiling answered {other:?}, not a full-table limit"
+                ));
+            }
+        };
+        if error.retry() != Retry::Never || !error.person_can_help() {
+            return Err(
+                "a full watch table did not answer permanent and person-helpable".to_owned(),
+            );
         }
         if duo.acts()?.iter().any(|act| {
             matches!(

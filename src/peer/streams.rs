@@ -35,6 +35,7 @@ use crate::peer::refusal::{Refusal, Step};
 use crate::peer::rights::{Admission, Floor, Recheck, Rights, RightsError, Supplies};
 use crate::peer::stream;
 use crate::peer::window::Windows;
+use crate::retry::Retry;
 
 use wire::Answer;
 
@@ -143,6 +144,7 @@ pub enum StreamError {
     Refused(Refusal),
     RefusedByPeer {
         step: Step,
+        retry: Retry,
     },
     /// The far machine's product refused the stream; a person cannot mend it.
     RefusedByProduct,
@@ -166,7 +168,9 @@ pub enum StreamError {
     TooManyStreams {
         limit: usize,
     },
-    Unauthorised,
+    Unauthorised {
+        retry: Retry,
+    },
     Malformed,
     Record(RecordError),
     Audit(AuditError),
@@ -174,28 +178,54 @@ pub enum StreamError {
 }
 
 impl StreamError {
-    /// The rule is [`RecordError::deferrable`]'s; every decision this layer makes itself is not
-    /// deferrable.
+    /// The rule is [`RecordError::deferrable`]'s; a retryable refusal may pass, and every decision
+    /// this layer makes itself is not deferrable.
     #[must_use]
-    pub fn deferrable(&self) -> bool {
+    pub(crate) fn deferrable(&self) -> bool {
         match self {
             Self::Record(error) => error.deferrable(),
             Self::Audit(error) => error.deferrable(),
             Self::Rights(error) => error.deferrable(),
+            Self::Refused(refusal) => refusal.retry().possible(),
             _ => false,
         }
     }
 
-    /// Whether a person's act can change this: the one question every failure answers the same way.
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
+    #[must_use]
+    pub fn retry(&self) -> Retry {
+        match self {
+            Self::Refused(refusal) => refusal.retry(),
+            Self::Record(error) => error.retry(),
+            Self::Audit(error) => error.retry(),
+            Self::Rights(error) => error.retry(),
+            Self::RefusedByPeer { retry, .. } | Self::Unauthorised { retry } => *retry,
+            Self::NotReached | Self::Lost | Self::Busy => Retry::Now,
+            Self::TooManyStarts { retry_after } => Retry::After(*retry_after),
+            Self::TooManyStreams { .. } => Retry::Later,
+            Self::RefusedByProduct
+            | Self::Stopped
+            | Self::RightWithdrawn { .. }
+            | Self::RightEnded { .. }
+            | Self::Rebound
+            | Self::PairGone
+            | Self::Closed
+            | Self::Malformed => Retry::Never,
+        }
+    }
+
+    /// Whether a person's act can change this.
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
             Self::Refused(refusal) => refusal.person_can_help(),
-            Self::RefusedByPeer { step } => step.person_can_help(),
+            Self::RefusedByPeer { step, .. } => step.person_can_help(),
             Self::RightWithdrawn { .. }
             | Self::RightEnded { .. }
             | Self::Rebound
-            | Self::PairGone => true,
+            | Self::PairGone
+            | Self::Unauthorised { .. } => true,
             Self::Record(error) => error.person_can_help(),
             Self::Audit(error) => error.person_can_help(),
             Self::Rights(error) => error.person_can_help(),
@@ -206,7 +236,6 @@ impl StreamError {
             | Self::Busy
             | Self::TooManyStarts { .. }
             | Self::TooManyStreams { .. }
-            | Self::Unauthorised
             | Self::Malformed
             | Self::RefusedByProduct => false,
         }
@@ -217,7 +246,7 @@ impl fmt::Display for StreamError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Refused(refusal) => refusal.fmt(f),
-            Self::RefusedByPeer { step } => write!(f, "the peer refused the stream at {step}"),
+            Self::RefusedByPeer { step, .. } => write!(f, "the peer refused the stream at {step}"),
             Self::RefusedByProduct => f.write_str("the other machine's product refused the stream"),
             Self::NotReached => f.write_str("the stream could not reach the peer"),
             Self::Lost => f.write_str("the stream's connection was lost"),
@@ -242,7 +271,7 @@ impl fmt::Display for StreamError {
             Self::TooManyStreams { limit } => {
                 write!(f, "this peer already holds {limit} live streams")
             }
-            Self::Unauthorised => f.write_str("the stream could not be authorised"),
+            Self::Unauthorised { .. } => f.write_str("the stream could not be authorised"),
             Self::Malformed => f.write_str("the stream's frame is not one this build reads"),
             Self::Record(error) => error.fmt(f),
             Self::Audit(error) => error.fmt(f),
@@ -264,7 +293,10 @@ impl From<RecordError> for StreamError {
 fn repeated(error: &StreamError) -> StreamError {
     match error {
         StreamError::Refused(refusal) => StreamError::Refused(refusal.clone()),
-        StreamError::RefusedByPeer { step } => StreamError::RefusedByPeer { step: *step },
+        StreamError::RefusedByPeer { step, retry } => StreamError::RefusedByPeer {
+            step: *step,
+            retry: *retry,
+        },
         StreamError::RefusedByProduct => StreamError::RefusedByProduct,
         StreamError::NotReached => StreamError::NotReached,
         StreamError::Lost => StreamError::Lost,
@@ -279,11 +311,17 @@ fn repeated(error: &StreamError) -> StreamError {
             retry_after: *retry_after,
         },
         StreamError::TooManyStreams { limit } => StreamError::TooManyStreams { limit: *limit },
-        StreamError::Unauthorised => StreamError::Unauthorised,
+        StreamError::Unauthorised { retry } => StreamError::Unauthorised { retry: *retry },
         StreamError::Malformed => StreamError::Malformed,
-        StreamError::Record(_) | StreamError::Audit(_) | StreamError::Rights(_) => {
-            StreamError::Unauthorised
-        }
+        StreamError::Record(error) => StreamError::Unauthorised {
+            retry: error.retry(),
+        },
+        StreamError::Audit(error) => StreamError::Unauthorised {
+            retry: error.retry(),
+        },
+        StreamError::Rights(error) => StreamError::Unauthorised {
+            retry: error.retry(),
+        },
     }
 }
 
@@ -575,11 +613,11 @@ impl Streams {
             Ok(Answer::TooManyStreams) => StreamError::TooManyStreams {
                 limit: MAX_LIVE_STREAMS,
             },
-            Ok(Answer::Refused { step }) => StreamError::RefusedByPeer { step },
+            Ok(Answer::Refused { step, retry }) => StreamError::RefusedByPeer { step, retry },
             Ok(Answer::RefusedByProduct) => StreamError::RefusedByProduct,
             Ok(Answer::SlowDown { retry_after }) => StreamError::TooManyStarts { retry_after },
             Ok(Answer::Malformed) => StreamError::Malformed,
-            Ok(Answer::Unauthorised) => StreamError::Unauthorised,
+            Ok(Answer::Unauthorised { retry }) => StreamError::Unauthorised { retry },
             Err(error) => error,
         };
         stream::abandoned(send, recv, STREAM_STOP_CODE, error)
@@ -642,7 +680,16 @@ impl Streams {
                 return Ok(());
             }
             Opened::Failed(error) => {
-                refuse(&*self.runtime, send, recv, &Answer::Unauthorised, left()).await;
+                refuse(
+                    &*self.runtime,
+                    send,
+                    recv,
+                    &Answer::Unauthorised {
+                        retry: error.retry(),
+                    },
+                    left(),
+                )
+                .await;
                 return Err(error);
             }
         };
@@ -694,11 +741,13 @@ impl Streams {
             Ok(Admission::Unbound) => {
                 return Opened::Answer(Answer::Refused {
                     step: Step::Authenticate,
+                    retry: Retry::Later,
                 });
             }
             Ok(Admission::Refused(refusal)) => {
                 return Opened::Answer(Answer::Refused {
                     step: refusal.wire_step(),
+                    retry: refusal.retry(),
                 });
             }
             Err(error) => return Opened::Failed(StreamError::Rights(error)),
@@ -805,7 +854,9 @@ fn recheck_due(
         Ok(Recheck::Rebound) => Err(StreamError::Rebound),
         Ok(Recheck::Gone) => Err(StreamError::PairGone),
         Err(error) if error.deferrable() => Ok(()),
-        Err(_) => Err(StreamError::Unauthorised),
+        Err(error) => Err(StreamError::Unauthorised {
+            retry: error.retry(),
+        }),
     }
 }
 

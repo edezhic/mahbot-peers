@@ -39,6 +39,7 @@ use crate::peer::refusal::Refusal;
 use crate::peer::rights::{Admission, Floor, Rights, RightsError, Step, Supplies};
 use crate::peer::stream;
 use crate::peer::window::Windows;
+use crate::retry::Retry;
 
 /// One gibibyte, inclusive, enforced on both sides before a byte moves.
 /// A larger file is refused locally, and answered [`TransferFailure::TooLarge`] before the name
@@ -269,7 +270,8 @@ pub enum Stored {
     NotNow,
     /// The product refused this write; the far side sees a typed product refusal.
     Refused,
-    /// The store could not keep the bytes; the far side sees a store failure.
+    /// The store could not keep the bytes; the far side sees a store failure. The sink's answer
+    /// carries no cause, so the library reports it as a person's to repair and not retryable.
     Failed,
 }
 
@@ -414,6 +416,16 @@ pub enum TransferLimit {
 }
 
 impl TransferLimit {
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
+    #[must_use]
+    pub const fn retry(self) -> Retry {
+        match self {
+            Self::Transfers | Self::Starts | Self::Resumes => Retry::Later,
+            Self::Unfinished => Retry::Never,
+        }
+    }
+
     /// The retryable limits ask this machine to ask again in a while: a rate window, or an
     /// in-flight budget. The count of running transfers ends it, because this machine's own
     /// ceiling refuses a new place locally; a full place ends it because nothing the sender does
@@ -443,14 +455,18 @@ pub enum TransferFailure {
     Malformed,
     Refused {
         step: Step,
+        retry: Retry,
     },
     /// The receiving machine's product refused the offer; a person cannot mend it.
     RefusedByProduct,
-    NotRecorded,
+    /// The receiving machine could not record the act; `retry` is its log fault's own.
+    NotRecorded {
+        retry: Retry,
+    },
     Limit {
         which: TransferLimit,
-        /// The wait named with the limit, clamped to what this machine honours; it has ended, so
-        /// nothing acts on it.
+        /// The relative wait the receiver named with the limit, clamped to what this machine
+        /// honours; `None` when the limit names none.
         retry_after: Option<Duration>,
     },
     Conflict,
@@ -477,9 +493,11 @@ impl fmt::Display for TransferFailure {
         match self {
             Self::NotUnderstood => f.write_str("the peer answered nothing this build understands"),
             Self::Malformed => f.write_str("the receiving machine could not understand the offer"),
-            Self::Refused { step } => write!(f, "refused at {step}"),
+            Self::Refused { step, .. } => write!(f, "refused at {step}"),
             Self::RefusedByProduct => f.write_str("a product refused the transfer"),
-            Self::NotRecorded => f.write_str("the receiving machine could not record the act"),
+            Self::NotRecorded { .. } => {
+                f.write_str("the receiving machine could not record the act")
+            }
             Self::Limit { which, retry_after } => {
                 write!(f, "{which} was reached")?;
                 if let Some(after) = retry_after {
@@ -516,10 +534,13 @@ pub(crate) enum TransferAnswer {
     },
     Refused {
         step: Step,
+        retry: Retry,
     },
     /// The receiving machine's product refused the offer; a person cannot mend it.
     RefusedByProduct,
-    NotRecorded,
+    NotRecorded {
+        retry: Retry,
+    },
     Limit {
         which: TransferLimit,
         retry_after: Option<Duration>,
@@ -598,16 +619,27 @@ impl TransferError {
     /// The rule is [`RecordError::deferrable`]'s; [`Self::Limit`] is a decision too, and passes
     /// when the transfers already running finish.
     #[must_use]
-    pub fn deferrable(&self) -> bool {
+    pub(crate) fn deferrable(&self) -> bool {
         match self {
             Self::Record(error) => error.deferrable(),
             Self::Audit(error) => error.deferrable(),
             Self::Rights(error) => error.deferrable(),
-            Self::Refused(_)
-            | Self::Limit { .. }
-            | Self::Empty
-            | Self::TooLarge
-            | Self::NoSource => false,
+            Self::Refused(refusal) => refusal.retry().possible(),
+            Self::Limit { .. } | Self::Empty | Self::TooLarge | Self::NoSource => false,
+        }
+    }
+
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
+    #[must_use]
+    pub fn retry(&self) -> Retry {
+        match self {
+            Self::Refused(refusal) => refusal.retry(),
+            Self::Record(error) => error.retry(),
+            Self::Audit(error) => error.retry(),
+            Self::Rights(error) => error.retry(),
+            Self::Limit { .. } => Retry::Later,
+            Self::Empty | Self::TooLarge | Self::NoSource => Retry::Never,
         }
     }
 }
@@ -1693,7 +1725,9 @@ impl Transfers {
                 Read::Refused => {
                     let failure = match self.rights.audit_local_put_refusal(peer, None) {
                         Ok(()) => TransferFailure::RefusedByProduct,
-                        Err(_) => TransferFailure::NotRecorded,
+                        Err(error) => TransferFailure::NotRecorded {
+                            retry: error.retry(),
+                        },
                     };
                     return Sent::Over(TransferState::failed(failure));
                 }
@@ -1830,7 +1864,9 @@ impl Transfers {
                     && let Err(error) = self.record(&run.pair, &run.right, &offer, now)
                 {
                     self.forget(&key);
-                    let _ = answer(&*self.runtime, send, &TransferAnswer::NotRecorded).await;
+                    let retry = error.retry();
+                    let _ =
+                        answer(&*self.runtime, send, &TransferAnswer::NotRecorded { retry }).await;
                     return Err(TransferError::Audit(error));
                 }
                 let have = run.have;
@@ -1936,11 +1972,17 @@ impl Transfers {
             } else {
                 self.settle(
                     key,
-                    TransferState::failed(TransferFailure::Refused { step: Step::Right }),
+                    TransferState::failed(TransferFailure::Refused {
+                        step: Step::Right,
+                        retry: Retry::Never,
+                    }),
                 );
                 return Ok(Decided::Answered {
                     under: None,
-                    answer: TransferAnswer::Refused { step: Step::Right },
+                    answer: TransferAnswer::Refused {
+                        step: Step::Right,
+                        retry: Retry::Never,
+                    },
                 });
             }
         } else {
@@ -1973,6 +2015,7 @@ impl Transfers {
                         under: None,
                         answer: TransferAnswer::Refused {
                             step: refusal.wire_step(),
+                            retry: refusal.retry(),
                         },
                     });
                 }
@@ -1991,7 +2034,9 @@ impl Transfers {
             {
                 return Ok(Decided::AnsweredThen {
                     under: None,
-                    answer: TransferAnswer::NotRecorded,
+                    answer: TransferAnswer::NotRecorded {
+                        retry: error.retry(),
+                    },
                     error: TransferError::Rights(error),
                 });
             }
@@ -2262,13 +2307,18 @@ impl Transfers {
                         sleep(&*self.runtime, TRANSFER_POLL).await;
                     }
                     Stored::Refused => {
-                        if self
-                            .rights
-                            .audit_product_refusal(now, &run.pair, run.right.capability(), None)
-                            .is_err()
-                        {
-                            self.settle(key, TransferState::failed(TransferFailure::NotRecorded));
-                            return Some(TransferAnswer::NotRecorded);
+                        if let Err(error) = self.rights.audit_product_refusal(
+                            now,
+                            &run.pair,
+                            run.right.capability(),
+                            None,
+                        ) {
+                            let retry = error.retry();
+                            self.settle(
+                                key,
+                                TransferState::failed(TransferFailure::NotRecorded { retry }),
+                            );
+                            return Some(TransferAnswer::NotRecorded { retry });
                         }
                         self.settle(
                             key,
@@ -2380,13 +2430,18 @@ fn state_of(answer: &TransferAnswer, length: u64) -> TransferState {
             TransferState::Finished { bytes: length }
         }
         TransferAnswer::Running { .. } => TransferState::AlreadyRunning,
-        TransferAnswer::Refused { step } => {
-            TransferState::failed(TransferFailure::Refused { step: *step })
+        TransferAnswer::Refused { step, retry } => {
+            TransferState::failed(TransferFailure::Refused {
+                step: *step,
+                retry: *retry,
+            })
         }
         TransferAnswer::RefusedByProduct => {
             TransferState::failed(TransferFailure::RefusedByProduct)
         }
-        TransferAnswer::NotRecorded => TransferState::failed(TransferFailure::NotRecorded),
+        TransferAnswer::NotRecorded { retry } => {
+            TransferState::failed(TransferFailure::NotRecorded { retry: *retry })
+        }
         TransferAnswer::Limit { which, retry_after } => {
             TransferState::failed(TransferFailure::Limit {
                 which: *which,
@@ -2480,7 +2535,7 @@ async fn read_frame(
 }
 
 impl TransferError {
-    /// Whether a person's act can change this: the one question every failure answers the same way.
+    /// Whether a person's act can change this.
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
@@ -2488,30 +2543,51 @@ impl TransferError {
             Self::Record(error) => error.person_can_help(),
             Self::Audit(error) => error.person_can_help(),
             Self::Rights(error) => error.person_can_help(),
-            Self::NoSource | Self::Limit { .. } => false,
-            _ => !self.deferrable(),
+            Self::Empty | Self::TooLarge => true,
+            Self::Limit { .. } | Self::NoSource => false,
         }
     }
 }
 
 impl TransferFailure {
-    /// Whether a person's act can change this: the one question every failure answers the same way.
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
+    #[must_use]
+    pub fn retry(&self) -> Retry {
+        match self {
+            Self::Refused { retry, .. } | Self::NotRecorded { retry } => *retry,
+            Self::NoProgress => Retry::Later,
+            Self::NoPair | Self::SourceUnreadable => Retry::Now,
+            Self::Limit { which, retry_after } => retry_after.map_or(which.retry(), Retry::After),
+            Self::NotUnderstood
+            | Self::Malformed
+            | Self::RefusedByProduct
+            | Self::Conflict
+            | Self::TooLarge
+            | Self::DigestMismatch
+            | Self::StoreFailed
+            | Self::StoppedByReceiver
+            | Self::TrustWithdrawn => Retry::Never,
+        }
+    }
+
+    /// Whether a person's act can change this.
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
-            Self::Refused { step } => step.person_can_help(),
+            Self::Refused { step, .. } => step.person_can_help(),
             Self::Limit { which, .. } => which.person_can_help(),
             Self::Conflict
             | Self::TooLarge
             | Self::SourceUnreadable
+            | Self::StoreFailed
             | Self::TrustWithdrawn
-            | Self::StoppedByReceiver => true,
+            | Self::StoppedByReceiver
+            | Self::NotRecorded { .. } => true,
             Self::NotUnderstood
             | Self::Malformed
             | Self::RefusedByProduct
-            | Self::NotRecorded
             | Self::DigestMismatch
-            | Self::StoreFailed
             | Self::NoProgress
             | Self::NoPair => false,
         }
@@ -2519,6 +2595,13 @@ impl TransferFailure {
 }
 
 impl TransferNameError {
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed:
+    /// the host passed the name, so a retry cannot help.
+    #[must_use]
+    pub const fn retry(&self) -> Retry {
+        Retry::Never
+    }
+
     #[must_use]
     pub const fn person_can_help(&self) -> bool {
         false

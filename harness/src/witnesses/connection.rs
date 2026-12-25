@@ -844,7 +844,7 @@ pub(crate) fn an_unreadable_record_is_not_an_unpaired_machine() -> Result<(), St
         .await?
         {
             Err(ConnectFailure::NotTrusted {
-                cause: NotTrustedCause::Unreadable { detail },
+                cause: NotTrustedCause::Unreadable { detail, .. },
                 ..
             }) => {
                 if !detail.contains(&record) {
@@ -1764,7 +1764,7 @@ pub(crate) fn a_transient_record_fault_defers_the_dial() -> Result<(), String> {
         .await?
         {
             Err(failure @ ConnectFailure::RecordUnreadable { .. }) => {
-                let ConnectFailure::RecordUnreadable { peer, detail } = &failure else {
+                let ConnectFailure::RecordUnreadable { peer, detail, .. } = &failure else {
                     unreachable!("the arm matched a record fault")
                 };
                 if *peer != right.fingerprint() {

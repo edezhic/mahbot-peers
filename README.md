@@ -367,19 +367,31 @@ connection, carried-tunnel, pending-tunnel and global handle ceilings, and the p
 are all derived from the same memory figure rather than fixed numbers.
 
 Every refusal is a typed value, never a log line a caller can continue past. `Refusal` is the one
-vocabulary for a pair that is not working, and `Refusal::person_can_help` says whether a person's act
-can change it; every public failure type answers that same question. `FramingFault` is the one
-exception: a frame's refusal answers false, because only the peer's build changes bytes that arrived,
-and a file's answers true, because a person clears or repairs a file on the machine they run. A
-step-only answer — a view or a transfer refused on the wire, a listing, an action — answers from its
-step: the coarsest answer that holds for every refusal the step carries. Every public enum is
-`#[non_exhaustive]`, so a host's match always needs a wildcard. A status is not a refusal: a
-transfer already under the same name is answered running. A view beyond the 1024 live-view ceiling
-is a typed refusal naming the ceiling, and a second view no longer has an already-running answer.
-`Refusal::Floor` prints "the
-floor refused: …", `Refusal::Product` prints "a product refused the request", and
-`RefusedReason::Rights` prints "the receiver refused the message" while
-`RefusedReason::Product` prints "the receiver's product refused the message".
+vocabulary for a pair that is not working, and every public failure type answers the same two
+independent questions: `person_can_help()` says whether a person's act can change it, and `retry()`
+answers `peer::Retry::{Now, After(wait), Later, Never}` — whether trying the same operation again later,
+with nobody changing anything, may succeed, and the shortest relative wait the library knows when it
+knows one (`Retry::possible()` and `Retry::wait()` read the two halves). The answers are independent:
+a full queue a person can clear and a busy file answer both yes, while a right withdrawn until a
+person restores it answers no to a retry and yes to a person's act. A permission refusal, a
+read-only filesystem or a full disk is not retryable until a person acts; a busy or temporarily
+unavailable file is retryable. `Refusal::Nowhere` answers that a person can help, because a person
+configures the beacon or pairs again; pairing against a peer the beacon holds no registration for
+is retryable rather than an unfixable fault; and a beacon that rate-limits an introduction answers
+a slow-down with its wait, not an unknown peer. `FramingFault` answers neither question: a frame's
+refusal answers false, because only the peer's build changes bytes that arrived, and a file's
+answers true, because a person clears or repairs a file on the machine they run. Every public enum
+is `#[non_exhaustive]`, so a host's match always needs a wildcard. A remote refusal carries its
+precise `Retry` (with the wait) on the wire, and every layer whose answer has a step carries it
+beside the retry; a message refusal carries only its class and retry. A remote answer that the
+receiving machine could not record its decision (`NotRecorded`, `Unauthorised`) carries the
+receiver's retry. A step alone answers `Step::person_can_help` coarsely, and the answer holding the
+refusal carries the precise retry. A status is not a refusal: a transfer already under the same name
+is answered running. A view beyond
+the 1024 live-view ceiling is a typed refusal naming the ceiling, and a second view no longer has an
+already-running answer. `Refusal::Floor` prints "the floor refused: …", `Refusal::Product` prints
+"a product refused the request", and `RefusedReason::Rights` prints "the receiver refused the
+message" while `RefusedReason::Product` prints "the receiver's product refused the message".
 
 ## Product refusals
 

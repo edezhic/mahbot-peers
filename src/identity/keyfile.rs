@@ -25,6 +25,7 @@ use super::key::{
     ENCRYPTION_SECRET_LEN, MLKEM_SECRET_LEN, PUBLIC_KEY_LEN, PublicKey, SEED_LEN, X25519_KEY_LEN,
 };
 use crate::private::{self, Staging};
+use crate::retry::{Retry, io_retry};
 
 /// Private, so [`file_in`] is the only way to build the key's path.
 const FILE_NAME: &str = "identity.key";
@@ -412,11 +413,27 @@ fn mint(path: &Path) -> Result<Identity, KeyFileError> {
 }
 
 impl KeyFileError {
-    /// One answer differs: an [`Self::Io`] failure is the moment's, and the machine's to retry.
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
+    #[must_use]
+    pub fn retry(&self) -> Retry {
+        match self {
+            Self::RootMissing { .. } | Self::Malformed { .. } | Self::StateWithoutKey { .. } => {
+                Retry::Never
+            }
+            Self::Root(refusal) => refusal.retry(),
+            Self::Insecure { reason, .. } | Self::RootNotPrivate { reason, .. } => reason.retry(),
+            Self::Io { source, .. } => io_retry(source),
+        }
+    }
+
+    /// Whether a person's act can change this: a permission refusal, a read-only filesystem or a
+    /// full disk is a person's, while a busy or temporary I/O fault is retried.
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
-            Self::Io { .. } | Self::RootMissing { .. } => false,
+            Self::Io { .. } => matches!(self.retry(), Retry::Never),
+            Self::RootMissing { .. } => false,
             Self::Insecure { reason, .. } | Self::RootNotPrivate { reason, .. } => {
                 reason.person_can_help()
             }
@@ -427,6 +444,13 @@ impl KeyFileError {
 }
 
 impl Malformed {
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
+    #[must_use]
+    pub const fn retry(&self) -> Retry {
+        Retry::Never
+    }
+
     #[must_use]
     pub const fn person_can_help(&self) -> bool {
         true

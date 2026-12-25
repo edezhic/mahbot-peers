@@ -28,7 +28,7 @@ pub(crate) fn a_refused_action_names_its_step_and_runs_once_the_right_is_given()
             .str_err()?;
         let refused = request(&ready, id(1), b"echo").await?;
         let step = match &refused {
-            ActionAnswer::Refused { step } => *step,
+            ActionAnswer::Refused { step, .. } => *step,
             other => {
                 return Err(format!(
                     "an action under a withdrawn right was answered `{other:?}`, not a refusal"
@@ -220,7 +220,9 @@ pub(crate) fn an_unknown_kind_is_refused() -> Result<(), String> {
             .str_err()?;
         let refused = offer_bytes(&connection, &unknown_kind(id(9), None)).await?;
         match &refused {
-            ActionAnswer::Refused { step: Step::Right } => {}
+            ActionAnswer::Refused {
+                step: Step::Right, ..
+            } => {}
             other => {
                 return Err(format!(
                     "an unknown kind without the right was answered `{other:?}`, not a refusal \
@@ -280,7 +282,7 @@ pub(crate) fn an_action_that_cannot_be_recorded_does_not_run() -> Result<(), Str
             .replace_audit_with_a_directory()
             .map_err(io_error)?;
         let unrecorded = request(&ready, id(1), body).await?;
-        if unrecorded != ActionAnswer::NotRecorded {
+        if !matches!(unrecorded, ActionAnswer::NotRecorded { .. }) {
             return Err(format!(
                 "an action whose entry cannot be written was answered `{unrecorded:?}`, not \
                  not-recorded"

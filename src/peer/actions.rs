@@ -43,6 +43,7 @@ use crate::peer::stream;
 use crate::peer::tools::{Catalogue, ToolNameError, check_name};
 use crate::peer::window::Windows;
 use crate::private::Staging;
+use crate::retry::{Retry, io_retry};
 
 /// The most bytes one action's body may have; the message layer's cap is its own number.
 pub const MAX_ACTION_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -313,9 +314,11 @@ pub enum ActionAnswer {
     AlreadyExecuted,
     /// Declined by the machine's own code; not remembered unless another writer holds the memory.
     NotRun,
-    /// The receiver refused it at this step; the class is all the sender is told.
+    /// The receiver refused it at this step and with this retry; the class is all the sender is
+    /// told.
     Refused {
         step: Step,
+        retry: Retry,
     },
     /// The pair has no name yet: neither this machine's binding nor the far side's claim arrived.
     NotReady,
@@ -329,12 +332,16 @@ pub enum ActionAnswer {
         /// [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT), at most `ACTION_WINDOW`.
         retry_after: Duration,
     },
-    /// The journal is full: a new identifier is refused rather than an old one forgotten.
+    /// The journal is full: a new identifier is refused rather than an old one forgotten. Entries
+    /// expire with the journal's retention, so a retry later may succeed.
     MemoryFull,
     /// The execution could not be recorded in the log, so it did not run.
-    NotRecorded,
+    NotRecorded {
+        retry: Retry,
+    },
     Busy,
-    /// The receiver could not read the frame, so nothing ran and the identifier is not spent.
+    /// The frame's bytes are not one this build reads, so nothing ran and the identifier is not
+    /// spent.
     Unreadable,
 }
 
@@ -348,20 +355,33 @@ impl ActionAnswer {
         wire::decode_answer(bytes)
     }
 
+    /// Whether trying the same action again later, with nobody changing anything, may succeed, and
+    /// the shortest relative wait the library knows; `None` when the answer is not a failure.
+    #[must_use]
+    pub fn retry(&self) -> Option<Retry> {
+        match self {
+            Self::Ran { .. } | Self::RanNotCarried | Self::AlreadyExecuted | Self::NotRun => None,
+            Self::Refused { retry, .. } | Self::NotRecorded { retry } => Some(*retry),
+            Self::NotReady | Self::MemoryFull => Some(Retry::Later),
+            Self::Unsupported | Self::NoSuchTool | Self::Unknown | Self::Unreadable => {
+                Some(Retry::Never)
+            }
+            Self::SlowDown { retry_after } => Some(Retry::After(*retry_after)),
+            Self::Busy => Some(Retry::Now),
+        }
+    }
+
     /// Whether a person's act can change this: `None` when the answer is not a failure.
     #[must_use]
     pub fn person_can_help(&self) -> Option<bool> {
         match self {
             Self::Ran { .. } | Self::RanNotCarried | Self::AlreadyExecuted | Self::NotRun => None,
-            Self::Refused { step } => Some(step.person_can_help()),
-            Self::NotReady => Some(true),
+            Self::Refused { step, .. } => Some(step.person_can_help()),
+            Self::NotReady | Self::Busy | Self::MemoryFull | Self::NotRecorded { .. } => Some(true),
             Self::Unsupported
             | Self::NoSuchTool
             | Self::Unknown
             | Self::SlowDown { .. }
-            | Self::MemoryFull
-            | Self::NotRecorded
-            | Self::Busy
             | Self::Unreadable => Some(false),
         }
     }
@@ -377,7 +397,11 @@ impl fmt::Debug for ActionAnswer {
             Self::RanNotCarried => f.write_str("RanNotCarried"),
             Self::AlreadyExecuted => f.write_str("AlreadyExecuted"),
             Self::NotRun => f.write_str("NotRun"),
-            Self::Refused { step } => f.debug_struct("Refused").field("step", step).finish(),
+            Self::Refused { step, retry } => f
+                .debug_struct("Refused")
+                .field("step", step)
+                .field("retry", retry)
+                .finish(),
             Self::NotReady => f.write_str("NotReady"),
             Self::Unsupported => f.write_str("Unsupported"),
             Self::NoSuchTool => f.write_str("NoSuchTool"),
@@ -387,7 +411,7 @@ impl fmt::Debug for ActionAnswer {
                 .field("retry_after", retry_after)
                 .finish(),
             Self::MemoryFull => f.write_str("MemoryFull"),
-            Self::NotRecorded => f.write_str("NotRecorded"),
+            Self::NotRecorded { .. } => f.write_str("NotRecorded"),
             Self::Busy => f.write_str("Busy"),
             Self::Unreadable => f.write_str("Unreadable"),
         }
@@ -721,6 +745,7 @@ impl Actions {
                     send,
                     &ActionAnswer::Refused {
                         step: refusal.wire_step(),
+                        retry: refusal.retry(),
                     },
                 )
                 .await;
@@ -843,16 +868,32 @@ impl Actions {
         match self.rights.audit().append(&entry) {
             Ok(()) => {}
             // Nothing ran, so the identifier is released and the sender is told why.
-            Err(AuditError::TooLarge { .. }) => {
+            Err(error @ AuditError::TooLarge { .. }) => {
                 return self
-                    .release_then_answer(peer, id, since, ActionAnswer::NotRecorded, send)
+                    .release_then_answer(
+                        peer,
+                        id,
+                        since,
+                        ActionAnswer::NotRecorded {
+                            retry: error.retry(),
+                        },
+                        send,
+                    )
                     .await;
             }
             Err(error) => {
                 // The log's refusal leaves the round to whoever started it, after the reply.
                 // A memory that cannot be released leaves the identifier spent.
                 let _ = self
-                    .release_then_answer(peer, id, since, ActionAnswer::NotRecorded, send)
+                    .release_then_answer(
+                        peer,
+                        id,
+                        since,
+                        ActionAnswer::NotRecorded {
+                            retry: error.retry(),
+                        },
+                        send,
+                    )
                     .await;
                 return Err(ActionError::Audit(error));
             }
@@ -1179,15 +1220,37 @@ pub enum ActionError {
 }
 
 impl ActionError {
-    /// Whether this is a fault of the moment another attempt may pass. [`Self::Busy`] is a file
-    /// another writer holds, and [`Self::Untraced`] above all is a decision, not a deferral.
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
     #[must_use]
-    pub fn deferrable(&self) -> bool {
+    pub fn retry(&self) -> Retry {
+        match self {
+            Self::Io { source, .. } => io_retry(source),
+            Self::Insecure { reason, .. } => reason.retry(),
+            Self::Refused(refusal) => refusal.retry(),
+            Self::NotSent { .. } | Self::Unprepared { .. } | Self::Busy { .. } => Retry::Now,
+            Self::Record(error) => error.retry(),
+            Self::Audit(error) => error.retry(),
+            Self::Rights(error) => error.retry(),
+            Self::RootMissing { .. }
+            | Self::Malformed { .. }
+            | Self::Missing { .. }
+            | Self::Body { .. }
+            | Self::ToolName(..)
+            | Self::Untraced { .. }
+            | Self::Execution { .. }
+            | Self::Frame { .. } => Retry::Never,
+        }
+    }
+
+    /// Whether this is a fault of the moment another attempt may pass. [`Self::Busy`] is a file
+    /// another writer holds, a retryable refusal may pass, and [`Self::Untraced`] above all is a
+    /// decision, not a deferral.
+    #[must_use]
+    pub(crate) fn deferrable(&self) -> bool {
         match self {
             Self::Io { .. } | Self::Busy { .. } => true,
-            Self::Refused(refusal) => {
-                matches!(refusal, Refusal::Momentary { .. } | Refusal::Lost { .. })
-            }
+            Self::Refused(refusal) => refusal.retry().possible(),
             Self::Record(error) => error.deferrable(),
             Self::Audit(error) => error.deferrable(),
             Self::Rights(error) => error.deferrable(),
@@ -1315,7 +1378,8 @@ impl From<RightsError> for ActionError {
 }
 
 impl ActionError {
-    /// Whether a person's act can change this: a fault of the moment is the machine's to retry.
+    /// Whether a person's act can change this: a permission, read-only, full-disk or wrong-kind
+    /// I/O fault is a person's to repair, while a busy or temporary one is not.
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
@@ -1325,8 +1389,9 @@ impl ActionError {
             Self::Rights(error) => error.person_can_help(),
             Self::Insecure { reason, .. } => reason.person_can_help(),
             Self::Malformed { reason, .. } => reason.person_can_help(),
-            Self::Missing { .. } => true,
+            Self::Missing { .. } | Self::Busy { .. } => true,
             Self::ToolName(reason) => reason.person_can_help(),
+            Self::Io { .. } => matches!(self.retry(), Retry::Never),
             Self::Frame { .. }
             | Self::NotSent { .. }
             | Self::Unprepared { .. }
@@ -1334,12 +1399,18 @@ impl ActionError {
             | Self::Execution { .. }
             | Self::RootMissing { .. }
             | Self::Body { .. } => false,
-            _ => !self.deferrable(),
         }
     }
 }
 
 impl ActionMalformed {
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed:
+    /// a fault of a memory's bytes stays a fault.
+    #[must_use]
+    pub const fn retry(&self) -> Retry {
+        Retry::Never
+    }
+
     /// Whether a person's act can change this: every fault of a memory's bytes is a person's.
     #[must_use]
     pub const fn person_can_help(&self) -> bool {

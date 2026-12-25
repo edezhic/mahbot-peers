@@ -2,13 +2,17 @@
 //! Layout: magic, one form byte, body length u32 big-endian, then `[tag][len u16][body]` fields.
 //! Offer tags: `0x01` name, `0x02` length, `0x03` SHA-256 digest, all three required.
 //! Answer tags: `0x01` status, `0x02` offset, `0x03` delay in whole seconds, `0x04` the `Step`
-//! byte for a refusal or which limit for a `limit` status; status 14 is refused by the product.
+//! byte for a refusal or which limit for a `limit` status, `0x05` retry (a refusal carries both
+//! `0x04` step and `0x05` retry, and an unrecorded answer carries `0x05`); status 14 is refused by
+//! the product.
 //! A status or tag this build does not write is refused, never guessed.
 //! A `running` answer is the first frame on a stream, or one that follows a `resume`.
 
+use crate::peer::refusal::Step;
 use crate::peer::stream::FRAME_HEADER_BYTES;
+use crate::peer::tlv;
 use crate::peer::transfer::{Digest, TransferAnswer, TransferLimit, TransferName};
-use crate::peer::{Step, tlv};
+use crate::retry::Retry;
 
 /// The most bytes one offer frame may have: a name at its bound, a length, a digest, their tags.
 pub(super) const OFFER_CAP: usize = 512;
@@ -39,6 +43,7 @@ mod answer_tag {
     pub const OFFSET: u8 = 0x02;
     pub const RETRY_AFTER: u8 = 0x03;
     pub const WHICH: u8 = 0x04;
+    pub const RETRY: u8 = 0x05;
 }
 
 /// The status bytes this build writes and reads; a byte outside this list is not an answer.
@@ -100,26 +105,35 @@ pub(super) fn decode_offer(bytes: &[u8]) -> Option<Offer> {
 
 pub(super) fn encode_answer(answer: &TransferAnswer) -> Vec<u8> {
     let mut body = Vec::with_capacity(24);
-    let (status, offset, retry_after, which) = match answer {
-        TransferAnswer::AlreadyComplete => (status::ALREADY_COMPLETE, None, None, None),
-        TransferAnswer::Running { have } => (status::RUNNING, Some(*have), None, None),
-        TransferAnswer::Refused { step } => (status::REFUSED, None, None, Some(step.as_byte())),
-        TransferAnswer::NotRecorded => (status::NOT_RECORDED, None, None, None),
+    let (status, offset, retry_after, which, retry) = match answer {
+        TransferAnswer::AlreadyComplete => (status::ALREADY_COMPLETE, None, None, None, None),
+        TransferAnswer::Running { have } => (status::RUNNING, Some(*have), None, None, None),
+        TransferAnswer::Refused { step, retry } => (
+            status::REFUSED,
+            None,
+            None,
+            Some(step.as_byte()),
+            Some(*retry),
+        ),
+        TransferAnswer::NotRecorded { retry } => {
+            (status::NOT_RECORDED, None, None, None, Some(*retry))
+        }
         TransferAnswer::Limit { which, retry_after } => (
             status::LIMIT,
             None,
             retry_after.map(|after| after.as_secs()),
             Some(limit_byte(*which)),
+            None,
         ),
-        TransferAnswer::Conflict => (status::CONFLICT, None, None, None),
-        TransferAnswer::DigestMismatch => (status::DIGEST_MISMATCH, None, None, None),
-        TransferAnswer::StoreFailed => (status::STORE_FAILED, None, None, None),
-        TransferAnswer::Stopped => (status::STOPPED, None, None, None),
-        TransferAnswer::Resume { have } => (status::RESUME, Some(*have), None, None),
-        TransferAnswer::Complete => (status::COMPLETE, None, None, None),
-        TransferAnswer::Malformed => (status::MALFORMED, None, None, None),
-        TransferAnswer::TooLarge => (status::TOO_LARGE, None, None, None),
-        TransferAnswer::RefusedByProduct => (status::PRODUCT_REFUSED, None, None, None),
+        TransferAnswer::Conflict => (status::CONFLICT, None, None, None, None),
+        TransferAnswer::DigestMismatch => (status::DIGEST_MISMATCH, None, None, None, None),
+        TransferAnswer::StoreFailed => (status::STORE_FAILED, None, None, None, None),
+        TransferAnswer::Stopped => (status::STOPPED, None, None, None, None),
+        TransferAnswer::Resume { have } => (status::RESUME, Some(*have), None, None, None),
+        TransferAnswer::Complete => (status::COMPLETE, None, None, None, None),
+        TransferAnswer::Malformed => (status::MALFORMED, None, None, None, None),
+        TransferAnswer::TooLarge => (status::TOO_LARGE, None, None, None, None),
+        TransferAnswer::RefusedByProduct => (status::PRODUCT_REFUSED, None, None, None, None),
     };
     tlv::put_short(&mut body, answer_tag::STATUS, &[status]);
     if let Some(offset) = offset {
@@ -132,6 +146,9 @@ pub(super) fn encode_answer(answer: &TransferAnswer) -> Vec<u8> {
         let seconds = u32::try_from(after).unwrap_or(u32::MAX);
         tlv::put_short(&mut body, answer_tag::RETRY_AFTER, &seconds.to_be_bytes());
     }
+    if let Some(retry) = retry {
+        tlv::put_short(&mut body, answer_tag::RETRY, &retry.wire_bytes());
+    }
     tlv::framed(ANSWER_MAGIC, &body)
 }
 
@@ -141,6 +158,7 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Option<TransferAnswer> {
     let mut offset = None;
     let mut retry_after = None;
     let mut which = None;
+    let mut retry = None;
     for field in tlv::Fields::new(body) {
         let (tag, body) = field.ok()?;
         match tag {
@@ -148,6 +166,7 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Option<TransferAnswer> {
             answer_tag::OFFSET => offset = Some(tlv::u64_of(tag, body).ok()?),
             answer_tag::RETRY_AFTER => retry_after = Some(tlv::duration_of(tag, body).ok()?),
             answer_tag::WHICH => which = Some(tlv::one_byte(body)?),
+            answer_tag::RETRY => retry = Some(Retry::from_wire(body)?),
             _ => return None,
         }
     }
@@ -156,8 +175,9 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Option<TransferAnswer> {
         status::RUNNING => TransferAnswer::Running { have: offset? },
         status::REFUSED => TransferAnswer::Refused {
             step: Step::from_byte(which?)?,
+            retry: retry?,
         },
-        status::NOT_RECORDED => TransferAnswer::NotRecorded,
+        status::NOT_RECORDED => TransferAnswer::NotRecorded { retry: retry? },
         status::LIMIT => {
             let which = limit_of(which?)?;
             // Only the two rates carry a delay; a count or a full place is terminal and drops it.

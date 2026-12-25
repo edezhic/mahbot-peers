@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use mahbot_peers::peer::{Capability, Label, Opening, Outcome, Pair, Recovery, Refusal};
+use mahbot_peers::peer::{Capability, Label, Opening, Outcome, Pair, Recovery, Refusal, Retry};
 
 use crate::clock::block_on;
 use crate::messages::NOW;
@@ -366,9 +366,15 @@ pub(crate) fn a_startup_prune_fault_is_reported() -> Result<(), String> {
         )?;
         lock.unlock().map_err(io_error)?;
         let trouble = runner.state().trouble;
-        if !matches!(trouble, Some(Refusal::Momentary { .. })) {
+        if !matches!(
+            trouble,
+            Some(Refusal::Layer {
+                retry: Retry::Now,
+                ..
+            })
+        ) {
             return Err(format!(
-                "the start-up prune fault reads `{trouble:?}`, not a fault of the moment"
+                "the start-up prune fault reads `{trouble:?}`, not a layer fault a retry may pass"
             ));
         }
         Ok(())

@@ -4,8 +4,10 @@
 //! `mahbot-peer-tools-answer`: `0x01` status (1 catalogue, 2 not ready, 3 slow-down, 4 refused,
 //! 5 refused by the product, 6 unauthorised),
 //! `0x02` the catalogue (each tool `0x01` name and `0x02` description, in declaration order),
-//! `0x03` the delay in seconds and `0x04` the step. Fields are `[tag][len u16 big-endian][body]`;
-//! unknown tags are refused, at the answer's fields and inside the catalogue's tool fields.
+//! `0x03` the delay in seconds, `0x04` the step and `0x05` the five-byte retry (a refusal or an
+//! unauthorised answer carries it). Fields
+//! are `[tag][len u16 big-endian][body]`; unknown tags are refused, at the answer's fields and
+//! inside the catalogue's tool fields.
 
 use std::time::Duration;
 
@@ -14,6 +16,7 @@ use crate::peer::MIN_THROTTLE_WAIT;
 use crate::peer::refusal::Step;
 use crate::peer::tlv;
 use crate::peer::tools::{Catalogue, LISTING_WINDOW, Listing};
+use crate::retry::Retry;
 
 /// The bytes a listing request opens with, so the inbox can tell it from every other frame.
 pub(crate) const LISTING_MAGIC: &[u8] = b"mahbot-peer-tools";
@@ -24,8 +27,9 @@ const ANSWER_MAGIC: &[u8] = b"mahbot-peer-tools-answer";
 const _: () = assert!(LISTING_MAGIC.len() < crate::peer::stream::PREFIX_BYTES);
 const _: () = assert!(ANSWER_MAGIC.len() < crate::peer::stream::PREFIX_BYTES);
 
-// The magic, the form, a one-byte status field and a four-byte retry_after field.
-const ANSWER_FRAMING_BYTES: usize = ANSWER_MAGIC.len() + 1 + 2 * tlv::HEADER_BYTES + 5;
+// The magic, the form and the status, step and retry fields of a refusal, the largest non-catalogue
+// answer.
+const ANSWER_FRAMING_BYTES: usize = ANSWER_MAGIC.len() + 1 + 3 * tlv::HEADER_BYTES + 7;
 const _: () = assert!(
     ANSWER_FRAMING_BYTES
         <= crate::peer::tools::LISTING_ANSWER_BYTES - crate::peer::tools::MAX_CATALOGUE_BYTES
@@ -36,6 +40,7 @@ mod answer_tag {
     pub const CATALOGUE: u8 = 0x02;
     pub const RETRY_AFTER: u8 = 0x03;
     pub const STEP: u8 = 0x04;
+    pub const RETRY: u8 = 0x05;
 }
 
 mod status {
@@ -75,9 +80,10 @@ pub(super) fn slow_down(retry_after: Duration) -> Vec<u8> {
     bytes
 }
 
-pub(super) fn refused(step: Step) -> Vec<u8> {
+pub(super) fn refused(step: Step, retry: Retry) -> Vec<u8> {
     let mut bytes = answer(status::REFUSED);
     tlv::put_short(&mut bytes, answer_tag::STEP, &[step.as_byte()]);
+    tlv::put_short(&mut bytes, answer_tag::RETRY, &retry.wire_bytes());
     bytes
 }
 
@@ -85,8 +91,10 @@ pub(super) fn product_refused() -> Vec<u8> {
     answer(status::PRODUCT_REFUSED)
 }
 
-pub(super) fn unauthorised() -> Vec<u8> {
-    answer(status::UNAUTHORISED)
+pub(super) fn unauthorised(retry: Retry) -> Vec<u8> {
+    let mut bytes = answer(status::UNAUTHORISED);
+    tlv::put_short(&mut bytes, answer_tag::RETRY, &retry.wire_bytes());
+    bytes
 }
 
 pub(super) fn decode_listing(bytes: &[u8]) -> Option<Listing> {
@@ -94,6 +102,7 @@ pub(super) fn decode_listing(bytes: &[u8]) -> Option<Listing> {
     let mut catalogue = None;
     let mut retry_after = None;
     let mut step = None;
+    let mut retry = None;
     for field in tlv::Fields::new(tlv::open_form(bytes, ANSWER_MAGIC).ok()?) {
         let (tag, body) = field.ok()?;
         match tag {
@@ -101,6 +110,7 @@ pub(super) fn decode_listing(bytes: &[u8]) -> Option<Listing> {
             answer_tag::CATALOGUE => catalogue = Some(body),
             answer_tag::RETRY_AFTER => retry_after = Some(tlv::duration_of(tag, body).ok()?),
             answer_tag::STEP => step = Some(Step::from_byte(tlv::one_byte(body)?)?),
+            answer_tag::RETRY => retry = Some(Retry::from_wire(body)?),
             _ => return None,
         }
     }
@@ -110,9 +120,12 @@ pub(super) fn decode_listing(bytes: &[u8]) -> Option<Listing> {
         status::SLOW_DOWN => Listing::SlowDown {
             retry_after: retry_after?.clamp(MIN_THROTTLE_WAIT, LISTING_WINDOW),
         },
-        status::REFUSED => Listing::Refused { step: step? },
+        status::REFUSED => Listing::Refused {
+            step: step?,
+            retry: retry?,
+        },
         status::PRODUCT_REFUSED => Listing::RefusedByProduct,
-        status::UNAUTHORISED => Listing::Unauthorised,
+        status::UNAUTHORISED => Listing::Unauthorised { retry: retry? },
         _ => return None,
     })
 }

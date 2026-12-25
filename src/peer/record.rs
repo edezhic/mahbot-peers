@@ -31,6 +31,7 @@ use crate::peer::access::{
 use crate::peer::store::{self, Fault, LOCK_ATTEMPTS, Lock, Locking, ONE_ATTEMPT};
 use crate::peer::tlv;
 use crate::private::{self, Staging};
+use crate::retry::{Retry, io_retry};
 use crate::tls::PeerPolicy;
 
 const PEERS_DIR: &str = "peers";
@@ -1120,7 +1121,7 @@ impl RecordStore {
         self.attempt(peer, now, |existing, now| match existing {
             Some(live) if !live.expired(now) => Err(RecordError::AttemptInProgress {
                 peer: *peer,
-                expires_at: live.expires_at,
+                retry_after: live.expires_at.remaining(now),
             }),
             _ => Ok(()),
         })
@@ -1587,7 +1588,7 @@ pub enum RecordError {
         path: PathBuf,
     },
     /// The lock is one file for the directory, so the writer may be publishing another peer's
-    /// record. A fault of the moment, and `deferrable` says so.
+    /// record. A busy file: a retry may pass it and a person can also help.
     Busy {
         peer: Fingerprint,
     },
@@ -1609,7 +1610,7 @@ pub enum RecordError {
     },
     AttemptInProgress {
         peer: Fingerprint,
-        expires_at: Timestamp,
+        retry_after: Duration,
     },
     Closed {
         peer: Fingerprint,
@@ -1684,11 +1685,32 @@ impl RecordError {
         )
     }
 
-    /// This is the crate's one rule about what a retry may outlast, and a caller with a retry
-    /// loop asks it rather than classifying faults itself. `RootMissing` is deliberately not
-    /// here: a caller that retried it would retry a mistyped root for ever.
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
     #[must_use]
-    pub fn deferrable(&self) -> bool {
+    pub fn retry(&self) -> Retry {
+        match self {
+            Self::RootMissing { .. }
+            | Self::Malformed { .. }
+            | Self::TooLarge { .. }
+            | Self::Closed { .. }
+            | Self::Claim { .. }
+            | Self::Binding { .. }
+            | Self::TrustWithdrawn { .. }
+            | Self::Unpaired { .. } => Retry::Never,
+            Self::Unreadable { source, .. } | Self::Io { source, .. } => io_retry(source),
+            Self::Gone { .. } | Self::Busy { .. } => Retry::Now,
+            Self::Insecure { reason, .. } => reason.retry(),
+            Self::AttemptInProgress { retry_after, .. } => Retry::After(*retry_after),
+        }
+    }
+
+    /// The crate's internal rule for retry loops: a fault another attempt may pass, including one
+    /// a person may clear while the loop waits. A product asks `retry` for whether trying again
+    /// with nobody changing anything may succeed. `RootMissing` is deliberately not here: a loop
+    /// that retried it would retry a mistyped root for ever.
+    #[must_use]
+    pub(crate) fn deferrable(&self) -> bool {
         match self {
             Self::Gone { .. } | Self::Unreadable { .. } | Self::Io { .. } | Self::Busy { .. } => {
                 true
@@ -1751,9 +1773,11 @@ impl fmt::Display for RecordError {
                 "{}: the record would be {bytes} bytes, more than {MAX_RECORD_BYTES}; it was not written",
                 path.display()
             ),
-            Self::AttemptInProgress { peer, expires_at } => write!(
+            Self::AttemptInProgress {
+                peer, retry_after, ..
+            } => write!(
                 f,
-                "an unfinished acquaintance with {peer} is recorded until {expires_at}"
+                "an unfinished acquaintance with {peer} is recorded; it clears after {retry_after:?}"
             ),
             Self::Closed { peer } => write!(
                 f,
@@ -1972,10 +1996,14 @@ fn sweep_temps(dir: &Path, staging: &Staging) -> Vec<private::SweepFailure> {
         }
         Ok(None) => failures,
         Err(fault) => {
-            failures.push(private::SweepFailure::other(format!(
-                "the leftover record temporary file(s) in {} could not be swept: {fault}",
-                dir.display()
-            )));
+            failures.push(private::SweepFailure::other(
+                format!(
+                    "the leftover record temporary file(s) in {} could not be swept: {fault}",
+                    dir.display()
+                ),
+                fault.retry(),
+                fault.person_can_help(),
+            ));
             failures
         }
     }
@@ -2430,23 +2458,36 @@ fn read_u64(tag: u8, body: &[u8]) -> Result<u64, RecordMalformed> {
 }
 
 impl RecordError {
-    /// A fault `deferrable` calls the moment's is the machine's to retry, and this machine's own
-    /// binding value and a root the host mistyped are no person's to repair either. A record file
-    /// the OS refused to read is the exception: its text names the file and the repair, so it is
-    /// a person's even though the read is retried.
+    /// A record file the OS refused to read is a person's even when a retry may pass it; a busy
+    /// file answers both questions yes. This machine's own binding value and a root the host
+    /// mistyped are no person's to repair.
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
             Self::Insecure { reason, .. } => reason.person_can_help(),
             Self::Claim { reason, .. } => reason.person_can_help(),
-            Self::Binding { .. } | Self::RootMissing { .. } => false,
-            Self::Unreadable { .. } => true,
-            other => !other.deferrable(),
+            Self::Binding { .. } | Self::RootMissing { .. } | Self::Gone { .. } => false,
+            Self::Unreadable { .. }
+            | Self::Busy { .. }
+            | Self::Malformed { .. }
+            | Self::TooLarge { .. }
+            | Self::AttemptInProgress { .. }
+            | Self::Closed { .. }
+            | Self::TrustWithdrawn { .. }
+            | Self::Unpaired { .. } => true,
+            Self::Io { .. } => matches!(self.retry(), Retry::Never),
         }
     }
 }
 
 impl RecordMalformed {
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
+    #[must_use]
+    pub const fn retry(&self) -> Retry {
+        Retry::Never
+    }
+
     /// Every fault of a record's bytes is a person's: the file is this machine's own state about
     /// one peer, cleared or repaired on the machine the person runs.
     #[must_use]
@@ -2456,6 +2497,13 @@ impl RecordMalformed {
 }
 
 impl LimitsError {
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
+    #[must_use]
+    pub const fn retry(&self) -> Retry {
+        Retry::Never
+    }
+
     /// The limits are the host's configuration, so no person's act changes them.
     #[must_use]
     pub const fn person_can_help(&self) -> bool {

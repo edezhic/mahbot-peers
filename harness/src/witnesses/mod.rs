@@ -681,7 +681,7 @@ const WITNESSES: &[Witness] = &[
     witness!(
         "a_held_record_lock_is_a_fault_not_a_decision",
         ["library.peer.record.lock"],
-        peer::a_held_record_lock_is_a_fault_not_a_decision
+        peer::a_held_record_lock_is_retryable_and_a_person_helps
     ),
     witness!(
         "a_person_write_that_cannot_have_the_lock_writes_nothing",

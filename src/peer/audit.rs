@@ -24,6 +24,7 @@ use crate::peer::rights::{Refusal, Step};
 use crate::peer::store;
 use crate::peer::tlv;
 use crate::private::{self, Staging};
+use crate::retry::{Retry, io_retry};
 
 const FILE_NAME: &str = "audit.log";
 
@@ -401,6 +402,7 @@ pub enum Act {
 #[non_exhaustive]
 pub enum RefusedReason {
     Rights,
+    /// The receiver could not read the message's frame; the bytes are not one this build reads.
     Unreadable,
     /// The receiving machine's product refused the message.
     Product,
@@ -416,6 +418,17 @@ impl fmt::Display for RefusedReason {
     }
 }
 
+impl RefusedReason {
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
+    #[must_use]
+    pub const fn retry(&self) -> Retry {
+        match self {
+            Self::Rights | Self::Unreadable | Self::Product => Retry::Never,
+        }
+    }
+}
+
 /// A closed set for the sender's own drops: expiry or withdrawn trust, never the receiver's answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -425,6 +438,15 @@ pub enum DropReason {
 }
 
 impl DropReason {
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
+    #[must_use]
+    pub const fn retry(&self) -> Retry {
+        match self {
+            Self::Expired | Self::TrustWithdrawn => Retry::Never,
+        }
+    }
+
     /// A withdrawn trust is a person's; the retention passing is a moment's.
     #[must_use]
     pub const fn person_can_help(&self) -> bool {
@@ -770,41 +792,43 @@ impl AuditLog {
             sweep_failures: Arc::new(Mutex::new(Vec::new())),
             staging: staging.clone(),
         };
-        let held = match log.hold(false) {
-            Ok(held) => held,
-            Err(error) if error.is_file_fault() => None,
-            Err(error) => return Err(error),
-        };
-        if held.is_some() {
-            let opened = log.ensure().and_then(|mut file| {
-                let header = log.header_of(&mut file)?;
-                log.scan(&mut file, &header).map(|_| ())
-            });
-            match opened {
-                Ok(()) => {}
-                Err(error) if error.is_file_fault() => {}
-                Err(error) => return Err(error),
-            }
-        }
         // With the exclusive lock held, no other writer can be creating a temporary right now.
         // Without a usable lock, leftovers are reported rather than removed under a live writer.
-        let failures = if held.is_some() {
-            log.staging.sweep_temps(root, ".audit.")
-        } else {
-            let mut failures = Vec::new();
-            for dir in log.staging.sweep_dirs(root) {
-                match log.staging.candidates_in(dir, root, ".audit.") {
-                    Ok(candidates) => failures.extend(candidates.into_iter().map(|path| {
-                        private::SweepFailure::other(format!(
-                            "the leftover temporary file {} was not swept because the audit \
-                             lock is unusable",
-                            path.display()
-                        ))
-                    })),
-                    Err(source) => failures.push(private::SweepFailure::scan(dir, &source)),
+        let failures = match log.hold_exclusive() {
+            Ok(_held) => {
+                let opened = log.ensure().and_then(|mut file| {
+                    let header = log.header_of(&mut file)?;
+                    log.scan(&mut file, &header).map(|_| ())
+                });
+                match opened {
+                    Ok(()) => {}
+                    Err(error) if error.is_file_fault() => {}
+                    Err(error) => return Err(error),
                 }
+                log.staging.sweep_temps(root, ".audit.")
             }
-            failures
+            Err(error) if error.is_file_fault() => {
+                let retry = error.retry();
+                let mut failures = Vec::new();
+                for dir in log.staging.sweep_dirs(root) {
+                    match log.staging.candidates_in(dir, root, ".audit.") {
+                        Ok(candidates) => failures.extend(candidates.into_iter().map(|path| {
+                            private::SweepFailure::other(
+                                format!(
+                                    "the leftover temporary file {} was not swept because the audit \
+                                     lock is unusable",
+                                    path.display()
+                                ),
+                                retry,
+                                error.person_can_help(),
+                            )
+                        })),
+                        Err(source) => failures.push(private::SweepFailure::scan(dir, &source)),
+                    }
+                }
+                failures
+            }
+            Err(error) => return Err(error),
         };
         *log.sweep_failures
             .lock()
@@ -889,7 +913,7 @@ impl AuditLog {
         let frame = framed.len() as u64;
         let part = entry.act.part();
         let peer = Some(entry.act.peer());
-        let _held = self.hold(false)?;
+        let _held = self.hold_exclusive()?;
         let mut file = self.ensure()?;
         self.flush_root()?;
         let header = self.header_of(&mut file)?;
@@ -944,7 +968,7 @@ impl AuditLog {
 
     /// A log that is not there is an empty one.
     pub fn entries(&self) -> Result<Vec<Entry>, AuditError> {
-        let _held = self.hold(true)?;
+        let _held = self.hold_shared();
         let Some(bytes) = self.read_log()? else {
             return Ok(Vec::new());
         };
@@ -958,7 +982,7 @@ impl AuditLog {
     /// The counters are in the header, which no frame and no eviction can reach, so they survive
     /// the flood that caused them.
     pub fn removed(&self) -> Result<Removed, AuditError> {
-        let _held = self.hold(true)?;
+        let _held = self.hold_shared();
         let Some(file) =
             private::open_private(&self.path).map_err(|error| opened_error(&self.path, error))?
         else {
@@ -971,22 +995,19 @@ impl AuditLog {
         })
     }
 
-    /// A read that cannot take the lock reads unlocked: reading always works, and what the
-    /// shared lock adds is only that no append is half written under it. A write refuses a
-    /// lock file another account can reach.
-    fn hold(&self, shared: bool) -> Result<Option<File>, AuditError> {
-        if shared {
-            let Some(lock) = private::open_private(&self.lock).ok().flatten() else {
-                return Ok(None);
-            };
-            if lock.lock_shared().is_err() {
-                return Ok(None);
-            }
-            return Ok(Some(lock));
-        }
+    /// A write refuses a lock file another account can reach.
+    fn hold_exclusive(&self) -> Result<File, AuditError> {
         let lock = self.lock_file()?;
         lock.lock().map_err(|source| io_fault(&self.lock, source))?;
-        Ok(Some(lock))
+        Ok(lock)
+    }
+
+    /// A read that cannot take the shared lock reads unlocked: reading always works, and what the
+    /// shared lock adds is only that no append is half written under it.
+    fn hold_shared(&self) -> Option<File> {
+        let lock = private::open_private(&self.lock).ok().flatten()?;
+        lock.lock_shared().ok()?;
+        Some(lock)
     }
 
     fn lock_file(&self) -> Result<File, AuditError> {
@@ -2635,11 +2656,27 @@ impl AuditError {
         }
     }
 
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
+    #[must_use]
+    pub fn retry(&self) -> Retry {
+        match self {
+            Self::RootMissing { .. }
+            | Self::Malformed { .. }
+            | Self::Version { .. }
+            | Self::Unencodable { .. }
+            | Self::TooLarge { .. }
+            | Self::LogTooLarge { .. } => Retry::Never,
+            Self::Unreadable { source, .. } | Self::Io { source, .. } => io_retry(source),
+            Self::Insecure { reason, .. } => reason.retry(),
+        }
+    }
+
     /// The name and the rule are `RecordError::deferrable`'s: what this machine could not reach
     /// this instant is retried, and a state somebody must change is not. An access list the
     /// platform refused to read is the one `Insecure` that is a fault of the moment.
     #[must_use]
-    pub fn deferrable(&self) -> bool {
+    pub(crate) fn deferrable(&self) -> bool {
         match self {
             Self::Unreadable { .. } | Self::Io { .. } => true,
             Self::Insecure { reason, .. } => !reason.person_can_help(),
@@ -2728,14 +2765,19 @@ impl std::error::Error for AuditError {
 }
 
 impl AuditError {
-    /// A fault `deferrable` calls the moment's is the machine's to retry, a root the host mistyped
-    /// is the host's to correct.
+    /// Whether a person's act can change this: a root the host mistyped is the host's to correct,
+    /// and an access list the platform would not read is the moment's.
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
             Self::Insecure { reason, .. } => reason.person_can_help(),
             Self::RootMissing { .. } | Self::Unencodable { .. } => false,
-            other => !other.deferrable(),
+            Self::Unreadable { .. }
+            | Self::Malformed { .. }
+            | Self::Version { .. }
+            | Self::TooLarge { .. }
+            | Self::LogTooLarge { .. } => true,
+            Self::Io { .. } => matches!(self.retry(), Retry::Never),
         }
     }
 }

@@ -58,6 +58,7 @@ use crate::peer::transfer::{
 };
 use crate::peer::wake::{Signal, cadence};
 use crate::peer::window::Windows;
+use crate::retry::Retry;
 
 /// The most folders one machine may expose.
 pub const MAX_FOLDERS: usize = 1024;
@@ -237,6 +238,13 @@ pub enum FolderPathError {
 }
 
 impl FolderPathError {
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed:
+    /// a path the host passed is fixed by changing the path, so a retry cannot help.
+    #[must_use]
+    pub const fn retry(&self) -> Retry {
+        Retry::Never
+    }
+
     /// A path the host passed is the host's to fix, never a person's act on the pair.
     #[must_use]
     pub const fn person_can_help(&self) -> bool {
@@ -324,6 +332,13 @@ pub enum FolderNameError {
 }
 
 impl FolderNameError {
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed:
+    /// the host chose the name, so a retry cannot help.
+    #[must_use]
+    pub const fn retry(&self) -> Retry {
+        Retry::Never
+    }
+
     /// The host chose the name; no person's act on a pair can mend it.
     #[must_use]
     pub const fn person_can_help(&self) -> bool {
@@ -359,6 +374,13 @@ pub enum FolderConfigError {
 }
 
 impl FolderConfigError {
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed:
+    /// a configuration the host passed is fixed by changing it, so a retry cannot help.
+    #[must_use]
+    pub const fn retry(&self) -> Retry {
+        Retry::Never
+    }
+
     /// A configuration the host passed; no person's act can mend it.
     #[must_use]
     pub const fn person_can_help(&self) -> bool {
@@ -546,6 +568,7 @@ pub enum FolderError {
     Rights(RightsError),
     RefusedByPeer {
         step: Step,
+        retry: Retry,
     },
     /// The far machine's product, or this machine's own source or sink, refused; a person cannot
     /// mend it.
@@ -568,6 +591,7 @@ pub enum FolderError {
     StoreFailed,
     Stale,
     SinkTaken,
+    /// This machine's fetch sink is full of unfinished files; a person clears it.
     SinkFull,
     Malformed,
     Lost,
@@ -582,20 +606,61 @@ pub enum FolderError {
     Rebound,
     PairGone,
     Lagged,
+    /// The peer's folder or watch table is full, or its window is turning; `retry_after` names a
+    /// wait when one exists.
     Limit {
         retry_after: Option<Duration>,
     },
-    Unauthorised,
+    Unauthorised {
+        retry: Retry,
+    },
 }
 
 impl FolderError {
     #[must_use]
-    pub fn deferrable(&self) -> bool {
+    pub(crate) fn deferrable(&self) -> bool {
         match self {
             Self::Record(error) => error.deferrable(),
             Self::Audit(error) => error.deferrable(),
             Self::Rights(error) => error.deferrable(),
+            Self::Refused(refusal) => refusal.retry().possible(),
             _ => false,
+        }
+    }
+
+    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
+    /// and the shortest relative wait the library knows.
+    #[must_use]
+    pub fn retry(&self) -> Retry {
+        match self {
+            Self::Refused(refusal) => refusal.retry(),
+            Self::Record(error) => error.retry(),
+            Self::Audit(error) => error.retry(),
+            Self::Rights(error) => error.retry(),
+            Self::RefusedByPeer { retry, .. } | Self::Unauthorised { retry } => *retry,
+            Self::NotReached | Self::Lost | Self::Busy => Retry::Now,
+            Self::Limit { retry_after } => retry_after.map_or(Retry::Never, Retry::After),
+            Self::RefusedByProduct
+            | Self::NoFetchSink
+            | Self::UnknownFolder
+            | Self::UnknownDestination
+            | Self::NotFound
+            | Self::Conflict
+            | Self::EmptyRead
+            | Self::TooLarge { .. }
+            | Self::TooManyEntries { .. }
+            | Self::DigestMismatch
+            | Self::StoreFailed
+            | Self::Stale
+            | Self::SinkTaken
+            | Self::SinkFull
+            | Self::Malformed
+            | Self::Ended
+            | Self::RightWithdrawn { .. }
+            | Self::RightEnded { .. }
+            | Self::Rebound
+            | Self::PairGone
+            | Self::Lagged => Retry::Never,
         }
     }
 
@@ -607,7 +672,7 @@ impl FolderError {
             Self::Record(error) => error.person_can_help(),
             Self::Audit(error) => error.person_can_help(),
             Self::Rights(error) => error.person_can_help(),
-            Self::RefusedByPeer { step } => step.person_can_help(),
+            Self::RefusedByPeer { step, .. } => step.person_can_help(),
             Self::RightWithdrawn { .. }
             | Self::RightEnded { .. }
             | Self::Rebound
@@ -616,23 +681,23 @@ impl FolderError {
             | Self::Conflict
             | Self::TooLarge { .. }
             | Self::TooManyEntries { .. }
+            | Self::StoreFailed
             | Self::Stale
             | Self::SinkTaken
             | Self::SinkFull
-            | Self::Ended => true,
+            | Self::Ended
+            | Self::Unauthorised { .. } => true,
+            Self::Limit { retry_after } => retry_after.is_none(),
             Self::NotReached
             | Self::NoFetchSink
             | Self::UnknownFolder
             | Self::UnknownDestination
             | Self::EmptyRead
             | Self::DigestMismatch
-            | Self::StoreFailed
             | Self::Malformed
             | Self::Lost
             | Self::Busy
             | Self::Lagged
-            | Self::Limit { .. }
-            | Self::Unauthorised
             | Self::RefusedByProduct => false,
         }
     }
@@ -645,7 +710,7 @@ impl fmt::Display for FolderError {
             Self::Record(error) => error.fmt(f),
             Self::Audit(error) => error.fmt(f),
             Self::Rights(error) => error.fmt(f),
-            Self::RefusedByPeer { step } => {
+            Self::RefusedByPeer { step, .. } => {
                 write!(f, "the peer refused the folder operation at step {step}")
             }
             Self::RefusedByProduct => f.write_str("a product refused the folder operation"),
@@ -676,9 +741,9 @@ impl fmt::Display for FolderError {
             Self::SinkTaken => {
                 f.write_str("this machine's fetch sink refuses to overwrite the file")
             }
-            Self::SinkFull => {
-                f.write_str("this machine's fetch sink cannot take the operation now")
-            }
+            Self::SinkFull => f.write_str(
+                "this machine's fetch sink is full of unfinished files; a person clears it",
+            ),
             Self::Malformed => f.write_str("the peer's answer was not one this build reads"),
             Self::Lost => f.write_str("the operation was lost before it finished"),
             Self::Ended => f.write_str("the watch ended"),
@@ -696,9 +761,11 @@ impl fmt::Display for FolderError {
             Self::Lagged => f.write_str("the watch fell behind and lost changes"),
             Self::Limit { retry_after } => match retry_after {
                 Some(after) => write!(f, "this operation is limited; retry after {after:?}"),
-                None => f.write_str("the peer's folder cannot take this operation now"),
+                None => f.write_str(
+                    "the peer's folder or watch table is full; a person there clears it",
+                ),
             },
-            Self::Unauthorised => {
+            Self::Unauthorised { .. } => {
                 f.write_str("the operation was not authorised or could not be recorded")
             }
         }
@@ -944,14 +1011,17 @@ fn map_end(reason: wire::EndReason) -> FolderError {
         wire::EndReason::Rebound => FolderError::Rebound,
         wire::EndReason::PairGone => FolderError::PairGone,
         wire::EndReason::TooMany => FolderError::Lagged,
-        wire::EndReason::Unauthorised => FolderError::Unauthorised,
+        wire::EndReason::Unauthorised { retry } => FolderError::Unauthorised { retry },
     }
 }
 
 /// The refusal and failure answers every folder operation shares, with `Malformed` for the rest.
 fn answer_error(answer: &wire::Answer) -> FolderError {
     match answer {
-        wire::Answer::Refused { step } => FolderError::RefusedByPeer { step: *step },
+        wire::Answer::Refused { step, retry } => FolderError::RefusedByPeer {
+            step: *step,
+            retry: *retry,
+        },
         wire::Answer::RefusedByProduct => FolderError::RefusedByProduct,
         wire::Answer::UnknownFolder => FolderError::UnknownFolder,
         wire::Answer::Limit { retry_after } => FolderError::Limit {
@@ -960,7 +1030,7 @@ fn answer_error(answer: &wire::Answer) -> FolderError {
         wire::Answer::SlowDown { retry_after } => FolderError::Limit {
             retry_after: Some(*retry_after),
         },
-        wire::Answer::Unauthorised => FolderError::Unauthorised,
+        wire::Answer::Unauthorised { retry } => FolderError::Unauthorised { retry: *retry },
         wire::Answer::StoreFailed => FolderError::StoreFailed,
         _ => FolderError::Malformed,
     }
@@ -1292,8 +1362,8 @@ impl Folders {
                         RecheckOutcome::Standing(Recheck::Gone) => {
                             state.end(wire::EndReason::PairGone);
                         }
-                        RecheckOutcome::Unauthorised => {
-                            state.end(wire::EndReason::Unauthorised);
+                        RecheckOutcome::Unauthorised(retry) => {
+                            state.end(wire::EndReason::Unauthorised { retry });
                         }
                     }
                 }
@@ -1335,7 +1405,14 @@ impl Folders {
         send: SendStream,
     ) -> Result<SendStream, FolderError> {
         if let Err(error) = self.rights.audit().append(&Entry { at: now, act }) {
-            let _ = self.answer(send, &wire::Answer::Unauthorised).await;
+            let _ = self
+                .answer(
+                    send,
+                    &wire::Answer::Unauthorised {
+                        retry: error.retry(),
+                    },
+                )
+                .await;
             return Err(FolderError::Audit(error));
         }
         Ok(send)
@@ -2092,16 +2169,25 @@ impl Folders {
         admission: Result<Admission, RightsError>,
         send: SendStream,
     ) -> Result<Option<(Pair, Right, SendStream)>, FolderError> {
-        let step = match admission {
+        let (step, retry) = match admission {
             Ok(Admission::Allowed { pair, right, .. }) => return Ok(Some((pair, right, send))),
-            Ok(Admission::Unbound) => Step::Authenticate,
-            Ok(Admission::Refused(refusal)) => refusal.wire_step(),
+            Ok(Admission::Unbound) => (Step::Authenticate, Retry::Later),
+            Ok(Admission::Refused(refusal)) => (refusal.wire_step(), refusal.retry()),
             Err(error) => {
-                let _ = self.answer(send, &wire::Answer::Unauthorised).await;
+                let _ = self
+                    .answer(
+                        send,
+                        &wire::Answer::Unauthorised {
+                            retry: error.retry(),
+                        },
+                    )
+                    .await;
                 return Err(FolderError::Rights(error));
             }
         };
-        let _ = self.answer(send, &wire::Answer::Refused { step }).await;
+        let _ = self
+            .answer(send, &wire::Answer::Refused { step, retry })
+            .await;
         Ok(None)
     }
 
@@ -2185,7 +2271,14 @@ impl Folders {
             self.rights
                 .audit_product_refusal(now, pair, right.capability(), folder.cloned())
         {
-            let _ = self.answer(send, &wire::Answer::Unauthorised).await;
+            let _ = self
+                .answer(
+                    send,
+                    &wire::Answer::Unauthorised {
+                        retry: error.retry(),
+                    },
+                )
+                .await;
             return Err(FolderError::Rights(error));
         }
         self.answer(send, &wire::Answer::RefusedByProduct).await
@@ -2770,12 +2863,7 @@ impl Folders {
         };
         if !reserved {
             return self
-                .answer(
-                    send,
-                    &wire::Answer::Limit {
-                        retry_after: Some(MIN_THROTTLE_WAIT),
-                    },
-                )
+                .answer(send, &wire::Answer::Limit { retry_after: None })
                 .await;
         }
         let act = Act::FolderWatched {
@@ -2943,7 +3031,7 @@ async fn read_write_verdict(
         wire::Answer::StoreFailed => Err(FolderError::StoreFailed),
         wire::Answer::Conflict => Err(FolderError::Conflict),
         wire::Answer::Limit { retry_after } => Err(FolderError::Limit { retry_after }),
-        wire::Answer::Refused { step } => Err(FolderError::RefusedByPeer { step }),
+        wire::Answer::Refused { step, retry } => Err(FolderError::RefusedByPeer { step, retry }),
         wire::Answer::RefusedByProduct => Err(FolderError::RefusedByProduct),
         _ => Err(FolderError::Malformed),
     }
