@@ -8,7 +8,7 @@
 //! access before `FlushFileBuffers`. Both flush through `File::sync_all`.
 //!
 //! A rename from a temporary staged in another directory is durable only when both directories
-//! are flushed; [`same_filesystem`] answers whether one rename can publish across two resolved
+//! are flushed; `same_filesystem` answers whether one rename can publish across two resolved
 //! directories at all.
 
 use std::io;
