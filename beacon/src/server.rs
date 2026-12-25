@@ -10,7 +10,7 @@ use std::future::Future;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::Poll;
+use std::task::{Poll, Waker};
 use std::time::Duration;
 
 use mahbot_peers::internals::beacon::{
@@ -67,8 +67,11 @@ const _: () = assert!(
 const TUNNEL_BURST: Duration = Duration::from_secs(1);
 
 /// A tunnel that carries nothing for the hold is reset: the hold is what a place costs in time.
-/// Any byte either way — a keep-alive included — moves the deadline a whole hold further on, so a
-/// quiet connection keeps its place for as long as it lives.
+/// Any byte either way — a keep-alive included — moves the shared deadline a whole hold further on,
+/// so a tunnel that keeps carrying traffic has no maximum lifetime while its connection lives. A
+/// direction whose write accepts no bytes for the hold is reset too — including a pacing wait
+/// longer than the hold — even when the opposite direction is busy; the per-direction byte quota
+/// and rate are unchanged.
 pub const TUNNEL_HOLD: Duration = Duration::from_secs(300);
 
 const _: () = assert!(
@@ -78,7 +81,7 @@ const _: () = assert!(
 
 const _: () = assert!(
     TUNNEL_HOLD.as_secs() > mahbot_peers::internals::net::DEFAULT_KEEP_ALIVE.as_secs(),
-    "a tunnel's hold is not longer than the keep-alive interval that renews it"
+    "a tunnel's hold is not shorter than the keep-alive interval that renews it"
 );
 
 pub struct BeaconServer {
@@ -440,7 +443,7 @@ async fn tunnel(
     let quota = shared.tunnel_quota.load(Ordering::Relaxed);
     // One hold for both directions: the place belongs to the pair, so a byte either way pays for
     // it.
-    let hold = Mutex::new(Hold::new(now));
+    let hold = Hold::new(now);
     both(
         copy(
             Arc::clone(&shared.runtime),
@@ -513,13 +516,69 @@ impl Budget {
     }
 }
 
-/// The deadline is the injected runtime's instant, never a clock read here. Any carried bytes move
-/// the deadline a whole [`TUNNEL_HOLD`] further on.
+/// The shared deadline is the injected runtime's instant, never a clock read here. Any carried bytes
+/// move the deadline a whole [`TUNNEL_HOLD`] further on; any expiry ends both directions at once.
 struct Hold {
+    inner: Mutex<HoldInner>,
+}
+
+struct HoldInner {
     deadline: std::time::Instant,
+    expired: bool,
+    wakers: Vec<Waker>,
 }
 
 impl Hold {
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            inner: Mutex::new(HoldInner {
+                deadline: now + TUNNEL_HOLD,
+                expired: false,
+                wakers: Vec::new(),
+            }),
+        }
+    }
+
+    fn remaining(&self, now: std::time::Instant) -> Duration {
+        lock(&self.inner).deadline.saturating_duration_since(now)
+    }
+
+    fn charge(&self, now: std::time::Instant) {
+        lock(&self.inner).deadline = now + TUNNEL_HOLD;
+    }
+
+    fn expired(&self) -> bool {
+        lock(&self.inner).expired
+    }
+
+    fn expire(&self) {
+        let wakers = {
+            let mut inner = lock(&self.inner);
+            if inner.expired {
+                return;
+            }
+            inner.expired = true;
+            std::mem::take(&mut inner.wakers)
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    fn register(&self, waker: &Waker) {
+        let mut inner = lock(&self.inner);
+        if !inner.expired && !inner.wakers.iter().any(|held| held.will_wake(waker)) {
+            inner.wakers.push(waker.clone());
+        }
+    }
+}
+
+/// How long a direction may have bytes to write without the tunnel stream accepting any.
+struct WriteHold {
+    deadline: std::time::Instant,
+}
+
+impl WriteHold {
     fn new(now: std::time::Instant) -> Self {
         Self {
             deadline: now + TUNNEL_HOLD,
@@ -535,78 +594,180 @@ impl Hold {
     }
 }
 
+/// Polls `future` until it answers or the tunnel expires, dropping it on expiry so both directions
+/// stop together.
+async fn live<F: Future>(hold: &Hold, future: F) -> Option<F::Output> {
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|context| {
+        if hold.expired() {
+            return Poll::Ready(None);
+        }
+        if let Poll::Ready(output) = future.as_mut().poll(context) {
+            return if hold.expired() {
+                Poll::Ready(None)
+            } else {
+                Poll::Ready(Some(output))
+            };
+        }
+        hold.register(context.waker());
+        if hold.expired() {
+            Poll::Ready(None)
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+fn reset(to: &mut SendStream, from: &mut RecvStream, code: u32) {
+    let code = quinn::VarInt::from_u32(code);
+    let _ = to.reset(code);
+    let _ = from.stop(code);
+}
+
+fn expire(hold: &Hold, to: &mut SendStream, from: &mut RecvStream) {
+    hold.expire();
+    reset(to, from, TUNNEL_EXPIRED_CODE);
+}
+
 /// A token bucket refilled at the server's tunnel rate: one second's burst is the most sent at once,
-/// and each read waits at most what the hold has left. A direction at the byte limit resets with
-/// [`TUNNEL_LIMIT_CODE`], a machine that goes away with [`TUNNEL_PEER_GONE_CODE`], and an expired
-/// hold with [`TUNNEL_EXPIRED_CODE`].
+/// and each read waits at most what the shared hold has left. A direction's pacing wait and write
+/// are bounded by its own [`TUNNEL_HOLD`] with no bytes accepted by the tunnel stream; either expiry
+/// resets both directions with [`TUNNEL_EXPIRED_CODE`]. A direction at the byte limit resets with
+/// [`TUNNEL_LIMIT_CODE`], and a machine that goes away with [`TUNNEL_PEER_GONE_CODE`].
 async fn copy(
     runtime: Arc<dyn Runtime>,
     mut from: RecvStream,
     mut to: SendStream,
     mut budget: Budget,
     rate: u64,
-    hold: &Mutex<Hold>,
+    hold: &Hold,
 ) {
     let rate = rate.max(1);
     let mut buffer =
         vec![0u8; usize::try_from(TUNNEL_COPY_BYTES).expect("a copy buffer fits a usize")];
     loop {
-        let left = lock(hold).remaining(runtime.now());
+        let left = hold.remaining(runtime.now());
         // A hold with nothing left makes no read: no hold, no bytes.
         let read = if left.is_zero() {
             None
         } else {
-            timeout(&*runtime, left, from.read(&mut buffer)).await
+            live(hold, timeout(&*runtime, left, from.read(&mut buffer))).await
         };
         let read = match read {
-            Some(Ok(Some(read))) => read,
-            Some(Ok(None)) => {
-                let _ = to.finish();
+            Some(Some(Ok(Some(read)))) => read,
+            Some(Some(Ok(None))) => {
+                if hold.expired() {
+                    expire(hold, &mut to, &mut from);
+                } else {
+                    let _ = to.finish();
+                }
                 return;
             }
             // The other direction's stream says so with its own code, so the surviving side does
             // not read this as the beacon going away.
-            Some(Err(_)) => {
-                let _ = to.reset(quinn::VarInt::from_u32(TUNNEL_PEER_GONE_CODE));
+            Some(Some(Err(_))) => {
+                if hold.expired() {
+                    expire(hold, &mut to, &mut from);
+                } else {
+                    let _ = to.reset(quinn::VarInt::from_u32(TUNNEL_PEER_GONE_CODE));
+                }
                 return;
             }
             None => {
-                if !lock(hold).remaining(runtime.now()).is_zero() {
+                expire(hold, &mut to, &mut from);
+                return;
+            }
+            Some(None) => {
+                if !hold.remaining(runtime.now()).is_zero() {
                     continue;
                 }
-                let _ = to.reset(quinn::VarInt::from_u32(TUNNEL_EXPIRED_CODE));
-                let _ = from.stop(quinn::VarInt::from_u32(TUNNEL_EXPIRED_CODE));
+                expire(hold, &mut to, &mut from);
                 return;
             }
         };
         let bytes = u64::try_from(read).unwrap_or(u64::MAX);
-        lock(hold).charge(runtime.now());
+        hold.charge(runtime.now());
         if bytes > budget.remaining {
             // The quota is spent: reset both ends so neither side waits for bytes that will not
             // come.
-            let _ = to.reset(quinn::VarInt::from_u32(TUNNEL_LIMIT_CODE));
-            let _ = from.stop(quinn::VarInt::from_u32(TUNNEL_LIMIT_CODE));
+            reset(&mut to, &mut from, TUNNEL_LIMIT_CODE);
             return;
         }
         budget.remaining -= bytes;
         budget.refill(runtime.now(), rate);
+        let mut progress = WriteHold::new(runtime.now());
         if budget.credit < bytes {
             let short = bytes - budget.credit;
             let wait = Duration::from_nanos(
                 u64::try_from(u128::from(short) * 1_000_000_000 / u128::from(rate))
                     .unwrap_or(u64::MAX),
             );
-            sleep(&*runtime, wait).await;
+            if !pace(&*runtime, hold, &progress, wait).await {
+                expire(hold, &mut to, &mut from);
+                return;
+            }
             budget.credit = 0;
             budget.last = runtime.now();
         } else {
             budget.credit -= bytes;
         }
-        if to.write_all(&buffer[..read]).await.is_err() {
-            let _ = from.stop(quinn::VarInt::from_u32(TUNNEL_PEER_GONE_CODE));
-            return;
+        match write_all(&*runtime, hold, &mut progress, &mut to, &buffer[..read]).await {
+            WriteEnd::Done => {}
+            WriteEnd::Expired => {
+                expire(hold, &mut to, &mut from);
+                return;
+            }
+            WriteEnd::PeerGone => {
+                let _ = from.stop(quinn::VarInt::from_u32(TUNNEL_PEER_GONE_CODE));
+                return;
+            }
         }
     }
+}
+
+/// Waits out the pacing interval, unless the direction's write bound or the tunnel expires first.
+async fn pace(runtime: &dyn Runtime, hold: &Hold, progress: &WriteHold, wait: Duration) -> bool {
+    let left = progress.remaining(runtime.now());
+    matches!(
+        live(hold, timeout(runtime, left, sleep(runtime, wait))).await,
+        Some(Some(()))
+    )
+}
+
+enum WriteEnd {
+    Done,
+    Expired,
+    PeerGone,
+}
+
+/// Writes `bytes` in accepted chunks, renewing the direction's bound on each one.
+async fn write_all(
+    runtime: &dyn Runtime,
+    hold: &Hold,
+    progress: &mut WriteHold,
+    to: &mut SendStream,
+    bytes: &[u8],
+) -> WriteEnd {
+    let mut written = 0;
+    while written < bytes.len() {
+        let left = progress.remaining(runtime.now());
+        if left.is_zero() {
+            return WriteEnd::Expired;
+        }
+        match live(hold, timeout(runtime, left, to.write(&bytes[written..]))).await {
+            Some(Some(Ok(accepted))) if accepted > 0 => {
+                written += accepted;
+                let now = runtime.now();
+                progress.charge(now);
+                hold.charge(now);
+            }
+            Some(Some(Ok(_)) | None) | None => return WriteEnd::Expired,
+            Some(Some(Err(_))) if hold.expired() => return WriteEnd::Expired,
+            Some(Some(Err(_))) => return WriteEnd::PeerGone,
+        }
+    }
+    WriteEnd::Done
 }
 
 fn handle(

@@ -857,7 +857,7 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
 }
 
 /// A run that spends nearly the whole execution budget completes with its result on the direct
-/// route and on the beacon tunnel: the tunnel's place lives as long as its connection.
+/// route and on the beacon tunnel: a tunnel that keeps carrying traffic has no maximum lifetime.
 pub(crate) fn a_run_of_nearly_the_execution_budget_completes_on_either_route() -> Result<(), String>
 {
     block_on(async {

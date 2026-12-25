@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mahbot_peers::internals::beacon::{
-    Beacon, HANDLE_EPOCH_SECS, Refusal as BeaconRefusal, Response,
+    Beacon, HANDLE_EPOCH_SECS, Refusal as BeaconRefusal, Response, TUNNEL_EXPIRED_CODE, handle_of,
 };
 use mahbot_peers::internals::peer::connect::exchanging;
 use mahbot_peers::internals::peer::screen::{clear_live_views, seed_live_view};
@@ -40,8 +40,8 @@ use crate::raw::{Rogue, RogueBeacon};
 
 use super::connection::Managed;
 use super::support::{
-    StrErr, answer_version, io_error, pair_both, pair_without_address, record_pair, rendered,
-    spawn_keeper, world,
+    StrErr, answer_version, io_error, moment_now, open_session as session, pair_both,
+    pair_without_address, paired_tunnels, record_pair, rendered, spawn_keeper, world,
 };
 
 struct TunnelPair {
@@ -1409,7 +1409,9 @@ pub(crate) fn a_tunnel_that_earns_nothing_loses_its_place() -> Result<(), String
 }
 
 /// Keep-alive traffic counts as life for the tunnel: a live connection whose only traffic is its
-/// keep-alives keeps its place past `TUNNEL_HOLD`, and stays on the beacon route.
+/// keep-alives keeps its place past `TUNNEL_HOLD`, and stays on the beacon route. A write that
+/// accepts no bytes for the hold still loses the place while the opposite direction is busy, and
+/// frees it.
 pub(crate) fn a_tunnel_kept_alive_by_keep_alives_keeps_its_place() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
@@ -1427,6 +1429,129 @@ pub(crate) fn a_tunnel_kept_alive_by_keep_alives_keeps_its_place() -> Result<(),
             }
         }
         pair.assert_tunnelled()?;
+
+        // A blocked write is the other way a place runs out: the second side never reads its tunnel
+        // stream, the first floods it so the beacon's write blocks, and the opposite direction keeps
+        // carrying traffic past the shared hold. The blocked direction must still expire after
+        // `TUNNEL_HOLD`, reset both directions with `TUNNEL_EXPIRED_CODE`, and free the carried
+        // place.
+        let (sim, beacon) = world()?;
+        let first = sim.machine().map_err(io_error)?;
+        let second = sim.machine().map_err(io_error)?;
+        let first_session = session(&sim, &beacon, &first).await?;
+        let second_session = session(&sim, &beacon, &second).await?;
+        let now = moment_now(&sim);
+        let first_handle = handle_of(&first.fingerprint(), now);
+        let second_handle = handle_of(&second.fingerprint(), now);
+        let (first_tunnel, second_tunnel) = paired_tunnels(
+            &sim,
+            &first_session,
+            &second_session,
+            first_handle,
+            second_handle,
+        )
+        .await?;
+        if !rendered(&beacon, &sim).contains(" carried ") {
+            return Err("the beacon did not carry the tunnel whose write will block".to_owned());
+        }
+        let (mut first_send, mut first_recv, _first_connection) = first_tunnel.into_parts();
+        let (mut second_send, second_recv, _second_connection) = second_tunnel.into_parts();
+        let filler = tokio::spawn(async move {
+            let flood = vec![0x5au8; 3 * 1024 * 1024];
+            first_send.write_all(&flood).await
+        });
+        let chunk = [0x33u8; 256];
+        let mut got = [0u8; 256];
+        let started = sim.clock().elapsed();
+        let bound = TUNNEL_HOLD + Duration::from_secs(180);
+        loop {
+            if sim.clock().elapsed() - started > bound {
+                filler.abort();
+                return Err(format!(
+                    "a blocked tunnel write outlived its {TUNNEL_HOLD:?} hold"
+                ));
+            }
+            // The opposite direction keeps carrying traffic, so only the write bound can end it.
+            match within(&sim, Duration::from_secs(5), second_send.write_all(&chunk)).await? {
+                Ok(()) => {}
+                Err(quinn::WriteError::Stopped(code))
+                    if code.into_inner() == u64::from(TUNNEL_EXPIRED_CODE) =>
+                {
+                    break;
+                }
+                Err(other) => {
+                    filler.abort();
+                    return Err(format!(
+                        "the opposite direction was stopped with {other:?}, not the expired code"
+                    ));
+                }
+            }
+            match within(
+                &sim,
+                Duration::from_secs(5),
+                first_recv.read_exact(&mut got),
+            )
+            .await?
+            {
+                Ok(()) => {}
+                Err(quinn::ReadExactError::ReadError(quinn::ReadError::Reset(code)))
+                    if code.into_inner() == u64::from(TUNNEL_EXPIRED_CODE) => {}
+                Err(other) => {
+                    filler.abort();
+                    return Err(format!(
+                        "the opposite direction was reset with {other:?}, not the expired code"
+                    ));
+                }
+            }
+            sim.clock().advance(Duration::from_secs(10)).await;
+        }
+        let blocked = within(&sim, Duration::from_secs(5), filler)
+            .await?
+            .map_err(|error| format!("the blocked writer task failed: {error}"))?;
+        match blocked {
+            Err(quinn::WriteError::Stopped(code))
+                if code.into_inner() == u64::from(TUNNEL_EXPIRED_CODE) => {}
+            other => {
+                return Err(format!(
+                    "the blocked direction was stopped with {other:?}, not the expired code"
+                ));
+            }
+        }
+        let mut discard = vec![0u8; 64 * 1024];
+        for (side, mut recv) in [("busy", first_recv), ("blocked", second_recv)] {
+            within(&sim, Duration::from_secs(5), async {
+                loop {
+                    match recv.read(&mut discard).await {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            return Err(format!(
+                                "the {side} direction finished instead of resetting"
+                            ));
+                        }
+                        Err(quinn::ReadError::Reset(code))
+                            if code.into_inner() == u64::from(TUNNEL_EXPIRED_CODE) =>
+                        {
+                            return Ok(());
+                        }
+                        Err(other) => {
+                            return Err(format!(
+                                "the {side} direction was reset with {other:?}, not the expired code"
+                            ));
+                        }
+                    }
+                }
+            })
+            .await??;
+        }
+        within(&sim, Duration::from_secs(5), async {
+            loop {
+                if !rendered(&beacon, &sim).contains(" carried ") {
+                    return Ok::<(), String>(());
+                }
+                sim.clock().advance(Duration::from_millis(100)).await;
+            }
+        })
+        .await??;
         Ok(())
     })
 }
