@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use mahbot_peers::internals::beacon::{ALPN, BeaconError, CONNECTION_WINDOW, transport_config};
+use mahbot_peers::internals::beacon::{ALPN, BeaconError, MIN_CONNECTION_WINDOW, transport_config};
 use mahbot_peers::internals::identity::Identity;
 use mahbot_peers::internals::net::bound_pending_queue;
 use mahbot_peers::internals::tls;
@@ -25,6 +25,7 @@ usage: mahbot-beacon-server --listen ADDRESS --root DIR [--memory BYTES]
   --memory BYTES     the memory the beacon should size itself to, when the host
                      is held below the machine's total — a container or a
                      service manager's limit, for one. The default is the
+                     cgroup's memory limit when one is set, otherwise the
                      machine's own total, read from the kernel; a kernel that
                      will not say is answered with a small stated figure,
                      printed at start
@@ -32,8 +33,8 @@ usage: mahbot-beacon-server --listen ADDRESS --root DIR [--memory BYTES]
 The key is the beacon's identity, not its state: clients pin it, so it must
 survive a restart. Registrations do not — they live in memory and nowhere else.
 The beacon sizes itself to the memory it is given: it prints the figure it used,
-the share it took and the number of machines it serves, and it refuses to start
-when the share cannot hold one.
+the share it took and the number of connections it can serve, and it refuses to
+start when the share cannot hold one idle connection.
 Stop the beacon with SIGTERM or Ctrl-C: every connection is told it is going
 away before the process exits, so a connected client learns at once instead of
 waiting out its own timeout. A second signal exits without waiting.
@@ -110,8 +111,12 @@ pub fn server_config(me: &Identity) -> Result<quinn::ServerConfig, BeaconError> 
     // The server never accepts a unidirectional stream: its credit would be pinnable receive
     // window.
     transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(0));
-    // The send side is bounded to the receive window, so one connection holds one window each way.
-    transport.send_window(CONNECTION_WINDOW);
+    // An idle connection starts at the minimum window each way; the server raises it to the full
+    // connection window only while a tunnel is carried and the capacity ledger grants the credit.
+    transport.receive_window(
+        quinn::VarInt::from_u64(MIN_CONNECTION_WINDOW).expect("a window fits a VarInt"),
+    );
+    transport.send_window(MIN_CONNECTION_WINDOW);
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     config.transport_config(Arc::new(transport));
     // Pre-authentication work is bounded before the handshake exactly as the machine endpoint is.

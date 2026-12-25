@@ -68,6 +68,12 @@ pub const TUNNEL_STREAM_WINDOW: u64 = 1024 * 1024;
 /// tunnel.
 pub const CONNECTION_WINDOW: u64 = TUNNEL_STREAM_WINDOW + MAX_FRAME_BYTES as u64;
 
+/// The smallest connection window each direction always has: enough for a control exchange to make
+/// progress while an idle connection holds only its fixed state.
+pub const MIN_CONNECTION_WINDOW: u64 = 8 * 1024;
+
+const _: () = assert!(MIN_CONNECTION_WINDOW <= CONNECTION_WINDOW);
+
 /// A pseudonymous handle: one-way over the fingerprint and an epoch, so the beacon can route by it
 /// without learning whose it is and cannot link one epoch's handle to another's.
 pub const HANDLE_LEN: usize = 32;

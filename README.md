@@ -313,6 +313,21 @@ other's tunnel handles — a domain of their own, asked for the three epochs aro
 clock difference across a boundary still meets; the beacon cannot tie them to a registration, cannot
 read the tunnel, and a pair it mis-pairs is refused by the pin.
 
+The beacon sizes itself to a quarter of the memory the host gives it — a cgroup's `memory.max`
+(cgroup v2) or `memory.limit_in_bytes` (v1) when one is set, otherwise the machine's total; `--memory`
+overrides both. An idle connection is charged its fixed protocol state and task plus the minimum
+window each way it always has, so thousands of idle connections fit on the half-gigabyte
+host. Activity is charged separately from the same share: extra window credit granted to a connection
+carrying a tunnel (with a conservative reassembly margin, since quinn exposes window setters and no
+buffered-byte getter), the tunnel's copy buffers, exchange frame buffers, registry entries and
+pending requests.
+The share bounds admission and the extra window credit the beacon grants, not the service an admitted
+connection gets: an admitted connection always gets its tunnel, running on the minimum window when the
+share has no room for more and receiving more credit as the share frees. When the beacon is at
+capacity it refuses new connections as before, without evicting live connections or queueing. The
+connection, carried-tunnel, pending-tunnel and global handle ceilings, and the per-connection shares,
+are all derived from the same memory figure rather than fixed numbers.
+
 Every refusal is a typed value, never a log line a caller can continue past. `Refusal` is the one
 vocabulary for a pair that is not working, and `Refusal::person_can_help` says whether a person's act
 can change it; every public failure type answers that same question. `FramingFault` is the one
@@ -515,8 +530,10 @@ checks it and its parent but never writes either, so the script cannot replace t
 the root itself stays with its owner and mode. The unit runs as `mahbot-beacon` and never as a dynamic
 user, whose uid is chosen per start and could not own a key root the admin creates beforehand. It
 restarts the beacon when it exits in failure and gives up rather than looping, and sends both streams
-to the journal, so the identity printed at start is readable long after. No memory limit belongs in it
-— the beacon sizes itself — and the one figure an operator may pass is `--memory`.
+to the journal, so the identity printed at start is readable long after. An explicit memory limit is
+not required in the unit — the beacon sizes itself to the host total and honours a cgroup or
+service-manager limit when one is set — and the one figure an operator may pass is `--memory`, which
+overrides both.
 
 The deploy runs when every gate passed and either a push changed one of the paths the workflow
 watches — `src/`, `beacon/`, `beacon-server/`, the root `Cargo.toml` and `Cargo.lock`, the compiler

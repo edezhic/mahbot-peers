@@ -14,16 +14,19 @@ use std::task::{Poll, Waker};
 use std::time::Duration;
 
 use mahbot_peers::internals::beacon::{
-    BeaconError, FULL_CODE, FULL_REASON, Frame, Handle, Refusal, Request, Response,
-    TUNNEL_EXPIRED_CODE, TUNNEL_LIMIT_CODE, TUNNEL_PEER_GONE_CODE, TUNNEL_STREAM_WINDOW, sleep,
-    timeout, wire,
+    BeaconError, CONNECTION_WINDOW, FULL_CODE, FULL_REASON, Frame, Handle, MIN_CONNECTION_WINDOW,
+    Refusal, Request, Response, TUNNEL_EXPIRED_CODE, TUNNEL_LIMIT_CODE, TUNNEL_PEER_GONE_CODE,
+    TUNNEL_STREAM_WINDOW, sleep, timeout, wire,
 };
 use mahbot_peers::internals::net::InFlight;
 use mahbot_peers::internals::peer::{ACCEPT_IN_FLIGHT, handshake_rate};
 use mahbot_peers::internals::rate::Rate;
 use quinn::{Connection, Endpoint, Incoming, RecvStream, Runtime, SendStream};
 
-use crate::capacity::{Capacity, TUNNEL_COPY_BYTES};
+use crate::capacity::{
+    ACTIVE_CONNECTION_WINDOW_CHARGE, FRAME_BUFFER_BYTES, Ledger, TUNNEL_COPY_BYTES,
+    TUNNEL_MANDATORY_CHARGE,
+};
 use crate::clock::Clock;
 use crate::core::{Action, Carried, ConnectionId, Registry, TUNNEL_CONSENT};
 
@@ -87,7 +90,6 @@ const _: () = assert!(
 pub struct BeaconServer {
     endpoint: Endpoint,
     shared: Arc<Shared>,
-    capacity: Capacity,
 }
 
 type WaitingStreams = (ConnectionId, u64, SendStream, RecvStream);
@@ -96,7 +98,9 @@ struct Shared {
     runtime: Arc<dyn Runtime>,
     clock: Arc<dyn Clock>,
     registry: Arc<Mutex<Registry>>,
+    ledger: Arc<Ledger>,
     connections: Mutex<HashMap<ConnectionId, Connection>>,
+    windows: WindowCredits,
     tunnel_rate: AtomicU64,
     tunnel_quota: AtomicU64,
     /// The streams of tunnel requests waiting for their peer, filed under the pair.
@@ -114,32 +118,24 @@ impl BeaconServer {
         runtime: Arc<dyn Runtime>,
         clock: Arc<dyn Clock>,
         registry: Arc<Mutex<Registry>>,
-        capacity: Capacity,
     ) -> Self {
         let now = runtime.now();
+        let ledger = lock(&registry).ledger();
+        let windows = WindowCredits::new(Arc::clone(&ledger));
         let shared = Arc::new(Shared {
             runtime,
             clock,
             registry,
+            ledger,
             connections: Mutex::new(HashMap::new()),
+            windows,
             tunnel_rate: AtomicU64::new(TUNNEL_RATE),
             tunnel_quota: AtomicU64::new(TUNNEL_QUOTA),
             pending: Mutex::new(HashMap::new()),
             handshakes: Mutex::new(handshake_rate(now)),
             handshakes_in_flight: Arc::new(AtomicUsize::new(0)),
         });
-        Self {
-            endpoint,
-            shared,
-            capacity,
-        }
-    }
-
-    /// An explicit limit is capped by the capacity's own figure rather than replacing it.
-    #[must_use]
-    pub fn with_max_connections(mut self, max: usize) -> Self {
-        self.capacity = self.capacity.capped(max);
-        self
+        Self { endpoint, shared }
     }
 
     #[must_use]
@@ -157,10 +153,7 @@ impl BeaconServer {
     /// Each connection gets its own task before its handshake is awaited; one past the capacity is
     /// closed with [`FULL_CODE`] or refused with `CONNECTION_REFUSED`.
     pub async fn run(self) -> bool {
-        // The registry's per-connection shares are proportions of what the beacon serves.
-        lock(&self.shared.registry).serve(self.capacity.connections());
         let shared = self.shared;
-        let serving = Arc::new(AtomicUsize::new(0));
         let refusals = Arc::new(AtomicUsize::new(0));
         let mut next = 0u64;
         while let Some(incoming) = self.endpoint.accept().await {
@@ -173,7 +166,7 @@ impl BeaconServer {
                 incoming.refuse();
                 continue;
             }
-            if serving.load(Ordering::Relaxed) >= self.capacity.connections() {
+            if !shared.ledger.admit() {
                 if refusals.fetch_add(1, Ordering::Relaxed) >= REFUSALS_IN_FLIGHT {
                     refusals.fetch_sub(1, Ordering::Relaxed);
                     incoming.refuse();
@@ -190,14 +183,13 @@ impl BeaconServer {
                 }));
                 continue;
             }
-            serving.fetch_add(1, Ordering::Relaxed);
+            let admission = Admission(Arc::clone(&shared.ledger));
             let id = ConnectionId(next);
             next += 1;
-            let slot = Slot(Arc::clone(&serving));
             let shared = Arc::clone(&shared);
             let runtime = Arc::clone(&shared.runtime);
             runtime.spawn(Box::pin(async move {
-                let _slot = slot;
+                let _admission = admission;
                 let Some(connection) = accept_incoming(&shared, incoming, place).await else {
                     return;
                 };
@@ -238,6 +230,203 @@ impl Drop for Slot {
     }
 }
 
+/// Releases an admitted connection's fixed charge when its task ends.
+struct Admission(Arc<Ledger>);
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        self.0.release_connection();
+    }
+}
+
+/// Charges a mandatory active use and releases it on drop.
+struct MandatoryCharge {
+    ledger: Arc<Ledger>,
+    bytes: u64,
+}
+
+impl MandatoryCharge {
+    fn new(ledger: Arc<Ledger>, bytes: u64) -> Self {
+        ledger.charge(bytes);
+        Self { ledger, bytes }
+    }
+}
+
+impl Drop for MandatoryCharge {
+    fn drop(&mut self) {
+        self.ledger.release(self.bytes);
+    }
+}
+
+#[derive(Debug)]
+struct ConnectionWindow {
+    tunnels: usize,
+    granted: bool,
+}
+
+impl ConnectionWindow {
+    fn grant(&mut self, ledger: &Ledger) -> WindowGrant {
+        if !self.granted && ledger.try_grant(ACTIVE_CONNECTION_WINDOW_CHARGE) {
+            self.granted = true;
+            WindowGrant {
+                granted: true,
+                window: Some(CONNECTION_WINDOW),
+            }
+        } else {
+            WindowGrant {
+                granted: self.granted,
+                window: None,
+            }
+        }
+    }
+}
+
+/// What one window-credit change decided: whether the connection holds the extra window and, when
+/// the window changed, the window to apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowGrant {
+    pub granted: bool,
+    pub window: Option<u64>,
+}
+
+/// Per-connection window credit: a connection carrying a tunnel is granted the extra window once
+/// while the share has room, and shrinks back to the minimum window when its last tunnel ends.
+#[derive(Debug)]
+pub struct WindowCredits {
+    ledger: Arc<Ledger>,
+    inner: Mutex<HashMap<ConnectionId, ConnectionWindow>>,
+}
+
+impl WindowCredits {
+    #[must_use]
+    pub fn new(ledger: Arc<Ledger>) -> Self {
+        Self {
+            ledger,
+            inner: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Starts a tunnel on a connection; an ungranted connection is already at the minimum window.
+    pub fn begin(&self, id: ConnectionId) -> WindowGrant {
+        let mut inner = lock(&self.inner);
+        let entry = inner.entry(id).or_insert(ConnectionWindow {
+            tunnels: 0,
+            granted: false,
+        });
+        entry.tunnels += 1;
+        entry.grant(&self.ledger)
+    }
+
+    /// Grants the extra window once the share has room again.
+    pub fn upgrade(&self, id: ConnectionId) -> WindowGrant {
+        let mut inner = lock(&self.inner);
+        let Some(entry) = inner.get_mut(&id) else {
+            return WindowGrant {
+                granted: false,
+                window: None,
+            };
+        };
+        entry.grant(&self.ledger)
+    }
+
+    /// Ends a tunnel; the last tunnel on a granted connection shrinks it back to the minimum window.
+    pub fn end(&self, id: ConnectionId) -> Option<u64> {
+        let mut inner = lock(&self.inner);
+        let entry = inner.get_mut(&id)?;
+        entry.tunnels = entry.tunnels.saturating_sub(1);
+        if entry.tunnels > 0 {
+            return None;
+        }
+        let granted = entry.granted;
+        inner.remove(&id);
+        granted.then(|| {
+            self.ledger.release(ACTIVE_CONNECTION_WINDOW_CHARGE);
+            MIN_CONNECTION_WINDOW
+        })
+    }
+
+    pub fn clear(&self, id: ConnectionId) {
+        let mut inner = lock(&self.inner);
+        if let Some(entry) = inner.remove(&id)
+            && entry.granted
+        {
+            self.ledger.release(ACTIVE_CONNECTION_WINDOW_CHARGE);
+        }
+    }
+}
+
+fn set_windows(connection: &Connection, window: u64) {
+    connection.set_send_window(window);
+    connection.set_receive_window(
+        quinn::VarInt::from_u64(window).expect("a connection window fits a VarInt"),
+    );
+}
+
+fn apply_grant(connection: &Connection, grant: WindowGrant) {
+    if let Some(window) = grant.window {
+        set_windows(connection, window);
+    }
+}
+
+/// One carried tunnel's mandatory buffers and both connections' window credit.
+struct TunnelWindows {
+    shared: Arc<Shared>,
+    carried: Carried,
+    first: Connection,
+    second: Connection,
+    first_granted: AtomicBool,
+    second_granted: AtomicBool,
+    _charge: MandatoryCharge,
+}
+
+impl TunnelWindows {
+    fn new(shared: Arc<Shared>, carried: Carried, first: Connection, second: Connection) -> Self {
+        let charge = MandatoryCharge::new(Arc::clone(&shared.ledger), TUNNEL_MANDATORY_CHARGE);
+        let first_grant = shared.windows.begin(carried.first);
+        apply_grant(&first, first_grant);
+        let second_grant = shared.windows.begin(carried.second);
+        apply_grant(&second, second_grant);
+        Self {
+            shared,
+            carried,
+            first,
+            second,
+            first_granted: AtomicBool::new(first_grant.granted),
+            second_granted: AtomicBool::new(second_grant.granted),
+            _charge: charge,
+        }
+    }
+
+    fn upgrade(&self) {
+        let has_room = self.shared.ledger.has_room(ACTIVE_CONNECTION_WINDOW_CHARGE);
+        if !self.first_granted.load(Ordering::Relaxed) && has_room {
+            let grant = self.shared.windows.upgrade(self.carried.first);
+            if grant.granted {
+                self.first_granted.store(true, Ordering::Relaxed);
+            }
+            apply_grant(&self.first, grant);
+        }
+        if !self.second_granted.load(Ordering::Relaxed) && has_room {
+            let grant = self.shared.windows.upgrade(self.carried.second);
+            if grant.granted {
+                self.second_granted.store(true, Ordering::Relaxed);
+            }
+            apply_grant(&self.second, grant);
+        }
+    }
+}
+
+impl Drop for TunnelWindows {
+    fn drop(&mut self) {
+        if let Some(window) = self.shared.windows.end(self.carried.first) {
+            set_windows(&self.first, window);
+        }
+        if let Some(window) = self.shared.windows.end(self.carried.second) {
+            set_windows(&self.second, window);
+        }
+    }
+}
+
 async fn serve(shared: &Arc<Shared>, connection: Connection, id: ConnectionId) {
     let alive = Arc::new(AtomicBool::new(true));
     loop {
@@ -259,6 +448,9 @@ async fn serve(shared: &Arc<Shared>, connection: Connection, id: ConnectionId) {
     alive.store(false, Ordering::Release);
     lock(&shared.registry).disconnect(id);
     lock(&shared.connections).remove(&id);
+    // After the connection is out of the map, no new tunnel can begin on it; clearing the credit
+    // here cannot be undone by a stale tunnel's drop.
+    shared.windows.clear(id);
     // A tunnel request this connection was waiting on goes with it: the drop resets its streams.
     lock(&shared.pending).retain(|_, (waiter, _, _, _)| *waiter != id);
 }
@@ -271,6 +463,7 @@ async fn exchange(
     mut send: SendStream,
     mut recv: RecvStream,
 ) {
+    let frame_charge = MandatoryCharge::new(Arc::clone(&shared.ledger), FRAME_BUFFER_BYTES);
     let frame = match timeout(&*shared.runtime, EXCHANGE_TIMEOUT, Frame::read(&mut recv)).await {
         Some(Ok(frame)) => frame,
         // A reset or a lost connection is a dead exchange: there is nobody left to answer.
@@ -285,35 +478,56 @@ async fn exchange(
         }
     };
     match handle(shared, connection, alive, id, &frame) {
-        Some(Action::Reply(response)) => answer(shared, &mut send, response).await,
+        Some(Action::Reply(response)) => {
+            answer(shared, &mut send, response).await;
+            drop(frame_charge);
+        }
         Some(Action::Deliver {
             connection: target,
             peer,
             frame,
-        }) => relay(shared, send, target, peer, frame),
+        }) => relay(shared, send, target, peer, frame, frame_charge),
         Some(Action::Pair {
             key,
             carried,
             token,
         }) => {
+            drop(frame_charge);
             // The side that asked first may have gone in the instant before this request was
             // handled.
-            let asking = lock(&shared.connections)
-                .get(&carried.first)
+            let first_connection = lock(&shared.connections).get(&carried.first).cloned();
+            let asking = first_connection
+                .as_ref()
                 .is_some_and(|connection| connection.close_reason().is_none());
             // The entry was removed under the registry lock, so only this task's streams are taken.
-            let theirs = asking
-                .then(|| take(&shared.pending, key, carried.first, token))
-                .flatten();
-            if let Some((their_send, their_recv)) = theirs {
-                tunnel(shared, key, carried, (send, recv), (their_send, their_recv)).await;
+            let theirs = if asking {
+                take(&shared.pending, key, carried.first, token)
+            } else {
+                None
+            };
+            if let (Some((their_send, their_recv)), Some(first_connection)) =
+                (theirs, first_connection)
+            {
+                tunnel(
+                    shared,
+                    key,
+                    carried,
+                    (send, recv),
+                    (their_send, their_recv),
+                    first_connection,
+                    connection.clone(),
+                )
+                .await;
             } else {
                 // The side that asked has not published its streams yet, or has gone.
                 lock(&shared.registry).tunnel_ended(key, carried);
                 refuse_not_asked(shared, &mut send).await;
             }
         }
-        Some(Action::Wait { key, token }) => wait(shared, id, key, token, send, recv).await,
+        Some(Action::Wait { key, token }) => {
+            drop(frame_charge);
+            wait(shared, id, key, token, send, recv).await;
+        }
         None => {}
     }
 }
@@ -416,6 +630,8 @@ async fn tunnel(
     carried: Carried,
     mine: (SendStream, RecvStream),
     theirs: (SendStream, RecvStream),
+    first: Connection,
+    second: Connection,
 ) {
     let (mut mine_send, mine_recv) = mine;
     let (mut their_send, their_recv) = theirs;
@@ -437,6 +653,15 @@ async fn tunnel(
         lock(&shared.registry).tunnel_ended(key, carried);
         return;
     }
+    let windows = {
+        let connections = lock(&shared.connections);
+        if !connections.contains_key(&carried.first) || !connections.contains_key(&carried.second) {
+            drop(connections);
+            lock(&shared.registry).tunnel_ended(key, carried);
+            return;
+        }
+        TunnelWindows::new(Arc::clone(shared), carried, first, second)
+    };
     // Both directions run in this task, so the pair's slot is freed only when both have ended.
     let now = shared.runtime.now();
     let rate = shared.tunnel_rate.load(Ordering::Relaxed);
@@ -452,6 +677,7 @@ async fn tunnel(
             Budget::new(now, quota, rate),
             rate,
             &hold,
+            &windows,
         ),
         copy(
             Arc::clone(&shared.runtime),
@@ -460,6 +686,7 @@ async fn tunnel(
             Budget::new(now, quota, rate),
             rate,
             &hold,
+            &windows,
         ),
     )
     .await;
@@ -642,11 +869,13 @@ async fn copy(
     mut budget: Budget,
     rate: u64,
     hold: &Hold,
+    windows: &TunnelWindows,
 ) {
     let rate = rate.max(1);
     let mut buffer =
         vec![0u8; usize::try_from(TUNNEL_COPY_BYTES).expect("a copy buffer fits a usize")];
     loop {
+        windows.upgrade();
         let left = hold.remaining(runtime.now());
         // A hold with nothing left makes no read: no hold, no bytes.
         let read = if left.is_zero() {
@@ -807,10 +1036,12 @@ fn relay(
     target: ConnectionId,
     peer: Handle,
     frame: Vec<u8>,
+    charge: MandatoryCharge,
 ) {
     let shared = Arc::clone(shared);
     let runtime = Arc::clone(&shared.runtime);
     runtime.spawn(Box::pin(async move {
+        let _charge = charge;
         let recipient = lock(&shared.connections).get(&target).cloned();
         let delivered = match recipient {
             Some(recipient) => {

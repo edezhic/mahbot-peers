@@ -22,7 +22,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use mahbot_beacon::capacity::{CONNECTION_CHARGE, Capacity, share_of};
+use mahbot_beacon::capacity::{Capacity, IDLE_CONNECTION_CHARGE, share_of};
 use mahbot_beacon::clock::Clock;
 use mahbot_beacon::config::{self, Invocation, USAGE};
 use mahbot_beacon::core::Registry;
@@ -56,16 +56,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (memory, source) = match config.memory {
         Some(memory) => (memory, "from --memory"),
         None => match machine_memory() {
-            Some(memory) => (memory, "from the kernel"),
-            None => (DEFAULT_MEMORY, "the default: the kernel did not say"),
+            Some((memory, source)) => (memory, source),
+            None => (
+                DEFAULT_MEMORY,
+                "the default: neither a cgroup limit nor the kernel said",
+            ),
         },
     };
     println!("memory {memory} bytes ({source})");
     let share = share_of(memory);
     let Some(capacity) = Capacity::of(memory) else {
         return Err(format!(
-            "a quarter of {memory} bytes is {share} bytes, and one connection needs \
-             {CONNECTION_CHARGE}: refusing to start a beacon that can serve nobody"
+            "a quarter of {memory} bytes is {share} bytes, and one idle connection needs \
+             {IDLE_CONNECTION_CHARGE}: refusing to start a beacon that can serve nobody"
         )
         .into());
     };
@@ -95,7 +98,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Arc::clone(&runtime),
         )?;
         println!("listening on {}", endpoint.local_addr()?);
-        let registry = Arc::new(Mutex::new(Registry::new()));
+        let registry = Arc::new(Mutex::new(Registry::new(capacity)));
         let closing = endpoint.clone();
         tokio::spawn(async move {
             stop.next().await;
@@ -117,7 +120,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             runtime,
             Arc::new(SystemClock(Instant::now())),
             registry,
-            capacity,
         )
         .run()
         .await;
@@ -135,7 +137,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(target_os = "linux")]
-fn machine_memory() -> Option<u64> {
+fn machine_memory() -> Option<(u64, &'static str)> {
+    let cgroup = cgroup_memory_limit();
+    match host_memory() {
+        Some(host) => match cgroup {
+            Some(limit) if limit < host => Some((limit, "from the cgroup")),
+            _ => Some((host, "from the kernel")),
+        },
+        None => cgroup.map(|limit| (limit, "from the cgroup")),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn host_memory() -> Option<u64> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
     let total = meminfo
         .lines()
@@ -144,8 +158,96 @@ fn machine_memory() -> Option<u64> {
     kibibytes.checked_mul(1024)
 }
 
+/// The tightest cgroup memory limit that applies to this process, if one is set. Cgroup v2 writes
+/// `memory.max` and v1 `memory.limit_in_bytes`; `max`, an unreadable file or an unlimited value
+/// leaves the host total as the figure, while a zero limit is honoured as zero.
+#[cfg(target_os = "linux")]
+fn cgroup_memory_limit() -> Option<u64> {
+    let mut best: Option<u64> = None;
+    if let Ok(cgroups) = std::fs::read_to_string("/proc/self/cgroup") {
+        for line in cgroups.lines() {
+            let mut fields = line.splitn(3, ':');
+            let (Some(hierarchy), Some(controllers), Some(path)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            let path = path.trim_start_matches('/');
+            let limit = if hierarchy == "0" && controllers.is_empty() {
+                let start = std::path::Path::new("/sys/fs/cgroup").join(path);
+                limits_upward(&start, std::path::Path::new("/sys/fs/cgroup"), "memory.max")
+            } else if controllers
+                .split(',')
+                .any(|controller| controller == "memory")
+            {
+                let start = std::path::Path::new("/sys/fs/cgroup/memory").join(path);
+                limits_upward(
+                    &start,
+                    std::path::Path::new("/sys/fs/cgroup/memory"),
+                    "memory.limit_in_bytes",
+                )
+            } else {
+                None
+            };
+            if let Some(limit) = limit {
+                best = Some(best.map_or(limit, |held| held.min(limit)));
+            }
+        }
+    }
+    if best.is_none() {
+        best = read_limit(std::path::Path::new("/sys/fs/cgroup/memory.max"), "max").or_else(|| {
+            read_limit(
+                std::path::Path::new("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+                "max",
+            )
+        });
+    }
+    best
+}
+
+/// Reads a limit at `dir/file` and at every ancestor up to `stop`, taking the tightest finite one.
+#[cfg(target_os = "linux")]
+fn limits_upward(dir: &std::path::Path, stop: &std::path::Path, file: &str) -> Option<u64> {
+    let mut best: Option<u64> = None;
+    let mut current = dir;
+    loop {
+        if let Some(limit) = read_limit(&current.join(file), "max") {
+            best = Some(best.map_or(limit, |held| held.min(limit)));
+        }
+        if current == stop {
+            break;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if !parent.starts_with(stop) {
+            break;
+        }
+        current = parent;
+    }
+    best
+}
+
+/// Cgroup v1 writes an unlimited limit as a byte count near `i64::MAX`; any limit this large is
+/// far above any host and means no limit.
+#[cfg(target_os = "linux")]
+const UNLIMITED_FLOOR: u64 = 1 << 60;
+
+#[cfg(target_os = "linux")]
+fn read_limit(path: &std::path::Path, unlimited: &str) -> Option<u64> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let value = text.trim();
+    if value.is_empty() || value == unlimited {
+        return None;
+    }
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|limit| *limit < UNLIMITED_FLOOR)
+}
+
 #[cfg(target_os = "macos")]
-fn machine_memory() -> Option<u64> {
+fn machine_memory() -> Option<(u64, &'static str)> {
     let mut bytes: u64 = 0;
     let mut size = std::mem::size_of::<u64>();
     // SAFETY: `hw.memsize` is a `u64` and `size` is its length, so the kernel writes exactly the
@@ -159,11 +261,11 @@ fn machine_memory() -> Option<u64> {
             0,
         )
     };
-    (read == 0).then_some(bytes)
+    (read == 0).then_some((bytes, "from the kernel"))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn machine_memory() -> Option<u64> {
+fn machine_memory() -> Option<(u64, &'static str)> {
     None
 }
 

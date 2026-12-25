@@ -5,18 +5,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use mahbot_beacon::capacity::MAX_CONNECTIONS;
-use mahbot_beacon::core::{
-    Action, Carried, ConnectionId, INTRODUCE_BURST, MAX_CARRIED_PER_CONNECTION, MAX_HANDLES,
-    MAX_HANDLES_PER_CONNECTION, MAX_PENDING_PER_CONNECTION, MAX_TUNNELS, REGISTRATION_TTL,
-    Registry, TUNNEL_CONSENT, tunnel_key,
+use mahbot_beacon::capacity::{
+    ACTIVE_CONNECTION_WINDOW_CHARGE, Capacity, IDLE_CONNECTION_CHARGE, Ledger,
+    MAX_HANDLES_PER_CONNECTION, REGISTRY_ENTRY_OVERHEAD, SHARE, TUNNEL_MANDATORY_CHARGE,
 };
-use mahbot_beacon::server::SHUTDOWN_BOUND;
+use mahbot_beacon::core::{
+    Action, Carried, ConnectionId, INTRODUCE_BURST, REGISTRATION_TTL, Registry, TUNNEL_CONSENT,
+    tunnel_key,
+};
+use mahbot_beacon::server::{SHUTDOWN_BOUND, WindowCredits};
 use mahbot_peers::identity::PeerId;
 use mahbot_peers::internals::beacon::{
-    BEACON_REQUEST_TIMEOUT, Beacon, BeaconError, Found, Frame, HANDLE_EPOCH_SECS, HANDLE_LEN,
-    Handle, Introduction, MAX_FRAME_BYTES, PROTOCOL_VERSION, Push, Refusal, Request, Response,
-    Session, TUNNEL_LIMIT_CODE, handle_of, handles_for, tunnel_handles_for,
+    BEACON_REQUEST_TIMEOUT, Beacon, BeaconError, CONNECTION_WINDOW, Found, Frame,
+    HANDLE_EPOCH_SECS, HANDLE_LEN, Handle, Introduction, MAX_FRAME_BYTES, MIN_CONNECTION_WINDOW,
+    PROTOCOL_VERSION, Push, Refusal, Request, Response, Session, TUNNEL_LIMIT_CODE, handle_of,
+    handles_for, tunnel_handles_for,
 };
 use mahbot_peers::internals::identity::{open_sealed_key, sealed_key};
 use mahbot_peers::internals::net::{self, Transport};
@@ -272,19 +275,27 @@ pub(crate) fn handle_cap_evicts_oldest() -> Result<(), String> {
     })
 }
 
-/// The registry as a whole is capped: a registration at [`MAX_HANDLES`] evicts the oldest place,
-/// whichever connection owns it.
+/// A capacity of 1024 idle connections, the figure the registry-level cases were written around.
+fn test_capacity() -> Result<Capacity, String> {
+    Capacity::of(128 * 1024 * 1024)
+        .ok_or_else(|| "128 MiB cannot hold one idle connection".to_owned())
+}
+
+/// The registry as a whole is capped: a registration at the derived global cap evicts the oldest
+/// place, whichever connection owns it.
 pub(crate) fn global_handle_cap_evicts_the_oldest() -> Result<(), String> {
     block_on(async {
+        let capacity = test_capacity()?;
+        let max_handles = capacity.max_handles();
         let observed: SocketAddr = "192.0.2.1:1".parse().expect("a valid address");
         let handle = |n: u64| {
             let mut bytes = [0u8; HANDLE_LEN];
             bytes[..8].copy_from_slice(&n.to_be_bytes());
             Handle::from_digest(bytes)
         };
-        let mut registry = Registry::new();
+        let mut registry = Registry::new(capacity);
         let mut next = 0u64;
-        for connection in 0..MAX_CONNECTIONS {
+        for connection in 0..capacity.connections() {
             let id = ConnectionId(u64::try_from(connection).expect("a connection index fits") + 1);
             for _ in 0..MAX_HANDLES_PER_CONNECTION {
                 let now = if next == 0 {
@@ -304,15 +315,15 @@ pub(crate) fn global_handle_cap_evicts_the_oldest() -> Result<(), String> {
                 next += 1;
             }
         }
-        if registry.snapshot().len() != MAX_HANDLES {
+        if registry.snapshot().len() != max_handles {
             return Err(format!(
-                "the registry holds {} handles, not the {MAX_HANDLES} registered",
+                "the registry holds {} handles, not the {max_handles} registered",
                 registry.snapshot().len()
             ));
         }
         let newest = handle(next);
         let newest_connection = ConnectionId(
-            u64::try_from(MAX_CONNECTIONS).expect("the connection ceiling fits a u64") + 1,
+            u64::try_from(capacity.connections()).expect("the connection ceiling fits a u64") + 1,
         );
         registry.handle(
             newest_connection,
@@ -324,7 +335,7 @@ pub(crate) fn global_handle_cap_evicts_the_oldest() -> Result<(), String> {
             },
         );
         let snapshot = registry.snapshot();
-        if snapshot.len() != MAX_HANDLES {
+        if snapshot.len() != max_handles {
             return Err(format!(
                 "a registration past the global cap grew the registry to {} handles",
                 snapshot.len()
@@ -970,7 +981,7 @@ pub(crate) fn stale_tunnel_wait_cannot_steal_a_newer_wait() -> Result<(), String
     block_on(async {
         let first = detached_identity().map_err(io_error)?;
         let second = detached_identity().map_err(io_error)?;
-        let mut registry = Registry::new();
+        let mut registry = Registry::new(test_capacity()?);
         let first_handle = tunnel_handles_for(&first.fingerprint(), 0)[0];
         let second_handle = tunnel_handles_for(&second.fingerprint(), 0)[0];
         let key = tunnel_key(first_handle, second_handle);
@@ -1020,16 +1031,21 @@ pub(crate) fn stale_tunnel_wait_cannot_steal_a_newer_wait() -> Result<(), String
 
 pub(crate) fn tunnel_capacity() -> Result<(), String> {
     block_on(async {
+        let capacity = test_capacity()?;
+        let max_carried = capacity.carried_per_connection();
+        let max_pending = capacity.pending_per_connection();
+        let max_tunnels = capacity.max_tunnels();
+        let tunnel_window = 2 * ACTIVE_CONNECTION_WINDOW_CHARGE;
         let now = Duration::ZERO;
         let handle = |n: u64| {
             let mut bytes = [0u8; HANDLE_LEN];
             bytes[..8].copy_from_slice(&n.to_be_bytes());
             Handle::from_digest(bytes)
         };
-        let mut registry = Registry::new();
+        let mut registry = Registry::new(capacity);
         let caller = ConnectionId(1);
         let caller_handle = handle(0);
-        for index in 0..MAX_CARRIED_PER_CONNECTION {
+        for index in 0..max_carried {
             let index_u64 = u64::try_from(index).expect("a tunnel index fits a u64");
             let peer_handle = handle(index_u64 + 1);
             let peer = ConnectionId(1_000 + index_u64);
@@ -1051,10 +1067,10 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
             }
         }
         let carried = registry.render(now).matches(" carried ").count();
-        if carried != MAX_CARRIED_PER_CONNECTION {
+        if carried != max_carried {
             return Err(format!(
                 "one connection carries {carried} tunnels, not its share of \
-                 {MAX_CARRIED_PER_CONNECTION}"
+                 {max_carried}"
             ));
         }
         let extra_handle = handle(100_000);
@@ -1076,7 +1092,7 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
                 ));
             }
         }
-        if registry.render(now).matches(" carried ").count() != MAX_CARRIED_PER_CONNECTION {
+        if registry.render(now).matches(" carried ").count() != max_carried {
             return Err("the refusal changed the connection's carried tunnels".to_owned());
         }
         let other_caller = ConnectionId(10_001);
@@ -1107,16 +1123,16 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
                 return Err(format!("another caller was answered {other:?}, not paired"));
             }
         }
-        if registry.render(now).matches(" carried ").count() != MAX_CARRIED_PER_CONNECTION + 1 {
+        if registry.render(now).matches(" carried ").count() != max_carried + 1 {
             return Err(
                 "another connection did not pair while global capacity remained".to_owned(),
             );
         }
 
-        let mut pending_registry = Registry::new();
+        let mut pending_registry = Registry::new(capacity);
         let asker = ConnectionId(20_000);
         let asker_handle = handle(200_000);
-        for index in 0..MAX_PENDING_PER_CONNECTION {
+        for index in 0..max_pending {
             let index_u64 = u64::try_from(index).expect("a pending index fits a u64");
             let peer_handle = handle(200_001 + index_u64);
             match tunnel_request(&mut pending_registry, asker, asker_handle, peer_handle) {
@@ -1129,10 +1145,10 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
             }
         }
         let waiting = pending_registry.render(now).matches(" waiting ").count();
-        if waiting != MAX_PENDING_PER_CONNECTION {
+        if waiting != max_pending {
             return Err(format!(
                 "one connection waits on {waiting} tunnels, not its share of \
-                 {MAX_PENDING_PER_CONNECTION}"
+                 {max_pending}"
             ));
         }
         let extra_peer_handle = handle(300_000);
@@ -1165,9 +1181,7 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
                 ));
             }
         }
-        if pending_registry.render(now).matches(" waiting ").count()
-            != MAX_PENDING_PER_CONNECTION + 1
-        {
+        if pending_registry.render(now).matches(" waiting ").count() != max_pending + 1 {
             return Err(
                 "another connection did not wait while global capacity remained".to_owned(),
             );
@@ -1175,7 +1189,7 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
 
         let mut connection = 30_000u64;
         let mut next_handle = 400_000u64;
-        while registry.render(now).matches(" carried ").count() < MAX_TUNNELS {
+        while registry.render(now).matches(" carried ").count() < max_tunnels {
             let holder = ConnectionId(connection);
             let holder_handle = handle(next_handle);
             let peer = ConnectionId(connection + 1);
@@ -1197,9 +1211,9 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
                 }
             }
         }
-        if registry.render(now).matches(" carried ").count() != MAX_TUNNELS {
+        if registry.render(now).matches(" carried ").count() != max_tunnels {
             return Err(format!(
-                "the party filled the beacon to {} tunnels, not {MAX_TUNNELS}",
+                "the party filled the beacon to {} tunnels, not {max_tunnels}",
                 registry.render(now).matches(" carried ").count()
             ));
         }
@@ -1227,6 +1241,289 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
                 ));
             }
         }
+
+        let host =
+            Capacity::of(500_000 * 1024).ok_or("a 512 MB host cannot hold one idle connection")?;
+        if host.connections() < 2_000 {
+            return Err(format!(
+                "a 512 MB host admits only {} idle connections, not thousands",
+                host.connections()
+            ));
+        }
+        let base = u64::try_from(host.connections()).expect("the connection ceiling fits a u64")
+            * IDLE_CONNECTION_CHARGE;
+        if base > host.share() {
+            return Err(format!(
+                "{} idle connections are charged {base} bytes, past the {} share",
+                host.connections(),
+                host.share()
+            ));
+        }
+        let idle = 2_000 * IDLE_CONNECTION_CHARGE;
+        if host.share().saturating_sub(idle) < tunnel_window {
+            return Err(
+                "2,000 idle connections leave no room in the share for an active tunnel".to_owned(),
+            );
+        }
+        if host.max_tunnels() <= 128
+            || host.max_pending_tunnels() <= 512
+            || host.max_handles() <= 4_096
+        {
+            return Err(format!(
+                "the 512 MB host's derived ceilings still bind before memory: {} tunnels, {} \
+                 pending, {} handles",
+                host.max_tunnels(),
+                host.max_pending_tunnels(),
+                host.max_handles()
+            ));
+        }
+
+        let small = Capacity::of(SHARE * (4 * IDLE_CONNECTION_CHARGE + tunnel_window))
+            .ok_or("the small-memory case cannot hold one idle connection")?;
+        let ledger = Ledger::new(small);
+        for admitted in 0..4 {
+            if !ledger.admit() {
+                return Err(format!(
+                    "idle connection {admitted} was refused inside the small-memory share"
+                ));
+            }
+        }
+        let ceiling = Capacity::of(SHARE * 4 * IDLE_CONNECTION_CHARGE)
+            .ok_or("the ceiling case cannot hold four idle connections")?;
+        let ceiling_ledger = Ledger::new(ceiling);
+        for admitted in 0..4 {
+            if !ceiling_ledger.admit() {
+                return Err(format!(
+                    "idle connection {admitted} was refused inside the ceiling share"
+                ));
+            }
+        }
+        if ceiling_ledger.admit() {
+            return Err("a connection past the small-memory ceiling was admitted".to_owned());
+        }
+        if !ledger.try_grant(tunnel_window) {
+            return Err("the active window charge did not fit the small-memory share".to_owned());
+        }
+        if ledger.try_grant(ACTIVE_CONNECTION_WINDOW_CHARGE) {
+            return Err("a second active window charge overcommitted the share".to_owned());
+        }
+        ledger.release(tunnel_window);
+        if !ledger.try_grant(ACTIVE_CONNECTION_WINDOW_CHARGE) {
+            return Err("releasing the tunnel window did not free room for another".to_owned());
+        }
+        ledger.release(ACTIVE_CONNECTION_WINDOW_CHARGE);
+        let before = ledger.active();
+        ledger.charge(TUNNEL_MANDATORY_CHARGE);
+        if ledger.active() != before + TUNNEL_MANDATORY_CHARGE {
+            return Err("a mandatory tunnel buffer charge was not counted".to_owned());
+        }
+        ledger.release(TUNNEL_MANDATORY_CHARGE);
+        if ledger.active() != before {
+            return Err("a mandatory tunnel buffer charge was not released".to_owned());
+        }
+        ledger.release_connection();
+        if !ledger.admit() {
+            return Err("releasing an idle connection did not free its place".to_owned());
+        }
+        let mut expiring = Registry::new(small);
+        let key = vec![0u8; 32];
+        expiring.handle(
+            ConnectionId(1),
+            observed(),
+            Duration::ZERO,
+            Request::Register {
+                handle: handle(1),
+                key: key.clone(),
+            },
+        );
+        let charged =
+            REGISTRY_ENTRY_OVERHEAD + u64::try_from(key.len()).expect("a key length fits a u64");
+        if expiring.ledger().active() != charged {
+            return Err(format!(
+                "a registration was charged {} bytes, not {charged}",
+                expiring.ledger().active()
+            ));
+        }
+        expiring.handle(
+            ConnectionId(1),
+            observed(),
+            REGISTRATION_TTL + Duration::from_secs(1),
+            Request::ObservedAddress,
+        );
+        if expiring.ledger().active() != 0 {
+            return Err(format!(
+                "an expired registration kept {} bytes charged",
+                expiring.ledger().active()
+            ));
+        }
+        let windows =
+            Capacity::of(SHARE * (2 * IDLE_CONNECTION_CHARGE + ACTIVE_CONNECTION_WINDOW_CHARGE))
+                .ok_or("the window-credit case cannot hold one idle connection")?;
+        let window_ledger = Arc::new(Ledger::new(windows));
+        if !window_ledger.admit() || !window_ledger.admit() {
+            return Err("the window-credit case did not admit two connections".to_owned());
+        }
+        let credits = WindowCredits::new(Arc::clone(&window_ledger));
+        let first = ConnectionId(1);
+        let second = ConnectionId(2);
+        let grant = credits.begin(first);
+        if !grant.granted
+            || grant.window != Some(CONNECTION_WINDOW)
+            || window_ledger.active() != ACTIVE_CONNECTION_WINDOW_CHARGE
+        {
+            return Err(format!(
+                "the first tunnel was not granted the full window: {grant:?}, {} active",
+                window_ledger.active()
+            ));
+        }
+        let again = credits.begin(first);
+        if !again.granted
+            || again.window.is_some()
+            || window_ledger.active() != ACTIVE_CONNECTION_WINDOW_CHARGE
+        {
+            return Err(format!(
+                "a second tunnel on the same connection charged its window again: {again:?}, {} \
+                 active",
+                window_ledger.active()
+            ));
+        }
+        let blocked = credits.begin(second);
+        if blocked.granted || blocked.window.is_some() {
+            return Err(format!(
+                "a connection past the share was granted the full window: {blocked:?}"
+            ));
+        }
+        if credits.upgrade(second).granted {
+            return Err("a connection past the share upgraded while the share was full".to_owned());
+        }
+        if credits.end(second).is_some() {
+            return Err("ending an ungranted tunnel reset the window".to_owned());
+        }
+        let blocked = credits.begin(second);
+        if blocked.granted || blocked.window.is_some() {
+            return Err(format!(
+                "a connection past the share was granted the full window on retry: {blocked:?}"
+            ));
+        }
+        if credits.end(first).is_some() || window_ledger.active() != ACTIVE_CONNECTION_WINDOW_CHARGE
+        {
+            return Err("ending one of two tunnels released the connection's window".to_owned());
+        }
+        if credits.end(first) != Some(MIN_CONNECTION_WINDOW) || window_ledger.active() != 0 {
+            return Err(format!(
+                "ending the last tunnel did not shrink the window and release its credit: {} \
+                 active",
+                window_ledger.active()
+            ));
+        }
+        let upgraded = credits.upgrade(second);
+        if !upgraded.granted
+            || upgraded.window != Some(CONNECTION_WINDOW)
+            || window_ledger.active() != ACTIVE_CONNECTION_WINDOW_CHARGE
+        {
+            return Err(format!(
+                "the waiting connection did not upgrade when the share freed: {upgraded:?}, {} \
+                 active",
+                window_ledger.active()
+            ));
+        }
+        if credits.end(second) != Some(MIN_CONNECTION_WINDOW) || window_ledger.active() != 0 {
+            return Err("ending the upgraded tunnel did not release its window".to_owned());
+        }
+        let third = ConnectionId(3);
+        if !credits.begin(third).granted
+            || window_ledger.active() != ACTIVE_CONNECTION_WINDOW_CHARGE
+        {
+            return Err("a fresh connection was not granted the freed window".to_owned());
+        }
+        credits.clear(third);
+        if window_ledger.active() != 0 {
+            return Err(format!(
+                "disconnecting a granted connection left {} bytes charged",
+                window_ledger.active()
+            ));
+        }
+
+        let refusal_sim = Sim::new().map_err(io_error)?;
+        let full = TestBeacon::start_with_memory(&refusal_sim, SHARE * IDLE_CONNECTION_CHARGE)
+            .map_err(io_error)?;
+        let first_machine = refusal_sim.machine().map_err(io_error)?;
+        let second_machine = refusal_sim.machine().map_err(io_error)?;
+        let held = session(&refusal_sim, &full, &first_machine).await?;
+        match within(
+            &refusal_sim,
+            BUDGET,
+            full.client(&second_machine)?.connect(),
+        )
+        .await?
+        {
+            Err(BeaconError::Full) => {}
+            Err(other) => {
+                return Err(format!(
+                    "a connection past the beacon's capacity was refused as {other:?}, not full"
+                ));
+            }
+            Ok(_) => {
+                return Err("a connection past the beacon's capacity was admitted".to_owned());
+            }
+        }
+        drop(held);
+        full.close();
+
+        let live_sim = Sim::new().map_err(io_error)?;
+        let live = TestBeacon::start_with_memory(
+            &live_sim,
+            SHARE
+                * (2 * IDLE_CONNECTION_CHARGE
+                    + TUNNEL_MANDATORY_CHARGE
+                    + ACTIVE_CONNECTION_WINDOW_CHARGE),
+        )
+        .map_err(io_error)?;
+        let left = live_sim.machine().map_err(io_error)?;
+        let right = live_sim.machine().map_err(io_error)?;
+        let left_session = session(&live_sim, &live, &left).await?;
+        let right_session = session(&live_sim, &live, &right).await?;
+        let left_handle = handle_of(&left.fingerprint(), moment_now(&live_sim));
+        let right_handle = handle_of(&right.fingerprint(), moment_now(&live_sim));
+        let (left_tunnel, right_tunnel) = paired_tunnels(
+            &live_sim,
+            &left_session,
+            &right_session,
+            left_handle,
+            right_handle,
+        )
+        .await?;
+        let active = live
+            .registry()
+            .lock()
+            .expect("the beacon registry is not poisoned")
+            .ledger()
+            .active();
+        let expected = TUNNEL_MANDATORY_CHARGE + ACTIVE_CONNECTION_WINDOW_CHARGE;
+        if active != expected {
+            return Err(format!(
+                "a live tunnel held {active} bytes charged, not {expected}"
+            ));
+        }
+        drop(left_tunnel);
+        drop(right_tunnel);
+        within(&live_sim, Duration::from_secs(30), async {
+            loop {
+                let active = live
+                    .registry()
+                    .lock()
+                    .expect("the beacon registry is not poisoned")
+                    .ledger()
+                    .active();
+                if active == 0 {
+                    return Ok::<(), String>(());
+                }
+                live_sim.clock().advance(Duration::from_millis(100)).await;
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+        live.close();
         Ok(())
     })
 }
@@ -1238,7 +1535,7 @@ pub(crate) fn tunnel_carried() -> Result<(), String> {
         let first = detached_identity().map_err(io_error)?;
         let second = detached_identity().map_err(io_error)?;
         let now = Duration::ZERO;
-        let mut registry = Registry::new();
+        let mut registry = Registry::new(test_capacity()?);
         let first_handle = handle_of(&first.fingerprint(), 0);
         let second_handle = handle_of(&second.fingerprint(), 0);
         match tunnel_request(&mut registry, ConnectionId(1), first_handle, second_handle) {
@@ -1313,7 +1610,7 @@ pub(crate) fn tunnel_abandoned() -> Result<(), String> {
         let first = detached_identity().map_err(io_error)?;
         let second = detached_identity().map_err(io_error)?;
         let now = Duration::ZERO;
-        let mut registry = Registry::new();
+        let mut registry = Registry::new(test_capacity()?);
         let first_handle = handle_of(&first.fingerprint(), 0);
         let second_handle = handle_of(&second.fingerprint(), 0);
         match tunnel_request(&mut registry, ConnectionId(1), first_handle, second_handle) {
@@ -1641,8 +1938,7 @@ async fn refused(raw: &RawClient, bytes: &[u8]) -> Result<Refusal, String> {
 /// A caller's introductions are limited to a stated burst, and another caller is unaffected.
 pub(crate) fn the_beacon_limits_one_sender_to_a_stated_rate() -> Result<(), String> {
     let recipient = detached_identity().map_err(io_error)?;
-    let mut registry = Registry::new();
-    registry.serve(1024);
+    let mut registry = Registry::new(test_capacity()?);
     let now = Duration::ZERO;
     let observed = SocketAddr::from(([11, 0, 0, 1], 41000));
     let recipient_handle = handle_of(&recipient.fingerprint(), 0);

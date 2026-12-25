@@ -6,12 +6,15 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use mahbot_peers::internals::beacon::{Found, Handle, Push, Refusal, Request, Response};
 use mahbot_peers::internals::rate::Bounded;
 
-use crate::capacity::MAX_CONNECTIONS;
+use crate::capacity::{
+    Capacity, Ledger, MAX_HANDLES_PER_CONNECTION, PENDING_TUNNEL_CHARGE, REGISTRY_ENTRY_OVERHEAD,
+};
 
 /// Housekeeping, not an attempt limit: it never gates an acquaintance and says nothing about trust.
 pub const REGISTRATION_TTL: Duration = Duration::from_secs(120);
@@ -19,31 +22,6 @@ pub const REGISTRATION_TTL: Duration = Duration::from_secs(120);
 /// The "at the same moment" in the tunnel's rule: each machine asks, waits this long, and asks
 /// again.
 pub const TUNNEL_CONSENT: Duration = Duration::from_secs(5);
-
-/// A carried tunnel holds two connections, so a beacon serving fewer than 256 carries fewer than
-/// this.
-pub const MAX_TUNNELS: usize = 128;
-
-/// One part in this of what the beacon serves, charged to each connection the place joins.
-pub const CARRIED_SHARE: usize = 64;
-
-pub const MAX_CARRIED_PER_CONNECTION: usize = MAX_CONNECTIONS / CARRIED_SHARE;
-
-pub const MAX_PENDING_TUNNELS: usize = 512;
-
-/// One part in this of what the beacon serves, so one connection can never take the whole waiting
-/// room.
-pub const PENDING_SHARE: usize = 16;
-
-pub const MAX_PENDING_PER_CONNECTION: usize = MAX_CONNECTIONS / PENDING_SHARE;
-
-/// A connection holds at most this many registration handles: a few epochs' handles while older
-/// ones expire. A machine that mints more replaces its oldest place rather than growing memory.
-pub const MAX_HANDLES_PER_CONNECTION: usize = 4;
-
-/// The whole registry, so a bookkeeping fault cannot grow the entries map past what the
-/// connections' shares account for.
-pub const MAX_HANDLES: usize = MAX_CONNECTIONS * MAX_HANDLES_PER_CONNECTION;
 
 /// A connection's introduction budget: a ceremony sends a handful of flights in quick succession, so
 /// a burst is allowed; a connection past it is answered as if the addressee had no registration, so
@@ -71,6 +49,7 @@ struct Entry {
     connection: ConnectionId,
     expires: Duration,
     key: Vec<u8>,
+    charge: u64,
 }
 
 /// A tunnel request waiting for the other machine to ask for the same pair.
@@ -115,8 +94,8 @@ pub enum Action {
 
 /// What the beacon remembers: the content maps below, plus the rate and capacity bookkeeping that
 /// bounds them — the per-connection introduction bucket (rate-limit only, never pending
-/// introduction content), the served-connection capacity the shares derive from, and a wrapping
-/// token distinguishing successive waits. [`Registry::is_empty`] reports only the content maps.
+/// introduction content), the capacity its ceilings and shares derive from, and a wrapping token
+/// distinguishing successive waits. [`Registry::is_empty`] reports only the content maps.
 #[derive(Debug)]
 pub struct Registry {
     entries: HashMap<Handle, Entry>,
@@ -125,11 +104,14 @@ pub struct Registry {
     /// One bounded bucket per connection, oldest evicted at the cap, so per-sender introduction
     /// bookkeeping cannot grow with the connections a caller opens.
     introductions: Bounded<ConnectionId, Duration>,
-    served: usize,
+    capacity: Capacity,
+    ledger: Arc<Ledger>,
     next_wait: u64,
 }
-impl Default for Registry {
-    fn default() -> Self {
+
+impl Registry {
+    #[must_use]
+    pub fn new(capacity: Capacity) -> Self {
         Self {
             entries: HashMap::new(),
             waiting: HashMap::new(),
@@ -139,39 +121,34 @@ impl Default for Registry {
                 INTRODUCE_BURST,
                 INTRODUCE_PER_SECOND,
             ),
-            served: MAX_CONNECTIONS,
+            capacity,
+            ledger: Arc::new(Ledger::new(capacity)),
             next_wait: 0,
         }
     }
-}
 
-impl Registry {
+    /// The ledger the server shares: admission and window credit draw on the same share as the
+    /// registry's entries and pending requests.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// So the shares it hands one connection are proportions of what the host's memory really
-    /// allows.
-    pub fn serve(&mut self, connections: usize) {
-        self.served = connections;
+    pub fn ledger(&self) -> Arc<Ledger> {
+        Arc::clone(&self.ledger)
     }
 
     /// The ceiling, and no more than one carried tunnel per two connections served.
     fn carried_limit(&self) -> usize {
-        MAX_TUNNELS.min(self.served / 2)
+        self.capacity.max_tunnels()
     }
 
     fn pending_limit(&self) -> usize {
-        MAX_PENDING_TUNNELS.min(self.served)
+        self.capacity.max_pending_tunnels()
     }
 
     fn carried_share(&self) -> usize {
-        (self.served / CARRIED_SHARE).max(1)
+        self.capacity.carried_per_connection()
     }
 
     fn pending_share(&self) -> usize {
-        (self.served / PENDING_SHARE).max(1)
+        self.capacity.pending_per_connection()
     }
 
     /// The address is never taken from the request: there is no field for it.
@@ -243,7 +220,7 @@ impl Registry {
                             second: connection,
                         };
                         let token = waiting.token;
-                        self.waiting.remove(&key);
+                        self.remove_waiting(key);
                         self.carried.insert(key, carried);
                         Action::Pair {
                             key,
@@ -266,6 +243,7 @@ impl Registry {
                     None => {
                         let token = self.next_wait;
                         self.next_wait = self.next_wait.wrapping_add(1);
+                        self.ledger.charge(PENDING_TUNNEL_CHARGE);
                         self.waiting.insert(
                             key,
                             Waiting {
@@ -304,19 +282,29 @@ impl Registry {
         }
         if held >= MAX_HANDLES_PER_CONNECTION
             && let Some((victim, _)) = oldest
+            && let Some(removed) = self.entries.remove(&victim)
         {
-            self.entries.remove(&victim);
+            self.ledger.release(removed.charge);
         }
-        if !self.entries.contains_key(&handle) && self.entries.len() >= MAX_HANDLES {
+        let max_handles = self.capacity.max_handles();
+        if !self.entries.contains_key(&handle) && self.entries.len() >= max_handles {
             let oldest = self
                 .entries
                 .iter()
                 .min_by_key(|(_, entry)| entry.expires)
                 .map(|(handle, _)| *handle);
-            if let Some(victim) = oldest {
-                self.entries.remove(&victim);
+            if let Some(victim) = oldest
+                && let Some(removed) = self.entries.remove(&victim)
+            {
+                self.ledger.release(removed.charge);
             }
         }
+        if let Some(removed) = self.entries.remove(&handle) {
+            self.ledger.release(removed.charge);
+        }
+        let charge =
+            REGISTRY_ENTRY_OVERHEAD.saturating_add(u64::try_from(key.len()).unwrap_or(u64::MAX));
+        self.ledger.charge(charge);
         self.entries.insert(
             handle,
             Entry {
@@ -324,6 +312,7 @@ impl Registry {
                 connection,
                 expires: now.saturating_add(REGISTRATION_TTL),
                 key,
+                charge,
             },
         );
     }
@@ -342,11 +331,35 @@ impl Registry {
             .count()
     }
 
+    fn remove_waiting(&mut self, key: (Handle, Handle)) -> Option<Waiting> {
+        let waiting = self.waiting.remove(&key)?;
+        self.ledger.release(PENDING_TUNNEL_CHARGE);
+        Some(waiting)
+    }
+
     pub fn disconnect(&mut self, connection: ConnectionId) {
-        self.entries
-            .retain(|_, entry| entry.connection != connection);
+        let mut freed = 0u64;
+        self.entries.retain(|_, entry| {
+            if entry.connection == connection {
+                freed = freed.saturating_add(entry.charge);
+                false
+            } else {
+                true
+            }
+        });
+        let waiting = self
+            .waiting
+            .values()
+            .filter(|waiting| waiting.connection == connection)
+            .count();
         self.waiting
             .retain(|_, waiting| waiting.connection != connection);
+        freed = freed.saturating_add(
+            PENDING_TUNNEL_CHARGE.saturating_mul(u64::try_from(waiting).unwrap_or(u64::MAX)),
+        );
+        if freed > 0 {
+            self.ledger.release(freed);
+        }
         self.carried
             .retain(|_, carried| carried.first != connection && carried.second != connection);
     }
@@ -367,7 +380,7 @@ impl Registry {
     /// `false` means the peer asked and the tunnel is already carried, the connection went away,
     /// or a newer request on the same pair has taken this wait's place.
     pub fn give_up(&mut self, key: (Handle, Handle), connection: ConnectionId, token: u64) -> bool {
-        self.still_waiting(key, connection, token) && self.waiting.remove(&key).is_some()
+        self.still_waiting(key, connection, token) && self.remove_waiting(key).is_some()
     }
 
     /// Exact, so a task whose tunnel ended after [`Self::disconnect`] cannot free a newer one.
@@ -381,7 +394,18 @@ impl Registry {
     /// expire waiting tunnel entries: `disconnect` removes them, and the server's own wait ends
     /// them after `TUNNEL_CONSENT`.
     fn expire(&mut self, now: Duration) {
-        self.entries.retain(|_, entry| entry.expires > now);
+        let mut freed = 0u64;
+        self.entries.retain(|_, entry| {
+            if entry.expires > now {
+                true
+            } else {
+                freed = freed.saturating_add(entry.charge);
+                false
+            }
+        });
+        if freed > 0 {
+            self.ledger.release(freed);
+        }
     }
 
     #[must_use]
@@ -404,7 +428,8 @@ impl Registry {
             carried,
             introductions: _,
             // Named here so a field added to the registry still stops this compiling.
-            served: _,
+            capacity: _,
+            ledger: _,
             next_wait: _,
         } = self;
         let mut registrations: Vec<(&Handle, &Entry)> = entries.iter().collect();
@@ -416,6 +441,7 @@ impl Registry {
                 connection,
                 expires,
                 key: _,
+                charge: _,
             } = entry;
             let liveness = if *expires > now { "live" } else { "expired" };
             let _ = writeln!(

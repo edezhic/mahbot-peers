@@ -405,14 +405,14 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "beacon.server_send_window_is_the_connection_window",
-        claim: "the beacon's server bounds its send side to `CONNECTION_WINDOW` — the same figure the transport advertises as its receive window, and one of the two windows the capacity charges a connection — in exactly one call site, so no connection can make the beacon hold about nine times what the books say; the transport exposes setters and no getters, so the source is what proves it",
+        claim: "the beacon's server starts every connection at `MIN_CONNECTION_WINDOW` on both sides, so an idle connection holds only its fixed state and minimum window; the transport exposes setters and no getters, so the source is what proves it",
         scope: &["beacon/src/config.rs"],
-        control: "transport.send_window(quinn::VarInt::from_u32(1 << 20));",
+        control: "transport.send_window(CONNECTION_WINDOW);",
         check: server_send_window_is_the_connection_window,
     },
     Invariant {
         id: "beacon.no_other_send_window",
-        claim: "no beacon source but `beacon/src/config.rs` sets a send window: the library's client keeps the transport's own send bound, because what a peer machine holds is not the beacon's, so the server's one call is the whole of what the beacon holds against a connection",
+        claim: "no beacon source but `beacon/src/config.rs` and `beacon/src/server.rs` sets a send window or calls a connection's receive-window setter: config starts every connection at `MIN_CONNECTION_WINDOW` both ways, and the server's one helper passes its granted window to both the send and receive setters from the capacity ledger, so no connection can make the beacon hold more than the capacity charges",
         scope: &[
             "src/beacon/",
             "src/beacon.rs",
@@ -979,34 +979,118 @@ fn no_persistent_state(source: &Source) -> Vec<Finding> {
 }
 
 fn server_send_window_is_the_connection_window(source: &Source) -> Vec<Finding> {
-    let (mut first, mut calls, mut exact) = (None, 0, 0);
-    for (line, text) in code_lines(&source.text) {
-        if !text.contains("send_window(") {
-            continue;
-        }
-        first.get_or_insert(line);
-        calls += 1;
-        exact += usize::from(text.contains("send_window(CONNECTION_WINDOW)"));
-    }
-    if calls == 1 && exact == 1 {
+    let lines: Vec<(usize, &str)> = code_lines(&source.text).collect();
+    let send: Vec<_> = lines
+        .iter()
+        .filter(|(_, text)| text.contains("send_window("))
+        .collect();
+    let recv: Vec<_> = lines
+        .iter()
+        .filter(|(_, text)| text.contains("receive_window("))
+        .collect();
+    let send_min = send
+        .iter()
+        .filter(|(_, text)| text.contains("send_window(MIN_CONNECTION_WINDOW)"))
+        .count();
+    let recv_min = lines
+        .iter()
+        .enumerate()
+        .filter(|(index, (_, text))| {
+            text.contains("receive_window(")
+                && (text.contains("MIN_CONNECTION_WINDOW")
+                    || lines
+                        .get(index + 1)
+                        .is_some_and(|(_, next)| next.contains("MIN_CONNECTION_WINDOW")))
+        })
+        .count();
+    if send.len() == 1 && send_min == 1 && recv.len() == 1 && recv_min == 1 {
         return Vec::new();
     }
     vec![source.finding(
-        first.unwrap_or(1),
+        send.first().map_or(1, |(line, _)| *line),
         format!(
-            "the server sets the send window {calls} time(s), {exact} of them to CONNECTION_WINDOW; \
-             it must set it once, to that figure"
+            "the server sets the send window {} time(s), {send_min} of them to \
+             MIN_CONNECTION_WINDOW, and the receive window {} time(s), {recv_min} of them to that \
+             figure; it must start both windows once, at that figure",
+            send.len(),
+            recv.len()
         ),
     )]
 }
 
 const SERVER_CONFIG_FILE: &str = "beacon/src/config.rs";
+const SERVER_SOURCE_FILE: &str = "beacon/src/server.rs";
 
 fn only_the_server_bounds_a_send_window(source: &Source) -> Vec<Finding> {
     if source.path == SERVER_CONFIG_FILE {
         return Vec::new();
     }
-    forbidden(source, &["send_window("])
+    if source.path == SERVER_SOURCE_FILE {
+        let lines: Vec<(usize, &str)> = code_lines(&source.text).collect();
+        let send: Vec<_> = lines
+            .iter()
+            .filter(|(_, text)| text.contains("set_send_window("))
+            .collect();
+        let recv: Vec<_> = lines
+            .iter()
+            .filter(|(_, text)| text.contains("set_receive_window("))
+            .collect();
+        let all_send = lines
+            .iter()
+            .filter(|(_, text)| text.contains("send_window("))
+            .count();
+        let all_recv = lines
+            .iter()
+            .filter(|(_, text)| text.contains("receive_window("))
+            .count();
+        let send_arg = send
+            .iter()
+            .filter(|(_, text)| text.contains("set_send_window(window)"))
+            .count();
+        let recv_arg = lines
+            .iter()
+            .enumerate()
+            .filter(|(index, (_, text))| {
+                text.contains("set_receive_window(")
+                    && (text.contains("from_u64(window)")
+                        || lines
+                            .get(index + 1)
+                            .is_some_and(|(_, next)| next.contains("from_u64(window)")))
+            })
+            .count();
+        let calls: Vec<_> = lines
+            .iter()
+            .filter(|(_, text)| text.contains("set_windows(") && !text.contains("fn set_windows("))
+            .collect();
+        let window_calls = calls
+            .iter()
+            .filter(|(_, text)| text.contains(", window)"))
+            .count();
+        if send.len() == 1
+            && send_arg == 1
+            && all_send == 1
+            && recv.len() == 1
+            && recv_arg == 1
+            && all_recv == 1
+            && !calls.is_empty()
+            && window_calls == calls.len()
+        {
+            return Vec::new();
+        }
+        return vec![source.finding(
+            1,
+            format!(
+                "the server's window helper has {} send-window call(s), {send_arg} passing \
+                 `window`, of {all_send} total, and {} receive-window call(s), {recv_arg} passing \
+                 `window`, of {all_recv} total, with {window_calls} of {} helper call(s) passing \
+                 `window`; both setters must apply the grant's chosen window",
+                send.len(),
+                recv.len(),
+                calls.len()
+            ),
+        )];
+    }
+    forbidden(source, &["send_window(", "set_receive_window("])
 }
 
 /// The machine registers and reads its pushes in one session, and the latest registration of a
