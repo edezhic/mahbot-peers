@@ -1,27 +1,33 @@
 //! A peer asks for one bidirectional stream under the capability its product names, and after the
 //! single answer frame both sides exchange raw bytes: no framing, no meaning and nothing durable.
 //! The granting machine checks the right, the floor, the product's handler and the audit once
-//! before the allowed answer leaves, then re-reads the right every `TRUST_POLL`; a withdrawal, an ending, a rebind or a lost
-//! pair stops both halves, and a local stop resets the stream. Every read and write is sliced by
-//! `STREAM_POLL` so a stop or a withdrawal is noticed within it, and QUIC's flow-control window
-//! bounds what a fast writer can hold in memory.
+//! before the allowed answer leaves, then re-reads the right every `TRUST_POLL`; a withdrawal, an
+//! ending, a rebind or a lost pair stops both halves, and a local stop resets the stream. Every
+//! read and write is sliced by `STREAM_POLL` so a stop or a withdrawal is noticed within it, and
+//! QUIC's flow-control window bounds what a fast writer can hold in memory. At most
+//! [`MAX_LIVE_STREAMS`] streams are live per peer per direction: the receiving side refuses above
+//! the ceiling and the opening side refuses locally, both with [`StreamError::TooManyStreams`]. A
+//! stream is live from admission until its last handle drops, it is stopped, or its connection is
+//! lost; EOF and finish do not release it.
 
 mod wire;
 
 pub(crate) use wire::REQUEST_MAGIC;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use quinn::{Endpoint, ReadError, RecvStream, Runtime, SendStream, VarInt, WriteError};
+use quinn::{Connection, Endpoint, ReadError, RecvStream, Runtime, SendStream, VarInt, WriteError};
 
 use crate::beacon::{sleep, timeout};
 use crate::identity::{Fingerprint, PeerId};
 use crate::peer::MIN_THROTTLE_WAIT;
 use crate::peer::access::{Capability, Pair};
 use crate::peer::audit::{Act, AuditError, AuditLog, Entry};
+use crate::peer::budget::Direction;
 use crate::peer::connect::{Connections, REACH_BUDGET, ReachFault, TRUST_POLL, Traffic};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp};
@@ -34,6 +40,10 @@ use wire::Answer;
 
 /// How many streams one peer may start on one machine in one [`STREAM_START_WINDOW`].
 pub(crate) const MAX_STREAM_STARTS: u32 = 1024;
+
+/// The most live raw streams one peer may hold on one machine in one direction: streams it opened
+/// on this machine and streams this machine opened on it are counted separately.
+pub const MAX_LIVE_STREAMS: usize = 1024;
 
 /// The window [`MAX_STREAM_STARTS`] is counted over.
 pub(crate) const STREAM_START_WINDOW: Duration = Duration::from_secs(60);
@@ -152,6 +162,10 @@ pub enum StreamError {
     TooManyStarts {
         retry_after: Duration,
     },
+    /// This peer already holds the live-stream ceiling in this direction.
+    TooManyStreams {
+        limit: usize,
+    },
     Unauthorised,
     Malformed,
     Record(RecordError),
@@ -191,6 +205,7 @@ impl StreamError {
             | Self::Closed
             | Self::Busy
             | Self::TooManyStarts { .. }
+            | Self::TooManyStreams { .. }
             | Self::Unauthorised
             | Self::Malformed
             | Self::RefusedByProduct => false,
@@ -223,6 +238,9 @@ impl fmt::Display for StreamError {
             Self::Busy => f.write_str("the stream already has a reader or a writer"),
             Self::TooManyStarts { retry_after } => {
                 write!(f, "too many streams started; try again in {retry_after:?}")
+            }
+            Self::TooManyStreams { limit } => {
+                write!(f, "this peer already holds {limit} live streams")
             }
             Self::Unauthorised => f.write_str("the stream could not be authorised"),
             Self::Malformed => f.write_str("the stream's frame is not one this build reads"),
@@ -260,6 +278,7 @@ fn repeated(error: &StreamError) -> StreamError {
         StreamError::TooManyStarts { retry_after } => StreamError::TooManyStarts {
             retry_after: *retry_after,
         },
+        StreamError::TooManyStreams { limit } => StreamError::TooManyStreams { limit: *limit },
         StreamError::Unauthorised => StreamError::Unauthorised,
         StreamError::Malformed => StreamError::Malformed,
         StreamError::Record(_) | StreamError::Audit(_) | StreamError::Rights(_) => {
@@ -268,8 +287,134 @@ fn repeated(error: &StreamError) -> StreamError {
     }
 }
 
-/// The byte-stream layer of one machine: the right and the window that gate opens, and the handler
-/// that receives an opened stream.
+/// The live streams and the places reserved while an open is being decided. A place is reserved
+/// under the same lock that counts live streams, so concurrent opens cannot pass the ceiling.
+#[derive(Default)]
+struct LiveTable {
+    next: u64,
+    live: BTreeMap<u64, (PeerId, Direction)>,
+    pending: BTreeMap<(PeerId, Direction), usize>,
+}
+
+impl LiveTable {
+    fn at_ceiling(&self, peer: PeerId, direction: Direction) -> bool {
+        let live = self
+            .live
+            .values()
+            .filter(|(held, way)| *held == peer && *way == direction)
+            .count();
+        let pending = self.pending.get(&(peer, direction)).copied().unwrap_or(0);
+        live + pending >= MAX_LIVE_STREAMS
+    }
+
+    fn reserve(&mut self, peer: PeerId, direction: Direction) -> bool {
+        if self.at_ceiling(peer, direction) {
+            return false;
+        }
+        *self.pending.entry((peer, direction)).or_insert(0) += 1;
+        true
+    }
+
+    fn release_pending(&mut self, key: (PeerId, Direction)) {
+        let Some(count) = self.pending.get_mut(&key) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.pending.remove(&key);
+        }
+    }
+
+    fn insert(&mut self, key: (PeerId, Direction)) -> u64 {
+        let id = self.next;
+        self.next = self.next.wrapping_add(1);
+        self.live.insert(id, key);
+        id
+    }
+
+    fn commit(&mut self, key: (PeerId, Direction)) -> u64 {
+        self.release_pending(key);
+        self.insert(key)
+    }
+
+    fn seed(&mut self, peer: PeerId, direction: Direction) -> bool {
+        if self.at_ceiling(peer, direction) {
+            return false;
+        }
+        self.insert((peer, direction));
+        true
+    }
+
+    fn release(&mut self, id: u64) {
+        self.live.remove(&id);
+    }
+
+    fn clear(&mut self) {
+        self.live.clear();
+        self.pending.clear();
+    }
+}
+
+/// A reserved place for one live stream, given back unless committed.
+struct Reservation {
+    live: Arc<Mutex<LiveTable>>,
+    key: (PeerId, Direction),
+    armed: bool,
+}
+
+impl Reservation {
+    fn commit(mut self) -> LiveSlot {
+        let id = self
+            .live
+            .lock()
+            .expect("the live streams are not poisoned")
+            .commit(self.key);
+        self.armed = false;
+        LiveSlot {
+            live: Arc::clone(&self.live),
+            id,
+            released: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.armed {
+            self.live
+                .lock()
+                .expect("the live streams are not poisoned")
+                .release_pending(self.key);
+        }
+    }
+}
+
+/// One live stream's place, released when the stream stops or its last handle drops.
+struct LiveSlot {
+    live: Arc<Mutex<LiveTable>>,
+    id: u64,
+    released: AtomicBool,
+}
+
+impl LiveSlot {
+    fn release(&self) {
+        if !self.released.swap(true, Ordering::SeqCst) {
+            self.live
+                .lock()
+                .expect("the live streams are not poisoned")
+                .release(self.id);
+        }
+    }
+}
+
+impl Drop for LiveSlot {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// The byte-stream layer of one machine: the right, the live-stream ceiling and the window that
+/// gate opens, and the handler that receives an opened stream.
 pub(crate) struct Streams {
     rights: Rights,
     floor: Arc<dyn Floor>,
@@ -277,6 +422,7 @@ pub(crate) struct Streams {
     handler: Option<Arc<dyn StreamHandler>>,
     runtime: Arc<dyn Runtime>,
     windows: Windows,
+    live: Arc<Mutex<LiveTable>>,
 }
 
 impl fmt::Debug for Streams {
@@ -311,7 +457,51 @@ impl Streams {
             handler,
             runtime,
             windows: Windows::new(),
+            live: Arc::new(Mutex::new(LiveTable::default())),
         }
+    }
+
+    fn reserve(&self, peer: PeerId, direction: Direction) -> Option<Reservation> {
+        let mut table = self.live.lock().expect("the live streams are not poisoned");
+        if !table.reserve(peer, direction) {
+            return None;
+        }
+        Some(Reservation {
+            live: Arc::clone(&self.live),
+            key: (peer, direction),
+            armed: true,
+        })
+    }
+
+    fn seed(&self, peer: PeerId, direction: Direction) -> bool {
+        self.live
+            .lock()
+            .expect("the live streams are not poisoned")
+            .seed(peer, direction)
+    }
+
+    /// Fill one live stream one peer opened on this machine; the ceiling witness uses it to reach
+    /// the bound.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn seed_inbound_stream(&self, peer: PeerId) -> bool {
+        self.seed(peer, Direction::Inbound)
+    }
+
+    /// Fill one live stream this machine opened on a peer; the ceiling witness uses it to reach
+    /// the bound.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn seed_outbound_stream(&self, peer: PeerId) -> bool {
+        self.seed(peer, Direction::Outbound)
+    }
+
+    /// Forget every live stream and pending reservation; the ceiling witness uses it to reset
+    /// between directions.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn clear_live_streams(&self) {
+        self.live
+            .lock()
+            .expect("the live streams are not poisoned")
+            .clear();
     }
 
     /// Open one stream to `peer` under `capability`, answering the handle this machine drives.
@@ -322,6 +512,11 @@ impl Streams {
         peer: &Fingerprint,
         capability: Capability,
     ) -> Result<Stream, StreamError> {
+        let Some(reservation) = self.reserve(*peer, Direction::Outbound) else {
+            return Err(StreamError::TooManyStreams {
+                limit: MAX_LIVE_STREAMS,
+            });
+        };
         let now = self.runtime.now();
         let (traffic, _) = connections
             .reach_vouched(endpoint, peer, now)
@@ -369,11 +564,17 @@ impl Streams {
                     Arc::clone(&self.runtime),
                     Arc::clone(&self.moment),
                     None,
+                    reservation.commit(),
+                    connection.clone(),
                     send,
                     recv,
                 ));
+                self.watch(&inner);
                 return Ok(Stream { inner });
             }
+            Ok(Answer::TooManyStreams) => StreamError::TooManyStreams {
+                limit: MAX_LIVE_STREAMS,
+            },
             Ok(Answer::Refused { step }) => StreamError::RefusedByPeer { step },
             Ok(Answer::RefusedByProduct) => StreamError::RefusedByProduct,
             Ok(Answer::SlowDown { retry_after }) => StreamError::TooManyStarts { retry_after },
@@ -434,8 +635,8 @@ impl Streams {
             refuse(&*self.runtime, send, recv, &Answer::Malformed, left()).await;
             return Ok(());
         };
-        let pair = match self.decide(&peer, capability) {
-            Opened::Allowed { pair } => pair,
+        let (pair, slot) = match self.decide(&peer, capability) {
+            Opened::Allowed { pair, slot } => (pair, slot),
             Opened::Answer(answer) => {
                 refuse(&*self.runtime, send, recv, &answer, left()).await;
                 return Ok(());
@@ -463,6 +664,8 @@ impl Streams {
             Arc::clone(&self.runtime),
             Arc::clone(&self.moment),
             Some(guard),
+            slot,
+            traffic.connection().clone(),
             send,
             recv,
         ));
@@ -500,6 +703,9 @@ impl Streams {
             }
             Err(error) => return Opened::Failed(StreamError::Rights(error)),
         };
+        let Some(reservation) = self.reserve(*peer, Direction::Inbound) else {
+            return Opened::Answer(Answer::TooManyStreams);
+        };
         if self.refuses(peer, capability) {
             if let Err(error) =
                 self.rights
@@ -520,10 +726,14 @@ impl Streams {
         }) {
             return Opened::Failed(StreamError::Audit(error));
         }
-        Opened::Allowed { pair }
+        Opened::Allowed {
+            pair,
+            slot: reservation.commit(),
+        }
     }
 
-    /// Re-read the served stream's right every `TRUST_POLL` until the stream ends or is dropped.
+    /// Re-read the served stream's right and watch its connection every `STREAM_POLL` until the
+    /// stream ends or is dropped.
     fn watch(&self, inner: &Arc<StreamInner>) {
         let weak = Arc::downgrade(inner);
         let runtime = Arc::clone(&self.runtime);
@@ -547,7 +757,7 @@ impl Streams {
 
 /// What deciding one open answered, before the answer leaves or the handler is called.
 enum Opened {
-    Allowed { pair: Pair },
+    Allowed { pair: Pair, slot: LiveSlot },
     Answer(Answer),
     Failed(StreamError),
 }
@@ -605,6 +815,8 @@ struct StreamInner {
     runtime: Arc<dyn Runtime>,
     moment: Arc<dyn Moment>,
     guard: Option<StreamGuard>,
+    live: LiveSlot,
+    connection: Connection,
     send: Mutex<Option<SendStream>>,
     recv: Mutex<Option<RecvStream>>,
     reading: AtomicBool,
@@ -614,12 +826,18 @@ struct StreamInner {
 }
 
 impl StreamInner {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one field per stream part, named at the two call sites that build a stream"
+    )]
     fn new(
         peer: Fingerprint,
         capability: Capability,
         runtime: Arc<dyn Runtime>,
         moment: Arc<dyn Moment>,
         guard: Option<StreamGuard>,
+        live: LiveSlot,
+        connection: Connection,
         send: SendStream,
         recv: RecvStream,
     ) -> Self {
@@ -629,6 +847,8 @@ impl StreamInner {
             runtime,
             moment,
             guard,
+            live,
+            connection,
             send: Mutex::new(Some(send)),
             recv: Mutex::new(Some(recv)),
             reading: AtomicBool::new(false),
@@ -638,8 +858,12 @@ impl StreamInner {
         }
     }
 
-    /// Re-read the right when a `TRUST_POLL` has passed; a caller-side stream has no guard.
+    /// Watch the connection and re-read the right when a `TRUST_POLL` has passed; a caller-side
+    /// stream has no guard.
     fn due(&self) -> Result<(), StreamError> {
+        if self.connection.close_reason().is_some() {
+            return Err(StreamError::Lost);
+        }
         match &self.guard {
             Some(guard) => recheck_due(guard, self.runtime.now(), self.moment.now()),
             None => Ok(()),
@@ -673,6 +897,7 @@ impl StreamInner {
             }
         }
         self.stopped.store(true, Ordering::SeqCst);
+        self.live.release();
         if let Some(mut send) = self
             .send
             .lock()

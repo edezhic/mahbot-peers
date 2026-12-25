@@ -127,7 +127,7 @@ pub use screen::{
     MIN_INTERVAL, Running, Taken, View, ViewId, ViewOutcome, ViewRefusal, ViewState, Views, Want,
     Watcher,
 };
-pub use streams::{STREAM_BUDGET, Stream, StreamError, StreamHandler};
+pub use streams::{MAX_LIVE_STREAMS, STREAM_BUDGET, Stream, StreamError, StreamHandler};
 pub use tools::{
     Catalogue, Listing, MAX_CATALOGUE_BYTES, MAX_TOOL_NAME_BYTES, Tool, ToolError, ToolNameError,
 };

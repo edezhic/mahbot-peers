@@ -1,8 +1,8 @@
 //! Request `mahbot-peer-byte-stream`, answer `mahbot-peer-stream-answer`.
 //! Layout: magic, one form byte, body length u32 big-endian, then `[tag][len u16][body]`.
 //! Request tag `0x01` capability (one byte); answer tags `0x01` status (1 allowed, 2 refused,
-//! 3 slow down, 4 malformed, 5 unauthorised, 6 refused by the product), `0x02` step, `0x03`
-//! retry seconds.
+//! 3 slow down, 4 malformed, 5 unauthorised, 6 refused by the product, 7 too many live streams),
+//! `0x02` step, `0x03` retry seconds.
 //! Only the request opens a stream; a tag or status this build does not write is refused.
 
 use std::time::Duration;
@@ -53,6 +53,7 @@ mod status {
     pub const MALFORMED: u8 = 4;
     pub const UNAUTHORISED: u8 = 5;
     pub const PRODUCT_REFUSED: u8 = 6;
+    pub const TOO_MANY_STREAMS: u8 = 7;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +64,7 @@ pub(super) enum Answer {
     Malformed,
     Unauthorised,
     RefusedByProduct,
+    TooManyStreams,
 }
 
 pub(super) fn encode_request(capability: Capability) -> Vec<u8> {
@@ -105,6 +107,7 @@ pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
         Answer::Malformed => status::MALFORMED,
         Answer::Unauthorised => status::UNAUTHORISED,
         Answer::RefusedByProduct => status::PRODUCT_REFUSED,
+        Answer::TooManyStreams => status::TOO_MANY_STREAMS,
     };
     tlv::put_short(&mut body, answer_tag::STATUS, &[status]);
     tlv::framed(ANSWER_MAGIC, &body)
@@ -136,6 +139,7 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Option<Answer> {
         status::MALFORMED => Answer::Malformed,
         status::UNAUTHORISED => Answer::Unauthorised,
         status::PRODUCT_REFUSED => Answer::RefusedByProduct,
+        status::TOO_MANY_STREAMS => Answer::TooManyStreams,
         _ => return None,
     })
 }

@@ -9,9 +9,9 @@ use mahbot_peers::internals::identity::access::{symbolic_link, unreadable_access
 use mahbot_peers::internals::peer::ConnectFailure;
 use mahbot_peers::peer::{
     ActionError, ActionMalformed, AuditError, Capability, FactError, FolderError, FramingFault,
-    Label, LabelError, MessageError, MessageMalformed, Pair, RecordError, RecordMalformed, Refusal,
-    RefusedReason, RightsError, SinkError, Step, StreamError, Timestamp, ToolNameError,
-    TransferError, TransferFailure, TransferNameError, ViewOutcome, ViewRefusal,
+    Label, LabelError, MAX_LIVE_STREAMS, MessageError, MessageMalformed, Pair, RecordError,
+    RecordMalformed, Refusal, RefusedReason, RightsError, SinkError, Step, StreamError, Timestamp,
+    ToolNameError, TransferError, TransferFailure, TransferNameError, ViewOutcome, ViewRefusal,
 };
 
 use super::support::StrErr;
@@ -275,6 +275,9 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             StreamError::Busy,
             StreamError::TooManyStarts {
                 retry_after: Duration::from_secs(1),
+            },
+            StreamError::TooManyStreams {
+                limit: MAX_LIVE_STREAMS,
             },
             StreamError::Unauthorised,
             StreamError::Malformed,

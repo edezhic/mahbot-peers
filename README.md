@@ -89,10 +89,14 @@ and folder, up to 1024 machine-wide, and a change announced for one folder reach
 A whole-file move
 keeps the one-gibibyte ceiling and the receiver's digest check, and a plain write never overwrites.
 A byte stream is opened under one of the five existing rights named by the product; it is raw bytes
-after its answer frame, keeps nothing and is bounded by QUIC's flow control. The stream and the
-watch end when their right is withdrawn, as a view does. Each screen view is its own handle with a
-library-minted `ViewId`; the capture supply, the frame sink and the watcher see that identity, a
-product stops the view it holds, and up to 1024 live views per peer per direction run at once.
+after its answer frame, keeps nothing, is bounded by QUIC's flow control and runs at most 1024 live
+streams per peer per direction. Both sides count live streams per peer per direction: the receiving
+side refuses above the ceiling and the opening side refuses locally, each with
+`StreamError::TooManyStreams`; a stream is live until its last handle drops, it is stopped or its
+connection is lost. The stream and the watch end when their right is withdrawn, as a view does. Each
+screen view is its own handle with a library-minted `ViewId`; the capture supply, the frame sink and
+the watcher see that identity, a product stops the view it holds, and up to 1024 live views per peer
+per direction run at once.
 
 ## What the product must obey
 
@@ -139,12 +143,12 @@ reports the other digest and answers `conflict` as before.
 
 The library's 1024 ceilings are safety backstops, not product policy: they bound what a product
 that sets no limits can make the machine do, and the product's real limits are its refusals. Per
-peer and per direction the backstops are 1024 concurrent transfers and screen views, 1024 queued
-messages, and 1024 starts or offers a minute for transfers (and 1024 resumes), streams, views,
-messages and tool listings; a peer may hold one watch per folder, with 1024 watches machine-wide and
-1024 queued changes per watch; raw byte streams are bounded only by the transport; folder-operation
-starts stay 8192 a minute. The connection admits 8192 concurrent streams over a 64 MiB connection
-window with an 8 MiB stream window. The shipped sink holds 1024 maximum-size files unfinished and
+peer and per direction the backstops are 1024 concurrent transfers, screen views and raw byte
+streams, 1024 queued messages, and 1024 starts or offers a minute for transfers (and 1024 resumes),
+streams, views, messages and tool listings; a peer may hold one watch per folder, with 1024 watches
+machine-wide and 1024 queued changes per watch; folder-operation starts stay 8192 a minute. The
+connection admits 8192 concurrent streams over a 64 MiB connection window with an 8 MiB stream
+window. The shipped sink holds 1024 maximum-size files unfinished and
 remembers the last 1024 published names. `.limits` is not a ceiling surface: it sets the record
 failure and attempt limits only. The action layer keeps its own ceilings: one peer's at-most-once
 memory holds at most 65,536 executed identifiers and 65,536 unknown marks, in memory and on disk,

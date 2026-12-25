@@ -8,14 +8,17 @@ use mahbot_peers::internals::identity::PeerId;
 use mahbot_peers::internals::net::MAX_STREAM_BYTES;
 use mahbot_peers::internals::peer::folder::seed_live_watch;
 use mahbot_peers::internals::peer::screen::{clear_live_views, seed_live_view};
+use mahbot_peers::internals::peer::streams::{
+    clear_live_streams, seed_inbound_stream, seed_outbound_stream,
+};
 use mahbot_peers::peer::{
     Act, ActionAnswer, ActionId, Capability, ChangeKind, Digest, Direction, Fetched, FileRead,
     Folder, FolderChange, FolderConfigError, FolderEntry, FolderError, FolderName, FolderNameError,
     FolderPath, FolderPathError, FolderRequest, FolderSink, FolderSource, FolderWatch, Limits,
     Listing, Listings, MAX_FETCH_DESTINATIONS, MAX_FILE_READ_BYTES, MAX_FOLDER_NAME_BYTES,
-    MAX_FOLDERS, MAX_IN_FLIGHT_BYTES, MAX_TRANSFER_BYTES, MAX_WATCH_QUEUE, MAX_WATCHES,
-    MIN_INTERVAL, MIN_THROTTLE_WAIT, MachineError, OnStale, Pair, PersonName, Read, Recovery,
-    Refusal, Step, Stream, StreamError, StreamHandler, TransferOutcome, Transport, Want,
+    MAX_FOLDERS, MAX_IN_FLIGHT_BYTES, MAX_LIVE_STREAMS, MAX_TRANSFER_BYTES, MAX_WATCH_QUEUE,
+    MAX_WATCHES, MIN_INTERVAL, MIN_THROTTLE_WAIT, MachineError, OnStale, Pair, PersonName, Read,
+    Recovery, Refusal, Step, Stream, StreamError, StreamHandler, TransferOutcome, Transport, Want,
 };
 
 use crate::actions::Executions;
@@ -358,6 +361,28 @@ impl Duo {
             self.left_runner.machine.stream(&peer, capability),
         )
         .await
+    }
+}
+
+fn seed_streams(count: usize, what: &str, seed: impl Fn() -> bool) -> Result<(), String> {
+    for index in 0..count {
+        if !seed() {
+            return Err(format!(
+                "seeding {what} stream {} of {count} was refused",
+                index + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn refused_by_stream_ceiling(
+    result: Result<Result<Stream, StreamError>, String>,
+    what: &str,
+) -> Result<(), String> {
+    match result? {
+        Err(StreamError::TooManyStreams { limit }) if limit == MAX_LIVE_STREAMS => Ok(()),
+        other => Err(format!("{what} answered {other:?}")),
     }
 }
 
@@ -1264,6 +1289,59 @@ pub(crate) fn stream_is_gated_and_withdrawn() -> Result<(), String> {
             return Err(format!(
                 "the opener did not see the stream end: {opened_end:?}"
             ));
+        }
+
+        duo.grant(Capability::TAKE_FILES)?;
+        let left_peer = duo.left.fingerprint();
+        let right_peer = duo.right.fingerprint();
+        seed_streams(MAX_LIVE_STREAMS, "inbound", || {
+            seed_inbound_stream(&duo.right_runner.machine, left_peer)
+        })?;
+        let acts_before = duo.acts()?.len();
+        refused_by_stream_ceiling(
+            duo.stream(Capability::TAKE_FILES).await,
+            "a stream past the inbound ceiling",
+        )?;
+        if duo.acts()?.len() != acts_before {
+            return Err("a stream refused by the inbound ceiling was audited".to_owned());
+        }
+        clear_live_streams(&duo.right_runner.machine);
+        seed_streams(MAX_LIVE_STREAMS, "outbound", || {
+            seed_outbound_stream(&duo.left_runner.machine, right_peer)
+        })?;
+        refused_by_stream_ceiling(
+            duo.stream(Capability::TAKE_FILES).await,
+            "a stream past the outbound ceiling",
+        )?;
+        clear_live_streams(&duo.left_runner.machine);
+
+        seed_streams(MAX_LIVE_STREAMS - 1, "inbound", || {
+            seed_inbound_stream(&duo.right_runner.machine, left_peer)
+        })?;
+        let opened = duo.stream(Capability::TAKE_FILES).await?.str_err()?;
+        let accepted = poll_until(&duo.sim, BUDGET, || Ok(duo.right_streams.take()))
+            .await
+            .str_err()?;
+        refused_by_stream_ceiling(
+            duo.stream(Capability::TAKE_FILES).await,
+            "a stream past the filled inbound ceiling",
+        )?;
+        opened.stop();
+        drop(opened);
+        drop(accepted);
+        let reopened = duo.stream(Capability::TAKE_FILES).await?.str_err()?;
+        let accepted = poll_until(&duo.sim, BUDGET, || Ok(duo.right_streams.take()))
+            .await
+            .str_err()?;
+        drop(accepted);
+        drop(reopened);
+        clear_live_streams(&duo.right_runner.machine);
+        if (StreamError::TooManyStreams {
+            limit: MAX_LIVE_STREAMS,
+        })
+        .person_can_help()
+        {
+            return Err("a stream ceiling refusal said a person can help".to_owned());
         }
         Ok(())
     })

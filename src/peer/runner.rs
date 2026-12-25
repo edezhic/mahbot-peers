@@ -1081,6 +1081,12 @@ impl Machine {
     }
 
     #[must_use]
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn streams(&self) -> &Arc<Streams> {
+        &self.inner.streams
+    }
+
+    #[must_use]
     pub fn rights(&self) -> &Arc<Rights> {
         &self.inner.rights
     }

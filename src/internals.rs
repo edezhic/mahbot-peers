@@ -755,6 +755,31 @@ pub mod peer {
         }
     }
 
+    pub mod streams {
+        use crate::identity::PeerId;
+        use crate::peer::runner::Machine;
+
+        /// Fill one live stream a peer opened on this machine; the ceiling witness uses it to
+        /// reach the bound.
+        #[must_use]
+        pub fn seed_inbound_stream(machine: &Machine, peer: PeerId) -> bool {
+            machine.streams().seed_inbound_stream(peer)
+        }
+
+        /// Fill one live stream this machine opened on a peer; the ceiling witness uses it to
+        /// reach the bound.
+        #[must_use]
+        pub fn seed_outbound_stream(machine: &Machine, peer: PeerId) -> bool {
+            machine.streams().seed_outbound_stream(peer)
+        }
+
+        /// Forget every live stream and pending reservation; the ceiling witness uses it to reset
+        /// between directions.
+        pub fn clear_live_streams(machine: &Machine) {
+            machine.streams().clear_live_streams();
+        }
+    }
+
     pub mod screen {
         use crate::identity::PeerId;
         use crate::peer::access::Pair;
