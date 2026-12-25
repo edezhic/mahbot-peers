@@ -17,7 +17,7 @@ use crate::peer::record::Timestamp;
 use crate::peer::stream::FRAME_HEADER_BYTES;
 use crate::peer::tlv;
 
-const MESSAGE_MAGIC: &[u8] = b"mahbot-peer-message";
+pub(super) const MESSAGE_MAGIC: &[u8] = b"mahbot-peer-message";
 
 const ANSWER_MAGIC: &[u8] = b"mahbot-peer-answer";
 

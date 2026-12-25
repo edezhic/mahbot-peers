@@ -7,13 +7,15 @@ use std::time::Duration;
 use mahbot_peers::internals::identity::PeerId;
 use mahbot_peers::internals::net::MAX_STREAM_BYTES;
 use mahbot_peers::internals::peer::folder::seed_live_watch;
+use mahbot_peers::internals::peer::screen::{clear_live_views, seed_live_view};
 use mahbot_peers::peer::{
-    Act, ActionId, Capability, ChangeKind, Digest, Fetched, FileRead, Folder, FolderChange,
-    FolderConfigError, FolderEntry, FolderError, FolderName, FolderNameError, FolderPath,
-    FolderPathError, FolderRequest, FolderSink, FolderSource, FolderWatch, Limits, Listings,
-    MAX_FETCH_DESTINATIONS, MAX_FILE_READ_BYTES, MAX_FOLDER_NAME_BYTES, MAX_FOLDERS,
-    MAX_TRANSFER_BYTES, MAX_WATCH_QUEUE, MAX_WATCHES, MachineError, OnStale, Pair, PersonName,
-    Read, Recovery, Refusal, Step, Stream, StreamError, StreamHandler, TransferOutcome, Transport,
+    Act, ActionAnswer, ActionId, Capability, ChangeKind, Digest, Direction, Fetched, FileRead,
+    Folder, FolderChange, FolderConfigError, FolderEntry, FolderError, FolderName, FolderNameError,
+    FolderPath, FolderPathError, FolderRequest, FolderSink, FolderSource, FolderWatch, Limits,
+    Listing, Listings, MAX_FETCH_DESTINATIONS, MAX_FILE_READ_BYTES, MAX_FOLDER_NAME_BYTES,
+    MAX_FOLDERS, MAX_IN_FLIGHT_BYTES, MAX_TRANSFER_BYTES, MAX_WATCH_QUEUE, MAX_WATCHES,
+    MIN_INTERVAL, MIN_THROTTLE_WAIT, MachineError, OnStale, Pair, PersonName, Read, Recovery,
+    Refusal, Step, Stream, StreamError, StreamHandler, TransferOutcome, Transport, Want,
 };
 
 use crate::actions::Executions;
@@ -626,6 +628,21 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
         let duo = Duo::start(true, true).await?;
         duo.right_folder.put("a.txt", b"hello")?;
         let name = path("a.txt")?;
+        let pair = duo.pair_right()?;
+        let big = MAX_IN_FLIGHT_BYTES / 4;
+        for _ in 0..4 {
+            if seed_live_view(
+                duo.right_runner.machine.views(),
+                duo.left.fingerprint(),
+                Direction::Watched,
+                Some(&pair),
+                Want::new(big, MIN_INTERVAL),
+            )
+            .is_none()
+            {
+                return Err("a watched view could not fill the in-flight budget".to_owned());
+            }
+        }
         let listed = duo.list_folder(&folder_name()).await?;
         if !matches!(
             listed,
@@ -664,6 +681,25 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
         ) {
             return Err(format!("a watch with no right answered {watched:?}"));
         }
+        // A full budget does not turn a right refusal into a slow-down.
+        duo.withdraw(Capability::WRITE)?;
+        duo.left_runner
+            .machine
+            .send(&duo.right.fingerprint(), b"no-right-budgeted")
+            .str_err()?;
+        poll_until(&duo.sim, BUDGET, || {
+            Ok(duo
+                .left_runner
+                .machine
+                .messages()
+                .pending(&duo.right.fingerprint())
+                .str_err()?
+                .is_empty()
+                .then_some(()))
+        })
+        .await?;
+        clear_live_views(duo.right_runner.machine.views());
+        duo.grant(Capability::WRITE)?;
         let acts = duo.acts()?;
         let refusals = acts
             .iter()
@@ -683,6 +719,194 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
             Err(FolderError::RefusedByPeer { step: Step::Right })
         ) {
             return Err(format!("a delete under TAKE_FILES answered {denied:?}"));
+        }
+        duo.executions.run(b"ok".to_vec());
+        duo.grant(Capability::WORK)?;
+        for _ in 0..4 {
+            if seed_live_view(
+                duo.right_runner.machine.views(),
+                duo.left.fingerprint(),
+                Direction::Watched,
+                Some(&pair),
+                Want::new(big, MIN_INTERVAL),
+            )
+            .is_none()
+            {
+                return Err("a watched view could not fill the in-flight budget".to_owned());
+            }
+        }
+        let limited = duo.list_folder(&folder_name()).await?;
+        if !matches!(
+            limited,
+            Err(FolderError::Limit {
+                retry_after: Some(wait)
+            }) if wait >= MIN_THROTTLE_WAIT
+        ) {
+            return Err(format!(
+                "a folder request past the in-flight budget answered {limited:?}"
+            ));
+        }
+        let listing = within(
+            &duo.sim,
+            BUDGET,
+            duo.left_runner.machine.list_tools(&duo.right.fingerprint()),
+        )
+        .await?
+        .str_err()?;
+        if !matches!(
+            listing,
+            Listing::SlowDown { retry_after } if retry_after >= MIN_THROTTLE_WAIT
+        ) {
+            return Err(format!(
+                "a tool listing past the in-flight budget answered {listing:?}"
+            ));
+        }
+        let blocked = ActionId::from_bytes([0x71; 16]);
+        let answer = within(
+            &duo.sim,
+            BUDGET,
+            duo.left_runner
+                .machine
+                .request(&duo.right.fingerprint(), blocked, b"blocked"),
+        )
+        .await?
+        .str_err()?;
+        if !matches!(
+            answer,
+            ActionAnswer::SlowDown { retry_after } if retry_after >= MIN_THROTTLE_WAIT
+        ) {
+            return Err(format!(
+                "an action past the in-flight budget answered {answer:?}"
+            ));
+        }
+        duo.left_runner
+            .machine
+            .send(&duo.right.fingerprint(), b"budgeted")
+            .str_err()?;
+        duo.sim.clock().advance(Duration::from_secs(2)).await;
+        if duo
+            .left_runner
+            .machine
+            .messages()
+            .pending(&duo.right.fingerprint())
+            .str_err()?
+            .is_empty()
+        {
+            return Err("a message was delivered while the receiver's budget was full".to_owned());
+        }
+        clear_live_views(duo.right_runner.machine.views());
+        poll_until(&duo.sim, BUDGET, || {
+            Ok(duo
+                .left_runner
+                .machine
+                .messages()
+                .pending(&duo.right.fingerprint())
+                .str_err()?
+                .is_empty()
+                .then_some(()))
+        })
+        .await?;
+        duo.list_folder(&folder_name()).await?.str_err()?;
+        let answer = within(
+            &duo.sim,
+            BUDGET,
+            duo.left_runner
+                .machine
+                .request(&duo.right.fingerprint(), blocked, b"blocked"),
+        )
+        .await?
+        .str_err()?;
+        if !matches!(answer, ActionAnswer::Ran { .. }) {
+            return Err(format!(
+                "an action admitted after the budget was released answered {answer:?}"
+            ));
+        }
+        for _ in 0..4 {
+            if seed_live_view(
+                duo.left_runner.machine.views(),
+                duo.right.fingerprint(),
+                Direction::Watching,
+                None,
+                Want::new(big, MIN_INTERVAL),
+            )
+            .is_none()
+            {
+                return Err("a viewer view could not fill the in-flight budget".to_owned());
+            }
+        }
+        let limited = duo.list_folder(&folder_name()).await?;
+        if !matches!(
+            limited,
+            Err(FolderError::Limit {
+                retry_after: Some(wait)
+            }) if wait >= MIN_THROTTLE_WAIT
+        ) {
+            return Err(format!(
+                "a folder answer past the in-flight budget answered {limited:?}"
+            ));
+        }
+        let listing = within(
+            &duo.sim,
+            BUDGET,
+            duo.left_runner.machine.list_tools(&duo.right.fingerprint()),
+        )
+        .await?
+        .str_err()?;
+        if !matches!(
+            listing,
+            Listing::SlowDown { retry_after } if retry_after >= MIN_THROTTLE_WAIT
+        ) {
+            return Err(format!(
+                "a tool request past the in-flight budget answered {listing:?}"
+            ));
+        }
+        let withheld = ActionId::from_bytes([0x72; 16]);
+        let ran = duo.executions.count();
+        let answer = within(
+            &duo.sim,
+            BUDGET,
+            duo.left_runner
+                .machine
+                .request(&duo.right.fingerprint(), withheld, b"answered"),
+        )
+        .await?
+        .str_err()?;
+        if !matches!(
+            answer,
+            ActionAnswer::SlowDown { retry_after } if retry_after >= MIN_THROTTLE_WAIT
+        ) {
+            return Err(format!(
+                "an action whose answer the local budget could not reserve answered {answer:?}, not a slow-down"
+            ));
+        }
+        if duo.executions.count() != ran {
+            return Err("an action refused by the local outbound budget ran".to_owned());
+        }
+        let marks = duo
+            .left_runner
+            .machine
+            .actions()
+            .unknown(&duo.right.fingerprint())
+            .str_err()?;
+        if marks.iter().any(|mark| mark.id == withheld) {
+            return Err(
+                "an action refused by the local outbound budget left an unknown mark".to_owned(),
+            );
+        }
+        clear_live_views(duo.left_runner.machine.views());
+        let again = within(
+            &duo.sim,
+            BUDGET,
+            duo.left_runner
+                .machine
+                .request(&duo.right.fingerprint(), withheld, b"answered"),
+        )
+        .await?
+        .str_err()?;
+        if !matches!(again, ActionAnswer::Ran { .. }) || duo.executions.count() != ran + 1 {
+            return Err(format!(
+                "an action refused by the local outbound budget did not run once after release: {again:?}"
+            ));
         }
         Ok(())
     })

@@ -4,7 +4,9 @@
 //! `MAX_TOOL_NAME_BYTES` bytes of ASCII letters, digits, `-` and `_`, matched exactly, and two
 //! names that are the same letters in any case are refused. Listing and invoking are both covered
 //! by `Capability::WORK`, and a listing spends no action; an allowed listing writes no audit row,
-//! and a refusal is recorded as `Act::ListingRefused`.
+//! and a refusal is recorded as `Act::ListingRefused`. A catalogue answer is charged to the peer's
+//! shared in-flight budget before it is encoded, and a listing the budget cannot admit is answered
+//! with the service's slow-down.
 
 mod wire;
 
@@ -18,6 +20,7 @@ use quinn::{Connection, Endpoint, RecvStream, Runtime, SendStream};
 use crate::identity::Fingerprint;
 use crate::peer::access::breaks_a_line;
 use crate::peer::audit::{Act, AuditLog};
+use crate::peer::budget::{BUDGET_RETRY, Budget, Direction};
 use crate::peer::connect::{Connections, ReachFault};
 use crate::peer::listings::Listings;
 use crate::peer::moment::Moment;
@@ -315,7 +318,8 @@ pub enum Listing {
     /// or its answer did not complete, or an answer arrived that this build does not read.
     NotReached,
     SlowDown {
-        /// How long until the receiver's window turns, at least `MIN_THROTTLE_WAIT`.
+        /// How long until the receiver's window turns or local capacity has room, at least
+        /// `MIN_THROTTLE_WAIT`.
         retry_after: Duration,
     },
     /// The receiving machine refused it at this step; the step is all the sender is told. A request
@@ -365,6 +369,8 @@ pub(crate) struct Tools {
     listings: Option<Arc<dyn Listings>>,
     /// The receiver's token buckets, one per peer, in memory only.
     windows: Windows,
+    /// The bytes this peer holds in flight across every service, shared with the other layers.
+    budget: Arc<Budget>,
 }
 
 impl fmt::Debug for Tools {
@@ -391,6 +397,7 @@ impl Tools {
         catalogue: Arc<Catalogue>,
         listings: Option<Arc<dyn Listings>>,
         runtime: Arc<dyn Runtime>,
+        budget: Arc<Budget>,
     ) -> Result<Self, ToolError> {
         catalogue.validate()?;
         let supplies = Supplies {
@@ -405,6 +412,7 @@ impl Tools {
             runtime,
             listings,
             windows: Windows::new(),
+            budget,
         })
     }
 
@@ -424,6 +432,15 @@ impl Tools {
             Err(ReachFault::Refused(refusal)) => return Err(refusal),
             // Nothing was named: no connection became ready within the budget.
             Err(ReachFault::NotReached) => return Ok(Listing::NotReached),
+        };
+        // Held through the answer and its decoding, until the listing leaves this layer.
+        let Some(_charge) = self
+            .budget
+            .charge(peer, Direction::Outbound, LISTING_ANSWER_BYTES)
+        else {
+            return Ok(Listing::SlowDown {
+                retry_after: BUDGET_RETRY,
+            });
         };
         let offered = {
             let _round = traffic.round();
@@ -476,7 +493,8 @@ impl Tools {
         if !wire::is_request(&bytes) {
             return Ok(());
         }
-        let answer = match self.rights.may_list_tools(&peer, &*self.floor, now)? {
+        drop(bytes);
+        let (answer, _charge) = match self.rights.may_list_tools(&peer, &*self.floor, now)? {
             // The catalogue is this machine's, whole and in declaration order.
             Admission::Allowed { pair, right, .. } => {
                 if crate::peer::listings::refuses(self.listings.as_ref(), |listings| {
@@ -499,13 +517,23 @@ impl Tools {
                         .await;
                         return Err(error);
                     }
-                    wire::product_refused()
+                    (wire::product_refused(), None)
                 } else {
-                    wire::catalogue(&self.catalogue)
+                    match self
+                        .budget
+                        .charge(&peer, Direction::Inbound, LISTING_ANSWER_BYTES)
+                    {
+                        None => (wire::slow_down(BUDGET_RETRY), None),
+                        Some(mut held) => {
+                            let answer = wire::catalogue(&self.catalogue);
+                            held.resize(answer.len());
+                            (answer, Some(held))
+                        }
+                    }
                 }
             }
-            Admission::Unbound => wire::not_ready(),
-            Admission::Refused(refusal) => wire::refused(refusal.wire_step()),
+            Admission::Unbound => (wire::not_ready(), None),
+            Admission::Refused(refusal) => (wire::refused(refusal.wire_step()), None),
         };
         stream::write_reply(&*self.runtime, send, &answer, stream::REQUEST_BUDGET).await;
         Ok(())

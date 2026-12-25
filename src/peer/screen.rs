@@ -7,7 +7,10 @@
 //! Nothing is stored: a frame exists from the capture to the sink and nowhere else.
 //! At most one frame is outstanding per view — the viewer's acknowledgement lets the next be
 //! captured — and the cap is smaller than one stream's window, so a view never starves the pair's
-//! other services. A dropped connection ends the view; it does not resume.
+//! other services. A dropped connection ends the view; it does not resume. Each live view reserves
+//! its frame's cap in the peer's shared in-flight budget when it is admitted and releases it when
+//! the view ends; a start the budget cannot admit is answered `TooManyStarts` with the shortest
+//! retry wait.
 
 mod wire;
 
@@ -28,6 +31,7 @@ use crate::hex;
 use crate::identity::{Fingerprint, PeerId};
 use crate::peer::access::{Pair, PersonName};
 use crate::peer::audit::{Act, AuditLog, Entry};
+use crate::peer::budget::{self, BUDGET_RETRY, Budget, Charge};
 use crate::peer::connect::{Connections, TRUST_POLL, Traffic};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordStore, Timestamp};
@@ -349,7 +353,8 @@ pub enum ViewRefusal {
     Locked,
     NotPermitted,
     TooManyStarts {
-        /// At least [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT), at most the window.
+        /// The start window or the peer's in-flight budget is full. At least
+        /// [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT), at most the window.
         retry_after: Duration,
     },
     TooManyViews {
@@ -377,7 +382,10 @@ impl fmt::Display for ViewRefusal {
             Self::Locked => f.write_str("the watched machine's screen is locked"),
             Self::NotPermitted => f.write_str("the watched machine may not capture"),
             Self::TooManyStarts { retry_after } => {
-                write!(f, "too many views started; try again in {retry_after:?}")
+                write!(
+                    f,
+                    "too many views started or the in-flight budget is full; try again in {retry_after:?}"
+                )
             }
             Self::TooManyViews { limit } => {
                 write!(f, "this peer already holds {limit} live views")
@@ -456,11 +464,13 @@ struct Shared {
     stopping: AtomicBool,
     wake: Signal,
     state: Mutex<Option<ViewOutcome>>,
+    charge: Mutex<Option<Charge>>,
 }
 
 impl Shared {
-    /// Build a view; `want` must already be clamped.
-    fn new(id: ViewId, peer: Fingerprint, side: Side, want: Want) -> Arc<Self> {
+    /// Build a view; `want` must already be clamped, and `charge` reserves its frame in the
+    /// peer's in-flight budget.
+    fn new(id: ViewId, peer: Fingerprint, side: Side, want: Want, charge: Charge) -> Arc<Self> {
         Arc::new(Self {
             id,
             peer,
@@ -470,7 +480,18 @@ impl Shared {
             stopping: AtomicBool::new(false),
             wake: Signal::default(),
             state: Mutex::new(None),
+            charge: Mutex::new(Some(charge)),
         })
+    }
+
+    /// Release the view's reserved frame bytes when the task serving it ends.
+    fn release_charge(&self) {
+        drop(
+            self.charge
+                .lock()
+                .expect("a view's charge is not poisoned")
+                .take(),
+        );
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<ViewOutcome>> {
@@ -524,6 +545,8 @@ impl Shared {
         let mut state = self.lock();
         if state.is_none() {
             *state = Some(outcome);
+            drop(state);
+            self.release_charge();
             true
         } else {
             false
@@ -597,6 +620,11 @@ impl ViewTable {
 
     fn release_id(&mut self, id: ViewId) {
         self.pending_ids.remove(&id);
+    }
+
+    fn release_claim(&mut self, id: ViewId, key: (PeerId, Direction)) {
+        self.release_id(id);
+        self.release(key);
     }
 
     /// Give a viewer's reserved place to `shared` if its id is still free.
@@ -715,6 +743,8 @@ pub struct Views {
     table: Mutex<ViewTable>,
     /// The start limit, one window per peer, in memory only.
     windows: Windows,
+    /// The bytes this peer holds in flight across every service, shared with the other layers.
+    budget: Arc<Budget>,
 }
 
 impl fmt::Debug for Views {
@@ -773,6 +803,7 @@ impl Views {
         frames: Option<Arc<dyn Frames>>,
         watcher: Option<Arc<dyn Watcher>>,
         runtime: Arc<dyn Runtime>,
+        budget: Arc<Budget>,
     ) -> Self {
         Self {
             // The capture this layer was handed is what serves "see the screen"; a machine
@@ -794,6 +825,7 @@ impl Views {
             runtime,
             table: Mutex::new(ViewTable::default()),
             windows: Windows::new(),
+            budget,
         }
     }
 
@@ -821,6 +853,12 @@ impl Views {
         if table.at_ceiling(peer, direction) {
             return None;
         }
+        let want = want.clamped();
+        let way = match direction {
+            Direction::Watching => budget::Direction::Outbound,
+            Direction::Watched => budget::Direction::Inbound,
+        };
+        let charge = self.budget.charge(&peer, way, want.bytes())?;
         loop {
             let id = ViewId::mint()?;
             if table.live.contains_key(&id) || table.pending_ids.contains(&id) {
@@ -832,7 +870,7 @@ impl Views {
                     pair: pair?.clone(),
                 },
             };
-            let shared = Shared::new(id, peer, side, want.clamped());
+            let shared = Shared::new(id, peer, side, want, charge);
             table.live.insert(id, shared);
             return Some(id);
         }
@@ -900,8 +938,18 @@ impl Views {
             key,
             armed: true,
         };
-        let (applied, id, send, recv) = self.ask(&traffic, want.clamped()).await?;
-        let shared = Shared::new(id, *peer, Side::Viewer, applied);
+        let asked = want.clamped();
+        let Some(mut charge) = self
+            .budget
+            .charge(peer, budget::Direction::Outbound, asked.bytes())
+        else {
+            return Err(ViewRefusal::TooManyStarts {
+                retry_after: BUDGET_RETRY,
+            });
+        };
+        let (applied, id, send, recv) = self.ask(&traffic, asked).await?;
+        charge.resize(applied.bytes());
+        let shared = Shared::new(id, *peer, Side::Viewer, applied, charge);
         if !self.table().commit_reserved(Arc::clone(&shared)) {
             return Err(ViewRefusal::DuplicateId);
         }
@@ -1160,11 +1208,11 @@ impl Views {
                 return Ok(Claimed::refused(Answer::Failed));
             }
         };
+        let applied = want.clamped();
         // The product's decision sees the peer and the view it is being asked about, before the
         // view is admitted; a panic in the supply refuses rather than grants.
         if stream::caught(|| capture.refuses(&peer, id), true) {
-            self.table().release_id(id);
-            self.table().release(key);
+            self.table().release_claim(id, key);
             if let Err(error) =
                 self.rights
                     .audit_product_refusal(now, &pair, right.capability(), None)
@@ -1176,8 +1224,22 @@ impl Views {
             }
             return Ok(Claimed::refused(Answer::RefusedByProduct));
         }
-        let applied = want.clamped();
-        let shared = Shared::new(id, peer, Side::Watched { pair: pair.clone() }, applied);
+        let Some(charge) = self
+            .budget
+            .charge(&peer, budget::Direction::Inbound, applied.bytes())
+        else {
+            self.table().release_claim(id, key);
+            return Ok(Claimed::refused(Answer::TooManyStarts {
+                retry_after: BUDGET_RETRY,
+            }));
+        };
+        let shared = Shared::new(
+            id,
+            peer,
+            Side::Watched { pair: pair.clone() },
+            applied,
+            charge,
+        );
         // The act is recorded before the view becomes live or captures anything.
         let recorded = self.rights.audit().append(&Entry {
             at: now,
@@ -1191,8 +1253,7 @@ impl Views {
             },
         });
         if let Err(error) = recorded {
-            self.table().release_id(id);
-            self.table().release(key);
+            self.table().release_claim(id, key);
             if error.deferrable() {
                 return Err(error.into());
             }

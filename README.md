@@ -168,6 +168,28 @@ read, a 4,096-entry / 1 MiB folder listing, a 32 KiB tool catalogue, retention t
 bounds (stall, silence, the waiting-transfer wait, the offer-silence threshold of six),
 pre-authentication flood bounds and the beacon's own limits stay technical.
 
+One shared ceiling bounds what one peer can have in flight at once in one direction:
+`peer::MAX_IN_FLIGHT_BYTES`, 16 MiB, across every service that holds a decoded body or a frame —
+messages, actions and their results, folder listings, reads and chunk buffers, screen frames, tool
+catalogues and transfer chunks — and it is a fixed backstop, not a `Limits` field and not a
+protocol field. The right and the floor are settled before the budget; bytes are then charged
+before the allocation, an outgoing answer or chunk reserves its room before its request leaves,
+and a charge is released when the operation completes, fails or is cancelled; a running action
+keeps its charge until its execution ends, even if the connection is lost; durable queues, action
+memories and watches have their own ceilings and are not charged. Each direction also admits at
+most 1024 operations in flight at once, so the ceiling bounds concurrent work whatever its size.
+A live screen view reserves its frame cap when admitted and releases it when the view ends.
+Exceeding the ceiling is the slow-down answer the service already carries with the shortest retry
+wait — `Answer::Throttled` for a message, `ActionAnswer::SlowDown` for an action,
+`FolderError::Limit { retry_after: Some(_) }` for a folder operation or answer,
+`ViewRefusal::TooManyStarts` for a view start, the listing slow-down for a tool catalogue, and a
+transfer waiting on the receiver's in-flight capacity (`Limit` with a retry wait); a sender whose
+own outgoing budget is full waits locally for up to `TRANSFER_WAIT` and then reports a retrying
+`TransferFailure::Limit` — never a new wire answer, so the protocol version does not move. A
+running operation is not cancelled when the ceiling is reached: new admissions are refused until
+its bytes are released. The ceiling is per peer and per direction, so one peer's in-flight bytes
+neither refuse another peer nor its own opposite direction.
+
 One root is one machine, and two roots are two peers even on one machine. The root must already exist
 and is never created. Everything the crate keeps durably is under it: `identity.key`
 (`peer::paths::identity`), `peers/<64 hex>.record` with the one lock `peers/lock`, `audit.log` with

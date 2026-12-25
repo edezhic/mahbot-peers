@@ -39,8 +39,6 @@ pub(super) const EVENT_MAGIC: &[u8] = b"mahbot-peer-folder-event";
 // A request's magic must fit whole in the `stream::PREFIX_BYTES` prefix the inbox reads.
 const _: () = assert!(REQUEST_MAGIC.len() < crate::peer::stream::PREFIX_BYTES);
 
-pub(super) const REQUEST_HEADER_BYTES: usize = REQUEST_MAGIC.len() + FRAME_HEADER_BYTES;
-
 pub(super) const EVENT_HEADER_BYTES: usize = EVENT_MAGIC.len() + FRAME_HEADER_BYTES;
 
 /// The most bytes one request frame may have: two bounded paths and every small field.
@@ -70,7 +68,8 @@ const _: () = assert!(super::MAX_FOLDER_PATH_BYTES <= u16::MAX as usize);
 // A request holds every field at its largest: a folder name, two paths, two eight-byte numbers,
 // a digest, an op and a want.
 const _: () = assert!(
-    REQUEST_HEADER_BYTES
+    REQUEST_MAGIC.len()
+        + FRAME_HEADER_BYTES
         + 8 * tlv::HEADER_BYTES
         + 1
         + super::MAX_FOLDER_NAME_BYTES

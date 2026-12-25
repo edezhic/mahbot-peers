@@ -4,6 +4,9 @@
 //! receiver stating what it holds and the sender continuing from there.
 //! The receiving machine verifies SHA-256 over the whole file.
 //! A name is never a path: `TransferName::new` refuses separators, drive designators, `.` and `..`.
+//! One chunk's buffer is charged to the peer's shared in-flight budget before it is allocated; a
+//! receiver that cannot admit it answers with a retrying limit, and a sender waits locally until
+//! its own outgoing budget has room, up to `TRANSFER_WAIT`.
 
 mod sink;
 mod wire;
@@ -28,6 +31,7 @@ use crate::identity::Fingerprint;
 use crate::peer::MIN_THROTTLE_WAIT;
 use crate::peer::access::{Label, LabelError, Pair, Right};
 use crate::peer::audit::{Act, AuditError, AuditLog, Entry};
+use crate::peer::budget::{BUDGET_RETRY, Budget, Direction};
 use crate::peer::connect::{Connections, Traffic};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp, Untrusted};
@@ -401,7 +405,8 @@ impl TransferState {
 #[non_exhaustive]
 pub enum TransferLimit {
     Transfers,
-    /// The peer started too many transfers in one `TRANSFER_START_WINDOW`.
+    /// The peer started too many transfers in one `TRANSFER_START_WINDOW`, or an in-flight
+    /// budget had no room for another chunk.
     Starts,
     Resumes,
     /// The place holds what [`MAX_UNFINISHED_BYTES`] allows, and a person there clears it.
@@ -409,9 +414,10 @@ pub enum TransferLimit {
 }
 
 impl TransferLimit {
-    /// The two rates ask this machine to ask again in a while. The count of running transfers ends
-    /// it, because this machine's own ceiling refuses a new place locally; a full place ends it
-    /// because nothing the sender does clears it.
+    /// The retryable limits ask this machine to ask again in a while: a rate window, or an
+    /// in-flight budget. The count of running transfers ends it, because this machine's own
+    /// ceiling refuses a new place locally; a full place ends it because nothing the sender does
+    /// clears it.
     const fn throttles(self) -> bool {
         matches!(self, Self::Starts | Self::Resumes)
     }
@@ -421,7 +427,7 @@ impl fmt::Display for TransferLimit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Transfers => "the limit on running transfers",
-            Self::Starts => "the limit on how often transfers may be started",
+            Self::Starts => "the limit on transfer starts or in-flight capacity",
             Self::Resumes => "the limit on how often a transfer may be resumed",
             Self::Unfinished => "the bound on the unfinished files a machine keeps",
         })
@@ -443,8 +449,8 @@ pub enum TransferFailure {
     NotRecorded,
     Limit {
         which: TransferLimit,
-        /// The wait the receiving machine named, clamped to what this machine honours; it has
-        /// ended, so nothing acts on it.
+        /// The wait named with the limit, clamped to what this machine honours; it has ended, so
+        /// nothing acts on it.
         retry_after: Option<Duration>,
     },
     Conflict,
@@ -743,6 +749,10 @@ enum Attempt {
         took: bool,
         have: u64,
     },
+    /// Local capacity is full: no offer left, so the transfer waits without a peer fault.
+    Pause {
+        after: Duration,
+    },
 }
 
 enum Decided {
@@ -844,6 +854,8 @@ pub struct Transfers {
     deciding: Mutex<BTreeSet<(Fingerprint, TransferName)>>,
     windows: Windows,
     resumes: Windows,
+    /// The bytes this peer holds in flight across every service, shared with the other layers.
+    budget: Arc<Budget>,
 }
 
 impl fmt::Debug for Transfers {
@@ -979,6 +991,7 @@ impl Transfers {
         moment: Arc<dyn Moment>,
         sink: Option<Arc<dyn Sink>>,
         runtime: Arc<dyn Runtime>,
+        budget: Arc<Budget>,
     ) -> Self {
         Self {
             // The file sink this layer was handed is what serves "put files on me": a machine
@@ -1001,6 +1014,7 @@ impl Transfers {
             deciding: Mutex::new(BTreeSet::new()),
             windows: Windows::new(),
             resumes: Windows::new(),
+            budget,
         }
     }
 
@@ -1284,6 +1298,22 @@ impl Transfers {
                 .await;
             match attempt {
                 Attempt::Done(state) => return state,
+                Attempt::Pause { after } => {
+                    if !shared.stopped() {
+                        shared.set(TransferState::Throttled { retry_after: after });
+                    }
+                    if self.pause(shared, after).await {
+                        return TransferState::Stopped;
+                    }
+                    let now = self.runtime.now();
+                    bounds.spent_waiting(now);
+                    if bounds.waited_out() {
+                        return TransferState::failed(TransferFailure::Limit {
+                            which: TransferLimit::Starts,
+                            retry_after: Some(after),
+                        });
+                    }
+                }
                 Attempt::Wait {
                     which,
                     after,
@@ -1400,6 +1430,16 @@ impl Transfers {
         offered: bool,
     ) -> Attempt {
         let _round = traffic.round();
+        // One chunk's buffer is charged before the attempt can allocate it; local capacity pauses
+        // the attempt without an offer reaching the pair.
+        let Some(_charge) = self
+            .budget
+            .charge(peer, Direction::Outbound, TRANSFER_CHUNK)
+        else {
+            return Attempt::Pause {
+                after: BUDGET_RETRY,
+            };
+        };
         let connection = traffic.connection();
         let opened = timeout(&*self.runtime, TRANSFER_ANSWER_BUDGET, connection.open_bi()).await;
         let Some(Ok((mut send, mut recv))) = opened else {
@@ -1690,6 +1730,11 @@ impl Transfers {
 
     /// Answer one offer on `send`/`recv`, whose first bytes are `prefix`. The connection's
     /// presented key was checked by the inbox that called this.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one offer's life is the read, the claim, the decision, the budget charge and \
+                  the answer, each with the bound that ends it"
+    )]
     pub(crate) async fn receive(
         &self,
         peer: Fingerprint,
@@ -1741,6 +1786,20 @@ impl Transfers {
         }
         match self.judge(&peer, now, &offer, &key)? {
             Decided::Go(run) => {
+                let Some(_charge) = self
+                    .budget
+                    .charge(&peer, Direction::Inbound, TRANSFER_CHUNK)
+                else {
+                    return answer(
+                        &*self.runtime,
+                        send,
+                        &TransferAnswer::Limit {
+                            which: TransferLimit::Starts,
+                            retry_after: Some(BUDGET_RETRY),
+                        },
+                    )
+                    .await;
+                };
                 // This machine's running place for the peer and the transfer's record are one
                 // decision, taken before the first byte moves, so two offers arriving together
                 // cannot both take the last place.

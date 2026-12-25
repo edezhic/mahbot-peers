@@ -19,6 +19,12 @@
 //! sorts a listing by name and bounds it, and never decides what a change means. The product's
 //! folder is the security boundary — the library proves only that a file name is a relative
 //! sequence of ordinary components and that a folder name is a short printable ASCII label.
+//! A listing, a read and a chunk buffer are charged to the peer's shared in-flight budget after
+//! the right and the floor are settled; an operation the budget cannot admit is answered
+//! `SlowDown` with the shortest retry wait. The request frame itself is bounded and read before
+//! the capability is known, so it is not charged; the right and the floor precede the budget. An
+//! outgoing answer frame or chunk buffer reserves its bytes before its request leaves, so a local
+//! budget refusal fails with a retrying `Limit` without attempting anything at the peer.
 
 mod wire;
 
@@ -37,6 +43,7 @@ use crate::identity::{Fingerprint, PeerId};
 use crate::peer::MIN_THROTTLE_WAIT;
 use crate::peer::access::{Pair, Right, breaks_a_line};
 use crate::peer::audit::{Act, AuditError, AuditLog, Entry};
+use crate::peer::budget::{BUDGET_RETRY, Budget, Charge, Direction};
 use crate::peer::connect::{Connections, REACH_BUDGET, ReachFault, TRUST_POLL, Traffic};
 use crate::peer::listings::Listings;
 use crate::peer::moment::Moment;
@@ -76,6 +83,15 @@ pub const MAX_FOLDER_ENTRIES: usize = 4096;
 /// The most bytes an encoded listing may take.
 pub const MAX_FOLDER_LISTING_BYTES: usize = 1024 * 1024;
 
+/// The most memory a listing returned by a product can hold before it is encoded: one full path
+/// and one entry per name.
+const MAX_FOLDER_LISTING_HELD_BYTES: usize =
+    MAX_FOLDER_ENTRIES * (MAX_FOLDER_PATH_BYTES + std::mem::size_of::<FolderEntry>());
+
+/// The most memory a cloned folder-name list and its encoded answer can hold together.
+const FOLDERS_ANSWER_HELD_BYTES: usize = wire::FOLDERS_ANSWER_CAP
+    + MAX_FOLDERS * (std::mem::size_of::<FolderName>() + MAX_FOLDER_NAME_BYTES);
+
 /// The most bytes one read may ask for.
 pub const MAX_FILE_READ_BYTES: usize = 256 * 1024;
 
@@ -107,6 +123,14 @@ const _: () = assert!(
     "the shortest wait a folder start can name is longer than its window"
 );
 const _: () = assert!(MAX_FOLDER_COMPONENT_BYTES < MAX_FOLDER_PATH_BYTES);
+const _: () = assert!(
+    crate::peer::MAX_IN_FLIGHT_BYTES >= MAX_FOLDER_LISTING_HELD_BYTES,
+    "one full listing must fit in one peer's in-flight budget"
+);
+const _: () = assert!(crate::peer::MAX_IN_FLIGHT_BYTES >= wire::LISTING_ANSWER_CAP);
+const _: () = assert!(crate::peer::MAX_IN_FLIGHT_BYTES >= wire::READ_ANSWER_CAP);
+const _: () = assert!(crate::peer::MAX_IN_FLIGHT_BYTES >= wire::FOLDERS_ANSWER_CAP);
+const _: () = assert!(crate::peer::MAX_IN_FLIGHT_BYTES >= FOLDERS_ANSWER_HELD_BYTES);
 const _: () = assert!(
     MAX_FOLDER_STARTS as usize > MAX_FOLDER_ENTRIES,
     "a full folder walk must fit in one start window"
@@ -185,6 +209,11 @@ impl FolderPath {
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
         self.0.as_bytes()
+    }
+
+    /// The bytes this path's buffer holds, for in-flight accounting.
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.0.capacity()
     }
 }
 
@@ -666,10 +695,7 @@ impl fmt::Display for FolderError {
             Self::PairGone => f.write_str("the pair is gone"),
             Self::Lagged => f.write_str("the watch fell behind and lost changes"),
             Self::Limit { retry_after } => match retry_after {
-                Some(after) => write!(
-                    f,
-                    "the peer is limiting this operation; retry after {after:?}"
-                ),
+                Some(after) => write!(f, "this operation is limited; retry after {after:?}"),
                 None => f.write_str("the peer's folder cannot take this operation now"),
             },
             Self::Unauthorised => {
@@ -1099,6 +1125,8 @@ pub(crate) struct Folders {
     runtime: Arc<dyn Runtime>,
     windows: Windows,
     watches: Mutex<WatchTable>,
+    /// The bytes this peer holds in flight across every service, shared with the other layers.
+    budget: Arc<Budget>,
 }
 
 impl fmt::Debug for Folders {
@@ -1128,6 +1156,7 @@ impl Folders {
         fetch_sinks: Vec<(FolderName, Arc<dyn FolderSink>)>,
         listings: Option<Arc<dyn Listings>>,
         runtime: Arc<dyn Runtime>,
+        budget: Arc<Budget>,
     ) -> Self {
         let has_folders = !folders.is_empty();
         let supplies = Supplies {
@@ -1145,6 +1174,7 @@ impl Folders {
             runtime,
             windows: Windows::new(),
             watches: Mutex::new(WatchTable::default()),
+            budget,
         }
     }
 
@@ -1286,6 +1316,17 @@ impl Folders {
         Ok(())
     }
 
+    /// Answer a request the shared in-flight budget cannot admit.
+    async fn budget_limit(&self, send: SendStream) -> Result<(), FolderError> {
+        self.answer(
+            send,
+            &wire::Answer::SlowDown {
+                retry_after: BUDGET_RETRY,
+            },
+        )
+        .await
+    }
+
     /// Append an operation's audit row before its effect, answering Unauthorised if it fails.
     async fn audit_row(
         &self,
@@ -1341,10 +1382,16 @@ impl Folders {
     async fn ask(
         &self,
         traffic: &Traffic,
+        peer: &Fingerprint,
         request: &wire::Request,
         answer_cap: usize,
         deadline: Instant,
-    ) -> Result<wire::Reply, FolderError> {
+    ) -> Result<(wire::Reply, Charge), FolderError> {
+        // Reserve the answer's room before the request leaves, so a local budget refusal means
+        // nothing was attempted at the peer.
+        let Some(mut charge) = self.budget.charge(peer, Direction::Outbound, answer_cap) else {
+            return Err(budget_wait());
+        };
         let runtime = &*self.runtime;
         let (mut send, mut recv) = self.send_request(traffic, request, deadline).await?;
         let _ = send.finish();
@@ -1355,7 +1402,9 @@ impl Folders {
                 return Err(error);
             }
         };
-        wire::decode_reply(&frame).ok_or(FolderError::Malformed)
+        charge.resize(frame.len());
+        let reply = wire::decode_reply(&frame).ok_or(FolderError::Malformed)?;
+        Ok((reply, charge))
     }
 
     /// Ask `peer` for its named folder's listing.
@@ -1368,9 +1417,10 @@ impl Folders {
     ) -> Result<Vec<FolderEntry>, FolderError> {
         let (traffic, deadline) = self.reach(connections, endpoint, peer).await?;
         let _round = traffic.round();
-        let answer = self
+        let (answer, _charge) = self
             .ask(
                 &traffic,
+                peer,
                 &wire::Request::List {
                     folder: folder.clone(),
                 },
@@ -1409,9 +1459,10 @@ impl Folders {
     ) -> Result<Vec<FolderName>, FolderError> {
         let (traffic, deadline) = self.reach(connections, endpoint, peer).await?;
         let _round = traffic.round();
-        let answer = self
+        let (answer, _charge) = self
             .ask(
                 &traffic,
+                peer,
                 &wire::Request::ListFolders,
                 wire::FOLDERS_ANSWER_CAP,
                 deadline,
@@ -1455,9 +1506,10 @@ impl Folders {
         let want = u32::try_from(length).expect("a read length is bounded by MAX_FILE_READ_BYTES");
         let (traffic, deadline) = self.reach(connections, endpoint, peer).await?;
         let _round = traffic.round();
-        let answer = answer_of(
-            self.ask(
+        let (reply, _charge) = self
+            .ask(
                 &traffic,
+                peer,
                 &wire::Request::Read {
                     folder: folder.clone(),
                     name: name.clone(),
@@ -1467,9 +1519,8 @@ impl Folders {
                 wire::READ_ANSWER_CAP,
                 deadline,
             )
-            .await?,
-        )
-        .ok_or(FolderError::Malformed)?;
+            .await?;
+        let answer = answer_of(reply).ok_or(FolderError::Malformed)?;
         match answer {
             wire::Answer::Read { bytes, eof } => {
                 if bytes.len() > length {
@@ -1520,6 +1571,12 @@ impl Folders {
             length,
             digest,
             replace,
+        };
+        let Some(_charge) = self
+            .budget
+            .charge(peer, Direction::Outbound, TRANSFER_CHUNK)
+        else {
+            return Err(budget_wait());
         };
         let (mut send, mut recv) = self.send_request(&traffic, &request, deadline).await?;
         let answer = match read_answer(runtime, &mut recv, deadline).await {
@@ -1625,11 +1682,10 @@ impl Folders {
     ) -> Result<(), FolderError> {
         let (traffic, deadline) = self.reach(connections, endpoint, peer).await?;
         let _round = traffic.round();
-        let answer = answer_of(
-            self.ask(&traffic, request, wire::ANSWER_CAP, deadline)
-                .await?,
-        )
-        .ok_or(FolderError::Malformed)?;
+        let (reply, _charge) = self
+            .ask(&traffic, peer, request, wire::ANSWER_CAP, deadline)
+            .await?;
+        let answer = answer_of(reply).ok_or(FolderError::Malformed)?;
         match answer {
             wire::Answer::Complete => {
                 traffic.took();
@@ -1708,6 +1764,12 @@ impl Folders {
         let request = wire::Request::Fetch {
             folder: folder.clone(),
             name: name.clone(),
+        };
+        let Some(_charge) = self
+            .budget
+            .charge(peer, Direction::Outbound, TRANSFER_CHUNK)
+        else {
+            return Err(budget_wait());
         };
         let (mut send, mut recv) = self.send_request(&traffic, &request, deadline).await?;
         let answer = match read_answer(runtime, &mut recv, deadline).await {
@@ -1924,14 +1986,8 @@ impl Folders {
                 .answer(send, &wire::Answer::SlowDown { retry_after })
                 .await;
         }
-        let request = match read_request(
-            &*self.runtime,
-            &mut recv,
-            prefix,
-            self.runtime.now() + stream::REQUEST_BUDGET,
-        )
-        .await
-        {
+        let deadline = self.runtime.now() + stream::REQUEST_BUDGET;
+        let request = match read_request(&*self.runtime, &mut recv, prefix, deadline).await {
             Ok(request) => request,
             Err(FolderError::Malformed) => {
                 return self.answer(send, &wire::Answer::Malformed).await;
@@ -1990,17 +2046,32 @@ impl Folders {
         else {
             return Ok(());
         };
+        let Some(mut charge) =
+            self.budget
+                .charge(&peer, Direction::Inbound, MAX_FOLDER_LISTING_HELD_BYTES)
+        else {
+            return self.budget_limit(send).await;
+        };
         let mut entries = match folder_listing(backing) {
             Ok(entries) => entries,
             Err(answer) => {
                 return self.answer(send, &answer).await;
             }
         };
+        if !charge.resize(listing_held(&entries, entries.capacity())) {
+            drop(entries);
+            return self.budget_limit(send).await;
+        }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         let Ok(listing) = wire::encode_listing(&entries) else {
             return self.answer(send, &wire::Answer::TooLarge).await;
         };
         let count = u64::try_from(entries.len()).unwrap_or(u64::MAX);
+        drop(entries);
+        if !charge.resize(listing.len()) {
+            drop(listing);
+            return self.budget_limit(send).await;
+        }
         let act = Act::FolderListed {
             pair,
             capability: right.capability(),
@@ -2160,6 +2231,12 @@ impl Folders {
         }) {
             return self.refuse_product(&pair, &right, None, now, send).await;
         }
+        let Some(mut charge) =
+            self.budget
+                .charge(&peer, Direction::Inbound, FOLDERS_ANSWER_HELD_BYTES)
+        else {
+            return self.budget_limit(send).await;
+        };
         let names: Vec<FolderName> = self.folders.keys().cloned().collect();
         let count = u64::try_from(names.len()).unwrap_or(u64::MAX);
         let act = Act::FolderListed {
@@ -2172,6 +2249,8 @@ impl Folders {
         };
         let send = self.audit_row(now, act, send).await?;
         let answer = wire::encode_folders_answer(&names);
+        drop(names);
+        charge.resize(answer.len());
         stream::write_reply(&*self.runtime, send, &answer, FOLDER_ANSWER_BUDGET).await;
         Ok(())
     }
@@ -2204,17 +2283,20 @@ impl Folders {
         if want_usize > MAX_FILE_READ_BYTES {
             return self.answer(send, &wire::Answer::TooLarge).await;
         }
-        let mut bytes = Vec::with_capacity(want_usize);
-        let mut buffer = vec![0u8; TRANSFER_CHUNK];
+        let Some(_charge) = self.budget.charge(&peer, Direction::Inbound, want_usize) else {
+            return self.budget_limit(send).await;
+        };
+        let mut bytes = vec![0u8; want_usize];
+        let mut filled = 0usize;
         let mut eof = false;
         let mut missing = false;
         let mut last = self.runtime.now();
-        while bytes.len() < want_usize {
-            let room = (want_usize - bytes.len()).min(TRANSFER_CHUNK);
-            let at = offset.saturating_add(u64::try_from(bytes.len()).unwrap_or(0));
-            match stream::read_of(|| folder.read(&name, at, &mut buffer[..room])) {
+        while filled < want_usize {
+            let room = (want_usize - filled).min(TRANSFER_CHUNK);
+            let at = offset.saturating_add(u64::try_from(filled).unwrap_or(0));
+            match stream::read_of(|| folder.read(&name, at, &mut bytes[filled..filled + room])) {
                 Read::Bytes(count) if count > 0 && count <= room => {
-                    bytes.extend_from_slice(&buffer[..count]);
+                    filled += count;
                     last = self.runtime.now();
                 }
                 Read::Ended => {
@@ -2241,6 +2323,7 @@ impl Folders {
                 }
             }
         }
+        bytes.truncate(filled);
         if missing {
             let answer = if bytes.is_empty() {
                 wire::Answer::Missing
@@ -2313,6 +2396,13 @@ impl Folders {
         if held.bytes > length {
             return self.answer(send, &wire::Answer::Malformed).await;
         }
+        let Some(_charge) = self.budget.charge(
+            &peer,
+            Direction::Inbound,
+            if length > 0 { TRANSFER_CHUNK } else { 0 },
+        ) else {
+            return self.budget_limit(send).await;
+        };
         let act = if replace {
             Act::FileReplaced {
                 pair: pair.clone(),
@@ -2432,6 +2522,9 @@ impl Folders {
         else {
             return Ok(());
         };
+        let Some(_charge) = self.budget.charge(&peer, Direction::Inbound, 0) else {
+            return self.budget_limit(send).await;
+        };
         if let Some(answer) = holds_answer(folder, &name, Presence::Held) {
             return self.answer(send, &answer).await;
         }
@@ -2478,6 +2571,9 @@ impl Folders {
             .await?
         else {
             return Ok(());
+        };
+        let Some(_charge) = self.budget.charge(&peer, Direction::Inbound, 0) else {
+            return self.budget_limit(send).await;
         };
         if let Some(answer) = holds_answer(folder, &from, Presence::Held) {
             return self.answer(send, &answer).await;
@@ -2537,18 +2633,35 @@ impl Folders {
         else {
             return Ok(());
         };
+        let Some(mut listing_charge) =
+            self.budget
+                .charge(&peer, Direction::Inbound, MAX_FOLDER_LISTING_HELD_BYTES)
+        else {
+            return self.budget_limit(send).await;
+        };
         let entries = match folder_listing(folder) {
             Ok(entries) => entries,
             Err(answer) => {
                 return self.answer(send, &answer).await;
             }
         };
+        if !listing_charge.resize(listing_held(&entries, entries.capacity())) {
+            drop(entries);
+            return self.budget_limit(send).await;
+        }
         let Some(entry) = entries.into_iter().find(|entry| entry.name == name) else {
             return self.answer(send, &wire::Answer::Missing).await;
         };
+        listing_charge.resize(entry_held(&entry));
         if entry.size > MAX_TRANSFER_BYTES {
             return self.answer(send, &wire::Answer::TooLarge).await;
         }
+        let Some(_chunk_charge) = self
+            .budget
+            .charge(&peer, Direction::Inbound, TRANSFER_CHUNK)
+        else {
+            return self.budget_limit(send).await;
+        };
         let act = Act::FileFetched {
             pair: pair.clone(),
             capability: right.capability(),
@@ -2759,6 +2872,12 @@ fn frame_error(fault: stream::FrameFault) -> FolderError {
     }
 }
 
+fn budget_wait() -> FolderError {
+    FolderError::Limit {
+        retry_after: Some(BUDGET_RETRY),
+    }
+}
+
 async fn read_answer_frame(
     runtime: &dyn Runtime,
     recv: &mut RecvStream,
@@ -2769,6 +2888,7 @@ async fn read_answer_frame(
         .await
         .map_err(frame_error)
 }
+
 async fn read_answer(
     runtime: &dyn Runtime,
     recv: &mut RecvStream,
@@ -2899,4 +3019,18 @@ fn folder_listing(folder: &dyn Folder) -> Result<Vec<FolderEntry>, wire::Answer>
         return Err(wire::Answer::TooManyEntries);
     }
     Ok(entries)
+}
+
+/// The memory one returned entry holds.
+fn entry_held(entry: &FolderEntry) -> usize {
+    std::mem::size_of::<FolderEntry>() + entry.name.held_bytes()
+}
+
+/// The memory a returned listing holds: its entry buffer at `capacity` and every name buffer.
+fn listing_held(entries: &[FolderEntry], capacity: usize) -> usize {
+    capacity * std::mem::size_of::<FolderEntry>()
+        + entries
+            .iter()
+            .map(|entry| entry.name.held_bytes())
+            .sum::<usize>()
 }

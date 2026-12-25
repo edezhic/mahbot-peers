@@ -7,8 +7,11 @@
 //! `MAX_EXECUTED` executed identifiers and `MAX_UNKNOWN` unknown marks in memory and on disk, and
 //! its file at most `MAX_ACTIONS_BYTES`; unknown marks drop the oldest at their cap and expired
 //! entries are trimmed whenever the memory is touched. The receiver admits at most
-//! `MAX_ACTIONS_PER_WINDOW` actions per peer in each `ACTION_WINDOW`, in memory only. There is no
-//! queue and no retry: an action runs live.
+//! `MAX_ACTIONS_PER_WINDOW` actions per peer in each `ACTION_WINDOW`, in memory only. A received
+//! frame and the answer built for it are charged to the peer's shared in-flight budget before
+//! they are held; a budget that cannot admit an action or its outgoing answer answers `SlowDown`
+//! with the shortest retry wait without sending anything. There is no queue and no retry: an
+//! action runs live.
 
 mod store;
 mod wire;
@@ -30,6 +33,7 @@ use crate::identity::Fingerprint;
 use crate::peer::FramingFault;
 use crate::peer::access::{Pair, Right};
 use crate::peer::audit::{Act, AuditError, AuditLog, Entry};
+use crate::peer::budget::{BUDGET_RETRY, Budget, Charge, Direction};
 use crate::peer::connect::{Connections, DIAL_BUDGET, REQUEST_RECORD_READ, Traffic, Unvouched};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp};
@@ -320,7 +324,7 @@ pub enum ActionAnswer {
     /// The action may have run and its result did not come back within the bound.
     Unknown,
     SlowDown {
-        /// How long until the receiver's window turns: at least
+        /// How long until a window turns or an in-flight budget has room: at least
         /// [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT), at most `ACTION_WINDOW`.
         retry_after: Duration,
     },
@@ -450,6 +454,8 @@ pub struct Actions {
     store: store::ActionStore,
     /// The receiver's token buckets, one per peer, in memory only.
     windows: Windows,
+    /// The bytes this peer holds in flight across every service, shared with the other layers.
+    budget: Arc<Budget>,
 }
 
 impl fmt::Debug for Actions {
@@ -477,6 +483,7 @@ impl Actions {
         executor: Option<Arc<dyn Executor>>,
         catalogue: Arc<Catalogue>,
         runtime: Arc<dyn Runtime>,
+        budget: Arc<Budget>,
     ) -> Result<Self, ActionError> {
         let store = store::ActionStore::open(root)?;
         let supplies = Supplies {
@@ -492,6 +499,7 @@ impl Actions {
             runtime,
             store,
             windows: Windows::new(),
+            budget,
         })
     }
 
@@ -562,14 +570,29 @@ impl Actions {
         let traffic = Self::reachable(connections, endpoint, peer, reaching).await?;
         let offered = {
             let _round = traffic.round();
-            offer(&*self.runtime, traffic.connection(), &action, deadline).await
+            offer(
+                &*self.runtime,
+                traffic.connection(),
+                &action,
+                deadline,
+                &self.budget,
+                peer,
+            )
+            .await
         };
-        let answer = match offered {
+        // Held until the answer is handed back, covering its decoded bytes.
+        let (answer, _charge) = match offered {
             // The frame may be whole and unanswered, so the mark is a trace, not the answer.
-            Offered::NoAnswer => ActionAnswer::Unknown,
+            Offered::NoAnswer => (ActionAnswer::Unknown, None),
             // The request may not have left this machine: this layer keeps no mark for it.
             Offered::NotSent => return Err(ActionError::NotSent { peer: *peer }),
-            Offered::Answer(answer) => answer,
+            Offered::Throttled => (
+                ActionAnswer::SlowDown {
+                    retry_after: BUDGET_RETRY,
+                },
+                None,
+            ),
+            Offered::Answer(answer, charge) => (answer, Some(charge)),
         };
         // An `Unknown` answer takes the same durable trace as a lost one: it may have run.
         if matches!(answer, ActionAnswer::Unknown) {
@@ -672,12 +695,37 @@ impl Actions {
             }
         };
         let deadline = self.runtime.now() + ACTION_TRANSFER_BUDGET;
-        let bytes = match stream::read_frame(
+        let head = match stream::read_frame_head(
             &*self.runtime,
             &mut recv,
             ACTION_MAGIC,
             MAX_ACTION_FRAME_BYTES,
             prefix,
+            deadline,
+        )
+        .await
+        {
+            Ok(head) => head,
+            Err(stream::FrameFault::Malformed) => {
+                return reply(&*self.runtime, send, &ActionAnswer::Unreadable).await;
+            }
+            Err(stream::FrameFault::Lost | stream::FrameFault::NotReached) => return Ok(()),
+        };
+        let Some(charge) = self.budget.charge(&peer, Direction::Inbound, head.total) else {
+            return reply(
+                &*self.runtime,
+                send,
+                &ActionAnswer::SlowDown {
+                    retry_after: BUDGET_RETRY,
+                },
+            )
+            .await;
+        };
+        let bytes = match stream::read_frame_body(
+            &*self.runtime,
+            &mut recv,
+            head.bytes,
+            head.total,
             deadline,
         )
         .await
@@ -692,7 +740,8 @@ impl Actions {
             return reply(&*self.runtime, send, &ActionAnswer::Unreadable).await;
         };
         drop(bytes);
-        self.decide_and_run(peer, action, allowed, now, send).await
+        self.decide_and_run(peer, action, allowed, now, send, charge)
+            .await
     }
 
     /// Decide one decoded action and run it if it may be run, answering the sender. The right and
@@ -704,6 +753,7 @@ impl Actions {
         (pair, right, since): (Pair, Right, Option<Timestamp>),
         now: Timestamp,
         send: SendStream,
+        charge: Charge,
     ) -> Result<(), ActionError> {
         // The right and the floor settled first, so a peer without "work on me" is refused there
         // whatever kind it names; an undeclared name is its own answer, an unknown kind refused.
@@ -782,15 +832,17 @@ impl Actions {
             body: action.into_body(),
             tool: tool.map(|tool| tool.name().to_owned()),
         };
-        self.run(execution, since, send).await
+        self.run(execution, since, send, charge).await
     }
 
-    /// Run one recorded action and answer exactly once on `send`.
+    /// Run one recorded action and answer exactly once on `send`; the execution's charge is held
+    /// until the run ends, however it ends.
     async fn run(
         &self,
         execution: Execution,
         since: Option<Timestamp>,
         send: SendStream,
+        mut charge: Charge,
     ) -> Result<(), ActionError> {
         let peer = execution.peer;
         let id = execution.id;
@@ -808,7 +860,9 @@ impl Actions {
         .await;
         match ran {
             Some(Ok(Executed::Ran { result })) => {
-                let answer = if result.len() > MAX_RESULT_BYTES {
+                let answer = if result.len() > MAX_RESULT_BYTES || !charge.resize(result.len()) {
+                    drop(result);
+                    charge.resize(0);
                     ActionAnswer::RanNotCarried
                 } else {
                     ActionAnswer::Ran { result }
@@ -916,40 +970,53 @@ impl Actions {
 
 /// What became of one offer on the wire.
 enum Offered {
+    /// Local in-flight capacity could not reserve the answer before anything was sent.
+    Throttled,
     /// The request may not have left whole: no stream opened, or the write did not finish.
     NotSent,
     /// The whole frame went out and no answer came back, or the answer is not one this build reads.
     NoAnswer,
-    Answer(ActionAnswer),
+    Answer(ActionAnswer, Charge),
 }
 
-/// Offer one action over `connection` and read the answer.
+/// Offer one action over `connection` and read the answer, reserving the peer's outgoing budget
+/// for the answer frame before the request leaves.
 async fn offer(
     runtime: &dyn Runtime,
     connection: &quinn::Connection,
     action: &Action,
     deadline: Instant,
+    budget: &Arc<Budget>,
+    peer: &Fingerprint,
 ) -> Offered {
-    match stream::exchange(
+    let Some(mut charge) = budget.charge(peer, Direction::Outbound, ACTION_ANSWER_BYTES) else {
+        return Offered::Throttled;
+    };
+    let exchanged = stream::exchange(
         runtime,
         connection,
         &action.encode(),
         ACTION_ANSWER_BYTES,
         deadline,
     )
-    .await
-    {
-        stream::Exchange::NotSent => Offered::NotSent,
-        stream::Exchange::Sent { answer: None } => Offered::NoAnswer,
-        // The whole frame went out; an answer this build cannot read is no answer.
+    .await;
+    let (bytes, incomplete) = match exchanged {
+        stream::Exchange::NotSent => return Offered::NotSent,
+        stream::Exchange::Sent { answer: None } => return Offered::NoAnswer,
+        stream::Exchange::Answered(bytes) => (bytes, true),
         stream::Exchange::Sent {
             answer: Some(bytes),
-        } => ActionAnswer::decode(&bytes).map_or(Offered::NoAnswer, Offered::Answer),
-        // The write did not finish, so the frame may not have been whole.
-        stream::Exchange::Answered(bytes) => {
-            ActionAnswer::decode(&bytes).map_or(Offered::NotSent, Offered::Answer)
-        }
-    }
+        } => (bytes, false),
+    };
+    let Ok(answer) = ActionAnswer::decode(&bytes) else {
+        return if incomplete {
+            Offered::NotSent
+        } else {
+            Offered::NoAnswer
+        };
+    };
+    charge.resize(bytes.len());
+    Offered::Answer(answer, charge)
 }
 
 /// Write one answer back under the transfer's allowance, so a four-mebibyte result is not cut off

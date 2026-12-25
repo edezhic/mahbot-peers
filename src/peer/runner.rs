@@ -19,6 +19,7 @@ use crate::net::Transport;
 use crate::peer::access::{Binding, Capability, Claim, Label, Right};
 use crate::peer::actions::{ActionAnswer, ActionError, ActionId, Actions, Executor};
 use crate::peer::audit::{AuditError, AuditLog};
+use crate::peer::budget::Budget;
 use crate::peer::connect::{Connections, MACHINE_GONE_CAUSE};
 use crate::peer::folder::{
     Fetched, FileRead, Folder, FolderChange, FolderConfigError, FolderEntry, FolderError,
@@ -598,6 +599,7 @@ fn open_layers(
     catalogue: Arc<Catalogue>,
     supplies: Supplies,
 ) -> Result<Layers, MachineError> {
+    let budget = Arc::new(Budget::new());
     let messages = Arc::new(Messages::open(
         &config.root,
         store.clone(),
@@ -606,6 +608,7 @@ fn open_layers(
         Arc::clone(&config.moment),
         config.deliveries.clone(),
         Arc::clone(&config.runtime),
+        Arc::clone(&budget),
     )?);
     let actions = Arc::new(Actions::open(
         &config.root,
@@ -616,6 +619,7 @@ fn open_layers(
         config.executor.clone(),
         Arc::clone(&catalogue),
         Arc::clone(&config.runtime),
+        Arc::clone(&budget),
     )?);
     let tools = Arc::new(Tools::open(
         store.clone(),
@@ -626,6 +630,7 @@ fn open_layers(
         catalogue,
         config.listings.clone(),
         Arc::clone(&config.runtime),
+        Arc::clone(&budget),
     )?);
     let transfers = Arc::new(Transfers::open(
         store.clone(),
@@ -634,6 +639,7 @@ fn open_layers(
         Arc::clone(&config.moment),
         config.sink.clone(),
         Arc::clone(&config.runtime),
+        Arc::clone(&budget),
     ));
     let mut inbox = Inbox::new(
         Arc::clone(&messages),
@@ -655,6 +661,7 @@ fn open_layers(
         config.frames.clone(),
         config.watcher.clone(),
         Arc::clone(&config.runtime),
+        Arc::clone(&budget),
     ));
     inbox = inbox.with_screens(Arc::clone(&views));
     let folders = Arc::new(Folders::open(
@@ -666,6 +673,7 @@ fn open_layers(
         config.fetch_sinks.clone(),
         config.listings.clone(),
         Arc::clone(&config.runtime),
+        Arc::clone(&budget),
     ));
     let streams = Arc::new(Streams::open(
         store.clone(),

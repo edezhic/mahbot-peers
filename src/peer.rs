@@ -25,6 +25,7 @@ pub(crate) mod tools;
 pub(crate) mod transfer;
 
 pub(crate) mod binding;
+pub(crate) mod budget;
 pub(crate) mod connect;
 pub(crate) mod inbox;
 pub(crate) mod listings;
@@ -41,6 +42,7 @@ pub(crate) mod wake;
 pub(crate) mod window;
 
 pub(crate) use binding::PROTOCOL_VERSION;
+pub use budget::MAX_IN_FLIGHT_BYTES;
 
 /// A frame's opening is its magic then this byte, and an answer's magic extends its request's on
 /// purpose, so the byte is a form and not a version: the protocol's one version is

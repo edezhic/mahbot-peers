@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use mahbot_peers::internals::peer::screen::{clear_live_views, seed_live_view};
 use mahbot_peers::peer::{
-    Act, Capability, Direction, Label, MAX_VIEWS, MIN_INTERVAL, Pair, PersonName, Refusal, View,
-    ViewOutcome, ViewRefusal, ViewState, Want,
+    Act, Capability, Direction, Label, MAX_IN_FLIGHT_BYTES, MAX_VIEWS, MIN_INTERVAL,
+    MIN_THROTTLE_WAIT, Pair, PersonName, Refusal, View, ViewOutcome, ViewRefusal, ViewState, Want,
 };
 
 use crate::clock::block_on;
@@ -18,6 +18,10 @@ use super::support::{StrErr, audit_acts};
 
 /// Crosses the fill loop's 16 KiB chunk boundary without carrying a 4 MiB frame in the standard run.
 const FRAME_BYTES: usize = 128 * 1024;
+
+/// The frame cap the ceiling witness seeds so every one of `MAX_VIEWS` views fits inside the
+/// shared in-flight budget.
+const SEED_BYTES: usize = MAX_IN_FLIGHT_BYTES / MAX_VIEWS;
 
 fn person(name: &str) -> Result<PersonName, String> {
     PersonName::new(name).str_err()
@@ -266,7 +270,7 @@ pub(crate) fn multiple_views_have_ids_and_stop_individually() -> Result<(), Stri
                 scaffold.right.fingerprint(),
                 Direction::Watching,
                 None,
-                Want::new(FRAME_BYTES, MIN_INTERVAL),
+                Want::new(SEED_BYTES, MIN_INTERVAL),
             )
             .is_none()
             {
@@ -294,7 +298,7 @@ pub(crate) fn multiple_views_have_ids_and_stop_individually() -> Result<(), Stri
                 scaffold.left.fingerprint(),
                 Direction::Watched,
                 Some(&bound),
-                Want::new(FRAME_BYTES, MIN_INTERVAL),
+                Want::new(SEED_BYTES, MIN_INTERVAL),
             )
             .is_none()
             {
@@ -322,6 +326,98 @@ pub(crate) fn multiple_views_have_ids_and_stop_individually() -> Result<(), Stri
             if refusal.person_can_help() {
                 return Err(format!("a view refusal said a person can help: {refusal}"));
             }
+        }
+        // Four views at a quarter of the shared budget fill it; the fifth is refused with the
+        // service's slow-down, and stopping one releases its reservation.
+        clear_live_views(right_runner.machine.views());
+        let big = MAX_IN_FLIGHT_BYTES / 4;
+        for index in 0..4 {
+            if seed_live_view(
+                right_runner.machine.views(),
+                scaffold.left.fingerprint(),
+                Direction::Watched,
+                Some(&bound),
+                Want::new(big, MIN_INTERVAL),
+            )
+            .is_none()
+            {
+                return Err(format!(
+                    "seeding watched view {} of 4 was refused",
+                    index + 1
+                ));
+            }
+        }
+        let refused = start_view(&scaffold, &left_runner).await?;
+        if !matches!(
+            refused,
+            Err(ViewRefusal::TooManyStarts { retry_after }) if retry_after >= MIN_THROTTLE_WAIT
+        ) {
+            return Err(format!(
+                "a watched view past the in-flight budget answered {refused:?}, not a slow-down"
+            ));
+        }
+        if !left_runner.machine.views().running().is_empty()
+            || right_runner.machine.views().running().len() != 4
+        {
+            return Err(
+                "a watched view refused by the in-flight budget changed the live views".to_owned(),
+            );
+        }
+        clear_live_views(right_runner.machine.views());
+        let mut big_views = Vec::new();
+        for index in 0..4 {
+            let view = within(
+                &scaffold.sim,
+                Duration::from_secs(20),
+                left_runner
+                    .machine
+                    .view(&scaffold.right.fingerprint(), Want::new(big, MIN_INTERVAL)),
+            )
+            .await?
+            .map_err(|refusal| format!("big view {index} was refused: {refusal}"))?;
+            big_views.push(view);
+        }
+        let refused = within(
+            &scaffold.sim,
+            Duration::from_secs(20),
+            left_runner
+                .machine
+                .view(&scaffold.right.fingerprint(), Want::new(big, MIN_INTERVAL)),
+        )
+        .await?;
+        if !matches!(
+            refused,
+            Err(ViewRefusal::TooManyStarts { retry_after }) if retry_after >= MIN_THROTTLE_WAIT
+        ) {
+            return Err(format!(
+                "a view past the in-flight budget answered {refused:?}, not a slow-down"
+            ));
+        }
+        big_views[0].stop();
+        let mut waited = Duration::ZERO;
+        while right_runner.machine.views().running().len() != 3 {
+            if waited >= Duration::from_secs(20) {
+                return Err("stopping a view did not release its watched reservation".to_owned());
+            }
+            scaffold
+                .sim
+                .clock()
+                .advance(Duration::from_millis(100))
+                .await;
+            waited += Duration::from_millis(100);
+        }
+        let next = within(
+            &scaffold.sim,
+            Duration::from_secs(20),
+            left_runner
+                .machine
+                .view(&scaffold.right.fingerprint(), Want::new(big, MIN_INTERVAL)),
+        )
+        .await?
+        .map_err(|refusal| format!("a view after a release was refused: {refusal}"))?;
+        big_views.push(next);
+        for view in &big_views {
+            view.stop();
         }
         Ok(())
     })

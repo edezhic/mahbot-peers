@@ -7,6 +7,7 @@ use std::time::Duration;
 use mahbot_peers::internals::beacon::{
     Beacon, HANDLE_EPOCH_SECS, Refusal as BeaconRefusal, Response,
 };
+use mahbot_peers::internals::peer::screen::{clear_live_views, seed_live_view};
 use mahbot_peers::internals::peer::tunnel::{
     TUNNEL_EXPIRED_CAUSE, TUNNEL_GONE_CAUSE, TUNNEL_LIMIT_CAUSE, TUNNEL_PEER,
 };
@@ -15,8 +16,9 @@ use mahbot_peers::internals::peer::{
 };
 use mahbot_peers::internals::tls::PeerPolicy;
 use mahbot_peers::peer::{
-    ActionAnswer, ActionId, Capability, Catalogue, Label, Listing, MIN_INTERVAL, Pair, PersonName,
-    Recovery as StateRecovery, Refusal, Tool, TransferName, TransferState, TunnelReason, Want,
+    ActionAnswer, ActionId, Capability, Catalogue, Direction, Label, Listing, MAX_IN_FLIGHT_BYTES,
+    MIN_INTERVAL, MIN_THROTTLE_WAIT, Pair, PersonName, Recovery as StateRecovery, Refusal, Tool,
+    TransferName, TransferState, TunnelReason, Want,
 };
 use quinn::Connection;
 
@@ -1465,6 +1467,114 @@ pub(crate) fn carries_everything() -> Result<(), String> {
             ));
         }
         drop(view);
+        poll_until(&scaffold.sim, SEAM_BUDGET, || {
+            Ok(right_runner
+                .machine
+                .views()
+                .running()
+                .is_empty()
+                .then_some(()))
+        })
+        .await?;
+        let big = MAX_IN_FLIGHT_BYTES / 4;
+        for _ in 0..4 {
+            if seed_live_view(
+                right_runner.machine.views(),
+                scaffold.left.fingerprint(),
+                Direction::Watched,
+                Some(&pair),
+                Want::new(big, MIN_INTERVAL),
+            )
+            .is_none()
+            {
+                return Err("a watched view could not fill the in-flight budget".to_owned());
+            }
+        }
+        let budget_name = TransferName::new("tunnel-budget").str_err()?;
+        let throttled = left_runner
+            .machine
+            .offer(
+                &scaffold.right.fingerprint(),
+                budget_name.clone(),
+                offering.length,
+                offering.digest,
+            )
+            .str_err()?;
+        poll_until(&scaffold.sim, SEAM_BUDGET, || match throttled.state() {
+            TransferState::Throttled { retry_after } => {
+                if retry_after < MIN_THROTTLE_WAIT {
+                    Err(format!("a transfer budget wait was {retry_after:?}"))
+                } else {
+                    Ok(Some(()))
+                }
+            }
+            TransferState::Failed { failure } => {
+                Err(format!("a transfer past the budget failed: {failure:?}"))
+            }
+            _ => Ok(None),
+        })
+        .await?;
+        clear_live_views(right_runner.machine.views());
+        poll_until(&scaffold.sim, SEAM_BUDGET, || match throttled.state() {
+            TransferState::Finished { .. } => Ok(Some(())),
+            TransferState::Failed { failure } => Err(format!(
+                "a transfer released from the budget failed: {failure:?}"
+            )),
+            _ => Ok(None),
+        })
+        .await?;
+        if !sink.finished(&scaffold.left.fingerprint(), &budget_name) {
+            return Err("the sink does not hold the released transfer".to_owned());
+        }
+        for _ in 0..4 {
+            if seed_live_view(
+                left_runner.machine.views(),
+                scaffold.right.fingerprint(),
+                Direction::Watching,
+                None,
+                Want::new(big, MIN_INTERVAL),
+            )
+            .is_none()
+            {
+                return Err("a viewer view could not fill the outgoing in-flight budget".to_owned());
+            }
+        }
+        let sender_name = TransferName::new("tunnel-sender-budget").str_err()?;
+        let paused = left_runner
+            .machine
+            .offer(
+                &scaffold.right.fingerprint(),
+                sender_name.clone(),
+                offering.length,
+                offering.digest,
+            )
+            .str_err()?;
+        poll_until(&scaffold.sim, SEAM_BUDGET, || match paused.state() {
+            TransferState::Throttled { retry_after } => {
+                if retry_after < MIN_THROTTLE_WAIT {
+                    Err(format!("a sender budget wait was {retry_after:?}"))
+                } else {
+                    Ok(Some(()))
+                }
+            }
+            TransferState::Failed { failure } => Err(format!(
+                "a transfer past the sender budget failed: {failure:?}"
+            )),
+            _ => Ok(None),
+        })
+        .await?;
+        clear_live_views(left_runner.machine.views());
+        poll_until(&scaffold.sim, SEAM_BUDGET, || match paused.state() {
+            TransferState::Finished { .. } => Ok(Some(())),
+            TransferState::Failed { failure } => Err(format!(
+                "a transfer released from the sender budget failed: {failure:?}"
+            )),
+            _ => Ok(None),
+        })
+        .await?;
+        if !sink.finished(&scaffold.left.fingerprint(), &sender_name) {
+            return Err("the sink does not hold the sender-released transfer".to_owned());
+        }
         Ok(())
     })
 }

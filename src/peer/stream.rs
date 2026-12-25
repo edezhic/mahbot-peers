@@ -56,16 +56,23 @@ pub(crate) fn body_length(bytes: &[u8], header: usize) -> Option<usize> {
     usize::try_from(u32::from_be_bytes(<[u8; 4]>::try_from(rest).ok()?)).ok()
 }
 
-/// Read one whole frame, its magic and header included, without taking a byte past its declared
-/// total; `bytes` holds what an earlier look left.
-pub(crate) async fn read_frame(
+/// One frame's magic and header, with the declared total length of the whole frame.
+pub(crate) struct FrameHead {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) total: usize,
+}
+
+/// Read one frame's magic and header without taking a byte past its declared total; `bytes` holds
+/// what an earlier look left. A caller charges the budget for `total` before calling
+/// [`read_frame_body`].
+pub(crate) async fn read_frame_head(
     runtime: &dyn Runtime,
     recv: &mut RecvStream,
     magic: &[u8],
     cap: usize,
     mut bytes: Vec<u8>,
     deadline: Instant,
-) -> Result<Vec<u8>, FrameFault> {
+) -> Result<FrameHead, FrameFault> {
     let header = magic.len() + FRAME_HEADER_BYTES;
     if bytes.len() > cap {
         return Err(FrameFault::Malformed);
@@ -84,9 +91,34 @@ pub(crate) async fn read_frame(
     if total > cap || bytes.len() > total {
         return Err(FrameFault::Malformed);
     }
+    Ok(FrameHead { bytes, total })
+}
+
+/// Read a frame's body after its head, to its declared total.
+pub(crate) async fn read_frame_body(
+    runtime: &dyn Runtime,
+    recv: &mut RecvStream,
+    mut bytes: Vec<u8>,
+    total: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, FrameFault> {
     reach(runtime, recv, &mut bytes, total, deadline).await?;
     bytes.truncate(total);
     Ok(bytes)
+}
+
+/// Read one whole frame, its magic and header included, without taking a byte past its declared
+/// total; `bytes` holds what an earlier look left.
+pub(crate) async fn read_frame(
+    runtime: &dyn Runtime,
+    recv: &mut RecvStream,
+    magic: &[u8],
+    cap: usize,
+    bytes: Vec<u8>,
+    deadline: Instant,
+) -> Result<Vec<u8>, FrameFault> {
+    let head = read_frame_head(runtime, recv, magic, cap, bytes, deadline).await?;
+    read_frame_body(runtime, recv, head.bytes, head.total, deadline).await
 }
 
 /// Read until `bytes` holds `want` bytes or the stream ends, telling a lost stream from a stalled

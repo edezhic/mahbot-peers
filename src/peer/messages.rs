@@ -4,7 +4,10 @@
 //! key, holding the queue, the taken identifiers and the receipts; `MESSAGE_RETENTION` drops a
 //! queued message and `TAKEN_RETENTION` ages identifiers and receipts. A message is delivered at
 //! least once: `Deliveries::deliver` runs before the identifier is recorded; only a remembered one
-//! suppresses, and a product's refusal drops it at the sender with a refusal row.
+//! suppresses, and a product's refusal drops it at the sender with a refusal row. The right and
+//! the floor are settled before the budget; an offered body is then charged to the peer's shared
+//! in-flight budget before it is read, and a body the budget cannot hold is answered `Throttled`
+//! with the shortest retry wait.
 
 mod store;
 mod wire;
@@ -24,14 +27,16 @@ use crate::beacon::{sleep, timeout};
 use crate::hex;
 use crate::identity::Fingerprint;
 use crate::identity::access::Insecurity;
+use crate::peer::access::{Pair, Right};
 use crate::peer::audit::{Act, AuditError, AuditLog, DropReason, Dropped, Entry, RefusedReason};
+use crate::peer::budget::{BUDGET_RETRY, Budget, Direction};
 use crate::peer::connect::{Connections, TRUST_POLL, Traffic};
 use crate::peer::messages::store::{MessageStore, Outcome};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp, Untrusted};
 use crate::peer::recovery::ConnectFailure;
 use crate::peer::rights::{Admission, Floor, Refusal, Rights, RightsError, Supplies, Writing};
-use crate::peer::stream::{self, ReadFault};
+use crate::peer::stream;
 use crate::peer::sweep::Due;
 use crate::peer::window::Windows;
 
@@ -265,7 +270,8 @@ pub enum Answer {
     /// The receiving machine's product refused it; the sender drops the message and audits it.
     RefusedByProduct,
     Throttled {
-        /// How long until the receiver's window turns, at least `MIN_THROTTLE_WAIT`.
+        /// How long until the receiver's window turns or its in-flight budget has room, at least
+        /// `MIN_THROTTLE_WAIT`.
         retry_after: Duration,
     },
     Unreadable,
@@ -340,8 +346,8 @@ pub enum QueueState {
     WaitingForPair,
     Untrusted,
     Throttled {
-        /// How long until the receiver's window turns, at least `MIN_THROTTLE_WAIT`; a relative
-        /// wait, counted down to the moment `state` is called.
+        /// How long until the receiver's window turns or its in-flight budget has room, at least
+        /// `MIN_THROTTLE_WAIT`; a relative wait, counted down to the moment `state` is called.
         retry_after: Duration,
     },
     /// There is something queued and it may be offered now; the receiver may still refuse it.
@@ -367,6 +373,8 @@ pub struct Messages {
     throttled: Mutex<BTreeMap<Fingerprint, Timestamp>>,
     /// The receiver's token buckets, one per peer, in memory only.
     windows: Windows,
+    /// The bytes this peer holds in flight across every service, shared with the other layers.
+    budget: Arc<Budget>,
 }
 
 impl fmt::Debug for Messages {
@@ -390,6 +398,10 @@ impl Messages {
     /// Open the message layer over `root`. The root must exist and is never created: a bad root
     /// must fail loudly, not answer an empty queue. `messages/` is created on the first start, and
     /// a peer whose journal is missing beside its lock marker is refused as [`MessageError::Missing`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one supply per product surface, named at the one call site that wires them"
+    )]
     pub(crate) fn open(
         root: &Path,
         records: RecordStore,
@@ -398,6 +410,7 @@ impl Messages {
         moment: Arc<dyn Moment>,
         deliveries: Option<Arc<dyn Deliveries>>,
         runtime: Arc<dyn Runtime>,
+        budget: Arc<Budget>,
     ) -> Result<Self, MessageError> {
         let store = MessageStore::open(root)?;
         // The sink serves "write to me"; `Rights` is built from the same field, so both agree.
@@ -419,6 +432,7 @@ impl Messages {
             store,
             throttled: Mutex::new(BTreeMap::new()),
             windows: Windows::new(),
+            budget,
         })
     }
 
@@ -707,53 +721,44 @@ impl Messages {
         }
     }
 
-    /// Answer one offer; `Ok(None)` is no answer, and the sender keeps its copy and offers again.
-    fn handle(&self, peer: &Fingerprint, bytes: &[u8]) -> Result<Option<Answer>, MessageError> {
-        let now = self.moment.now();
-        let Ok(message) = Message::decode(bytes) else {
-            return Ok(Some(Answer::Unreadable));
-        };
-        match self.rights.may_take_message(peer, &*self.floor, now) {
-            Ok(Admission::Allowed { pair, right, .. }) => {
-                // A sink is here exactly when a take is allowed, and never otherwise.
-                let deliveries = self
-                    .deliveries
-                    .as_ref()
-                    .expect("an allowed take has a delivery sink");
-                // A caller's panic is caught here, never left to unwind through the task.
-                let panicked = Cell::new(false);
-                let accepted = self.store.accept(peer, &message, now, |delivery| {
-                    stream::caught_option(|| deliveries.deliver(delivery)).unwrap_or_else(|| {
-                        panicked.set(true);
-                        Acceptance::NotNow
-                    })
-                });
-                if panicked.get() {
-                    return Err(MessageError::Delivery { peer: *peer });
-                }
-                match accepted {
-                    Ok(Outcome::Accepted) => Ok(Some(Answer::Taken)),
-                    Ok(Outcome::AlreadyTaken) => Ok(Some(Answer::AlreadyTaken)),
-                    Ok(Outcome::Refused) => {
-                        self.rights
-                            .audit_product_refusal(now, &pair, right.capability(), None)?;
-                        self.store.note_refused(peer, message.envelope().count())?;
-                        Ok(Some(Answer::RefusedByProduct))
-                    }
-                    // The caller could not keep it, or the queue is busy: no answer.
-                    Ok(Outcome::Declined | Outcome::Busy) | Err(MessageError::Busy { .. }) => {
-                        Ok(None)
-                    }
-                    // The queue cannot be read or written: a refusal of this machine.
-                    Err(error) => Err(error),
-                }
+    /// Answer one offer whose right and floor are already settled; `Ok(None)` is no answer, and the
+    /// sender keeps its copy and offers again.
+    fn handle(
+        &self,
+        peer: &Fingerprint,
+        message: &Message,
+        (pair, right): (Pair, Right),
+        now: Timestamp,
+    ) -> Result<Option<Answer>, MessageError> {
+        // A sink is here exactly when a take is allowed, and never otherwise.
+        let deliveries = self
+            .deliveries
+            .as_ref()
+            .expect("an allowed take has a delivery sink");
+        // A caller's panic is caught here, never left to unwind through the task.
+        let panicked = Cell::new(false);
+        let accepted = self.store.accept(peer, message, now, |delivery| {
+            stream::caught_option(|| deliveries.deliver(delivery)).unwrap_or_else(|| {
+                panicked.set(true);
+                Acceptance::NotNow
+            })
+        });
+        if panicked.get() {
+            return Err(MessageError::Delivery { peer: *peer });
+        }
+        match accepted {
+            Ok(Outcome::Accepted) => Ok(Some(Answer::Taken)),
+            Ok(Outcome::AlreadyTaken) => Ok(Some(Answer::AlreadyTaken)),
+            Ok(Outcome::Refused) => {
+                self.rights
+                    .audit_product_refusal(now, &pair, right.capability(), None)?;
+                self.store.note_refused(peer, message.envelope().count())?;
+                Ok(Some(Answer::RefusedByProduct))
             }
-            // A refusal is of this message. The sender is told the class, not the words.
-            Ok(Admission::Refused(_)) => Ok(Some(Answer::Refused)),
-            // No pair to name yet: nothing to say, and the sender offers again.
-            Ok(Admission::Unbound) => Ok(None),
-            // The record or the log cannot be read: returned to whoever started the service.
-            Err(error) => Err(error.into()),
+            // The caller could not keep it, or the queue is busy: no answer.
+            Ok(Outcome::Declined | Outcome::Busy) | Err(MessageError::Busy { .. }) => Ok(None),
+            // The queue cannot be read or written: a refusal of this machine.
+            Err(error) => Err(error),
         }
     }
 
@@ -786,24 +791,65 @@ impl Messages {
         {
             return reply(&*self.runtime, send, &Answer::Throttled { retry_after }).await;
         }
-        let carried = !prefix.is_empty();
-        let bytes = match stream::read_rest(
+        let deadline = self.runtime.now() + MESSAGE_BUDGET;
+        let head = match stream::read_frame_head(
             &*self.runtime,
             &mut recv,
-            prefix,
+            wire::MESSAGE_MAGIC,
             MAX_MESSAGE_BYTES,
-            MESSAGE_BUDGET,
+            prefix,
+            deadline,
+        )
+        .await
+        {
+            Ok(head) => head,
+            // A closed frame that cannot be read whole, including an empty stream, is answered
+            // `unreadable`; a stream that merely stalled is left unanswered.
+            Err(stream::FrameFault::Malformed | stream::FrameFault::Lost) => {
+                return reply(&*self.runtime, send, &Answer::Unreadable).await;
+            }
+            Err(stream::FrameFault::NotReached) => return Ok(()),
+        };
+        // The right and the floor are settled before the budget, so a peer without "write to me"
+        // gets the ordinary refusal whatever the budget holds.
+        let allowed = match self.rights.may_take_message(&peer, &*self.floor, now) {
+            Ok(Admission::Allowed { pair, right, .. }) => (pair, right),
+            Ok(Admission::Refused(_)) => {
+                return reply(&*self.runtime, send, &Answer::Refused).await;
+            }
+            Ok(Admission::Unbound) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        let Some(_charge) = self.budget.charge(&peer, Direction::Inbound, head.total) else {
+            return reply(
+                &*self.runtime,
+                send,
+                &Answer::Throttled {
+                    retry_after: BUDGET_RETRY,
+                },
+            )
+            .await;
+        };
+        let bytes = match stream::read_frame_body(
+            &*self.runtime,
+            &mut recv,
+            head.bytes,
+            head.total,
+            deadline,
         )
         .await
         {
             Ok(bytes) => bytes,
-            Err(ReadFault::Stalled) if !carried => return Ok(()),
-            // A frame that stalled after its first bytes cannot be read whole: answer `unreadable`.
-            Err(ReadFault::TooLong | ReadFault::Stalled) => {
+            Err(stream::FrameFault::Malformed | stream::FrameFault::Lost) => {
                 return reply(&*self.runtime, send, &Answer::Unreadable).await;
             }
+            Err(stream::FrameFault::NotReached) => return Ok(()),
         };
-        if let Some(answer) = self.handle(&peer, &bytes)? {
+        let Ok(message) = Message::decode(&bytes) else {
+            return reply(&*self.runtime, send, &Answer::Unreadable).await;
+        };
+        drop(bytes);
+        if let Some(answer) = self.handle(&peer, &message, allowed, now)? {
             let _ = reply(&*self.runtime, send, &answer).await;
         }
         Ok(())
