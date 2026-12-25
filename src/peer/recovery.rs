@@ -2,7 +2,9 @@
 //! An episode dials at once, then doubles from `RECOVERY_FIRST_GAP` for at most `RECOVERY_DIALS`
 //! dials, then dials once a `RECOVERY_RECHECK` — a peer that keeps refusing is never dialled at
 //! handshake rate. A connection that carried nothing is paced on the same growing gap and spends no
-//! dial; a beacon status (`Carried`) spends none either; trust and nowhere-to-dial are stops.
+//! dial; a beacon status (`Carried`) spends none either; trust and nowhere-to-dial are stops. A
+//! connection a trust stop closed is not judged a failed dial: restoring trust starts a fresh
+//! episode with no strike from that close.
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -400,12 +402,25 @@ impl Recovery {
         };
     }
 
+    /// Give a dial in flight back without counting it, and move the wait to one keeper round.
+    /// `failure` is recorded only when no dial remains in the episode.
+    fn give_back(&mut self, now: Instant, failure: Option<ConnectFailure>) {
+        let Self::Dialling { dial, last } = self else {
+            return;
+        };
+        let dial = dial.saturating_sub(1);
+        let last = if dial == 0 {
+            failure.or_else(|| last.clone())
+        } else {
+            last.clone()
+        };
+        *self = Self::waiting(now + DEFERRED_GAP, dial, last);
+    }
+
     /// The dial is given back, the status is recorded nowhere, and only the wait moves, to one
     /// keeper round.
     pub(crate) fn already_carried(&mut self, now: Instant) {
-        if let Self::Dialling { dial, last } = self {
-            *self = Self::waiting(now + DEFERRED_GAP, dial.saturating_sub(1), last.clone());
-        }
+        self.give_back(now, None);
     }
 
     /// A peer that went quiet is not a strike: counting it would turn a peer built with a shorter
@@ -455,6 +470,16 @@ impl Recovery {
                 Self::waiting((*until).max(soonest), *dial, last)
             }
         };
+    }
+
+    /// A dial whose adoption read was deferred: the dial is given back, never counted against the
+    /// peer, and the next dial waits one round.
+    pub(crate) fn deferred_dial(&mut self, now: Instant, failure: ConnectFailure) {
+        if matches!(self, Self::Dialling { .. }) {
+            self.give_back(now, Some(failure));
+        } else {
+            self.deferred(now, failure);
+        }
     }
 
     /// A connection nobody dialled for takes the next dial number rather than starting the run
@@ -544,7 +569,8 @@ impl Recovery {
     }
 
     /// Only the trust is decided here; `located` is what re-opens a pair that stopped with nowhere
-    /// to dial.
+    /// to dial. Restoring trust starts a fresh episode: a connection the trust stop closed was
+    /// marked judged and leaves no failed dial behind.
     pub(crate) fn trust_restored(&mut self, now: Instant) {
         self.reopen(now, |cause| matches!(cause, StopCause::NotTrusted(_)));
     }

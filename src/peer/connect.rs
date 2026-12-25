@@ -7,8 +7,9 @@
 //! take a pair with it.
 //!
 //! Only an address whose handshake completed is written to the record — never a claim, and a
-//! tunnelled connection writes none; a connection is adopted only after the peer's version is read,
-//! and another build is refused, never adopted. The tunnel is a fallback: it never
+//! tunnelled connection writes none; a connection is adopted only after the peer's version is read
+//! and the pair's record still vouches for it at the adoption moment, and another build or a
+//! withdrawn trust is refused, never adopted. The tunnel is a fallback: it never
 //! outranks a live direct connection, is never converted into one, and ends with the pair's
 //! connection so the beacon frees the pair's slot.
 
@@ -564,6 +565,24 @@ fn unreadable(error: &RecordError) -> NotTrustedCause {
     }
 }
 
+/// Whether a dial failure is the adoption moment's trust decision rather than a network state that
+/// lets the dial move on to its next stage.
+fn adoption_refused(failure: &ConnectFailure) -> bool {
+    matches!(
+        failure,
+        ConnectFailure::NotTrusted { .. } | ConnectFailure::Deferred { .. }
+    )
+}
+
+/// The close reason a newcomer carries when the record read at adoption did not vouch for the pair.
+fn record_cause(failure: &ConnectFailure) -> &'static [u8] {
+    match failure {
+        ConnectFailure::NotTrusted { cause, .. } => cause_text(cause),
+        ConnectFailure::Deferred { .. } => DEFERRED_CAUSE.as_bytes(),
+        _ => unreachable!("only a record read failure reaches adoption"),
+    }
+}
+
 /// Why a request's record read ended without a record that vouches for the pair.
 pub(crate) enum Unvouched {
     /// A record this build cannot read, in the read's own words.
@@ -667,6 +686,9 @@ pub struct Connections {
     arrivals: Mutex<BTreeMap<PeerId, Arc<Gate>>>,
     /// How each pair's recovery stands, and whether a dial is in flight for it.
     retry: Mutex<BTreeMap<PeerId, Watched>>,
+    /// Per pair, bumped under the connection lock when a trust stop closes it, so an adoption's
+    /// record read cannot interleave with one; see [`Connections::adopt`].
+    trust_stops: Mutex<BTreeMap<PeerId, u64>>,
     /// The manager's own liveness reader; see [`Self::start_liveness`].
     reader: Arc<Mutex<Reader>>,
     /// When the two maps were last walked for what [`RECOVERY_FORGET`] left behind.
@@ -732,6 +754,7 @@ impl Connections {
             pairs: Arc::new(Mutex::new(BTreeMap::new())),
             arrivals: Mutex::new(BTreeMap::new()),
             retry: Mutex::new(BTreeMap::new()),
+            trust_stops: Mutex::new(BTreeMap::new()),
             reader: Arc::new(Mutex::new(Reader {
                 started: false,
                 pass: None,
@@ -765,6 +788,7 @@ impl Connections {
             .clone()
     }
 
+    /// How many connections are in the binding exchange now.
     pub(crate) fn exchanging(&self) -> usize {
         self.exchanges.load(Ordering::SeqCst)
     }
@@ -1112,8 +1136,9 @@ impl Connections {
             )
             .await
         {
-            Some(connection) => Ok(connection),
-            None => {
+            Ok(Some(connection)) => Ok(connection),
+            Err(failure) => Err(failure),
+            Ok(None) => {
                 // Boxed because the punch is the dial's largest state, not because it is optional.
                 match Box::pin(self.punch(
                     endpoint,
@@ -1126,11 +1151,21 @@ impl Connections {
                 .await
                 {
                     Ok(connection) => Ok(connection),
+                    // An adoption refusal ends the dial here: no later stage runs.
+                    Err(failure) if adoption_refused(&failure) => Err(failure),
                     // The fallback: the beacon carries the pair when no direct address does.
                     Err(failure) => self.tunnel_stage(peer, failure, &mut attempt).await,
                 }
             }
         };
+        // An adoption refusal is the record's decision, not a network fact: no version or wrong-key
+        // answer outranks it.
+        if let Err(failure) = &answer
+            && adoption_refused(failure)
+        {
+            self.forget_wrong_keys(peer, &attempt.tried);
+            return Err(failure.clone());
+        }
         // A wrong key met on the way out is reported even when the dial also reached the peer: the
         // address proved another key, while the connection the dial made stays live and `answer`
         // reports `WrongPeer` beside `Connected`.
@@ -1158,7 +1193,7 @@ impl Connections {
         addresses: impl IntoIterator<Item = SocketAddr>,
         budget: Duration,
         attempt: &mut Dialled,
-    ) -> Option<Connection> {
+    ) -> Result<Option<Connection>, ConnectFailure> {
         let dials = addresses
             .into_iter()
             .map(|address| (address, self.dial_to(endpoint, address, peer, budget)))
@@ -1308,8 +1343,9 @@ impl Connections {
             )
             .await
         {
-            Some(connection) => Ok(connection),
-            None => Err(no_path(
+            Ok(Some(connection)) => Ok(connection),
+            Err(failure) => Err(failure),
+            Ok(None) => Err(no_path(
                 peer,
                 &attempt.tried,
                 attempt.completed,
@@ -1341,9 +1377,10 @@ impl Connections {
             )
             .await
         {
-            Some(connection) => Ok(connection),
-            None if attempt.completed => Err(no_path(peer, &attempt.tried, true, None)),
-            None => Err(failure),
+            Ok(Some(connection)) => Ok(connection),
+            Err(failure) => Err(failure),
+            Ok(None) if attempt.completed => Err(no_path(peer, &attempt.tried, true, None)),
+            Ok(None) => Err(failure),
         }
     }
 
@@ -1413,7 +1450,8 @@ impl Connections {
         peer: &Fingerprint,
         reached: Vec<(SocketAddr, Connection)>,
         attempt: &mut Dialled,
-    ) -> Option<Connection> {
+    ) -> Result<Option<Connection>, ConnectFailure> {
+        let stops = self.trust_stop_generation(peer);
         let exchanges = reached
             .into_iter()
             .map(|(address, connection)| {
@@ -1426,9 +1464,19 @@ impl Connections {
             })
             .collect();
         let mut versions = Vec::new();
+        let mut refusal: Option<ConnectFailure> = None;
         for (address, connection, greeting) in traverse::join_all(exchanges).await {
+            if let Some(refused) = &refusal {
+                // Every other connection this dial completed is closed, not left to clones.
+                connection.close(0u32.into(), record_cause(refused));
+                continue;
+            }
             match greeting {
-                binding::Greeting::Fact(greeting) => self.here(peer, connection, greeting),
+                binding::Greeting::Fact(greeting) => {
+                    if let Err(refused) = self.here(peer, connection, greeting) {
+                        refusal = Some(refused);
+                    }
+                }
                 binding::Greeting::Version { theirs } => {
                     versions.push((address, connection, theirs));
                 }
@@ -1436,6 +1484,12 @@ impl Connections {
                     note(&mut attempt.tried, address, AddressError::Unfinished);
                 }
             }
+        }
+        if let Some(refused) = refusal {
+            for (_, connection, _) in versions {
+                connection.close(0u32.into(), record_cause(&refused));
+            }
+            return Err(refused);
         }
         if let Some(&(_, _, theirs)) = versions.first() {
             // The row is written before the closes it records.
@@ -1447,7 +1501,16 @@ impl Connections {
             }
         }
         // A dial the tie-break dropped is not the answer when the pair holds one.
-        self.live(peer)
+        let live = self.live(peer);
+        // A trust stop that closed an adoption just before this point ends the dial here too,
+        // rather than letting a later stage run for a pair that is now stopped.
+        if live.is_none()
+            && self.trust_stop_generation(peer) != stops
+            && let Err(failure) = self.standing(peer).dialled(*peer)
+        {
+            return Err(failure);
+        }
+        Ok(live)
     }
 
     /// The session the beacon stage speaks on: the machine's one registration when there is one,
@@ -1488,7 +1551,12 @@ impl Connections {
     }
 
     /// Adopt this machine's own dial and answer the pair's connection.
-    fn here(&self, peer: &Fingerprint, connection: Connection, exchanged: binding::Exchanged) {
+    fn here(
+        &self,
+        peer: &Fingerprint,
+        connection: Connection,
+        exchanged: binding::Exchanged,
+    ) -> Result<(), ConnectFailure> {
         let binding::Exchanged { fact, theirs, ours } = exchanged;
         if let Some((kept, kept_this)) = self.adopt(
             *peer,
@@ -1497,11 +1565,12 @@ impl Connections {
             Carriage::direct(),
             theirs,
             &ours,
-        ) && kept_this
+        )? && kept_this
         {
             self.note_address(peer, kept.remote_address());
             self.claim(peer, &fact);
         }
+        Ok(())
     }
 
     /// Read the peer's version and apply the connection level's one rule to it: another build is
@@ -1553,7 +1622,7 @@ impl Connections {
             link,
         } = tunnelled;
         if let Err(refused) = self.standing(peer).dialled(*peer) {
-            connection.close(0u32.into(), refused.to_string().as_bytes());
+            connection.close(0u32.into(), record_cause(&refused));
             link.close(TUNNEL_CLOSED_CAUSE);
             return Err(refused);
         }
@@ -1609,15 +1678,19 @@ impl Connections {
             theirs,
             &ours,
         ) {
-            Some((connection, kept_this)) => {
+            Ok(Some((connection, kept_this))) => {
                 if kept_this {
                     self.claim(peer, &fact);
                 }
                 Ok(connection)
             }
+            Err(failure) => {
+                ended.close(TUNNEL_CLOSED_CAUSE);
+                Err(failure)
+            }
             // A direct connection reached the peer while the tunnel was being made, and the tunnel
             // is dropped for it; a tunnel that closed before adoption is not adopted either.
-            None => self.live(peer).ok_or_else(|| ConnectFailure::TunnelEnded {
+            Ok(None) => self.live(peer).ok_or_else(|| ConnectFailure::TunnelEnded {
                 peer: *peer,
                 cause: ended
                     .end()
@@ -1645,23 +1718,9 @@ impl Connections {
             return;
         };
         let peer = presented.fingerprint();
-        let standing = self.standing(&peer);
-        match standing {
-            RecordRead::Trusted(_) => {}
-            // A read this machine could not complete is not a refusal: the connection is closed and
-            // the peer may dial again.
-            RecordRead::Deferred { .. } => {
-                connection.close(0u32.into(), DEFERRED_CAUSE.as_bytes());
-                return;
-            }
-            RecordRead::Unreadable(error) => {
-                connection.close(0u32.into(), cause_text(&unreadable(&error)));
-                return;
-            }
-            RecordRead::Refused(cause) => {
-                connection.close(0u32.into(), cause_text(&cause));
-                return;
-            }
+        if let Err(failure) = self.standing(&peer).dialled(peer) {
+            connection.close(0u32.into(), record_cause(&failure));
+            return;
         }
         // The version is read before adoption, as on a dial, under what the handshake and the
         // record read left of the budget.
@@ -1681,23 +1740,30 @@ impl Connections {
             };
         // The tie-break runs before the address write: the write is a hint that would outlive a
         // connection that loses.
-        if let Some((kept, kept_this)) = self.adopt(
+        match self.adopt(
             peer,
             connection,
             Started::There,
             Carriage::direct(),
             theirs,
             &ours,
-        ) && kept_this
-        {
-            self.note_address(&peer, kept.remote_address());
-            self.claim(&peer, &fact);
-            // An authenticated connection from the peer is a reason to stop waiting: the pair is
-            // up.
-            self.transition(peer, |state| {
-                state.adopted();
-                state.located(self.runtime.now());
-            });
+        ) {
+            Ok(Some((kept, kept_this))) => {
+                if kept_this {
+                    self.note_address(&peer, kept.remote_address());
+                    self.claim(&peer, &fact);
+                    // An authenticated connection from the peer is a reason to stop waiting: the
+                    // pair is up.
+                    self.transition(peer, |state| {
+                        state.adopted();
+                        state.located(self.runtime.now());
+                    });
+                }
+            }
+            Err(ConnectFailure::NotTrusted { cause, .. }) => {
+                self.refused(&peer, cause);
+            }
+            Ok(None) | Err(_) => {}
         }
     }
 
@@ -1811,13 +1877,40 @@ impl Connections {
         }
     }
 
-    /// Close what is live for `peer` and stop the pair for a refusal the record answered.
+    /// Close what is live for `peer`, stop the pair for a refusal the record answered, and mark the
+    /// connection judged: a close a trust stop causes is not a failed dial when trust is restored.
     fn refused(&self, peer: &PeerId, cause: NotTrustedCause) -> StopCause {
-        if let Some(live) = self.live(peer) {
-            live.close(0u32.into(), cause_text(&cause));
+        self.stop_refused(peer, cause, None)
+    }
+
+    /// As [`Self::refused`], also giving back the dial that met the refusal in one recovery step.
+    fn stop_refused(
+        &self,
+        peer: &PeerId,
+        cause: NotTrustedCause,
+        dialing: Option<&Dialling<'_>>,
+    ) -> StopCause {
+        {
+            let pairs = self.pairs();
+            if let Some(live) = pairs.get(peer) {
+                live.watch.judged.store(true, Ordering::SeqCst);
+                if live.connection.close_reason().is_none() {
+                    live.connection.close(0u32.into(), cause_text(&cause));
+                }
+            }
+            self.note_trust_stop(peer);
         }
         let stop = StopCause::NotTrusted(cause);
-        self.transition(*peer, |state| state.stop(stop.clone()));
+        let now = self.runtime.now();
+        self.adjust(*peer, now, |watched| {
+            if let Some(dialing) = dialing
+                && watched.dialing == Some(dialing.token)
+            {
+                watched.dialing = None;
+            }
+            watched.state.stop(stop.clone());
+            watched.stalls = 0;
+        });
         stop
     }
 
@@ -1917,6 +2010,9 @@ impl Connections {
             self.fold(&dialing, |watched| watched.state.adopted());
             return self.answer(peer, None);
         };
+        if self.adoption_failure(&dialing, peer, &failure) {
+            return self.answer(peer, Some(failure));
+        }
         // Read before the recovery map is taken: the connection map is not held while the other is.
         let connected = self.live(peer).is_some();
         let now = self.runtime.now();
@@ -2045,6 +2141,30 @@ impl Connections {
             }
             change(watched);
         });
+    }
+
+    /// Fold an adoption refusal into the policy: a trust refusal stops the pair without counting a
+    /// failed dial, and a deferred read gives the dial back. Answers whether the failure was one.
+    fn adoption_failure(
+        &self,
+        dialing: &Dialling<'_>,
+        peer: &PeerId,
+        failure: &ConnectFailure,
+    ) -> bool {
+        match failure {
+            ConnectFailure::NotTrusted { cause, .. } => {
+                self.stop_refused(peer, cause.clone(), Some(dialing));
+                true
+            }
+            ConnectFailure::Deferred { .. } => {
+                let now = self.runtime.now();
+                self.fold(dialing, |watched| {
+                    watched.deferred_dial(now, failure.clone());
+                });
+                true
+            }
+            _ => false,
+        }
     }
 
     /// The answer one call to the manager gives: the policy's state, and the failure this call has
@@ -2670,8 +2790,11 @@ impl Connections {
 
     /// Keep one connection for the pair: the one the machine with the smaller fingerprint started
     /// is kept and the other is dropped, and a live direct connection always beats a tunnelled one.
-    /// A connection that closed before reaching here cannot take the pair: with no existing entry
-    /// it answers `None` and inserts nothing, and with one the closed newcomer is dropped.
+    /// The record is read at the adoption moment: only a pair trusted then adopts, and a deferrable,
+    /// unreadable or refused read closes the newcomer and answers [`ConnectFailure`] with no
+    /// adoption transition, address or claim. A connection that closed before reaching here cannot
+    /// take the pair: with no existing entry it answers `Ok(None)` and inserts nothing, and with
+    /// one the closed newcomer is dropped.
     fn adopt(
         &self,
         peer: PeerId,
@@ -2680,16 +2803,30 @@ impl Connections {
         carriage: Carriage,
         theirs: Projection,
         ours: &Projection,
-    ) -> Option<(Connection, bool)> {
+    ) -> Result<Option<(Connection, bool)>, ConnectFailure> {
         self.start_liveness();
-        let now = self.runtime.now();
         let preferred = self.preferred_starter(&peer);
-        let mut pairs = self.pairs();
+        // The record is read before the connection lock: `standing` may fold a deferral into the
+        // recovery map and read the file. A trust stop bumps the pair's generation under the
+        // connection lock, so a stop between the read and the insert makes the read repeat rather
+        // than adopting after it.
+        let mut pairs = loop {
+            let stops = self.trust_stop_generation(&peer);
+            if let Err(failure) = self.standing(&peer).dialled(peer) {
+                connection.close(0u32.into(), record_cause(&failure));
+                return Err(failure);
+            }
+            let pairs = self.pairs();
+            if self.trust_stop_generation(&peer) == stops {
+                break pairs;
+            }
+        };
+        let now = self.runtime.now();
         let Some(existing) = pairs.remove(&peer) else {
             // The first connection is held to the same rule: one that died before adoption cannot
             // take the pair.
             if connection.close_reason().is_some() {
-                return None;
+                return Ok(None);
             }
             let live = Live::new(connection, started_by, now, carriage, theirs, ours);
             let answer = (live.connection.clone(), true);
@@ -2697,7 +2834,7 @@ impl Connections {
             drop(pairs);
             self.reached(&peer);
             self.arrived(&peer);
-            return Some(answer);
+            return Ok(Some(answer));
         };
         // A connection that died before the keeper looked is judged here, before its entry is
         // replaced.
@@ -2718,7 +2855,7 @@ impl Connections {
                 .connection
                 .close(0u32.into(), TIE_BREAK_CAUSE.as_bytes());
             connection.close(0u32.into(), TIE_BREAK_CAUSE.as_bytes());
-            return None;
+            return Ok(None);
         };
         let keep_new = keep_new
             && (connection.close_reason().is_none()
@@ -2739,7 +2876,7 @@ impl Connections {
                 .close(0u32.into(), SUPERSEDED_CAUSE.as_bytes());
         }
         if kept.connection.close_reason().is_some() {
-            return None;
+            return Ok(None);
         }
         let answer = (kept.connection.clone(), keep_new);
         pairs.insert(peer, kept);
@@ -2748,7 +2885,7 @@ impl Connections {
         if keep_new {
             self.arrived(&peer);
         }
-        Some(answer)
+        Ok(Some(answer))
     }
 
     /// The pair's own connection was adopted at this build's version, which disproves a version
@@ -2767,6 +2904,24 @@ impl Connections {
 
     fn retry(&self) -> MutexGuard<'_, BTreeMap<PeerId, Watched>> {
         self.retry.lock().expect("the recovery map is not poisoned")
+    }
+
+    fn trust_stop_generation(&self, peer: &PeerId) -> u64 {
+        self.trust_stops
+            .lock()
+            .expect("the trust stop map is not poisoned")
+            .get(peer)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn note_trust_stop(&self, peer: &PeerId) {
+        let mut stops = self
+            .trust_stops
+            .lock()
+            .expect("the trust stop map is not poisoned");
+        let stop = stops.entry(*peer).or_insert(0);
+        *stop = stop.wrapping_add(1);
     }
 }
 
@@ -2882,6 +3037,13 @@ impl Watched {
     fn already_carried(&mut self, now: Instant) {
         self.touched = now;
         self.state.already_carried(now);
+    }
+
+    /// A dial whose adoption read was deferred: nothing is decided about the peer, and the dial is
+    /// given back.
+    fn deferred_dial(&mut self, now: Instant, failure: ConnectFailure) {
+        self.touched = now;
+        self.state.deferred_dial(now, failure);
     }
 
     /// A connection the pair did not get to use, ended by a timeout or after the settle window: the

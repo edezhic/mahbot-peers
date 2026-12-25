@@ -11,13 +11,13 @@ use mahbot_peers::internals::beacon::{
     BEACON_REQUEST_TIMEOUT, Beacon, BeaconError, Request, handle_of, handles_for,
 };
 use mahbot_peers::internals::peer::actions;
-use mahbot_peers::internals::peer::connect::reach;
+use mahbot_peers::internals::peer::connect::{exchanging, reach};
 use mahbot_peers::internals::peer::{
     ActionError, ActionId, ConnectFailure, Connections, HANDSHAKE_BURST, HANDSHAKE_SOURCE_BURST,
     KEEPER_SETTLE, MAX_EXCHANGE_BYTES, Moment, NoFloor, NotTrustedCause, PROTOCOL_VERSION,
-    Presence, REACH_BUDGET, RECOVERY_DIALS, RECOVERY_FIRST_GAP, RECOVERY_FORGET, RECOVERY_RECHECK,
-    RecordStore, Recovery, Refusal, Registration, Started, StopCause, TRUST_POLL, TunnelReason,
-    VANISH_BOUND, coordination_payload, handshake_rate, rearmed_at,
+    PersonName, Presence, REACH_BUDGET, RECOVERY_DIALS, RECOVERY_FIRST_GAP, RECOVERY_FORGET,
+    RECOVERY_RECHECK, RecordStore, Recovery, Refusal, Registration, Rights, Started, StopCause,
+    TRUST_POLL, TunnelReason, VANISH_BOUND, coordination_payload, handshake_rate, rearmed_at,
 };
 
 use crate::beacon::TestBeacon;
@@ -2536,16 +2536,95 @@ pub(crate) fn a_learned_address_reopens_a_stop() -> Result<(), String> {
     })
 }
 
+/// Restore trust, connect, drop the connection and ensure the next episode still starts at dial
+/// one: the close a trust stop caused is not a failed dial.
+async fn restore_then_no_strike(
+    sim: &Sim,
+    managed: &Managed,
+    machine: &Machine,
+    peer: &Machine,
+    egor: PersonName,
+    context: &str,
+) -> Result<(), String> {
+    machine
+        .rights()?
+        .restore_trust(&pair(peer, &label("admin")?), egor)
+        .str_err()?;
+    managed.connections.wake(&peer.fingerprint());
+    let (state, failure) = within(
+        sim,
+        Duration::from_secs(60),
+        managed
+            .connections
+            .ensure(&managed.endpoint, &peer.fingerprint()),
+    )
+    .await?;
+    if failure.is_some() || state != Recovery::Connected {
+        return Err(format!(
+            "{context} met `{state}` and `{failure:?}`, not a connection"
+        ));
+    }
+    managed.disconnect(&peer.fingerprint())?;
+    let (state, _) = within(
+        sim,
+        Duration::from_secs(30),
+        managed
+            .connections
+            .ensure(&managed.endpoint, &peer.fingerprint()),
+    )
+    .await?;
+    match state {
+        Recovery::Waiting { dial: 1, .. } => Ok(()),
+        other => Err(format!(
+            "{context} was counted as a failed dial: the episode reads `{other}`"
+        )),
+    }
+}
+
+/// Withdraw trust once this machine has a connection in its binding exchange.
+async fn withdraw_during_exchange(
+    connections: Arc<Connections>,
+    rights: Rights,
+    peer: Fingerprint,
+    by: PersonName,
+) -> Result<(), String> {
+    while exchanging(&connections) == 0 {
+        tokio::task::yield_now().await;
+    }
+    rights.withdraw_trust(&peer, by).str_err()?;
+    Ok(())
+}
+
+/// The pair holds no live connection and stopped for the withdrawal.
+fn stopped_after_withdrawal(
+    managed: &Managed,
+    peer: &Fingerprint,
+    context: &str,
+) -> Result<(), String> {
+    if managed.connections.live(peer).is_some() {
+        return Err(format!("{context} left a live connection"));
+    }
+    match managed.connections.recovery(peer) {
+        Recovery::Stopped {
+            cause: StopCause::NotTrusted(NotTrustedCause::Withdrawn),
+        } => Ok(()),
+        other => Err(format!(
+            "{context} left the pair reading `{other}`, not a stop naming the withdrawal"
+        )),
+    }
+}
+
 pub(crate) fn a_withdrawn_pair_is_never_retried() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
         let (left, right, left_store, right_store) = paired_machines(&sim)?;
-        let _managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
+        let managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
         let keeper = spawn_keeper(&managed_left, &right);
         wait_connected(&sim, &managed_left.connections, &right.fingerprint(), None).await?;
+        let egor = person("egor")?;
         left.rights()?
-            .withdraw_trust(&right.fingerprint(), person("egor")?)
+            .withdraw_trust(&right.fingerprint(), egor.clone())
             .str_err()?;
         let end = within(&sim, Duration::from_secs(120), keeper)
             .await?
@@ -2558,24 +2637,156 @@ pub(crate) fn a_withdrawn_pair_is_never_retried() -> Result<(), String> {
                 ));
             }
         }
+        stopped_after_withdrawal(&managed_left, &right.fingerprint(), "the withdrawn pair")?;
+        // Restoring trust starts a fresh episode: the connection the trust stop closed is not
+        // counted as a failed dial.
+        restore_then_no_strike(
+            &sim,
+            &managed_left,
+            &left,
+            &right,
+            egor.clone(),
+            "the connection a trust stop closed",
+        )
+        .await?;
+        // A withdrawal landing while an incoming connection is in its version exchange keeps the
+        // connection out: no adoption, no live connection, and the pair stops as not trusted.
+        let rights = left.rights()?;
+        let connections = Arc::clone(&managed_left.connections);
+        let right_peer = right.fingerprint();
+        let withdraw = egor.clone();
+        let (endpoint, connection, _answer) = within(
+            &sim,
+            Duration::from_secs(30),
+            super::messages::raw_peer_exchange_after_answer(
+                &sim,
+                &right,
+                left.fingerprint(),
+                left.addr(),
+                &exchange_frame(PROTOCOL_VERSION),
+                move || withdraw_during_exchange(connections, rights, right_peer, withdraw),
+            ),
+        )
+        .await??;
+        within(&sim, Duration::from_secs(30), connection.closed()).await?;
+        endpoint.close(0u32.into(), b"done");
+        stopped_after_withdrawal(
+            &managed_left,
+            &right.fingerprint(),
+            "a connection withdrawn during its exchange",
+        )?;
+        // The same withdrawal during an outgoing direct dial: adoption refuses, no later stage
+        // runs, and the pair stops as not trusted.
+        left.rights()?
+            .restore_trust(&pair(&right, &label("admin")?), egor.clone())
+            .str_err()?;
+        managed_left.connections.wake(&right.fingerprint());
+        let connections = Arc::clone(&managed_left.connections);
+        let rights = left.rights()?;
+        let right_peer = right.fingerprint();
+        let withdraw = egor.clone();
+        let mark = sim.link().trace().len();
+        let (dialled, withdrawn) = within(&sim, Duration::from_secs(60), async {
+            tokio::join!(
+                crate::connect::dial(
+                    sim.clock(),
+                    &managed_left.connections,
+                    &managed_left.endpoint,
+                    &right_peer,
+                ),
+                withdraw_during_exchange(connections, rights, right_peer, withdraw),
+            )
+        })
+        .await?;
+        withdrawn?;
+        if !matches!(
+            dialled,
+            Err(ConnectFailure::NotTrusted {
+                cause: NotTrustedCause::Withdrawn,
+                ..
+            })
+        ) {
+            return Err(format!(
+                "a direct dial withdrawn during its exchange answered `{dialled:?}`, not the \
+                 withdrawal"
+            ));
+        }
+        stopped_after_withdrawal(
+            &managed_left,
+            &right.fingerprint(),
+            "a direct dial withdrawn during its exchange",
+        )?;
+        if let Some(event) = sim.link().trace()[mark..]
+            .iter()
+            .find(|event| event.from == left.addr() && event.to == beacon.address())
+        {
+            return Err(format!(
+                "a direct dial whose adoption was refused went on to the beacon at {}",
+                event.to
+            ));
+        }
+        // A trust stop also marks a connection that had already closed but was not judged: it is
+        // not a failed dial when trust is restored. The connection is adopted through the
+        // incoming path while the pair is still stopped, so closing it leaves an unjudged entry.
+        left.rights()?
+            .restore_trust(&pair(&right, &label("admin")?), egor.clone())
+            .str_err()?;
+        if managed_right
+            .connections
+            .live(&left.fingerprint())
+            .is_some()
+        {
+            managed_right.disconnect(&left.fingerprint())?;
+        }
+        managed_right
+            .dial(&sim, &left.fingerprint(), Duration::from_secs(60))
+            .await?;
         if managed_left
             .connections
             .live(&right.fingerprint())
-            .is_some()
+            .is_none()
         {
-            return Err("the withdrawn pair still has a live connection".to_owned());
+            return Err("the incoming connection before the trust stop was not adopted".to_owned());
         }
-        match managed_left.connections.recovery(&right.fingerprint()) {
+        managed_left.disconnect(&right.fingerprint())?;
+        left.rights()?
+            .withdraw_trust(&right.fingerprint(), egor.clone())
+            .str_err()?;
+        managed_left.connections.wake(&right.fingerprint());
+        let (state, failure) = within(
+            &sim,
+            Duration::from_secs(60),
+            managed_left
+                .connections
+                .ensure(&managed_left.endpoint, &right.fingerprint()),
+        )
+        .await?;
+        if !matches!(
+            failure,
+            Some(ConnectFailure::NotTrusted {
+                cause: NotTrustedCause::Withdrawn,
+                ..
+            })
+        ) || !matches!(
+            state,
             Recovery::Stopped {
-                cause: StopCause::NotTrusted(NotTrustedCause::Withdrawn),
-            } => {}
-            other => {
-                return Err(format!(
-                    "a withdrawn pair's recovery reads `{other}`, not a stop naming the \
-                     withdrawal"
-                ));
+                cause: StopCause::NotTrusted(NotTrustedCause::Withdrawn)
             }
+        ) {
+            return Err(format!(
+                "a trust stop on an already-closed connection answered `{state}` and \
+                 `{failure:?}`, not the withdrawal"
+            ));
         }
+        restore_then_no_strike(
+            &sim,
+            &managed_left,
+            &left,
+            &right,
+            egor.clone(),
+            "a closed connection judged by a trust stop",
+        )
+        .await?;
         left.storage()
             .remove_record(&right.fingerprint())
             .map_err(io_error)?;

@@ -7,6 +7,7 @@ use std::time::Duration;
 use mahbot_peers::internals::beacon::{
     Beacon, HANDLE_EPOCH_SECS, Refusal as BeaconRefusal, Response,
 };
+use mahbot_peers::internals::peer::connect::exchanging;
 use mahbot_peers::internals::peer::screen::{clear_live_views, seed_live_view};
 use mahbot_peers::internals::peer::tunnel::{
     TUNNEL_EXPIRED_CAUSE, TUNNEL_GONE_CAUSE, TUNNEL_LIMIT_CAUSE, TUNNEL_PEER,
@@ -686,9 +687,10 @@ pub(crate) fn a_withdrawal_is_not_bypassed() -> Result<(), String> {
         let right_managed = Managed::start(&sim, &beacon, &right, &right.records())?;
         sim.link().blocks(left.addr(), right.addr());
         sim.link().blocks(right.addr(), left.addr());
+        let egor = PersonName::new("egor").str_err()?;
         right
             .rights()?
-            .withdraw_trust(&left.fingerprint(), PersonName::new("egor").str_err()?)
+            .withdraw_trust(&left.fingerprint(), egor.clone())
             .str_err()?;
         let left_dials = right.fingerprint();
         let right_dials = left.fingerprint();
@@ -735,6 +737,73 @@ pub(crate) fn a_withdrawal_is_not_bypassed() -> Result<(), String> {
             if manager.live(&peer).is_some() {
                 return Err(format!(
                     "the {side} side holds a connection for a pair whose trust was withdrawn"
+                ));
+            }
+        }
+        // Restoring right's trust and withdrawing left's during the tunnel's exchange keeps the
+        // tunnel out.
+        right
+            .rights()?
+            .restore_trust(
+                &super::support::pair(&left, &super::rights::label("admin")?),
+                egor.clone(),
+            )
+            .str_err()?;
+        left_managed.connections.wake(&right.fingerprint());
+        right_managed.connections.wake(&left.fingerprint());
+        let connections = Arc::clone(&left_managed.connections);
+        let rights = left.rights()?;
+        let right_peer = right.fingerprint();
+        let withdraw = egor;
+        let (left_answer, _right_answer, withdrawn) =
+            within(&sim, Duration::from_secs(180), async {
+                tokio::join!(
+                    crate::connect::dial(
+                        sim.clock(),
+                        &left_managed.connections,
+                        &left_managed.endpoint,
+                        &left_dials,
+                    ),
+                    crate::connect::dial(
+                        sim.clock(),
+                        &right_managed.connections,
+                        &right_managed.endpoint,
+                        &right_dials,
+                    ),
+                    async move {
+                        while exchanging(&connections) == 0 {
+                            tokio::task::yield_now().await;
+                        }
+                        rights.withdraw_trust(&right_peer, withdraw).str_err()?;
+                        Ok::<(), String>(())
+                    }
+                )
+            })
+            .await?;
+        withdrawn?;
+        if !matches!(left_answer, Err(ConnectFailure::NotTrusted { .. })) {
+            return Err(format!(
+                "a tunnel withdrawn during its exchange answered `{left_answer:?}`, not the \
+                 withdrawal"
+            ));
+        }
+        if left_managed
+            .connections
+            .live(&right.fingerprint())
+            .is_some()
+        {
+            return Err(
+                "the withdrawing side adopted a tunnel whose trust was withdrawn during its exchange"
+                    .to_owned(),
+            );
+        }
+        match left_managed.connections.recovery(&right.fingerprint()) {
+            DialRecovery::Stopped {
+                cause: StopCause::NotTrusted(_),
+            } => {}
+            other => {
+                return Err(format!(
+                    "a tunnel withdrawn during its exchange left the pair reading `{other}`"
                 ));
             }
         }

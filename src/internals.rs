@@ -492,6 +492,10 @@ pub mod peer {
             connections.attach_rights(rights);
         }
 
+        pub fn exchanging(connections: &Connections) -> usize {
+            connections.exchanging()
+        }
+
         pub async fn reach(
             connections: &Connections,
             endpoint: &quinn::Endpoint,

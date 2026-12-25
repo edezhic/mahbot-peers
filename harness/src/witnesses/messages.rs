@@ -1463,8 +1463,27 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
+    let (endpoint, connection, answer) =
+        raw_peer_exchange_after_answer(sim, peer, trusts, at, frame, before_frame).await?;
+    Ok((endpoint, connection, answer?))
+}
+
+/// As [`raw_peer_exchange_after`], keeping the connection even when reading the answer fails
+/// because the accepting side closed it.
+pub(super) async fn raw_peer_exchange_after_answer<F, Fut>(
+    sim: &Sim,
+    peer: &Machine,
+    trusts: Fingerprint,
+    at: SocketAddr,
+    frame: &[u8],
+    before_frame: F,
+) -> Result<(quinn::Endpoint, Connection, Result<Vec<u8>, String>), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
     let (endpoint, connection) = raw_connection(sim, peer, trusts, at, None).await?;
-    let answer = raw_exchange(&connection, frame, before_frame()).await?;
+    let answer = raw_exchange(&connection, frame, before_frame()).await;
     Ok((endpoint, connection, answer))
 }
 
