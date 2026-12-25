@@ -16,7 +16,7 @@ use crate::peer::held::{MAX_PROJECTION_BYTES, Projection};
 /// It travels once per connection, as the first byte of this exchange, and in the two payloads a
 /// pair has the beacon relay — the ceremony's and the punch's. Raising it moves every place at
 /// once; the domain-separation labels ending in `v1` are labels, not versions.
-pub const PROTOCOL_VERSION: u8 = 8;
+pub const PROTOCOL_VERSION: u8 = 9;
 
 const MAX_FACT_BYTES: usize = 1024;
 

@@ -208,8 +208,6 @@ struct ProjectionState {
     held: Projection,
     /// The instant this machine received `held`.
     received_at: Instant,
-    /// The sequence of the last projection this machine sent on this connection.
-    sent_seq: u64,
     /// What this machine last sent, so a signal that changed nothing opens no stream.
     last_sent: Projection,
 }
@@ -219,7 +217,6 @@ impl ProjectionState {
         Self {
             held: theirs,
             received_at: now,
-            sent_seq: ours.seq,
             last_sent: ours.clone(),
         }
     }
@@ -706,8 +703,9 @@ impl Connections {
     /// # Errors
     ///
     /// [`TransportError::IdleTimeoutTooShort`] when the idle timeout is not longer than
-    /// [`KEEPER_SETTLE`], and [`TransportError::KeepAliveNotBelowIdle`] when the keep-alive is not
-    /// shorter than the idle timeout.
+    /// [`KEEPER_SETTLE`], [`TransportError::KeepAliveNotPositive`] when the keep-alive is zero,
+    /// and [`TransportError::KeepAliveNotBelowIdle`] when the keep-alive is not shorter than the
+    /// idle timeout.
     pub fn new(
         me: &Identity,
         store: RecordStore,
@@ -994,8 +992,9 @@ impl Connections {
             .view(now)
     }
 
-    /// Keep a push's complete projection when it is newer than the one already held on the live
-    /// connection; a repeated or reordered push cannot move the projection backwards.
+    /// Keep a push's complete projection on the live connection. Every push is the complete
+    /// current projection and arrives in order on the pair's connection, so the most recent push
+    /// received replaces what was held.
     pub(crate) fn receive_projection(
         &self,
         peer: &PeerId,
@@ -1014,9 +1013,6 @@ impl Connections {
             .projection
             .lock()
             .expect("the projection is not poisoned");
-        if projection.seq <= state.held.seq {
-            return;
-        }
         state.held = projection;
         state.received_at = now;
     }
@@ -1030,7 +1026,7 @@ impl Connections {
         traffic: &Traffic,
         projection: Projection,
     ) {
-        let Some(bytes) = self.prepare_push(peer, traffic, projection) else {
+        let Some(bytes) = self.prepare_push(peer, traffic, &projection) else {
             return;
         };
         let Some(Ok((mut send, _recv))) = timeout(
@@ -1051,7 +1047,7 @@ impl Connections {
         &self,
         peer: &PeerId,
         traffic: &Traffic,
-        mut projection: Projection,
+        projection: &Projection,
     ) -> Option<Vec<u8>> {
         let pairs = self.pairs();
         let live = open(&pairs, peer)?;
@@ -1062,17 +1058,14 @@ impl Connections {
             .projection
             .lock()
             .expect("the projection is not poisoned");
-        if state.last_sent.same_grants_as(&projection) {
+        if state.last_sent.same_grants_as(projection) {
             return None;
         }
-        state.sent_seq = state.sent_seq.wrapping_add(1);
-        let seq = state.sent_seq;
-        state.last_sent.clone_from(&projection);
+        state.last_sent.clone_from(projection);
         drop(state);
         drop(pairs);
         self.projection_sends.fetch_add(1, Ordering::SeqCst);
-        projection.seq = seq;
-        Some(held::encode_push(&projection))
+        Some(held::encode_push(projection))
     }
 
     /// The last connection the manager adopted for `peer`, with the cell the keeper judges it by.

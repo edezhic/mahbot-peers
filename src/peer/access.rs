@@ -7,7 +7,7 @@
 use std::fmt;
 
 use crate::identity::Fingerprint;
-use crate::peer::record::Timestamp;
+use crate::peer::record::{MAX_DURATION, Timestamp};
 use crate::peer::tlv;
 
 /// Bounded so a peer cannot grow a record with one field, and so a label shown to a person stays a
@@ -395,6 +395,19 @@ impl Right {
             Some(term) if term.ended_at.is_some() || now >= term.end => Standing::Ended(term.end),
             _ => Standing::Live,
         }
+    }
+
+    /// A stored term whose end lies farther away than the crate can wait reads as no term: the
+    /// right never ends, and no wait is ever derived from the stored expiry.
+    #[must_use]
+    pub(crate) fn bounded(mut self, now: Timestamp) -> Self {
+        if let Some(term) = self.term
+            && term.ended_at.is_none()
+            && term.end.unix_seconds().saturating_sub(now.unix_seconds()) > MAX_DURATION.as_secs()
+        {
+            self.term = None;
+        }
+        self
     }
 
     pub(crate) fn withdrawn(mut self, at: Timestamp) -> Self {

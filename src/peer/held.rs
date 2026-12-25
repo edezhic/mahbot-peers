@@ -20,9 +20,9 @@ use crate::peer::wake::Signal;
 
 pub(crate) use wire::{PUSH_FRAME_BYTES, PUSH_MAGIC, decode_push, encode_push};
 
-/// The widest projection body: the sequence, the count, and one full entry per capability.
+/// The widest projection body: the count and one full entry per capability.
 pub(crate) const MAX_PROJECTION_BYTES: usize =
-    8 + 1 + Capability::ALL.len() * (1 + 1 + 8 + 2 + crate::peer::access::MAX_LABEL_BYTES);
+    1 + Capability::ALL.len() * (1 + 1 + 8 + 2 + crate::peer::access::MAX_LABEL_BYTES);
 
 /// How a capability granted to this machine stands, as the granting machine reported it.
 #[non_exhaustive]
@@ -65,12 +65,10 @@ pub struct HeldRight {
     pub remaining: Option<Duration>,
 }
 
-/// One complete projection as it travels: a sequence that orders pushes on one connection, and
-/// the entries themselves. `at` is when the record was read for a local snapshot, never on the
-/// wire.
+/// One complete projection as it travels: the entries themselves. `at` is when the record was
+/// read for a local snapshot, never on the wire.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Projection {
-    pub seq: u64,
     pub entries: Vec<HeldRight>,
     pub at: Option<Timestamp>,
 }
@@ -88,7 +86,6 @@ struct Grant {
 impl Projection {
     pub(crate) const fn empty() -> Self {
         Self {
-            seq: 0,
             entries: Vec::new(),
             at: None,
         }
@@ -103,6 +100,7 @@ impl Projection {
         let mut entries: Vec<HeldRight> = record
             .rights_of(&pair)
             .map(|right| {
+                let right = right.clone().bounded(now);
                 let (status, remaining) = match right.standing(now) {
                     Standing::Live => (
                         HeldStatus::Live,
@@ -121,7 +119,6 @@ impl Projection {
             .collect();
         entries.sort_by_key(|entry| entry.capability.as_byte());
         Self {
-            seq: 0,
             entries,
             at: Some(now),
         }

@@ -588,7 +588,6 @@ pub(super) async fn answer_version(connection: &Connection, version: u8) {
 /// The exchange frame a raw peer answers with: its version, no binding fact, an empty projection.
 pub(crate) fn exchange_frame(version: u8) -> Vec<u8> {
     let mut bytes = vec![version, 0, 0];
-    bytes.extend_from_slice(&0u64.to_be_bytes());
     bytes.push(0);
     bytes
 }

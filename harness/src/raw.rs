@@ -76,6 +76,12 @@ type Held = (usize, quinn::SendStream, quinn::RecvStream);
 pub enum Rogue {
     Push(Vec<u8>),
     Reply(Vec<u8>),
+    /// Answer every request on the connection with `bytes`, counting each registration, and keep
+    /// it open.
+    ReplyCountingRegisters {
+        bytes: Vec<u8>,
+        requests: Arc<AtomicUsize>,
+    },
     /// Answer one request on each connection, count it, and close the connection at once.
     ReplyAndClose {
         bytes: Vec<u8>,
@@ -147,6 +153,18 @@ impl Rogue {
             Self::Reply(bytes) => {
                 while let Ok((mut send, mut recv)) = connection.accept_bi().await {
                     let _ = Frame::read(&mut recv).await;
+                    if send.write_all(bytes).await.is_err() || send.finish().is_err() {
+                        break;
+                    }
+                }
+            }
+            Self::ReplyCountingRegisters { bytes, requests } => {
+                while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                    let frame = Frame::read(&mut recv).await;
+                    if matches!(frame, Ok(ref frame) if matches!(Request::decode(frame), Ok(Request::Register { .. })))
+                    {
+                        requests.fetch_add(1, Ordering::SeqCst);
+                    }
                     if send.write_all(bytes).await.is_err() || send.finish().is_err() {
                         break;
                     }

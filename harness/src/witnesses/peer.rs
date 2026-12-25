@@ -13,10 +13,10 @@ use mahbot_peers::internals::peer::pair::{
 use mahbot_peers::internals::peer::presence::{coordination_generation, route as route_push};
 use mahbot_peers::internals::peer::{
     COMPARISON_SYMBOLS, Capability, Confirmation, ConnectFailure, FACT_VERSION, Label, Limits,
-    MAX_LABEL_BYTES, MAX_PUSH_SENDERS, MAX_STRANGER_HELD, NotTrustedCause, PROTOCOL_VERSION, Pair,
-    Person, PersonName, Presence, RecordError, RecordMalformed, RecordStore, Recovery,
-    SENDER_PUSH_BURST, STRANGER_PUSH_BURST, StopCause, Timestamp, coordination_payload,
-    held_candidates,
+    LimitsError, MAX_LABEL_BYTES, MAX_PUSH_SENDERS, MAX_STRANGER_HELD, NotTrustedCause,
+    PROTOCOL_VERSION, Pair, Person, PersonName, Presence, RecordError, RecordMalformed,
+    RecordStore, Recovery, SENDER_PUSH_BURST, STRANGER_PUSH_BURST, StopCause, Timestamp,
+    coordination_payload, held_candidates,
 };
 
 use crate::beacon::TestBeacon;
@@ -1937,6 +1937,32 @@ pub(crate) fn pairing_attempt_expires() -> Result<(), String> {
             .plus(Duration::from_secs(1));
         if store.begin_attempt(&peer.fingerprint(), later).is_err() {
             return Err("an expired attempt still blocked a new one".to_owned());
+        }
+        let huge = Limits::default().with_attempt_lifetime(Duration::MAX);
+        let config = crate::runner::Runner::config(
+            &sim,
+            None,
+            &machine,
+            machine.root.path().to_owned(),
+            Supplies::default(),
+            None,
+            None,
+            huge,
+            mahbot_peers::peer::Transport::default(),
+            sim.clock().runtime(),
+        );
+        match mahbot_peers::peer::Machine::open(config) {
+            Err(mahbot_peers::peer::MachineError::Limits(
+                LimitsError::AttemptLifetimeTooLong { .. },
+            )) => {}
+            Err(other) => {
+                return Err(format!(
+                    "an unrepresentable attempt lifetime was answered {other}"
+                ));
+            }
+            Ok(_) => {
+                return Err("an unrepresentable attempt lifetime was accepted".to_owned());
+            }
         }
         Ok(())
     })

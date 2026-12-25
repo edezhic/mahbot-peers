@@ -1,11 +1,12 @@
 //! One machine's presence at the beacon: one registration session, kept alive by itself, and the
 //! one reader of what the beacon pushes. The machine registers the handle of its current epoch on
-//! that session and refreshes at a third of the answered lifetime before the beacon forgets it, so
-//! registrations in different epochs share no handle; a lookup tries the epochs around its own
-//! clock. Every flight is sealed to its recipient and signed by its sender, so the beacon carries
-//! only handles and blobs. No request dials: a request rides the registration and, at
-//! `BEACON_REQUEST_TIMEOUT`, answers the last recorded fact — `Full`, `VersionMismatch` or
-//! `Unavailable`. A payload this build does not know is dropped.
+//! that session and refreshes at a third of the answered lifetime (bounded by
+//! `MAX_REGISTRATION_LIFETIME`) before the beacon forgets it, so registrations in different epochs
+//! share no handle; a lookup tries the epochs around its own clock. Every flight is sealed to its
+//! recipient and signed by its sender, so the beacon carries only handles and blobs. No request
+//! dials: a request rides the registration and, at `BEACON_REQUEST_TIMEOUT`, answers the last
+//! recorded fact — `Full`, `VersionMismatch` or `Unavailable`. A payload this build does not know
+//! is dropped.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -35,6 +36,11 @@ const COORDINATION_FRESH: Duration = Duration::from_secs(60);
 
 /// The shortest refresh interval: a third of a tiny lifetime must not become a busy loop.
 const MIN_REFRESH: Duration = Duration::from_secs(1);
+
+/// The longest answered registration lifetime this machine accepts. A third of it is the refresh
+/// ceiling, inside the beacon's 120-second registration TTL, so a buggy or hostile beacon cannot
+/// leave the machine looking registered after its registration is gone.
+const MAX_REGISTRATION_LIFETIME: Duration = Duration::from_secs(300);
 
 const READER_IDLE: Duration = Duration::from_secs(10);
 
@@ -1198,6 +1204,7 @@ async fn keep(inner: Arc<Inner>, run: u64) {
         let handle = handle_of(&inner.beacon.me(), inner.moment.now().unix_seconds());
         match session.register(handle).await {
             Ok(lifetime) => {
+                let lifetime = lifetime.min(MAX_REGISTRATION_LIFETIME);
                 dials = 0;
                 // An attempt superseded during the round-trip wins.
                 if !inner.set(token, Status::Registered) {

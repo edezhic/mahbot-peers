@@ -12,7 +12,9 @@ use crate::pairing::{self, LEFT_ASSISTANT, RIGHT_ASSISTANT, binding};
 use crate::runner::{Runner, SEAM_BUDGET, Supplies};
 use crate::sim::{Sim, poll_until, within};
 use mahbot_peers::internals::net::Transport;
-use mahbot_peers::internals::peer::{MAX_EXCHANGE_BYTES, PROTOCOL_VERSION, TRUST_POLL};
+use mahbot_peers::internals::peer::{
+    MAX_DURATION, MAX_EXCHANGE_BYTES, PROTOCOL_VERSION, TRUST_POLL,
+};
 use mahbot_peers::peer::{
     Act, ActionAnswer, ActionId, Binding, Capability, Catalogue, Deliveries, Executor, HeldRight,
     HeldStatus, Label, Pair, PersonName, Tool,
@@ -209,10 +211,9 @@ fn live(rows: &[HeldRight], assistant: &str, capability: Capability) -> bool {
         .is_some_and(|row| row.status == HeldStatus::Live && row.remaining.is_none())
 }
 
-/// One projection's bytes: a sequence and one live entry with its assistant label.
-fn projection_bytes(seq: u64, capability: Capability, assistant: &str, remaining: u64) -> Vec<u8> {
+/// One projection's bytes: one live entry with its assistant label.
+fn projection_bytes(capability: Capability, assistant: &str, remaining: u64) -> Vec<u8> {
     let mut bytes = Vec::new();
-    bytes.extend_from_slice(&seq.to_be_bytes());
     bytes.push(1);
     bytes.push(capability.as_byte());
     bytes.push(1);
@@ -258,12 +259,8 @@ struct DecodedEntry {
     assistant: String,
 }
 
-fn decode_projection(bytes: &[u8]) -> Result<(u64, Vec<DecodedEntry>), String> {
-    let Some((seq, rest)) = bytes.split_first_chunk::<8>() else {
-        return Err("a projection is shorter than its sequence".to_owned());
-    };
-    let seq = u64::from_be_bytes(*seq);
-    let Some((&count, mut rest)) = rest.split_first() else {
+fn decode_projection(bytes: &[u8]) -> Result<Vec<DecodedEntry>, String> {
+    let Some((&count, mut rest)) = bytes.split_first() else {
         return Err("a projection is shorter than its count".to_owned());
     };
     let mut entries = Vec::with_capacity(usize::from(count));
@@ -310,7 +307,7 @@ fn decode_projection(bytes: &[u8]) -> Result<(u64, Vec<DecodedEntry>), String> {
             rest.len()
         ));
     }
-    Ok((seq, entries))
+    Ok(entries)
 }
 
 fn decoded_entry<'a>(
@@ -326,6 +323,27 @@ fn decoded_entry<'a>(
 fn decoded_live(entries: &[DecodedEntry], assistant: &str, capability: Capability) -> bool {
     decoded_entry(entries, assistant, capability)
         .is_some_and(|entry| entry.status == HeldStatus::Live && entry.remaining.is_none())
+}
+
+/// One push frame around a projection body.
+fn push_frame(projection: &[u8]) -> Vec<u8> {
+    let mut frame = b"mahbot-peer-rights".to_vec();
+    frame.push(1);
+    frame.extend_from_slice(
+        &u32::try_from(projection.len())
+            .expect("a test projection fits a u32")
+            .to_be_bytes(),
+    );
+    frame.extend_from_slice(projection);
+    frame
+}
+
+/// Send one raw push projection on the connection as the peer.
+async fn raw_push(connection: &quinn::Connection, projection: Vec<u8>) -> Result<(), String> {
+    let (mut send, _recv) = connection.open_bi().await.str_err()?;
+    send.write_all(&push_frame(&projection)).await.str_err()?;
+    send.finish().str_err()?;
+    Ok(())
 }
 
 /// The projection bytes after a push frame's magic, form and four-byte body length.
@@ -380,7 +398,7 @@ pub(crate) fn the_projection_is_exchanged_on_connect() -> Result<(), String> {
         // the exchange: the raw peer reads the machine's own frame and offers a projection of its
         // own in the same frame.
         let wire = HeldPair::paired(Catalogue::new(Vec::new()), None).await?;
-        let offered = projection_bytes(0, Capability::WORK, RIGHT_ASSISTANT, 0);
+        let offered = projection_bytes(Capability::WORK, RIGHT_ASSISTANT, u64::MAX);
         let (endpoint, connection, answer) = within(
             &wire.sim,
             SEAM_BUDGET,
@@ -393,7 +411,7 @@ pub(crate) fn the_projection_is_exchanged_on_connect() -> Result<(), String> {
             ),
         )
         .await??;
-        let expected = projection_bytes(0, Capability::WRITE, LEFT_ASSISTANT, 0);
+        let expected = projection_bytes(Capability::WRITE, LEFT_ASSISTANT, 0);
         let carried = answered_projection(&answer)?;
         if carried != expected.as_slice() {
             return Err(format!(
@@ -408,7 +426,10 @@ pub(crate) fn the_projection_is_exchanged_on_connect() -> Result<(), String> {
                 |rows| {
                     rows.len() == 1
                         && entry(rows, RIGHT_ASSISTANT, Capability::WORK).is_some_and(|row| {
-                            row.status == HeldStatus::Live && row.remaining.is_none()
+                            row.status == HeldStatus::Live
+                                && row
+                                    .remaining
+                                    .is_some_and(|remaining| remaining <= MAX_DURATION)
                         })
                 },
             )
@@ -417,6 +438,45 @@ pub(crate) fn the_projection_is_exchanged_on_connect() -> Result<(), String> {
             return Err(format!(
                 "the exchange installed {} entries, not the one the peer offered",
                 rows.len()
+            ));
+        }
+        wire.left_runner.run_peer(&wire.right)?;
+        raw_push(
+            &connection,
+            projection_bytes(Capability::WORK, RIGHT_ASSISTANT, 0),
+        )
+        .await?;
+        wire.wait_held(
+            Side::Left,
+            "a push replaces the exchange projection",
+            |rows| {
+                rows.len() == 1
+                    && entry(rows, RIGHT_ASSISTANT, Capability::WORK).is_some_and(|row| {
+                        row.status == HeldStatus::Live && row.remaining.is_none()
+                    })
+            },
+        )
+        .await?;
+        raw_push(
+            &connection,
+            projection_bytes(Capability::WRITE, RIGHT_ASSISTANT, 0),
+        )
+        .await?;
+        let latest = wire
+            .wait_held(
+                Side::Left,
+                "the latest push replaces the one before",
+                |rows| {
+                    rows.len() == 1
+                        && live(rows, RIGHT_ASSISTANT, Capability::WRITE)
+                        && entry(rows, RIGHT_ASSISTANT, Capability::WORK).is_none()
+                },
+            )
+            .await?;
+        if latest.len() != 1 {
+            return Err(format!(
+                "the latest push installed {} entries, not one",
+                latest.len()
             ));
         }
         drop(connection);
@@ -430,7 +490,7 @@ pub(crate) fn the_projection_is_exchanged_on_connect() -> Result<(), String> {
 /// A right granted while the accepting side is reading the peer's frame is carried in its answer.
 async fn exchange_snapshot_is_current_after_the_round_trip() -> Result<(), String> {
     let wire = HeldPair::paired(Catalogue::new(Vec::new()), None).await?;
-    let offered = projection_bytes(0, Capability::TAKE_FILES, RIGHT_ASSISTANT, 0);
+    let offered = projection_bytes(Capability::TAKE_FILES, RIGHT_ASSISTANT, 0);
     let left_runner = Arc::clone(&wire.left_runner);
     let pair = wire.granting_pair(Side::Left)?;
     let egor = person_name("egor")?;
@@ -458,7 +518,7 @@ async fn exchange_snapshot_is_current_after_the_round_trip() -> Result<(), Strin
     )
     .await??;
     let carried = answered_projection(&answer)?;
-    let (_, entries) = decode_projection(carried)?;
+    let entries = decode_projection(carried)?;
     if !decoded_live(&entries, LEFT_ASSISTANT, Capability::WORK)
         || !decoded_live(&entries, LEFT_ASSISTANT, Capability::WRITE)
     {
@@ -520,7 +580,7 @@ async fn dialling_exchange_change_is_pushed() -> Result<(), String> {
         let (mut send, mut recv) = connection.accept_bi().await.str_err()?;
         let frame = recv.read_to_end(MAX_EXCHANGE_BYTES).await.str_err()?;
         let carried = answered_projection(&frame)?;
-        let (_, before) = decode_projection(carried)?;
+        let before = decode_projection(carried)?;
         if decoded_entry(&before, LEFT_ASSISTANT, Capability::WORK).is_some() {
             return Err(
                 "the dialling exchange carried the right granted after it was written".to_owned(),
@@ -532,7 +592,7 @@ async fn dialling_exchange_change_is_pushed() -> Result<(), String> {
             .grant(&pair, Capability::WORK, egor, None)
             .str_err()?;
         let mut answer = vec![PROTOCOL_VERSION, 0, 0];
-        answer.extend_from_slice(&[0u8; 9]);
+        answer.extend_from_slice(&[0u8; 1]);
         send.write_all(&answer).await.str_err()?;
         send.finish().str_err()?;
         let (mut push_send, mut push_recv) = connection
@@ -542,7 +602,7 @@ async fn dialling_exchange_change_is_pushed() -> Result<(), String> {
         let pushed = push_recv.read_to_end(MAX_EXCHANGE_BYTES).await.str_err()?;
         let _ = push_send.finish();
         let body = pushed_projection(&pushed)?;
-        let (_, entries) = decode_projection(body)?;
+        let entries = decode_projection(body)?;
         if !decoded_live(&entries, LEFT_ASSISTANT, Capability::WORK)
             || !decoded_live(&entries, LEFT_ASSISTANT, Capability::WRITE)
         {

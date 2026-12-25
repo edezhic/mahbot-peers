@@ -1704,7 +1704,8 @@ pub(crate) fn the_beacon_limits_one_sender_to_a_stated_rate() -> Result<(), Stri
 }
 
 /// A beacon that answers fast and closes at once cannot drive registration refreshes faster than
-/// the stated floor.
+/// the stated floor, and a beacon that answers an enormous lifetime cannot push the refresh past
+/// its own registration TTL.
 pub(crate) fn the_beacon_cannot_drive_refresh_faster_than_the_floor() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
@@ -1749,6 +1750,58 @@ pub(crate) fn the_beacon_cannot_drive_refresh_faster_than_the_floor() -> Result<
                 "a fast-closing beacon drove {count} registrations in five seconds"
             ));
         }
+
+        let (sim, beacon) = world()?;
+        let machine = sim.machine().map_err(io_error)?;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let reply = Response::Registered {
+            lifetime: Duration::from_secs(u64::from(u32::MAX)),
+        }
+        .encode();
+        let rogue = RogueBeacon::start(
+            &sim,
+            beacon.identity(),
+            Rogue::ReplyCountingRegisters {
+                bytes: reply,
+                requests: Arc::clone(&requests),
+            },
+        )?;
+        let client = Beacon::new(
+            machine.endpoint().str_err()?,
+            sim.clock().runtime(),
+            rogue.address(),
+            beacon.key(),
+            machine.identity.clone(),
+        );
+        let moment = crate::messages::layer_moment(sim.clock().clone());
+        let presence =
+            mahbot_peers::internals::peer::presence::open(client, machine.records(), moment);
+        within(&sim, Duration::from_secs(2), async {
+            loop {
+                if presence.state() == Registration::Registered {
+                    return Ok::<(), String>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+        if requests.load(Ordering::SeqCst) != 1 {
+            return Err(format!(
+                "the rogue counted {} registrations before the first one answered",
+                requests.load(Ordering::SeqCst)
+            ));
+        }
+        sim.clock().advance(REGISTRATION_TTL).await;
+        within(&sim, Duration::from_secs(2), async {
+            loop {
+                if requests.load(Ordering::SeqCst) > 1 {
+                    return Ok::<(), String>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+        drop(presence);
         Ok(())
     })
 }

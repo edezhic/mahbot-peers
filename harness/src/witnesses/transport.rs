@@ -10,7 +10,7 @@ use crate::sim::{Sim, within};
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::internals::identity::PublicKey;
 use mahbot_peers::internals::net::{self, DEFAULT_IDLE_TIMEOUT, Transport, TransportError};
-use mahbot_peers::internals::peer::ACCEPT_IN_FLIGHT;
+use mahbot_peers::internals::peer::{ACCEPT_IN_FLIGHT, KEEPER_SETTLE};
 use mahbot_peers::internals::tls::{ALPN, PeerPolicy};
 use quinn::AsyncUdpSocket;
 
@@ -20,6 +20,7 @@ pub(crate) fn idle_timeout_bounds() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let socket = sim.link().attach_next();
+        let identity = crate::root::detached_identity().map_err(io_error)?;
         let transport = Transport::default()
             .with_idle_timeout(Duration::MAX)
             .with_keep_alive(None);
@@ -27,7 +28,7 @@ pub(crate) fn idle_timeout_bounds() -> Result<(), String> {
             &transport,
             Arc::clone(&socket) as Arc<dyn AsyncUdpSocket>,
             sim.clock().runtime(),
-            &crate::root::detached_identity().map_err(io_error)?,
+            &identity,
             Arc::new(TrustSet::default()),
         ) {
             Err(TransportError::IdleTimeout) => {}
@@ -40,6 +41,62 @@ pub(crate) fn idle_timeout_bounds() -> Result<(), String> {
         let message = TransportError::IdleTimeout.to_string();
         if !message.contains("idle timeout") {
             return Err(format!("the refusal reads `{message}`"));
+        }
+        let zero = Transport::default().with_keep_alive(Some(Duration::ZERO));
+        match net::endpoint(
+            &zero,
+            Arc::clone(&socket) as Arc<dyn AsyncUdpSocket>,
+            sim.clock().runtime(),
+            &identity,
+            Arc::new(TrustSet::default()),
+        ) {
+            Err(TransportError::KeepAliveNotPositive { .. }) => {}
+            other => {
+                return Err(format!(
+                    "a zero keep-alive was accepted by the endpoint: {other:?}"
+                ));
+            }
+        }
+        match net::server_config(&zero, &identity, Arc::new(TrustSet::default())) {
+            Err(TransportError::KeepAliveNotPositive { .. }) => {}
+            other => {
+                return Err(format!(
+                    "a zero keep-alive was accepted by the server config: {other:?}"
+                ));
+            }
+        }
+        let message = TransportError::KeepAliveNotPositive {
+            keep_alive: Duration::ZERO,
+        }
+        .to_string();
+        if !message.contains("keep-alive") {
+            return Err(format!("the refusal reads `{message}`"));
+        }
+        let machine = sim.machine().map_err(io_error)?;
+        let config = crate::runner::Runner::config(
+            &sim,
+            None,
+            &machine,
+            machine.root.path().to_owned(),
+            crate::runner::Supplies::default(),
+            None,
+            None,
+            mahbot_peers::peer::Limits::default(),
+            zero,
+            sim.clock().runtime(),
+        );
+        match mahbot_peers::peer::Machine::open(config) {
+            Err(mahbot_peers::peer::MachineError::Transport(
+                TransportError::KeepAliveNotPositive { .. },
+            )) => {}
+            Err(other) => {
+                return Err(format!(
+                    "a zero keep-alive was answered at machine open: {other}"
+                ));
+            }
+            Ok(_) => {
+                return Err("a zero keep-alive was accepted at machine open".to_owned());
+            }
         }
         Ok(())
     })
@@ -242,7 +299,7 @@ pub(crate) fn handshake_value_is_the_pinned_bytes() -> Result<(), String> {
 pub(crate) fn keep_alive_holds_a_quiet_connection() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
-        let idle = Duration::from_secs(5);
+        let idle = KEEPER_SETTLE + Duration::from_secs(2);
         let ping = Duration::from_secs(1);
         let (client, server) = sim.trusting_pair().map_err(io_error)?;
         let client = client.with_idle_timeout(idle).with_keep_alive(Some(ping));

@@ -548,6 +548,99 @@ pub(crate) fn a_right_that_ends_refuses_and_is_recorded_once() -> Result<(), Str
         {
             return Err("a second sweep recorded the same ending again".to_owned());
         }
+
+        let oversized = person("egor")?;
+        let before = acts(&rights)?.len();
+        match rights.grant(
+            &pair,
+            Capability::WORK,
+            oversized.clone(),
+            Some(Duration::MAX),
+        ) {
+            Err(RightsError::TermTooLong { .. }) => {}
+            other => {
+                return Err(format!(
+                    "an oversized term was answered {other:?}, not refused"
+                ));
+            }
+        }
+        if acts(&rights)?.len() != before {
+            return Err("a refused oversized term wrote an audit row".to_owned());
+        }
+        let unchanged = only_right(&rights, &pair, Capability::WORK)?;
+        if unchanged.expires_at().is_some()
+            || mahbot_peers::internals::peer::rights::right_standing(&unchanged, NOW)
+                != Standing::Live
+        {
+            return Err(format!(
+                "a refused oversized term changed the right to {unchanged:?}"
+            ));
+        }
+
+        let granted = rights
+            .grant(
+                &pair,
+                Capability::WORK,
+                oversized,
+                Some(Duration::from_secs(61)),
+            )
+            .str_err()?;
+        let end = granted
+            .expires_at()
+            .ok_or("the bounded grant wrote no expiry")?;
+        let needle = end.unix_seconds().to_be_bytes();
+        let mut bytes = main
+            .storage()
+            .read_record(&laptop.fingerprint())
+            .str_err()?;
+        let matches = bytes.windows(8).filter(|window| *window == needle).count();
+        if matches != 1 {
+            return Err(format!(
+                "the record held {matches} copies of the right's expiry, not one"
+            ));
+        }
+        let at = bytes
+            .windows(8)
+            .position(|window| window == needle)
+            .ok_or("the right's expiry was not in its record")?;
+        bytes[at..at + 8].copy_from_slice(&u64::MAX.to_be_bytes());
+        main.storage()
+            .write_record(&laptop.fingerprint(), &bytes)
+            .str_err()?;
+        let reopened = main.rights()?;
+        let stored = only_right(&reopened, &pair, Capability::WORK)?;
+        if stored.expires_at().is_some()
+            || mahbot_peers::internals::peer::rights::right_standing(&stored, NOW) != Standing::Live
+        {
+            return Err(format!(
+                "a stored out-of-range term read as {stored:?}, not a term that never ends"
+            ));
+        }
+        if !reopened
+            .live(&pair)
+            .str_err()?
+            .iter()
+            .any(|right| right.capability() == Capability::WORK)
+        {
+            return Err("a stored out-of-range term did not read as live".to_owned());
+        }
+        let config = crate::runner::Runner::config(
+            &sim,
+            None,
+            &main,
+            main.root.path().to_owned(),
+            crate::runner::Supplies::default(),
+            None,
+            None,
+            mahbot_peers::peer::Limits::default(),
+            mahbot_peers::peer::Transport::default(),
+            sim.clock().runtime(),
+        );
+        if let Err(error) = mahbot_peers::peer::Machine::open(config) {
+            return Err(format!(
+                "a stored out-of-range term stopped the machine opening: {error}"
+            ));
+        }
         Ok(())
     })
 }

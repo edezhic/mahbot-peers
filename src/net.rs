@@ -154,7 +154,8 @@ impl Transport {
 
 impl Transport {
     /// Check the parts that need no identity, socket or runtime: the timeout must fit a QUIC
-    /// variable integer and exceed `KEEPER_SETTLE`, and the keep-alive be shorter than it.
+    /// variable integer and exceed `KEEPER_SETTLE`, and the keep-alive, when set, must be a
+    /// positive interval shorter than it. Every builder applies it.
     pub(crate) fn validate(&self) -> Result<(), TransportError> {
         IdleTimeout::try_from(self.idle_timeout).map_err(|_| TransportError::IdleTimeout)?;
         if self.idle_timeout <= crate::peer::connect::KEEPER_SETTLE {
@@ -162,13 +163,16 @@ impl Transport {
                 idle_timeout: self.idle_timeout,
             });
         }
-        if let Some(keep_alive) = self.keep_alive
-            && keep_alive >= self.idle_timeout
-        {
-            return Err(TransportError::KeepAliveNotBelowIdle {
-                keep_alive,
-                idle_timeout: self.idle_timeout,
-            });
+        if let Some(keep_alive) = self.keep_alive {
+            if keep_alive.is_zero() {
+                return Err(TransportError::KeepAliveNotPositive { keep_alive });
+            }
+            if keep_alive >= self.idle_timeout {
+                return Err(TransportError::KeepAliveNotBelowIdle {
+                    keep_alive,
+                    idle_timeout: self.idle_timeout,
+                });
+            }
         }
         Ok(())
     }
@@ -200,9 +204,10 @@ impl Transport {
     }
 
     fn quic_transport(&self) -> Result<Arc<quinn::TransportConfig>, TransportError> {
+        self.validate()?;
         let mut transport = quinn::TransportConfig::default();
         transport.max_idle_timeout(Some(
-            IdleTimeout::try_from(self.idle_timeout).map_err(|_| TransportError::IdleTimeout)?,
+            IdleTimeout::try_from(self.idle_timeout).expect("the validated timeout fits"),
         ));
         transport.keep_alive_interval(self.keep_alive);
         // The same numbers bound what this machine sends: `send_window` is the most of its own
@@ -258,6 +263,9 @@ pub enum TransportError {
     IdleTimeoutTooShort {
         idle_timeout: Duration,
     },
+    KeepAliveNotPositive {
+        keep_alive: Duration,
+    },
     KeepAliveNotBelowIdle {
         keep_alive: Duration,
         idle_timeout: Duration,
@@ -274,6 +282,9 @@ impl fmt::Display for TransportError {
                 f,
                 "idle timeout {idle_timeout:?} is not longer than the keeper's settle window"
             ),
+            Self::KeepAliveNotPositive { keep_alive } => {
+                write!(f, "keep-alive {keep_alive:?} is not a positive interval")
+            }
             Self::KeepAliveNotBelowIdle {
                 keep_alive,
                 idle_timeout,

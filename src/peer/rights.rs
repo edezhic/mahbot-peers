@@ -18,7 +18,7 @@ use crate::peer::audit::{Act, AuditError, AuditLog, Entry, GrantKind};
 use crate::peer::folder::FolderName;
 use crate::peer::held::Projection;
 use crate::peer::moment::Moment;
-use crate::peer::record::{Locked, PeerRecord, RecordError, RecordStore, Timestamp};
+use crate::peer::record::{Locked, MAX_DURATION, PeerRecord, RecordError, RecordStore, Timestamp};
 use crate::peer::store::Locking;
 
 pub use crate::peer::refusal::Step;
@@ -552,7 +552,11 @@ impl Rights {
         if !self.supplies.serves(capability) {
             return refuse(Refusal::NotSupplied { capability });
         }
-        let Some(right) = record.right(pair, capability).cloned() else {
+        let Some(right) = record
+            .right(pair, capability)
+            .cloned()
+            .map(|right| right.bounded(now))
+        else {
             return refuse(Refusal::NoRight { capability });
         };
         match right.standing(now) {
@@ -640,6 +644,11 @@ impl Rights {
         term: Option<Duration>,
         now: Timestamp,
     ) -> Result<Right, RightsError> {
+        if let Some(term) = term
+            && term > MAX_DURATION
+        {
+            return Err(RightsError::TermTooLong { term });
+        }
         let record = self.paired(pair.peer())?;
         let expires_at = term.map(|term| now.plus(term));
         let (right, kind) = match record.right(pair, capability) {
@@ -648,11 +657,12 @@ impl Rights {
                 GrantKind::Created,
             ),
             Some(existing) => {
+                let existing = existing.clone().bounded(now);
                 let kind = match existing.standing(now) {
                     Standing::Live => GrantKind::Widened,
                     Standing::Withdrawn(_) | Standing::Ended(_) => GrantKind::Restored,
                 };
-                (existing.clone().regranted(expires_at, issuer), kind)
+                (existing.regranted(expires_at, issuer), kind)
             }
         };
         // The records' lock, then the entry, then the act: an act that cannot have the lock is
@@ -704,7 +714,7 @@ impl Rights {
             return Ok(DefaultAct::Spent);
         }
         let (right, kind) = match record.right(pair, Capability::WRITE) {
-            Some(existing) => (existing.clone(), GrantKind::AlreadyHeld),
+            Some(existing) => (existing.clone().bounded(now), GrantKind::AlreadyHeld),
             None => (
                 Right::new(
                     pair.assistant().clone(),
@@ -783,7 +793,11 @@ impl Rights {
         let now = self.moment.now();
         let _acts = self.acts();
         let record = self.paired(pair.peer())?;
-        let Some(right) = record.right(pair, capability).cloned() else {
+        let Some(right) = record
+            .right(pair, capability)
+            .cloned()
+            .map(|right| right.bounded(now))
+        else {
             return Err(RightsError::NoSuchRight {
                 pair: pair.clone(),
                 capability,
@@ -1001,10 +1015,17 @@ impl Rights {
     /// The record's answer, not a statement about what is live: `live` is what the pair may do
     /// here now.
     pub fn rights(&self, pair: &Pair) -> Result<Vec<Right>, RightsError> {
+        let now = self.moment.now();
         Ok(self
             .records
             .reread(pair.peer())?
-            .map(|record| record.rights_of(pair).cloned().collect())
+            .map(|record| {
+                record
+                    .rights_of(pair)
+                    .cloned()
+                    .map(|right| right.bounded(now))
+                    .collect()
+            })
             .unwrap_or_default())
     }
 
@@ -1175,9 +1196,9 @@ pub(crate) fn live_rows<'a>(
     supplies: Supplies,
     now: Timestamp,
 ) -> Vec<Right> {
-    rows.filter(|right| supplies.serves(right.capability()))
+    rows.map(|right| right.clone().bounded(now))
+        .filter(|right| supplies.serves(right.capability()))
         .filter(|right| matches!(right.standing(now), Standing::Live))
-        .cloned()
         .collect()
 }
 
@@ -1206,6 +1227,9 @@ pub enum RightsError {
     NotSupplied {
         capability: Capability,
     },
+    TermTooLong {
+        term: Duration,
+    },
 }
 
 impl RightsError {
@@ -1230,7 +1254,8 @@ impl RightsError {
             Self::Refused(_)
             | Self::NotWithdrawn { .. }
             | Self::NoSuchRight { .. }
-            | Self::NotSupplied { .. } => false,
+            | Self::NotSupplied { .. }
+            | Self::TermTooLong { .. } => false,
         }
     }
 }
@@ -1255,6 +1280,9 @@ impl fmt::Display for RightsError {
                 f,
                 "the machine has no supply for {capability}: a person's act cannot change it"
             ),
+            Self::TermTooLong { term } => {
+                write!(f, "the term {term:?} is longer than the crate can wait")
+            }
         }
     }
 }
@@ -1267,7 +1295,8 @@ impl std::error::Error for RightsError {
             Self::Refused(_)
             | Self::NotWithdrawn { .. }
             | Self::NoSuchRight { .. }
-            | Self::NotSupplied { .. } => None,
+            | Self::NotSupplied { .. }
+            | Self::TermTooLong { .. } => None,
         }
     }
 }

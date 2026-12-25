@@ -135,7 +135,7 @@ pub mod peer {
         MAX_PUSH_SENDERS, MAX_STRANGER_HELD, PUSH_FLOOR, Presence, READ_BURST, SENDER_PUSH_BURST,
         STRANGER_PUSH_BURST,
     };
-    pub use crate::peer::record::{MAX_RECORD_BYTES, RecordStore};
+    pub use crate::peer::record::{MAX_DURATION, MAX_RECORD_BYTES, RecordStore};
     pub use crate::peer::recovery::{
         ConnectFailure, NotTrustedCause, RECOVERY_DIALS, RECOVERY_FIRST_GAP, RECOVERY_RECHECK,
         Recovery, StopCause,

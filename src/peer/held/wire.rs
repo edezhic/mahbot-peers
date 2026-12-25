@@ -1,6 +1,6 @@
 //! The projection's bytes and the push frame that carries it.
 //!
-//! A projection is `[seq u64][count u8]` then one entry per granted capability:
+//! A projection is `[count u8]` then one entry per granted capability:
 //! `[capability u8][status u8][remaining secs u64][assistant label]`, where a remaining of zero is
 //! no remaining wait and a label is `[len u16][bytes]`. The exchange appends the projection after
 //! the version and the binding fact; a push wraps it in `mahbot-peer-rights`, one form byte, the
@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use crate::peer::access::{Capability, Label};
 use crate::peer::held::{HeldRight, HeldStatus, Projection};
+use crate::peer::record::MAX_DURATION;
 use crate::peer::stream::{FRAME_HEADER_BYTES, PREFIX_BYTES};
 use crate::peer::tlv;
 
@@ -25,7 +26,6 @@ pub(crate) const PUSH_FRAME_BYTES: usize =
 impl Projection {
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
-        bytes.extend_from_slice(&self.seq.to_be_bytes());
         bytes.push(u8::try_from(self.entries.len()).expect("five capabilities at most"));
         for entry in &self.entries {
             bytes.push(entry.capability.as_byte());
@@ -39,9 +39,7 @@ impl Projection {
 
     /// Refuses a body that does not name exactly one projection, so a frame's shape is fixed.
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
-        let (seq, rest) = bytes.split_first_chunk::<8>()?;
-        let seq = u64::from_be_bytes(*seq);
-        let (&count, mut rest) = rest.split_first()?;
+        let (&count, mut rest) = bytes.split_first()?;
         let count = usize::from(count);
         if count > Capability::ALL.len() {
             return None;
@@ -56,7 +54,7 @@ impl Projection {
             let (&status, after) = after.split_first()?;
             let status = HeldStatus::from_byte(status)?;
             let (remaining, after) = after.split_first_chunk::<8>()?;
-            let seconds = u64::from_be_bytes(*remaining);
+            let seconds = u64::from_be_bytes(*remaining).min(MAX_DURATION.as_secs());
             let remaining = match status {
                 HeldStatus::Live if seconds == 0 => None,
                 HeldStatus::Live => Some(Duration::from_secs(seconds)),
@@ -75,11 +73,7 @@ impl Projection {
         if !rest.is_empty() {
             return None;
         }
-        Some(Self {
-            seq,
-            entries,
-            at: None,
-        })
+        Some(Self { entries, at: None })
     }
 }
 

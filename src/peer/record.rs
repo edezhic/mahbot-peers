@@ -90,6 +90,16 @@ mod tag {
     pub const PUBLIC_KEY: u8 = 0x0e;
 }
 
+/// The longest duration the crate turns into a wait: ten years. A right's term, an attempt's
+/// lifetime and a displayed remaining wait are all bounded by it, so adding any of them to an
+/// instant cannot overflow a timer.
+pub const MAX_DURATION: Duration = Duration::from_hours(87_600);
+
+const _: () = assert!(
+    MAX_DURATION.as_secs() <= u32::MAX as u64,
+    "an attempt lifetime must fit the record's four-byte field"
+);
+
 /// Whole seconds since the Unix epoch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Timestamp(u64);
@@ -110,9 +120,10 @@ impl Timestamp {
         Self(self.0.saturating_add(after.as_secs()))
     }
 
+    /// The wait is capped at [`MAX_DURATION`], so no stored expiry can panic a timer.
     #[must_use]
     pub(crate) fn remaining(self, now: Self) -> Duration {
-        Duration::from_secs(self.0.saturating_sub(now.0))
+        Duration::from_secs(self.0.saturating_sub(now.0).min(MAX_DURATION.as_secs()))
     }
 }
 
@@ -122,7 +133,8 @@ impl fmt::Display for Timestamp {
     }
 }
 
-/// Refused when `max_failures` is zero or the lifetime is under `MIN_ATTEMPT_LIFETIME`.
+/// Refused when `max_failures` is zero, the lifetime is under `MIN_ATTEMPT_LIFETIME`, or it is
+/// over [`MAX_DURATION`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     max_failures: u8,
@@ -170,6 +182,7 @@ pub const MIN_ATTEMPT_LIFETIME: Duration = Duration::from_secs(1);
 pub enum LimitsError {
     NoFailures,
     AttemptLifetime { attempt_lifetime: Duration },
+    AttemptLifetimeTooLong { attempt_lifetime: Duration },
 }
 
 impl fmt::Display for LimitsError {
@@ -183,6 +196,10 @@ impl fmt::Display for LimitsError {
                 f,
                 "the attempt lifetime {attempt_lifetime:?} is under the {MIN_ATTEMPT_LIFETIME:?} \
                  an attempt needs to mean anything"
+            ),
+            Self::AttemptLifetimeTooLong { attempt_lifetime } => write!(
+                f,
+                "the attempt lifetime {attempt_lifetime:?} is longer than the crate can wait"
             ),
         }
     }
@@ -200,6 +217,11 @@ impl Limits {
                 attempt_lifetime: self.attempt_lifetime,
             });
         }
+        if self.attempt_lifetime > MAX_DURATION {
+            return Err(LimitsError::AttemptLifetimeTooLong {
+                attempt_lifetime: self.attempt_lifetime,
+            });
+        }
         Ok(())
     }
 }
@@ -213,6 +235,8 @@ pub struct Attempt {
 }
 
 impl Attempt {
+    /// A stored expiry out of the crate's wait range reads as never reached: the record is not
+    /// malformed and the attempt does not panic a wait.
     fn expired(self, now: Timestamp) -> bool {
         now >= self.expires_at
     }
@@ -2313,9 +2337,10 @@ fn read_attempt(tag: u8, body: &[u8]) -> Result<Attempt, RecordMalformed> {
     if !rest.is_empty() {
         return Err(not_twelve());
     }
+    // A lifetime written before the bound existed reads as the longest the crate waits.
     Ok(Attempt {
         expires_at: Timestamp::from_unix_seconds(u64::from_be_bytes(*expires)),
-        lifetime: Duration::from_secs(u64::from(u32::from_be_bytes(*lifetime))),
+        lifetime: Duration::from_secs(u64::from(u32::from_be_bytes(*lifetime))).min(MAX_DURATION),
     })
 }
 

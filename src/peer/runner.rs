@@ -1484,14 +1484,15 @@ impl Peer {
                 Looked::Unreadable
             }
         };
+        let now = inner.moment.now();
         let (rights, live_rights) = match &looked {
             Looked::Found(record) => (
-                record.rights().to_vec(),
-                crate::peer::rights::live_rows(
-                    record.rights().iter(),
-                    inner.supplies,
-                    inner.moment.now(),
-                ),
+                record
+                    .rights()
+                    .iter()
+                    .map(|right| right.clone().bounded(now))
+                    .collect(),
+                crate::peer::rights::live_rows(record.rights().iter(), inner.supplies, now),
             ),
             Looked::Missing | Looked::Unreadable => (Vec::new(), Vec::new()),
         };
