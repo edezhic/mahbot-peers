@@ -42,6 +42,7 @@ use crate::peer::rights::{Admission, Floor, Rights, RightsError, Step, Supplies}
 use crate::peer::stream;
 use crate::peer::tools::{Catalogue, ToolNameError, check_name};
 use crate::peer::window::Windows;
+use crate::private::Staging;
 
 /// The most bytes one action's body may have; the message layer's cap is its own number.
 pub const MAX_ACTION_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -470,6 +471,7 @@ impl Actions {
     /// Open the action layer over `root`. The root must exist and is never created: a mistyped root
     /// must fail loudly, not answer an empty memory. `actions/` is created on the first start, and
     /// a peer whose journal is missing beside its lock marker is refused as [`ActionError::Missing`].
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
     #[expect(
         clippy::too_many_arguments,
         reason = "one supply per product surface, named at the one call site that wires them"
@@ -485,7 +487,38 @@ impl Actions {
         runtime: Arc<dyn Runtime>,
         budget: Arc<Budget>,
     ) -> Result<Self, ActionError> {
-        let store = store::ActionStore::open(root)?;
+        Self::open_staged(
+            root,
+            records,
+            audit,
+            floor,
+            moment,
+            executor,
+            catalogue,
+            runtime,
+            budget,
+            &Staging::sibling(),
+        )
+    }
+
+    /// The same open, sweeping and publishing through `staging`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one supply per product surface, named at the one call site that wires them"
+    )]
+    pub(crate) fn open_staged(
+        root: &Path,
+        records: RecordStore,
+        audit: AuditLog,
+        floor: Arc<dyn Floor>,
+        moment: Arc<dyn Moment>,
+        executor: Option<Arc<dyn Executor>>,
+        catalogue: Arc<Catalogue>,
+        runtime: Arc<dyn Runtime>,
+        budget: Arc<Budget>,
+        staging: &Staging,
+    ) -> Result<Self, ActionError> {
+        let store = store::ActionStore::open_staged(root, staging)?;
         let supplies = Supplies {
             work: executor.is_some(),
             ..Supplies::NONE

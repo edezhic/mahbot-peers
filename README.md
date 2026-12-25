@@ -24,7 +24,8 @@ run without — the storage root, the `peer::AsyncUdpSocket` and `peer::Runtime`
 over, the `Moment` every layer records from and the host's `Floor` — and a named method adds each
 capability the product may add: `.beacon`, `.deliveries`, `.executor`, `.tools`, `.listings`,
 `.source`, `.sink`, `.folder(name, folder)`, `.fetch_sink(name, sink)`, `.streams`, `.capture`,
-`.frames`, `.watcher`, `.declared`, `.limits`, `.transport` and `.binding`. Folders and fetch destinations are fixed at
+`.frames`, `.watcher`, `.declared`, `.limits`, `.transport`, `.temp_dir(path)` and `.binding`.
+Folders and fetch destinations are fixed at
 open, each under a short printable ASCII label unique per machine, at most 1024 of each; a
 duplicate name or more than the ceiling is a `MachineError::Folders` the open call refuses. The
 fields are
@@ -106,10 +107,13 @@ per direction run at once.
 ## What the product must obey
 
 The library reads no ambient state, with two exceptions: the shipped file sink resolves the directory
-it was given once, when it is opened, and the storage root is resolved once when the machine judges
-it. It writes no process-wide value, opens no socket, builds no runtime, reads no clock and no
-environment. Time is the machine's: it is stamped from the `Moment` handed to `MachineConfig::new`,
-and a state you are handed says how long until the next attempt rather than when it falls due.
+it was given once, when it is opened, and `Machine::open` resolves the storage root and the
+configured temporary directory once when it opens the machine; each reads the working directory for
+a relative path. What is resolved is the pathname: retargeting a symbolic link or renaming the
+resolved directory needs a restart. It writes no process-wide value, opens no socket, builds no
+runtime, reads no clock and no environment. Time is the machine's: it is stamped from the `Moment`
+handed to `MachineConfig::new`, and a state you are handed says how long until the next attempt
+rather than when it falls due.
 `Machine::open` is called inside that runtime too, because the endpoint it builds spawns its driver
 there.
 
@@ -200,7 +204,12 @@ its bytes are released. The ceiling is per peer and per direction, so one peer's
 neither refuse another peer nor its own opposite direction.
 
 One root is one machine, and two roots are two peers even on one machine. The root must already exist
-and is never created. Everything the crate keeps durably is under it: `identity.key`
+and is never created. `Machine::open` resolves the storage root once and uses that resolved path for
+the machine's life, so a relative or symlinked root stays one place even if the working directory
+changes or the link is retargeted; resolution is of the pathname, so retargeting the link or renaming
+the resolved directory needs a restart. `peer::paths` stays the unresolved backup inventory: it builds
+paths from the root you pass, so resolve the root the same way before naming files for a backup.
+Everything the crate keeps durably is under it: `identity.key`
 (`peer::paths::identity`), `peers/<64 hex>.record` with the one lock `peers/lock`, `audit.log` with
 `audit.lock` — the log is replaced by a compaction, so a descriptor of it is not a lock — `messages/`
 and `actions/`, each with a directory `lock` guarding a fresh peer's journal creation and a
@@ -210,9 +219,21 @@ it judges the directory holding the root and every directory the crate creates, 
 unfinished place included. The root itself must belong to that account, while the directory holding
 it need not, and may be sticky so a scratch root under `/tmp` passes. Reading by others is not a
 refusal, because a read bit takes no pair away. Every file and directory is created with that
-protection rather than hardened after it, Windows included. A transfer, a view and a catalogue add
-no format: a view keeps nothing at all and the catalogue lives in memory. A received file is neither
-the crate's format nor under the root; the shipped sink keeps it in the directory you named, and
+protection rather than hardened after it, Windows included. The optional `.temp_dir(path)` names the
+directory for every temporary file the library stages for its own writes — the key, peer records,
+audit log, message queues and action memories — instead of beside each destination; without it a
+temporary stays a sibling of its destination. The temporary directory must already exist (the crate
+never creates it), is resolved once with the storage root, is judged like the root (no other account
+may modify it or the directory holding it), and must be on the same filesystem as the resolved
+storage root, checked once at open by comparing the resolved directories' device identity; a later
+mount change or a separately mounted subdirectory is not detected. Several roots may share one
+temporary directory: names staged there carry a token derived from the resolved storage root, so
+each root's open sweeps only its own temporaries. A refused or missing temporary
+directory leaves nothing created and no key minted. A finished write is published by one rename and
+both directories — the destination's and the temporary one — are flushed after it. A transfer, a
+view and a catalogue add no format: a view keeps nothing at all and the catalogue lives in memory. A
+received file is neither the crate's format nor under the root; the shipped sink keeps it in the
+directory you named, and
 what a crash left in `.unfinished` beside it. A message queue is one append-only journal per peer,
 rewritten when its churn room or dead-record threshold is crossed, so an enqueue or a take appends
 one record and updates the
@@ -241,12 +262,17 @@ trouble is re-read on every state read, and the audit and badly named record rep
 machine's thirty-second cadence, so deleting a damaged file clears its report without a restart; no
 new durable file is introduced.
 
-An interrupted publish leaves a temporary beside its destination: `.identity.key.`, `.audit.` and
-`.peer.` in the root or `peers/`, and `.messages.<peer hex>.` or `.actions.<peer hex>.` in the
-per-peer directories, each followed by six random ASCII alphanumeric characters. Opening the
-machine sweeps those leftovers under the lock that guards the write they belong to: a busy lock, a
+An interrupted publish leaves a temporary beside its destination — or in the configured temporary
+directory when one is set — with the same names: `.identity.key.`, `.audit.` and `.peer.` in the
+root, `peers/` or the temporary directory, and `.messages.<peer hex>.` or `.actions.<peer hex>.` in
+the per-peer directories or the temporary directory, each followed by six random ASCII alphanumeric
+characters. In the configured temporary directory the name also carries the root's token between
+the prefix and the six characters (`.audit.<token>.<six>`, and after the peer hex for the per-peer
+layers), so a directory shared by several roots is swept only for its own; a sibling keeps the
+shorter name. Opening the machine sweeps its own leftovers from the configured temporary directory
+as well as the default places, under the lock that guards the write they belong to: a busy lock, a
 temporary whose durable file does not exist yet and whose write's lock the opener does not hold,
-and a key temporary beside a root with no key yet are left for a later open. Only regular files are
+and a key temporary while the root has no key yet are left for a later open. Only regular files are
 candidates, never a directory or a link. A removal that fails does not block the open: it is
 reported as startup trouble in `MachineState.trouble` and writes no audit row. This build sweeps
 only the naming above; a leftover an older build wrote under a peer-less name is not removed. The
@@ -254,7 +280,8 @@ beacon's key root is swept the same way when it opens, and a failure there is pr
 
 Once a call reports that a durable change happened, the change survives a sudden power loss: the
 crate flushes the file, then the directory holding its entry — after a create, a rename, a hard
-link or a removal — and flushes the parent of every directory it creates, on unix and on Windows
+link or a removal — and, when a temporary was staged in the configured temporary directory, that
+directory too, and flushes the parent of every directory it creates, on unix and on Windows
 (a file's own sync does not make its directory entry durable, and on macOS a full sync does not
 either). The covered changes are the key minted, a peer record written or removed, an audit row
 appended or a compaction finished, a message queued or taken, an action identifier remembered, an

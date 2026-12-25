@@ -120,7 +120,7 @@ pub use refusal::{Refusal, Step, TunnelReason};
 pub use rights::{Closed, DefaultAct, Floor, NoFloor, Restored, Rights, RightsError};
 pub use runner::{
     BeaconConfig, Machine, MachineConfig, MachineError, MachineState, PairedPeer, Peer, PeerState,
-    Recovery, Route,
+    Recovery, Route, TempDirError,
 };
 pub use screen::{
     Available, Capture, Captured, Direction, Frames, MAX_FRAME_BYTES, MAX_INTERVAL, MAX_VIEWS,

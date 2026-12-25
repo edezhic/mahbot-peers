@@ -59,7 +59,7 @@ quinn-proto = { version = "0.11.19", default-features = false }
 rustls.workspace = true
 # One C crypto library in a consumer's graph: `rustls` and `quinn` build on it, and it compiles C.
 aws-lc-rs.workspace = true
-# The key file's atomic publish: a temp file beside it, flushed, renamed without replace, mode 0600.
+# Private-file staging: a temporary file flushed, then renamed without replace, mode 0600.
 tempfile = "3"
 zeroize = "1.9"
 

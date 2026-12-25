@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use quinn::{AsyncUdpSocket, Endpoint, Runtime};
 
-use crate::identity::access::RootRefusal;
+use crate::durable;
+use crate::identity::access::{DirectoryKind, ResolvedDirectory, RootRefusal, resolve_judged};
 use crate::identity::{Fingerprint, Identity, KeyFileError};
 use crate::net::Transport;
 use crate::peer::access::{Binding, Capability, Claim, Label, Right};
@@ -44,6 +45,7 @@ use crate::peer::transfer::{
     Digest, Offering, Sink, Source, Transfer, TransferError, TransferName, Transfers,
 };
 use crate::peer::wake::Gate;
+use crate::private::Staging;
 
 /// How often the cadence runs: thirty seconds, so a stopped peer's queue and a lapsed right are
 /// noticed within half a minute.
@@ -76,6 +78,7 @@ impl BeaconConfig {
 /// are private, so a field added later breaks nobody and no host can forget a mandatory supply.
 pub struct MachineConfig {
     root: PathBuf,
+    temp_dir: Option<PathBuf>,
     socket: Arc<dyn AsyncUdpSocket>,
     runtime: Arc<dyn Runtime>,
     beacon: Option<BeaconConfig>,
@@ -102,7 +105,10 @@ pub struct MachineConfig {
 impl MachineConfig {
     /// `root` must already exist — the crate never creates it — and no account but its owner may
     /// create, remove or rename what is inside it or the directory that holds it. A root that is a
-    /// symbolic link is judged at its target.
+    /// symbolic link is judged at its target. `Machine::open` resolves the path once and uses the
+    /// resolved directory for the machine's life, so retargeting a symbolic link or renaming the
+    /// resolved directory needs a restart. A configured temporary directory is validated at the
+    /// same point, before anything is created or the key is minted.
     #[must_use]
     pub fn new(
         root: impl Into<PathBuf>,
@@ -113,6 +119,7 @@ impl MachineConfig {
     ) -> Self {
         Self {
             root: root.into(),
+            temp_dir: None,
             socket,
             runtime,
             beacon: None,
@@ -248,15 +255,86 @@ impl MachineConfig {
         self.transport = transport;
         self
     }
+
+    /// The directory for the library's own temporary files — the identity key, peer records, the
+    /// audit log, message queues and action memories. It must already exist (the crate never
+    /// creates it), is resolved once with the storage root, is judged like the root, and must be
+    /// on the same filesystem as the root, checked once at open by comparing the resolved
+    /// directories' device identity. Resolution is of the pathname, so retargeting a link or
+    /// renaming the resolved directory needs a restart. Absent means a temporary beside its
+    /// destination. A directory shared by several roots is safe: staged names carry a token
+    /// derived from the resolved root, and each open sweeps only its own.
+    #[must_use]
+    pub fn temp_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.temp_dir = Some(dir.into());
+        self
+    }
 }
 
 impl fmt::Debug for MachineConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MachineConfig")
             .field("root", &self.root)
+            .field("temp_dir", &self.temp_dir)
             .field("beacon", &self.beacon)
             .field("declared", &self.declared)
             .finish_non_exhaustive()
+    }
+}
+
+/// Why a configured temporary directory was refused at `Machine::open`; nothing was created or
+/// minted when one of these is returned.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum TempDirError {
+    /// The directory does not exist or is not a directory; the crate never creates it.
+    Missing { path: PathBuf },
+    /// Judged like the storage root, and refused for the same reason.
+    Refused(RootRefusal),
+    /// One rename could not publish a finished write across the two directories.
+    DifferentFilesystem { root: PathBuf, temporary: PathBuf },
+    /// The directory or its filesystem identity could not be read.
+    Io { path: PathBuf, source: io::Error },
+}
+
+impl fmt::Display for TempDirError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing { path } => write!(
+                f,
+                "{}: the temporary directory does not exist or is not a directory; it is never \
+                 created",
+                path.display()
+            ),
+            Self::Refused(refusal) => refusal.fmt(f),
+            Self::DifferentFilesystem { root, temporary } => write!(
+                f,
+                "the temporary directory {} is on a different filesystem from the storage root \
+                 {}; a finished write could not be published there by one rename",
+                temporary.display(),
+                root.display()
+            ),
+            Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for TempDirError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+impl TempDirError {
+    #[must_use]
+    pub fn person_can_help(&self) -> bool {
+        match self {
+            Self::Missing { .. } | Self::DifferentFilesystem { .. } | Self::Io { .. } => false,
+            Self::Refused(refusal) => refusal.person_can_help(),
+        }
     }
 }
 
@@ -265,6 +343,7 @@ impl fmt::Debug for MachineConfig {
 pub enum MachineError {
     Identity(KeyFileError),
     Root(RootRefusal),
+    TempDir(TempDirError),
     Limits(LimitsError),
     Record(RecordError),
     Audit(AuditError),
@@ -281,6 +360,7 @@ impl fmt::Display for MachineError {
         match self {
             Self::Identity(error) => error.fmt(f),
             Self::Root(error) => error.fmt(f),
+            Self::TempDir(error) => error.fmt(f),
             Self::Limits(error) => error.fmt(f),
             Self::Record(error) => error.fmt(f),
             Self::Audit(error) => error.fmt(f),
@@ -303,6 +383,12 @@ impl From<KeyFileError> for MachineError {
             KeyFileError::Root(refusal) => Self::Root(refusal),
             other => Self::Identity(other),
         }
+    }
+}
+
+impl From<TempDirError> for MachineError {
+    fn from(error: TempDirError) -> Self {
+        Self::TempDir(error)
     }
 }
 
@@ -599,9 +685,10 @@ fn open_layers(
     audit: &AuditLog,
     catalogue: Arc<Catalogue>,
     supplies: Supplies,
+    staging: &Staging,
 ) -> Result<Layers, MachineError> {
     let budget = Arc::new(Budget::new());
-    let messages = Arc::new(Messages::open(
+    let messages = Arc::new(Messages::open_staged(
         &config.root,
         store.clone(),
         audit.clone(),
@@ -610,8 +697,9 @@ fn open_layers(
         config.deliveries.clone(),
         Arc::clone(&config.runtime),
         Arc::clone(&budget),
+        staging,
     )?);
-    let actions = Arc::new(Actions::open(
+    let actions = Arc::new(Actions::open_staged(
         &config.root,
         store.clone(),
         audit.clone(),
@@ -621,6 +709,7 @@ fn open_layers(
         Arc::clone(&catalogue),
         Arc::clone(&config.runtime),
         Arc::clone(&budget),
+        staging,
     )?);
     let tools = Arc::new(Tools::open(
         store.clone(),
@@ -741,43 +830,104 @@ fn note_state(found: &mut Vec<String>, count: usize, what: &str, path: &Path) {
 impl Machine {
     /// Builds the machine runner over `config` and answers the handle the product keeps: the only
     /// way into a machine. Every check that reads nothing but the configuration — catalogue,
-    /// limits, transport, root — comes first, so a machine refused for one leaves nothing behind.
+    /// limits, transport, folders, root and temporary directory — comes first, so a machine
+    /// refused for one leaves nothing behind. The storage root and a configured temporary
+    /// directory are resolved once here and used for the machine's life.
     #[expect(
         clippy::too_many_lines,
         reason = "the one place the machine's startup order is written; splitting it would hide that order"
     )]
-    pub fn open(config: MachineConfig) -> Result<Arc<Self>, MachineError> {
+    pub fn open(mut config: MachineConfig) -> Result<Arc<Self>, MachineError> {
         config.tools.validate()?;
         config.limits.validate()?;
         config.transport.validate()?;
         validate_folders(&config.folders, &config.fetch_sinks)?;
-        let trouble = Arc::new(Mutex::new(None));
-        let mut sweep_failures = Vec::new();
-        let identity =
-            if let (Some(identity), failures) = crate::identity::keyfile::load(&config.root)? {
-                sweep_failures.extend(failures);
-                identity
-            } else {
-                let found = identity_state(&config.root)?;
-                if found.is_empty() {
-                    crate::identity::keyfile::create(&config.root)?
-                } else {
-                    match crate::identity::keyfile::load(&config.root)? {
-                        (Some(identity), failures) => {
-                            sweep_failures.extend(failures);
-                            identity
-                        }
-                        (None, _) => {
-                            return Err(KeyFileError::StateWithoutKey {
-                                root: config.root.clone(),
-                                found,
-                            }
-                            .into());
-                        }
+        let root = match resolve_judged(&config.root, DirectoryKind::StorageRoot) {
+            Ok(ResolvedDirectory::Directory(root)) => root,
+            Ok(ResolvedDirectory::Missing) => {
+                return Err(KeyFileError::RootMissing {
+                    path: config.root.clone(),
+                }
+                .into());
+            }
+            Ok(ResolvedDirectory::Refused(refusal)) => return Err(MachineError::Root(refusal)),
+            Err(source) => {
+                return Err(KeyFileError::Io {
+                    path: config.root.clone(),
+                    source,
+                }
+                .into());
+            }
+        };
+        config.root = root;
+        if let Some(path) = config.temp_dir.clone() {
+            let resolved = match resolve_judged(&path, DirectoryKind::Temporary) {
+                Ok(ResolvedDirectory::Directory(resolved)) => resolved,
+                Ok(ResolvedDirectory::Missing) => {
+                    return Err(TempDirError::Missing { path: path.clone() }.into());
+                }
+                Ok(ResolvedDirectory::Refused(refusal)) => {
+                    return Err(TempDirError::Refused(refusal).into());
+                }
+                Err(source) => {
+                    return Err(TempDirError::Io {
+                        path: path.clone(),
+                        source,
                     }
+                    .into());
                 }
             };
-        let store = RecordStore::open(&config.root, config.limits)?;
+            match durable::same_filesystem(&config.root, &resolved) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(TempDirError::DifferentFilesystem {
+                        root: config.root.clone(),
+                        temporary: resolved,
+                    }
+                    .into());
+                }
+                Err(source) => {
+                    return Err(TempDirError::Io {
+                        path: resolved.clone(),
+                        source,
+                    }
+                    .into());
+                }
+            }
+            config.temp_dir = Some(resolved);
+        }
+        let staging = match &config.temp_dir {
+            Some(dir) => Staging::in_dir(&config.root, dir.clone()),
+            None => Staging::sibling(),
+        };
+        let trouble = Arc::new(Mutex::new(None));
+        let mut sweep_failures = Vec::new();
+        let identity = if let (Some(identity), failures) =
+            crate::identity::keyfile::load_staged(&config.root, &staging)?
+        {
+            sweep_failures.extend(failures);
+            identity
+        } else {
+            let found = identity_state(&config.root)?;
+            if found.is_empty() {
+                crate::identity::keyfile::create_staged(&config.root, &staging)?
+            } else {
+                match crate::identity::keyfile::load_staged(&config.root, &staging)? {
+                    (Some(identity), failures) => {
+                        sweep_failures.extend(failures);
+                        identity
+                    }
+                    (None, _) => {
+                        return Err(KeyFileError::StateWithoutKey {
+                            root: config.root.clone(),
+                            found,
+                        }
+                        .into());
+                    }
+                }
+            }
+        };
+        let store = RecordStore::open_staged(&config.root, config.limits, &staging)?;
         sweep_failures.extend(store.take_sweep_failures());
         let now = config.moment.now();
         if let Err(error) = store.prune_expired(now) {
@@ -787,7 +937,11 @@ impl Machine {
                 return Err(error.into());
             }
         }
-        let audit = AuditLog::open(&config.root)?;
+        let audit = AuditLog::open_staged(
+            &config.root,
+            crate::peer::audit::Budgets::default(),
+            &staging,
+        )?;
         sweep_failures.extend(audit.take_sweep_failures());
         let supplies = Supplies {
             write: config.deliveries.is_some(),
@@ -824,7 +978,7 @@ impl Machine {
             folders,
             streams,
             inbox,
-        } = open_layers(&config, &store, &audit, catalogue, supplies)?;
+        } = open_layers(&config, &store, &audit, catalogue, supplies, &staging)?;
         sweep_failures.extend(messages.take_sweep_failures());
         sweep_failures.extend(actions.take_sweep_failures());
         if let Some(sweep) = sweep_trouble(sweep_failures) {
@@ -1811,6 +1965,7 @@ impl MachineError {
         match self {
             Self::Identity(error) => error.person_can_help(),
             Self::Root(error) => error.person_can_help(),
+            Self::TempDir(error) => error.person_can_help(),
             Self::Limits(error) => error.person_can_help(),
             Self::Record(error) => error.person_can_help(),
             Self::Audit(error) => error.person_can_help(),

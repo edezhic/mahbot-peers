@@ -5,7 +5,8 @@
 //! claim, `0x08` default marker, `0x09` right, `0x0a` last withdrawal, `0x0b` addresses,
 //! `0x0c` moments, `0x0d` disproved, `0x0e` composite public key (whose own first byte is
 //! `PUBLIC_KEY_VERSION` `0x01`; the record's `VERSION` is `2`). A publish flushes the file before
-//! the rename and `peers/` after it; a removal flushes `peers/` too.
+//! the rename, then `peers/` after it and, when the temporary was staged in the configured
+//! temporary directory, that directory too; a removal flushes `peers/` too.
 
 // The rig reads and writes records directly; a default build reaches them through the layers.
 #![cfg_attr(not(feature = "internals"), allow(dead_code))]
@@ -29,13 +30,13 @@ use crate::peer::access::{
 };
 use crate::peer::store::{self, Fault, LOCK_ATTEMPTS, Lock, Locking, ONE_ATTEMPT};
 use crate::peer::tlv;
-use crate::private;
+use crate::private::{self, Staging};
 use crate::tls::PeerPolicy;
 
 const PEERS_DIR: &str = "peers";
 
-/// A file in `peers/` without it is ignored as a record; a leftover `.peer.` temporary is swept
-/// when the store opens.
+/// A file in `peers/` without it is ignored as a record; a leftover `.peer.` temporary in `peers/`
+/// or the configured temporary directory is swept when the store opens.
 const RECORD_EXTENSION: &str = "record";
 
 const MAGIC: &[u8] = b"mahbot-peer-record";
@@ -634,6 +635,8 @@ struct Inner {
     changes: Arc<crate::peer::held::Changes>,
     /// Leftover temporaries the open could not remove; the machine reports them as startup trouble.
     sweep_failures: Mutex<Vec<private::SweepFailure>>,
+    /// Where this store stages its temporaries.
+    staging: Staging,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -670,6 +673,15 @@ impl RecordStore {
     /// than opening as a machine which knows nobody. A damaged record file is isolated: the store
     /// opens over every record it can read and reports the rest where they are read.
     pub fn open(root: &Path, limits: Limits) -> Result<Self, RecordError> {
+        Self::open_staged(root, limits, &Staging::sibling())
+    }
+
+    /// The same open, sweeping and publishing through `staging`.
+    pub(crate) fn open_staged(
+        root: &Path,
+        limits: Limits,
+        staging: &Staging,
+    ) -> Result<Self, RecordError> {
         if !root.is_dir() {
             return Err(RecordError::RootMissing {
                 path: root.to_owned(),
@@ -677,7 +689,7 @@ impl RecordStore {
         }
         let dir = Self::dir_in(root);
         private::create_private_dir(&dir).map_err(|error| file_fault(&dir, error))?;
-        let sweep_failures = sweep_temps(&dir);
+        let sweep_failures = sweep_temps(&dir, staging);
         let records = load(&dir)?;
         Ok(Self {
             inner: Arc::new(Inner {
@@ -691,6 +703,7 @@ impl RecordStore {
                 next_attempt: AtomicU64::new(1),
                 changes: Arc::new(crate::peer::held::Changes::default()),
                 sweep_failures: Mutex::new(sweep_failures),
+                staging: staging.clone(),
             }),
         })
     }
@@ -1373,7 +1386,7 @@ impl Locked<'_> {
         }
         // A held fact is carried by any write, even one that changes nothing else.
         if matches!(outcome, Change::Write) || carried || !unpublished.is_empty() {
-            publish(dir, &record)?;
+            publish(dir, &record, &self.store.inner.staging)?;
             map.insert(peer, record.clone());
             self.store.settle(&peer, &unpublished);
             return Ok(Some(record));
@@ -1936,28 +1949,40 @@ fn read_file(path: &Path, expected: &PeerId) -> Result<Option<PeerRecord>, Recor
 }
 
 /// Sweep the directory's leftover temporaries under the one lock that guards every record write;
-/// a busy lock means another live instance is writing, so nothing is removed.
-fn sweep_temps(dir: &Path) -> Vec<private::SweepFailure> {
-    let candidates = match private::temp_candidates(dir, ".peer.") {
-        Ok(candidates) => candidates,
-        Err(source) => return vec![private::SweepFailure::scan(dir, &source)],
-    };
+/// a busy lock means another live instance is writing, so nothing is removed. A configured
+/// temporary directory is swept too.
+fn sweep_temps(dir: &Path, staging: &Staging) -> Vec<private::SweepFailure> {
+    let mut candidates = Vec::new();
+    let mut failures = Vec::new();
+    for scan in staging.sweep_dirs(dir) {
+        match staging.candidates_in(scan, dir, ".peer.") {
+            Ok(found) => candidates.extend(found),
+            Err(source) => failures.push(private::SweepFailure::scan(scan, &source)),
+        }
+    }
     if candidates.is_empty() {
-        return Vec::new();
+        return failures;
     }
     let lock_path = store::shared_lock_in(dir);
     match Lock::take(&lock_path, ONE_ATTEMPT) {
-        Ok(Some(_lock)) => private::remove_all(candidates),
-        Ok(None) => Vec::new(),
-        Err(fault) => vec![private::SweepFailure::other(format!(
-            "the leftover record temporary file(s) in {} could not be swept: {fault}",
-            dir.display()
-        ))],
+        Ok(Some(_lock)) => {
+            failures.extend(private::remove_all(candidates));
+            failures
+        }
+        Ok(None) => failures,
+        Err(fault) => {
+            failures.push(private::SweepFailure::other(format!(
+                "the leftover record temporary file(s) in {} could not be swept: {fault}",
+                dir.display()
+            )));
+            failures
+        }
     }
 }
 
-/// A private temporary file beside the destination, flushed, published by one rename.
-fn publish(dir: &Path, record: &PeerRecord) -> Result<(), RecordError> {
+/// A private temporary file, flushed, published by one rename; staged beside the destination or in
+/// the configured temporary directory, with both directories flushed.
+fn publish(dir: &Path, record: &PeerRecord, staging: &Staging) -> Result<(), RecordError> {
     let path = store::path_in(dir, &record.name, RECORD_EXTENSION);
     let bytes = encode(record, &path)?;
     if bytes.len() as u64 > MAX_RECORD_BYTES {
@@ -1966,7 +1991,9 @@ fn publish(dir: &Path, record: &PeerRecord) -> Result<(), RecordError> {
             bytes: bytes.len() as u64,
         });
     }
-    private::replace_private(&path, ".peer.", &bytes).map_err(|error| file_fault(&path, error))
+    staging
+        .replace_private(&path, ".peer.", &bytes)
+        .map_err(|error| file_fault(&path, error))
 }
 
 fn file_fault(path: &Path, error: private::PrivateFileError) -> RecordError {

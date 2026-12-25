@@ -14,7 +14,10 @@
 //!
 //! A layer's temporary carries the peer it belongs to: the opening sweep removes it under that
 //! peer's lock when the journal exists, and under the directory's creation lock when it does not,
-//! so a live writer is never disturbed and a fresh store's interrupted creation is swept.
+//! so a live writer is never disturbed and a fresh store's interrupted creation is swept. The
+//! temporary is staged beside the journal or in the configured temporary directory (under the
+//! root's token there, so a shared directory is swept only for its own root), and a publish flushes
+//! the destination's directory and a separate temporary directory too.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -27,7 +30,7 @@ use std::thread;
 use crate::hex;
 use crate::identity::PeerId;
 use crate::identity::access::Insecurity;
-use crate::private::{self, PrivateFileError};
+use crate::private::{self, PrivateFileError, Staging};
 
 /// `<64 hex>.lock` per peer, or one `lock` for a directory whose files a removal takes away and
 /// whose fresh-peer journal creation it guards.
@@ -78,10 +81,16 @@ pub(crate) struct Files {
     /// A valid empty journal, published before a fresh store's marker.
     empty: Vec<u8>,
     writer: Mutex<()>,
+    staging: Staging,
 }
 
 impl Files {
-    pub(crate) fn open(root: &Path, name: &'static str, empty: Vec<u8>) -> Result<Self, Fault> {
+    pub(crate) fn open_staged(
+        root: &Path,
+        name: &'static str,
+        empty: Vec<u8>,
+        staging: &Staging,
+    ) -> Result<Self, Fault> {
         if !root.is_dir() {
             return Err(Fault::RootMissing(root.to_owned()));
         }
@@ -92,11 +101,16 @@ impl Files {
             name,
             empty,
             writer: Mutex::new(()),
+            staging: staging.clone(),
         })
     }
 
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    pub(crate) fn staging(&self) -> &Staging {
+        &self.staging
     }
 
     pub(crate) fn path(&self, peer: &PeerId) -> PathBuf {
@@ -149,7 +163,8 @@ impl Files {
         };
         let journal = self.path(peer);
         let prefix = self.temp_prefix(peer);
-        private::create_private(&journal, &prefix, &self.empty)
+        self.staging
+            .create_private(&journal, &prefix, &self.empty)
             .map_err(|error| mapped(error, &journal))
     }
 
@@ -193,7 +208,9 @@ impl Files {
     pub(crate) fn publish(&self, peer: &PeerId, bytes: &[u8]) -> Result<(), Fault> {
         let path = self.path(peer);
         let prefix = self.temp_prefix(peer);
-        private::replace_private(&path, &prefix, bytes).map_err(|error| mapped(error, &path))
+        self.staging
+            .replace_private(&path, &prefix, bytes)
+            .map_err(|error| mapped(error, &path))
     }
 
     /// The prefix a layer's temporary carries, with the peer whose journal it belongs to.
@@ -204,26 +221,31 @@ impl Files {
     /// Sweep leftover peer-scoped temporaries under the lock that guards the write they belong
     /// to. A busy lock means a live writer, so the temporary is left alone.
     pub(crate) fn sweep_temps(&self) -> Vec<private::SweepFailure> {
-        let entries = match private::regular_files(&self.dir) {
-            Ok(entries) => entries,
-            Err(source) => return vec![private::SweepFailure::scan(&self.dir, &source)],
-        };
         let prefix = format!(".{}.", self.name);
+        let mut failures = Vec::new();
         let mut by_peer: BTreeMap<PeerId, Vec<PathBuf>> = BTreeMap::new();
-        for (path, name) in entries {
-            let Some(rest) = name.strip_prefix(&prefix) else {
-                continue;
+        for dir in self.staging.sweep_dirs(&self.dir) {
+            let entries = match private::regular_files(dir) {
+                Ok(entries) => entries,
+                Err(source) => {
+                    failures.push(private::SweepFailure::scan(dir, &source));
+                    continue;
+                }
             };
-            let Some((hex, suffix)) = rest.split_once('.') else {
-                continue;
-            };
-            if private::temp_suffix(suffix)
-                && let Some(peer) = PeerId::from_hex(hex)
-            {
-                by_peer.entry(peer).or_default().push(path);
+            for (path, name) in entries {
+                let Some(rest) = name.strip_prefix(&prefix) else {
+                    continue;
+                };
+                let Some((hex, tail)) = rest.split_once('.') else {
+                    continue;
+                };
+                if self.staging.matches_temp_tail(dir, &self.dir, tail)
+                    && let Some(peer) = PeerId::from_hex(hex)
+                {
+                    by_peer.entry(peer).or_default().push(path);
+                }
             }
         }
-        let mut failures = Vec::new();
         for (peer, paths) in by_peer {
             failures.extend(self.sweep_peer_temps(peer, paths));
         }

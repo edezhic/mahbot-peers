@@ -11,8 +11,9 @@
 //! identifiers and [`MAX_UNKNOWN`] unknown marks, and a trailing incomplete record is a torn
 //! append that the next write cuts. At most [`MAX_CACHED_MEMORIES`] peers' memories stay decoded
 //! in process. Any other version or an unknown tag is refused, and one lock file per peer is held
-//! over the read-modify-append. A rewrite flushes its temporary file before the rename and
-//! `actions/` after it.
+//! over the read-modify-append. A rewrite flushes its temporary file before the rename, then
+//! `actions/` after it and, when the temporary was staged in the configured temporary directory,
+//! that directory too.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -30,7 +31,7 @@ use crate::peer::actions::{
 use crate::peer::record::Timestamp;
 use crate::peer::store::{self, Fault};
 use crate::peer::tlv;
-use crate::private::{self, PrivateFileError};
+use crate::private::{self, PrivateFileError, Staging};
 
 const NAME: &str = "actions";
 
@@ -232,10 +233,12 @@ impl fmt::Debug for ActionStore {
 }
 
 impl ActionStore {
-    /// Open the memories under `root`, creating `actions/` on the first start.
-    pub(crate) fn open(root: &Path) -> Result<Self, ActionError> {
+    /// Open the memories under `root`, creating `actions/` on the first start, sweeping and
+    /// publishing through `staging`.
+    pub(crate) fn open_staged(root: &Path, staging: &Staging) -> Result<Self, ActionError> {
         let files = Arc::new(
-            store::Files::open(root, NAME, encode(&Memory::default(), 1, None)).map_err(fault)?,
+            store::Files::open_staged(root, NAME, encode(&Memory::default(), 1, None), staging)
+                .map_err(fault)?,
         );
         if let Some((journal, lock)) = files.first_missing().map_err(fault)? {
             return Err(ActionError::Missing { journal, lock });

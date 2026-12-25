@@ -39,6 +39,7 @@ use crate::peer::rights::{Admission, Floor, Refusal, Rights, RightsError, Suppli
 use crate::peer::stream;
 use crate::peer::sweep::Due;
 use crate::peer::window::Windows;
+use crate::private::Staging;
 
 /// The magic the durable queue file opens with.
 pub(crate) const QUEUE_MAGIC: &[u8] = b"mahbot-peer-messages";
@@ -398,6 +399,7 @@ impl Messages {
     /// Open the message layer over `root`. The root must exist and is never created: a bad root
     /// must fail loudly, not answer an empty queue. `messages/` is created on the first start, and
     /// a peer whose journal is missing beside its lock marker is refused as [`MessageError::Missing`].
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
     #[expect(
         clippy::too_many_arguments,
         reason = "one supply per product surface, named at the one call site that wires them"
@@ -412,7 +414,36 @@ impl Messages {
         runtime: Arc<dyn Runtime>,
         budget: Arc<Budget>,
     ) -> Result<Self, MessageError> {
-        let store = MessageStore::open(root)?;
+        Self::open_staged(
+            root,
+            records,
+            audit,
+            floor,
+            moment,
+            deliveries,
+            runtime,
+            budget,
+            &Staging::sibling(),
+        )
+    }
+
+    /// The same open, sweeping and publishing through `staging`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one supply per product surface, named at the one call site that wires them"
+    )]
+    pub(crate) fn open_staged(
+        root: &Path,
+        records: RecordStore,
+        audit: AuditLog,
+        floor: Arc<dyn Floor>,
+        moment: Arc<dyn Moment>,
+        deliveries: Option<Arc<dyn Deliveries>>,
+        runtime: Arc<dyn Runtime>,
+        budget: Arc<Budget>,
+        staging: &Staging,
+    ) -> Result<Self, MessageError> {
+        let store = MessageStore::open_staged(root, staging)?;
         // The sink serves "write to me"; `Rights` is built from the same field, so both agree.
         let rights = Rights::new(
             records,

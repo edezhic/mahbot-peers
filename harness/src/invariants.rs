@@ -310,7 +310,7 @@ pub const MINT_RANDOM: &str = "SystemRandom::new()";
 pub const INVARIANTS: &[Invariant] = &[
     Invariant {
         id: "workspace.no_ambient_configuration",
-        claim: "no source performs a runtime environment lookup — a variable, an argument, the working, home or temporary directory, or the executable's own path — apart from the two exempt process entry points, `beacon-server/src/main.rs` and `client/src/main.rs`, which read their command line, and two library exceptions: the shipped file sink resolves the directory it was given with `fs::canonicalize` when it is opened, and the access rule resolves the storage root once when it judges it, each of which reads the working directory for a relative path",
+        claim: "no source performs a runtime environment lookup — a variable, an argument, the working, home or temporary directory, or the executable's own path — apart from the two exempt process entry points, `beacon-server/src/main.rs` and `client/src/main.rs`, which read their command line, and two library exceptions: the shipped file sink resolves the directory it was given with `fs::canonicalize` when it is opened, and `Machine::open` resolves the storage root and the configured temporary directory once when it opens the machine, each of which reads the working directory for a relative path; what is resolved is the pathname, so retargeting a link or renaming the resolved directory needs a restart",
         scope: &[],
         control: r#"let root = std::env::var("MAHBOT_ROOT").unwrap();"#,
         check: no_ambient_configuration,
@@ -366,7 +366,7 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "identity.key_is_never_replaced",
-        claim: "no shipped source removes a directory, copies a path or calls `fs::rename` — any can take the key with the path it lives in or clone the identity; the peer record's and the audit log's publishes rename a temporary file of their own into place through `tempfile`, which moves no key and replaces no file but the record or the log they just wrote; and no source of the identity module outside its access module truncates, deletes, copies onto or overwrites the key file: the one write path publishes a new file beside it, and a publish that would clobber an existing key is not on this list. The access module is where a private file is created, which needs a writable handle, and it cannot reach the key by name",
+        claim: "no shipped source removes a directory, copies a path or calls `fs::rename` — any can take the key with the path it lives in or clone the identity; the peer record's, audit log's, message queues' and action memories' publishes rename a temporary file of their own into place through `tempfile`, from the configured temporary directory when one is set and beside the destination otherwise, which moves no key and replaces no file but the record, log, queue or memory they just wrote; and no source of the identity module outside its access module truncates, deletes, copies onto or overwrites the key file: the one write path publishes a new file through a temporary — in the configured temporary directory when one is set, beside the destination otherwise — and a publish that would clobber an existing key is not on this list. The access module is where a private file is created, which needs a writable handle, and it cannot reach the key by name",
         scope: SHIPPED_SCOPE,
         control: "std::fs::remove_dir_all(&root)?;",
         check: no_key_replacement,

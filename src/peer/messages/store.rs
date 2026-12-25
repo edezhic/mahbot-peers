@@ -16,7 +16,8 @@
 //! next touch, and a body is read from the file only when it is offered. A journal larger than the
 //! file bound or declaring more records than [`MAX_RECORDS`] allows is refused from its header and
 //! length before its records are decoded. Any other version or an unknown tag is refused, never
-//! rewritten. A rewrite flushes its temporary file before the rename and `messages/` after it.
+//! rewritten. A rewrite flushes its temporary file before the rename, then `messages/` after it
+//! and, when the temporary was staged in the configured temporary directory, that directory too.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -28,7 +29,6 @@ use std::sync::{Arc, Mutex};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 
-use crate::durable;
 use crate::identity::{Fingerprint, PeerId};
 use crate::peer::messages::{
     CUT_RECORD_BYTES, Delivery, ENVELOPE_ID_BYTES, Envelope, EnvelopeId, FramingFault, Gap,
@@ -39,7 +39,7 @@ use crate::peer::messages::{
 };
 use crate::peer::record::Timestamp;
 use crate::peer::store::{self, Fault};
-use crate::private::{self, PrivateFileError};
+use crate::private::{self, PrivateFileError, Staging};
 
 /// The directory's name and a queue file's extension; a file without it is ignored, a file with
 /// it must be a queue.
@@ -402,8 +402,10 @@ impl fmt::Debug for MessageStore {
 }
 
 impl MessageStore {
-    pub(crate) fn open(root: &Path) -> Result<Self, MessageError> {
-        let files = Arc::new(store::Files::open(root, NAME, header(1, 1, 0, 0)).map_err(fault)?);
+    pub(crate) fn open_staged(root: &Path, staging: &Staging) -> Result<Self, MessageError> {
+        let files = Arc::new(
+            store::Files::open_staged(root, NAME, header(1, 1, 0, 0), staging).map_err(fault)?,
+        );
         if let Some((journal, lock)) = files.first_missing().map_err(fault)? {
             return Err(MessageError::Missing { journal, lock });
         }
@@ -1135,6 +1137,10 @@ impl MessageStore {
         reset_on_err(cached, result)
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the rewrite writes the header, each record kind and the rename in one order"
+    )]
     fn rewrite_inner(
         &self,
         peer: &PeerId,
@@ -1156,8 +1162,11 @@ impl MessageStore {
             Some(file)
         };
         let prefix = self.files.temp_prefix(peer);
-        let mut temp =
-            private::private_temp(&path, &prefix).map_err(|error| file_fault(&path, error))?;
+        let mut temp = self
+            .files
+            .staging()
+            .private_temp(&path, &prefix)
+            .map_err(|error| file_fault(&path, error))?;
         let mut total = 0u64;
         let records = cached.file.entries() as u64;
         let head = header(
@@ -1234,7 +1243,10 @@ impl MessageStore {
             store::boundary(temp.as_file_mut(), total).map_err(|source| io_fault(&path, source))?;
         temp.persist(&path)
             .map_err(|error| io_fault(&path, error.error))?;
-        durable::sync_parent(&path).map_err(|source| io_fault(&path, source))?;
+        self.files
+            .staging()
+            .sync_after_publish(&path)
+            .map_err(|source| io_fault(&path, source))?;
         cached.generation = Some(generation);
         cached.offset = total;
         cached.records = records;

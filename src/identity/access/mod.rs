@@ -428,12 +428,21 @@ fn check_following(path: &Path, object: Object) -> std::io::Result<Option<Insecu
     platform::check_following(path, object)
 }
 
-/// `path` is the root as given or the directory that holds it, and the message says which.
+/// Which directory the rule is judging; the refusal names it accordingly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectoryKind {
+    StorageRoot,
+    Temporary,
+}
+
+/// The directory the rule judged — the storage root or the temporary directory — or the directory
+/// that holds it, and the message says which.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootRefusal {
     path: PathBuf,
     holder: bool,
     reason: Insecurity,
+    kind: DirectoryKind,
 }
 
 impl RootRefusal {
@@ -457,21 +466,28 @@ impl RootRefusal {
         self.reason.person_can_help()
     }
 
-    pub(crate) fn new(path: PathBuf, holder: bool, reason: Insecurity) -> Self {
+    pub(crate) fn new(
+        path: PathBuf,
+        holder: bool,
+        reason: Insecurity,
+        kind: DirectoryKind,
+    ) -> Self {
         Self {
             path,
             holder,
             reason,
+            kind,
         }
     }
 }
 
 impl fmt::Display for RootRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let what = if self.holder {
-            "the directory that holds the storage root"
-        } else {
-            "the storage root"
+        let what = match (self.holder, self.kind) {
+            (false, DirectoryKind::StorageRoot) => "the storage root",
+            (true, DirectoryKind::StorageRoot) => "the directory that holds the storage root",
+            (false, DirectoryKind::Temporary) => "the temporary directory",
+            (true, DirectoryKind::Temporary) => "the directory that holds the temporary directory",
         };
         write!(f, "{what} ")?;
         self.reason.write_finding(f, &self.path)
@@ -480,28 +496,46 @@ impl fmt::Display for RootRefusal {
 
 impl std::error::Error for RootRefusal {}
 
-/// The root is judged as [`Object::Directory`] and the directory that holds it as
-/// [`Object::Holder`], which accepts a sticky directory and need not belong to this account.
-/// A product's root may be a link, so it is resolved first and the target judged; the holder is
-/// the target's directory, because an account that can replace an entry there can replace the root.
-/// A root that does not exist, or is not a directory, is `KeyFileError::RootMissing`, not a
-/// refusal.
-pub(crate) fn judge_root(root: &Path) -> Result<(), RootRefusal> {
-    let Ok(target) = std::fs::canonicalize(root) else {
-        return Ok(());
-    };
-    if !target.is_dir() {
-        return Ok(());
+/// A directory the crate relies on, after its one resolution and judgement.
+pub(crate) enum ResolvedDirectory {
+    Directory(PathBuf),
+    Missing,
+    Refused(RootRefusal),
+}
+
+/// Resolve a directory to its canonical path and judge it as `kind`: the directory itself as
+/// [`Object::Directory`] and the directory that holds it as [`Object::Holder`], which accepts a
+/// sticky directory and need not belong to this account. A product's directory may be a link, so
+/// its target is judged and returned; the holder is the target's directory, because an account
+/// that can replace an entry there can replace the directory. A path that does not exist or is not
+/// a directory is [`ResolvedDirectory::Missing`], not a refusal.
+pub(crate) fn resolve_judged(
+    path: &Path,
+    kind: DirectoryKind,
+) -> std::io::Result<ResolvedDirectory> {
+    if !path.is_dir() {
+        return Ok(ResolvedDirectory::Missing);
     }
+    let target = std::fs::canonicalize(path)?;
     if let Some(reason) = judged(&target, Object::Directory) {
-        return Err(RootRefusal::new(root.to_owned(), false, reason));
+        return Ok(ResolvedDirectory::Refused(RootRefusal::new(
+            target.clone(),
+            false,
+            reason,
+            kind,
+        )));
     }
     if let Some(holder) = target.parent()
         && let Some(reason) = judged(holder, Object::Holder)
     {
-        return Err(RootRefusal::new(holder.to_owned(), true, reason));
+        return Ok(ResolvedDirectory::Refused(RootRefusal::new(
+            holder.to_owned(),
+            true,
+            reason,
+            kind,
+        )));
     }
-    Ok(())
+    Ok(ResolvedDirectory::Directory(target))
 }
 
 /// A directory this process cannot inspect is refused: a list it cannot read may let another in.

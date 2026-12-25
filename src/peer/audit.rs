@@ -4,7 +4,8 @@
 //! each part that gave way (8 + 8), the person's budget (4), the peer-driven budget (4), 14
 //! reserved zeros. Frames follow: `[len u32][body]`, each body
 //! `[tag][len u16][body]` — `0x01` the moment, `0x02` the act as `[code u8]` and fields. Tags
-//! `0x0d` and `0x0e` are retired.
+//! `0x0d` and `0x0e` are retired. A create or compaction stages its temporary beside the log or in
+//! the configured temporary directory, and flushes both directories after the rename.
 
 use std::fmt;
 use std::fs::File;
@@ -14,7 +15,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use crate::durable;
 use crate::identity::access::Insecurity;
 use crate::identity::{FINGERPRINT_LEN, Fingerprint};
 use crate::peer::access::{Capability, Issuer, Label, Pair, PersonName};
@@ -23,7 +23,7 @@ use crate::peer::record::Timestamp;
 use crate::peer::rights::{Refusal, Step};
 use crate::peer::store;
 use crate::peer::tlv;
-use crate::private;
+use crate::private::{self, Staging};
 
 const FILE_NAME: &str = "audit.log";
 
@@ -705,6 +705,8 @@ pub struct AuditLog {
     unflushed: Arc<AtomicBool>,
     /// Leftover temporaries the open could not remove; the machine reports them as startup trouble.
     sweep_failures: Arc<Mutex<Vec<private::SweepFailure>>>,
+    /// Where this log stages its temporaries.
+    staging: Staging,
 }
 
 impl PartialEq for AuditLog {
@@ -735,6 +737,7 @@ impl AuditLog {
 
     /// The root must exist and is never created, and a log that is already there is not
     /// replaced.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
     pub(crate) fn open(root: &Path) -> Result<Self, AuditError> {
         Self::open_with(root, Budgets::default())
     }
@@ -742,7 +745,17 @@ impl AuditLog {
     /// A log that is already there states its own budgets, and those are what this handle uses.
     /// A damaged or insecure log is isolated: the handle opens over it, leaves the file untouched,
     /// and reports the damage through [`Self::damage`] until the person removes it.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
     pub(crate) fn open_with(root: &Path, budgets: Budgets) -> Result<Self, AuditError> {
+        Self::open_staged(root, budgets, &Staging::sibling())
+    }
+
+    /// The same open, sweeping and publishing through `staging`.
+    pub(crate) fn open_staged(
+        root: &Path,
+        budgets: Budgets,
+        staging: &Staging,
+    ) -> Result<Self, AuditError> {
         if !root.is_dir() {
             return Err(AuditError::RootMissing {
                 path: root.to_owned(),
@@ -755,6 +768,7 @@ impl AuditLog {
             cache: Arc::new(Mutex::new(None)),
             unflushed: Arc::new(AtomicBool::new(false)),
             sweep_failures: Arc::new(Mutex::new(Vec::new())),
+            staging: staging.clone(),
         };
         let held = match log.hold(false) {
             Ok(held) => held,
@@ -775,23 +789,22 @@ impl AuditLog {
         // With the exclusive lock held, no other writer can be creating a temporary right now.
         // Without a usable lock, leftovers are reported rather than removed under a live writer.
         let failures = if held.is_some() {
-            private::sweep_temps(root, ".audit.")
+            log.staging.sweep_temps(root, ".audit.")
         } else {
-            private::temp_candidates(root, ".audit.").map_or_else(
-                |source| vec![private::SweepFailure::scan(root, &source)],
-                |candidates| {
-                    candidates
-                        .into_iter()
-                        .map(|path| {
-                            private::SweepFailure::other(format!(
-                                "the leftover temporary file {} was not swept because the audit \
-                                 lock is unusable",
-                                path.display()
-                            ))
-                        })
-                        .collect()
-                },
-            )
+            let mut failures = Vec::new();
+            for dir in log.staging.sweep_dirs(root) {
+                match log.staging.candidates_in(dir, root, ".audit.") {
+                    Ok(candidates) => failures.extend(candidates.into_iter().map(|path| {
+                        private::SweepFailure::other(format!(
+                            "the leftover temporary file {} was not swept because the audit \
+                             lock is unusable",
+                            path.display()
+                        ))
+                    })),
+                    Err(source) => failures.push(private::SweepFailure::scan(dir, &source)),
+                }
+            }
+            failures
         };
         *log.sweep_failures
             .lock()
@@ -988,7 +1001,7 @@ impl AuditLog {
             return Ok(file);
         }
         let header = Header::fresh(self.budgets).encode();
-        if let Err(error) = private::create_private(&self.path, ".audit.", &header) {
+        if let Err(error) = self.staging.create_private(&self.path, ".audit.", &header) {
             self.unflushed.store(true, Ordering::Release);
             return Err(created_error(&self.path, error));
         }
@@ -996,11 +1009,14 @@ impl AuditLog {
         self.opened(private::repair_private(&self.path))
     }
 
-    /// A create or compaction whose root flush failed left an entry the next append must make
-    /// durable before it acknowledges its own row.
+    /// A create or compaction whose directory flush failed left an entry the next append must
+    /// make durable — both directories, when the temporary came from a separate one — before it
+    /// acknowledges its own row.
     fn flush_root(&self) -> Result<(), AuditError> {
         if self.unflushed.load(Ordering::Acquire) {
-            durable::sync_parent(&self.path).map_err(|source| io_fault(&self.path, source))?;
+            self.staging
+                .sync_after_publish(&self.path)
+                .map_err(|source| io_fault(&self.path, source))?;
             self.unflushed.store(false, Ordering::Release);
         }
         Ok(())
@@ -1184,7 +1200,7 @@ impl AuditLog {
         // A reader that could not take the lock may be inside the old file; the rename leaves
         // it reading the file it opened, whole.
         drop(file);
-        if let Err(error) = private::replace_private(&self.path, ".audit.", &kept) {
+        if let Err(error) = self.staging.replace_private(&self.path, ".audit.", &kept) {
             self.unflushed.store(true, Ordering::Release);
             return Err(created_error(&self.path, error));
         }

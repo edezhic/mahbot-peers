@@ -110,6 +110,13 @@ pub mod tls {
 }
 
 pub mod peer {
+    /// The token a configured temporary directory uses to tell one root's staged temporaries from
+    /// another's; `root` must be the resolved storage root.
+    #[must_use]
+    pub fn staging_scope(root: &std::path::Path) -> String {
+        crate::private::staging_scope(root)
+    }
+
     /// A product asks `Refusal::person_can_help`; the rig asserts the step an answer carries.
     #[must_use]
     pub fn refusal_step(refusal: &crate::peer::Refusal) -> crate::peer::Step {

@@ -1,6 +1,10 @@
 //! The files a backup or a repair must copy, named without opening anything: a backup runs against
 //! a root it must not open — the machine may be live, or the file may be the thing being repaired —
 //! so these functions name what the crate owns under a root and create nothing.
+//!
+//! These build paths from the root as given, unresolved, so a backup or repair can name a link or
+//! a not-yet-canonical path; `Machine::open` resolves its storage root once, so resolve the root
+//! the same way before naming files.
 
 use std::path::{Path, PathBuf};
 

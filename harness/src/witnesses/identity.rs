@@ -11,8 +11,12 @@ use mahbot_peers::internals::identity::{
 };
 use mahbot_peers::internals::keyfile::{self, KeyFileError, Malformed};
 use mahbot_peers::internals::peer::audit::{self, PEER_BUDGET, PERSON_BUDGET};
+use mahbot_peers::internals::peer::{RecordStore, staging_scope};
 use mahbot_peers::peer::paths;
-use mahbot_peers::peer::{Limits, Machine, MachineError, Transport};
+use mahbot_peers::peer::{
+    Account, Binding, Instance, Label, Limits, Machine, MachineError, TempDirError, Timestamp,
+    Transport,
+};
 
 use crate::clock::block_on;
 use crate::root;
@@ -137,6 +141,24 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
             Machine::open(config)
         })
     };
+    let open_with_temp = |root: &Path, temp: &Path| {
+        block_on(async {
+            let config = Runner::config(
+                &sim,
+                None,
+                &template,
+                root.to_owned(),
+                Supplies::default(),
+                None,
+                None,
+                Limits::default(),
+                Transport::default(),
+                sim.clock().runtime(),
+            )
+            .temp_dir(temp.to_owned());
+            Machine::open(config)
+        })
+    };
     let state_root = temp_root()?;
     let peer = "1".repeat(64);
     for (dir, name, bytes) in [
@@ -169,9 +191,10 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
             );
         }
     };
+    let state_resolved = fs::canonicalize(state_root.path()).str_err()?;
     let found = match &refusal {
         MachineError::Identity(KeyFileError::StateWithoutKey { root, found })
-            if *root == state_root.path() && found.len() == 4 =>
+            if *root == state_resolved && found.len() == 4 =>
         {
             found.clone()
         }
@@ -183,7 +206,7 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
         }
     };
     let message = refusal.to_string();
-    let key_name = paths::identity(state_root.path()).display().to_string();
+    let key_name = paths::identity(&state_resolved).display().to_string();
     if !message.contains(&key_name)
         || !message.contains(&found.join("; "))
         || !message.contains("restore")
@@ -308,6 +331,260 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
     {
         if fresh.path().join(temp).exists() {
             return Err(format!("the temporary {temp} survived the next open"));
+        }
+    }
+    let missing_root = temp_root()?;
+    let missing_temp = missing_root.path().join("no-such-temp");
+    let refusal = match open_with_temp(missing_root.path(), &missing_temp) {
+        Err(error) => error,
+        Ok(_) => return Err("a missing temporary directory was accepted".to_owned()),
+    };
+    match &refusal {
+        MachineError::TempDir(TempDirError::Missing { path }) if *path == missing_temp => {}
+        other => {
+            return Err(format!(
+                "a missing temporary directory was answered {other:?}"
+            ));
+        }
+    }
+    if paths::identity(missing_root.path()).exists()
+        || fs::read_dir(missing_root.path())
+            .str_err()?
+            .next()
+            .is_some()
+    {
+        return Err("a missing temporary directory left state or minted a key".to_owned());
+    }
+    let different = TempDirError::DifferentFilesystem {
+        root: Path::new("/state").to_owned(),
+        temporary: Path::new("/elsewhere").to_owned(),
+    };
+    let message = different.to_string();
+    if !message.contains("different filesystem")
+        || !message.contains("/state")
+        || !message.contains("/elsewhere")
+        || different.person_can_help()
+    {
+        return Err(format!(
+            "the cross-filesystem refusal does not name both directories clearly: `{message}`"
+        ));
+    }
+    let staged_root = temp_root()?;
+    let staging = temp_root()?;
+    let other_root = temp_root()?;
+    let staged_peer = "4".repeat(64);
+    let staged_scope = staging_scope(&fs::canonicalize(staged_root.path()).str_err()?);
+    let other_scope = staging_scope(&fs::canonicalize(other_root.path()).str_err()?);
+    for dir in ["peers", "messages", "actions"] {
+        fs::create_dir_all(staged_root.path().join(dir)).str_err()?;
+    }
+    for lock in ["messages/lock", "actions/lock"] {
+        root::write_private(&staged_root.path().join(lock), b"").str_err()?;
+    }
+    let staged_temps = [
+        format!(".audit.{staged_scope}.a1B2c3"),
+        format!(".peer.{staged_scope}.d4E5f6"),
+        format!(".messages.{staged_peer}.{staged_scope}.g7H8i9"),
+        format!(".actions.{staged_peer}.{staged_scope}.j1K2l3"),
+    ];
+    let foreign_temps = [
+        format!(".audit.{other_scope}.x9Y8z7"),
+        ".audit.z9Y8x7".to_owned(),
+    ];
+    for name in staged_temps.iter().chain(&foreign_temps) {
+        root::write_private(&staging.path().join(name), b"temporary").str_err()?;
+    }
+    let staged_identity_temp = format!(".identity.key.{staged_scope}.m4N5o6");
+    root::write_private(&staging.path().join(&staged_identity_temp), b"temporary").str_err()?;
+    root::write_private(&staged_root.path().join(".audit.p7Q8r9"), b"temporary").str_err()?;
+    if let Err(error) = open_with_temp(staged_root.path(), staging.path()) {
+        return Err(format!(
+            "an open with a configured temporary directory failed: {error}"
+        ));
+    }
+    if !paths::identity(staged_root.path()).exists() {
+        return Err("an open with a temporary directory did not mint its key".to_owned());
+    }
+    for name in &staged_temps {
+        if staging.path().join(name).exists() {
+            return Err(format!(
+                "the open with a temporary directory left {name} behind"
+            ));
+        }
+    }
+    for name in &foreign_temps {
+        if !staging.path().join(name).exists() {
+            return Err(format!(
+                "the open swept {name}, another root's temporary in a shared directory"
+            ));
+        }
+    }
+    if staged_root.path().join(".audit.p7Q8r9").exists() {
+        return Err(
+            "the open with a temporary directory stopped sweeping the default place".to_owned(),
+        );
+    }
+    if !staging.path().join(&staged_identity_temp).exists() {
+        return Err(
+            "the key temporary in the temporary directory was swept before its key existed"
+                .to_owned(),
+        );
+    }
+    if let Err(error) = open_with_temp(staged_root.path(), staging.path()) {
+        return Err(format!(
+            "a second open with a temporary directory failed: {error}"
+        ));
+    }
+    if staging.path().join(&staged_identity_temp).exists() {
+        return Err(
+            "the key temporary in the temporary directory survived the next open".to_owned(),
+        );
+    }
+    let write_root = temp_root()?;
+    let write_temp = temp_root()?;
+    let machine = match open_with_temp(write_root.path(), write_temp.path()) {
+        Ok(machine) => machine,
+        Err(error) => {
+            return Err(format!(
+                "an open for a staged write with a temporary directory failed: {error}"
+            ));
+        }
+    };
+    let detached = root::detached_identity().str_err()?;
+    let peer_key = detached.public_key();
+    let staged_peer_id = peer_key.fingerprint();
+    let records = RecordStore::open(write_root.path(), Limits::default())
+        .map_err(|error| format!("a record store for a staged write did not open: {error}"))?;
+    records
+        .record_pairing(peer_key, Timestamp::from_unix_seconds(1))
+        .map_err(|error| format!("a record store did not write a pairing: {error}"))?;
+    let binding = |account: &str, instance: &str| -> Result<Binding, String> {
+        Ok(Binding::new(
+            Account::new(account).str_err()?,
+            Instance::new(instance).str_err()?,
+            Label::new("assistant").str_err()?,
+        ))
+    };
+    if let Err(error) = machine
+        .rights()
+        .bind(&staged_peer_id, binding("account", "one")?)
+    {
+        return Err(format!(
+            "a record write with the temporary directory present failed: {error}"
+        ));
+    }
+    fs::remove_dir_all(write_temp.path()).str_err()?;
+    if machine
+        .rights()
+        .bind(&staged_peer_id, binding("account", "two")?)
+        .is_ok()
+    {
+        return Err(
+            "a record write succeeded after the configured temporary directory was gone; the \
+             write did not stage there"
+                .to_owned(),
+        );
+    }
+    #[cfg(unix)]
+    {
+        let private_root = temp_root()?;
+        let sharing_temp = temp_root()?;
+        set_mode(sharing_temp.path(), 0o775)?;
+        let refusal = match open_with_temp(private_root.path(), sharing_temp.path()) {
+            Err(error) => error,
+            Ok(_) => {
+                return Err(
+                    "a temporary directory other accounts can write in was accepted".to_owned(),
+                );
+            }
+        };
+        match &refusal {
+            MachineError::TempDir(TempDirError::Refused(inner))
+                if inner.path() == fs::canonicalize(sharing_temp.path()).str_err()?
+                    && inner
+                        .reason()
+                        .fact()
+                        .contains("group or other permission bits") => {}
+            other => {
+                return Err(format!(
+                    "a writable temporary directory was refused as {other:?}"
+                ));
+            }
+        }
+        let message = refusal.to_string();
+        if !message.starts_with("the temporary directory ") || !message.contains("is not private") {
+            return Err(format!(
+                "the temporary-directory refusal does not name it as the temporary directory: \
+                 `{message}`"
+            ));
+        }
+        if paths::identity(private_root.path()).exists()
+            || fs::read_dir(private_root.path())
+                .str_err()?
+                .next()
+                .is_some()
+        {
+            return Err("a refused temporary directory left state or minted a key".to_owned());
+        }
+        set_mode(sharing_temp.path(), 0o700)?;
+
+        let target = temp_root()?;
+        let elsewhere = temp_root()?;
+        let holder = temp_root()?;
+        let link = holder.path().join("machine");
+        std::os::unix::fs::symlink(target.path(), &link).str_err()?;
+        let machine = match open(&link) {
+            Ok(machine) => machine,
+            Err(error) => {
+                return Err(format!(
+                    "a machine opened through a symlinked root was refused: {error}"
+                ));
+            }
+        };
+        let fingerprint = machine.identity();
+        if !paths::identity(target.path()).exists() {
+            return Err(
+                "opening through a symlinked root did not mint the key in the target".to_owned(),
+            );
+        }
+        if paths::identity(elsewhere.path()).exists() {
+            return Err("opening through a symlinked root wrote elsewhere".to_owned());
+        }
+        fs::remove_file(&link).str_err()?;
+        std::os::unix::fs::symlink(elsewhere.path(), &link).str_err()?;
+        // The running machine keeps the target it resolved at open: a damaged audit log in that
+        // target is seen, not the retargeted link's fresh one.
+        let audit_at = target.path().join("audit.log");
+        let original = fs::read(&audit_at).str_err()?;
+        fs::write(&audit_at, b"not an audit log").str_err()?;
+        if machine.audit().entries().is_ok() {
+            return Err(
+                "the machine read the retargeted link's audit log, not its resolved target"
+                    .to_owned(),
+            );
+        }
+        fs::write(&audit_at, &original).str_err()?;
+        if machine.identity() != fingerprint {
+            return Err("retargeting the link changed the running machine's identity".to_owned());
+        }
+        let second = match open(&link) {
+            Ok(machine) => machine,
+            Err(error) => {
+                return Err(format!(
+                    "a machine opened through a retargeted symlink was refused: {error}"
+                ));
+            }
+        };
+        if second.identity() == fingerprint {
+            return Err(
+                "a second open through the retargeted link reused the first target's identity"
+                    .to_owned(),
+            );
+        }
+        if !paths::identity(elsewhere.path()).exists() || !paths::identity(target.path()).exists() {
+            return Err(
+                "retargeting the link moved the key instead of resolving the new target".to_owned(),
+            );
         }
     }
     Ok(())
@@ -486,6 +763,7 @@ pub(crate) fn a_root_others_can_write_is_refused() -> Result<(), String> {
     let root = holder.path().join("root");
     fs::create_dir(&root).str_err()?;
     set_mode(&root, 0o775)?;
+    let resolved_root = fs::canonicalize(&root).str_err()?;
     let refusal = match keyfile::load_or_create(&root) {
         Err(error @ KeyFileError::Root(_)) => error,
         other => {
@@ -496,7 +774,7 @@ pub(crate) fn a_root_others_can_write_is_refused() -> Result<(), String> {
     };
     match &refusal {
         KeyFileError::Root(refusal)
-            if refusal.path() == root
+            if refusal.path() == resolved_root
                 && refusal.reason().fact()
                     == "group or other permission bits let another account write in it (mode 0775)" =>
             {}
@@ -507,10 +785,10 @@ pub(crate) fn a_root_others_can_write_is_refused() -> Result<(), String> {
         }
     }
     let message = refusal.to_string();
-    let command = format!("chmod 700 '{}'", root.display());
+    let command = format!("chmod 700 '{}'", resolved_root.display());
     if !message.starts_with(&format!(
         "the storage root {} is not private: ",
-        root.display()
+        resolved_root.display()
     )) || !message
         .contains("group or other permission bits let another account write in it (mode 0775)")
         || !message.contains(&command)
@@ -818,6 +1096,7 @@ pub(crate) fn a_root_another_account_may_write_in_is_refused() -> Result<(), Str
     let root = holder.path().join("root");
     fs::create_dir(&root).str_err()?;
     set_mode(&root, 0o700)?;
+    let resolved_root = fs::canonicalize(&root).str_err()?;
     acl::set(
         &root,
         acl::Entry {
@@ -837,7 +1116,7 @@ pub(crate) fn a_root_another_account_may_write_in_is_refused() -> Result<(), Str
     };
     match &refusal {
         KeyFileError::Root(refusal)
-            if refusal.path() == root
+            if refusal.path() == resolved_root
                 && refusal.reason().fact()
                     == "extended access entries let an account other than the owner write in the \
                         directory" => {}
@@ -848,10 +1127,10 @@ pub(crate) fn a_root_another_account_may_write_in_is_refused() -> Result<(), Str
         }
     }
     let message = refusal.to_string();
-    let command = format!("chmod -N '{}'", root.display());
+    let command = format!("chmod -N '{}'", resolved_root.display());
     if !message.starts_with(&format!(
         "the storage root {} is not private: ",
-        root.display()
+        resolved_root.display()
     )) || !message.contains(&command)
     {
         return Err(format!(

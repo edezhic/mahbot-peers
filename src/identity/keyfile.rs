@@ -2,8 +2,10 @@
 //! root, at `<root>/identity.key`. Its container is this crate's own: the magic
 //! `mahbot-peer-identity`, one version byte, the signing seed, the encryption secret and the
 //! composite public key they must expand to. Fixed length, never rewritten: bytes after it, another
-//! version, or secrets that do not expand to the key beside them are refused. A publish flushes the
-//! root after the rename, so the key's entry is durable before the identity is returned.
+//! version, or secrets that do not expand to the key beside them are refused. A publish is staged
+//! beside the key or in the configured temporary directory, and both the root and a separate
+//! temporary directory are flushed after the rename, so the key's entry is durable before the
+//! identity is returned.
 //!
 //! `Machine::open` refuses to mint when the key is missing while the root still holds
 //! identity-owned state (`StateWithoutKey`): deleting the key file alone over existing state is
@@ -18,12 +20,11 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
 use super::Identity;
-use super::access::{self, Insecurity, RootRefusal};
+use super::access::{self, DirectoryKind, Insecurity, ResolvedDirectory, RootRefusal};
 use super::key::{
     ENCRYPTION_SECRET_LEN, MLKEM_SECRET_LEN, PUBLIC_KEY_LEN, PublicKey, SEED_LEN, X25519_KEY_LEN,
 };
-use crate::durable;
-use crate::private;
+use crate::private::{self, Staging};
 
 /// Private, so [`file_in`] is the only way to build the key's path.
 const FILE_NAME: &str = "identity.key";
@@ -47,20 +48,51 @@ pub fn file_in(root: &Path) -> PathBuf {
     root.join(FILE_NAME)
 }
 
-/// Read the root's key when it is there, sweeping its leftover temporaries once the key exists.
-/// Before it exists, a temporary may belong to a live creator and is left for the next open.
+/// Read the root's key when it is there, judging the root first and sweeping its leftover
+/// temporaries once the key exists. Before it exists, a temporary may belong to a live creator and
+/// is left for the next open.
 pub(crate) fn load(
     root: &Path,
+) -> Result<(Option<Identity>, Vec<private::SweepFailure>), KeyFileError> {
+    match access::resolve_judged(root, DirectoryKind::StorageRoot) {
+        Ok(ResolvedDirectory::Directory(_)) => {}
+        Ok(ResolvedDirectory::Missing) => {
+            return Err(KeyFileError::RootMissing {
+                path: root.to_owned(),
+            });
+        }
+        Ok(ResolvedDirectory::Refused(refusal)) => return Err(KeyFileError::Root(refusal)),
+        Err(source) => {
+            return Err(KeyFileError::Io {
+                path: root.to_owned(),
+                source,
+            });
+        }
+    }
+    load_checked(root, &Staging::sibling())
+}
+
+/// The same load through `staging`, sweeping both the root and a configured temporary directory;
+/// the caller has already resolved and judged `root`.
+pub(crate) fn load_staged(
+    root: &Path,
+    staging: &Staging,
+) -> Result<(Option<Identity>, Vec<private::SweepFailure>), KeyFileError> {
+    load_checked(root, staging)
+}
+
+fn load_checked(
+    root: &Path,
+    staging: &Staging,
 ) -> Result<(Option<Identity>, Vec<private::SweepFailure>), KeyFileError> {
     if !root.is_dir() {
         return Err(KeyFileError::RootMissing {
             path: root.to_owned(),
         });
     }
-    access::judge_root(root).map_err(KeyFileError::Root)?;
     let identity = read(&file_in(root))?;
     let failures = if identity.is_some() {
-        private::sweep_temps(root, ".identity.key.")
+        staging.sweep_temps(root, ".identity.key.")
     } else {
         Vec::new()
     };
@@ -103,7 +135,7 @@ pub enum KeyFileError {
     /// The key file is missing while the root holds identity-owned state; no key was minted.
     StateWithoutKey { root: PathBuf, found: Vec<String> },
     /// `path` is the key file's, or a state path the missing-key probe could not read, or the
-    /// temporary file a create writes beside it.
+    /// temporary file a create writes.
     Io { path: PathBuf, source: io::Error },
 }
 
@@ -318,19 +350,31 @@ fn decode(bytes: &[u8], found: usize) -> Result<Identity, Malformed> {
 
 /// Mint the key for a root [`load`] has already judged and found empty of identity-owned state.
 pub(crate) fn create(root: &Path) -> Result<Identity, KeyFileError> {
+    create_staged(root, &Staging::sibling())
+}
+
+/// The same mint, staging the temporary in `staging`'s directory when one is configured.
+pub(crate) fn create_staged(root: &Path, staging: &Staging) -> Result<Identity, KeyFileError> {
     let path = file_in(root);
     let io_error = |source| KeyFileError::Io {
         path: path.clone(),
         source,
     };
-    // Beside the destination, so publishing is a rename within one directory.
-    let mut temp = private::private_temp(&path, ".identity.key.").map_err(|error| match error {
-        private::PrivateFileError::Insecure(reason) => KeyFileError::RootNotPrivate {
-            root: root.to_owned(),
-            reason,
-        },
-        private::PrivateFileError::Io(source) => io_error(source),
-    })?;
+    let mut temp = staging
+        .private_temp(&path, ".identity.key.")
+        .map_err(|error| match error {
+            private::PrivateFileError::Insecure(reason) => match staging.dir() {
+                Some(dir) if dir != root => KeyFileError::Insecure {
+                    path: dir.to_owned(),
+                    reason,
+                },
+                _ => KeyFileError::RootNotPrivate {
+                    root: root.to_owned(),
+                    reason,
+                },
+            },
+            private::PrivateFileError::Io(source) => io_error(source),
+        })?;
     // Minted last, so a refused root never has a key generated for it.
     let identity = mint(&path)?;
     // The buffer is wiped once it has been written and flushed; the copy on disk is the key file.
@@ -343,16 +387,16 @@ pub(crate) fn create(root: &Path) -> Result<Identity, KeyFileError> {
     written?;
     match temp.persist_noclobber(&path) {
         Ok(_) => {
-            // The root is flushed after the publish, so the key's entry is durable before the
-            // identity is handed out.
-            durable::sync_parent(&path).map_err(io_error)?;
+            // The root is flushed after the publish, and a separate temporary directory too, so
+            // the key's entry is durable before the identity is handed out.
+            staging.sync_after_publish(&path).map_err(io_error)?;
             Ok(identity)
         }
         // A racing creator published first: its key is this root's identity, and publishing over
         // it would turn both machines into different peers. Its entry is flushed here too, so the
         // key is durable before this machine adopts it.
         Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-            durable::sync_parent(&path).map_err(io_error)?;
+            staging.sync_after_publish(&path).map_err(io_error)?;
             read(&path)?.ok_or_else(|| io_error(error.error))
         }
         Err(error) => Err(io_error(error.error)),
