@@ -120,7 +120,7 @@ impl Timestamp {
         Self(self.0.saturating_add(after.as_secs()))
     }
 
-    /// The wait is capped at [`MAX_DURATION`], so no stored expiry can panic a timer.
+    /// The wait is capped at ten years, so no stored expiry can panic a timer.
     #[must_use]
     pub(crate) fn remaining(self, now: Self) -> Duration {
         Duration::from_secs(self.0.saturating_sub(now.0).min(MAX_DURATION.as_secs()))
@@ -134,7 +134,7 @@ impl fmt::Display for Timestamp {
 }
 
 /// Refused when `max_failures` is zero, the lifetime is under `MIN_ATTEMPT_LIFETIME`, or it is
-/// over [`MAX_DURATION`].
+/// over ten years.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     max_failures: u8,
