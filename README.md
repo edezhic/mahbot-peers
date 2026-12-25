@@ -35,18 +35,29 @@ method means the default, and `BeaconConfig`, `Limits` and `Transport` are built
 `Machine::run(self: &Arc<Self>)` is the accept loop and the 30-second cadence;
 `Machine::peer(&Fingerprint) -> Result<Arc<Peer>, Refusal>` hands out one runner per paired peer, and
 `Peer::run(self: Arc<Self>) -> impl Future<Output = Option<Refusal>> + Send` is that peer's keeper,
-reading service and rights-projection pusher. Run each once, for every peer where
-`machine.peer(&peer)` answers `Ok` — not once per entry of `machine.state().peers`, which also lists
-withdrawn and closed peers whose `machine.peer` answers `Err`; show those `Refusal`s instead. A live
-runner whose peer became untrusted or unreadable also answers `Err`, so an `Err` does not mean the
-runner stopped; the same peer answers that runner again once it is trusted. Spawn both on the
-runtime you supplied. The crate restarts nothing: a future you stop stays stopped. A `Peer::run`
-started while another runner for the peer is still claimed waits for that runner to finish and then
-runs; when its turn comes on a peer that is no longer eligible (withdrawn, closed, unreadable), it
-returns that refusal. A stopping runner closes only the connection it was watching — or, when the
-pair is no longer trusted or its record is unreadable, whatever connection is live for the peer —
-leaving a connection a concurrent request adopted after the runner stopped watching alone. The
-machine runner stays single-shot: a second concurrent `Machine::run` starts nothing.
+reading service and rights-projection pusher. Run one for each peer where `machine.peer(&peer)`
+answers `Ok` — not once per entry of `machine.state().peers`, which also lists withdrawn and closed
+peers whose `machine.peer` answers `Err`; show those `Refusal`s instead — and run it again after a
+stop refusal whose named cause is gone: the machine answers `machine.peer` for the peer again and
+`peer.state().recovery` is no longer `Stopped` (it reads `Idle` when nothing is dialling). A stop
+refusal is a `Peer::run` ending on `TrustWithdrawn`, `Closed`, `NotPaired`, `RecordUnusable` or
+`Nowhere`; do not restart a runner on every non-stopped projection, and a runner the product stopped
+stays stopped. A live runner whose peer became untrusted or unreadable also answers `Err`, so an
+`Err` does not mean the runner stopped; the same peer answers that runner again once it is trusted.
+Spawn both on the runtime you supplied. The crate restarts nothing: a future you stop stays stopped.
+A `Peer::run` started while another runner for the peer is still claimed waits for that runner to
+finish and then runs; when its turn comes on a peer that is no longer eligible (withdrawn, closed,
+unreadable), it returns that refusal. A stopping runner closes only the connection it was watching
+— or, when the pair is no longer trusted or its record is unreadable, whatever connection is live
+for the peer — leaving a connection a concurrent request adopted after the runner stopped watching
+alone. The machine runner stays single-shot: a second concurrent `Machine::run` starts nothing.
+
+A stop is re-evaluated when its cause is gone. A repaired record, a restored trust, an address
+learned for the peer or a network change can turn a stop into `Idle`; a record removed leaves the
+peer unpaired (`trouble: NotPaired` and `machine.peer` answering `Err(NotPaired)`), a fact about the
+pair and not a stop to wait out. A network change re-evaluates a pair stopped with nowhere to dial
+and re-opens the stop only when the pair has somewhere to dial again (a beacon or a usable address
+in the record); otherwise the stop stays. The crate starts no keeper and dials nothing on its own.
 
 `PeerId` is the fingerprint under its internal spelling, left in durable file names and inside the
 sealed introduction's signed transcript, never on the beacon wire; name a peer with `Fingerprint` and

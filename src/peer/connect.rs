@@ -931,7 +931,17 @@ impl Connections {
         };
         watched.touched = now;
         let state = watched.report();
-        state.due(now) || (matches!(state, Recovery::Stopped { .. }) && watched.stop_due(now))
+        state.due(now)
+            || match state {
+                // The projection re-evaluates a `Nowhere` stop against the record at once, so a
+                // keeper started for an address written by another handle must not be answered the
+                // old stop by a throttled check.
+                Recovery::Stopped {
+                    cause: StopCause::Nowhere,
+                } => true,
+                Recovery::Stopped { .. } => watched.stop_due(now),
+                _ => false,
+            }
     }
 
     /// A reason to start over arrived for `peer` — a fresh address, a caller asking, a person's act
@@ -2433,13 +2443,19 @@ impl Connections {
     /// Whether this machine has anywhere to dial `peer`: a configured beacon, or an address the
     /// record remembers that still passes the candidate filter.
     fn somewhere_to_dial(&self, peer: &PeerId, endpoint: &Endpoint) -> bool {
+        self.reachable(self.store.get(peer).as_ref(), endpoint)
+    }
+
+    /// Whether this machine has anywhere to dial with `record` in hand: a configured beacon, or an
+    /// address the record remembers that still passes the candidate filter.
+    pub(crate) fn reachable(&self, record: Option<&PeerRecord>, endpoint: &Endpoint) -> bool {
         if self.beacon().is_some() {
             return true;
         }
         let declared = self.declared();
         let local = local_address(endpoint);
-        self.store.get(peer).is_some_and(|record| {
-            accepted_addresses(&record, &declared, local)
+        record.is_some_and(|record| {
+            accepted_addresses(record, &declared, local)
                 .next()
                 .is_some()
         })
@@ -2774,11 +2790,12 @@ impl Connections {
 
     /// The product's news that this machine's network changed — a new address, a new external
     /// mapping, or both: it re-registers this machine at the beacon, drops the observed address it
-    /// invalidated, and closes what is live so the keeper dials again. A stop is left stopped; for
-    /// a pair with a dial in flight only the recovery state is left unchanged (`wake` still updates
-    /// `touched` and resets `stalls`). A connection closed this way is marked judged first, so it
-    /// is no strike.
-    pub fn network_changed(&self) {
+    /// invalidated, and closes what is live so the keeper dials again. A pair stopped with nowhere
+    /// to dial is re-evaluated: it re-opens when it has somewhere to dial again (a beacon or a
+    /// usable address in the record) and stays stopped when it still has nowhere. A pair with a
+    /// dial in flight only has `touched`, `stalls` and its stop check updated. A connection closed
+    /// this way is marked judged first, so it is no strike.
+    pub fn network_changed(&self, endpoint: &Endpoint) {
         if let Some(presence) = &self.presence {
             presence.renew();
         }
@@ -2792,9 +2809,31 @@ impl Connections {
             }
         }
         let now = self.runtime.now();
+        let stopped: Vec<PeerId> = {
+            let retry = self.retry();
+            retry
+                .iter()
+                .filter(|(_, watched)| {
+                    matches!(
+                        watched.state,
+                        Recovery::Stopped {
+                            cause: StopCause::Nowhere
+                        }
+                    )
+                })
+                .map(|(peer, _)| *peer)
+                .collect()
+        };
+        let records: BTreeMap<PeerId, Option<PeerRecord>> = stopped
+            .into_iter()
+            .map(|peer| (peer, self.store.reread(&peer).ok().flatten()))
+            .collect();
         let mut retry = self.retry();
-        for watched in retry.values_mut() {
-            watched.wake(now);
+        for (peer, watched) in retry.iter_mut() {
+            let reachable = records
+                .get(peer)
+                .is_some_and(|record| self.reachable(record.as_ref(), endpoint));
+            watched.network_changed(now, reachable);
         }
     }
 
@@ -3108,12 +3147,24 @@ impl Watched {
     }
 
     /// A reason to start over: a fresh address for the peer, a person asking again, or this
-    /// machine's network moving.
-    fn wake(&mut self, now: Instant) {
+    /// machine's network moving. Answers whether the state was woken (no dial is in flight).
+    fn wake(&mut self, now: Instant) -> bool {
         self.touched = now;
         self.stalls = 0;
         if self.dialing.is_none() {
             self.state.wake(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// This machine's network moved: waiting and used-up episodes start over, and a pair stopped
+    /// with nowhere to dial re-opens only when `reachable` says it has somewhere to dial again.
+    fn network_changed(&mut self, now: Instant, reachable: bool) {
+        self.checked = None;
+        if self.wake(now) && reachable {
+            self.state.located(now);
         }
     }
 

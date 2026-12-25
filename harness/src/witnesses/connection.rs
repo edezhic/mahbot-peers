@@ -23,6 +23,8 @@ use mahbot_peers::internals::peer::{
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::machine::Machine;
+use crate::pairing::{LEFT_ASSISTANT, RIGHT_ASSISTANT, binding};
+use crate::runner::Runner;
 use crate::sim::{Sim, poll_until, within};
 
 use super::messages::raw_peer;
@@ -2401,6 +2403,90 @@ pub(crate) fn nowhere_to_dial_stops_the_keeper() -> Result<(), String> {
                 ));
             }
         }
+        // The product's projection re-evaluates the stop: a network change with no address keeps
+        // it stopped, and an address in the record turns it idle so the product may start the
+        // runner again.
+        drop(managed);
+        drop(endpoint);
+        if let Some(old) = left.endpoint_slot().take() {
+            old.close(0u32.into(), b"the peer runner opens its own endpoint");
+        }
+        let runner = Runner::bare(&sim, None, &left, Some(binding(LEFT_ASSISTANT)?))?;
+        let peer = runner.machine.peer(&right.fingerprint()).str_err()?;
+        runner.run_peer(&right)?;
+        let reason = within(&sim, Duration::from_secs(10), runner.wait_end())
+            .await?
+            .ok_or("the peer runner did not end on a stop")?;
+        if reason != Refusal::Nowhere {
+            return Err(format!(
+                "a peer runner with nowhere to dial ended as {reason}, not nowhere"
+            ));
+        }
+        let stopped = peer.state().ok_or("the peer runner has no state")?;
+        if !matches!(
+            stopped.recovery,
+            mahbot_peers::peer::Recovery::Stopped {
+                cause: Refusal::Nowhere
+            }
+        ) {
+            return Err(format!(
+                "a pair with nowhere to dial reads {:?}, not a stop",
+                stopped.recovery
+            ));
+        }
+        runner.machine.network_changed();
+        let still = peer.state().ok_or("the peer runner has no state")?;
+        if !matches!(
+            still.recovery,
+            mahbot_peers::peer::Recovery::Stopped {
+                cause: Refusal::Nowhere
+            }
+        ) {
+            return Err(format!(
+                "a network change with nowhere to dial cleared the stop: it reads {:?}",
+                still.recovery
+            ));
+        }
+        left.records()
+            .record_address(&right.fingerprint(), right.addr(), NOW)
+            .str_err()?;
+        let open = peer.state().ok_or("the peer runner has no state")?;
+        if !matches!(open.recovery, mahbot_peers::peer::Recovery::Idle) {
+            return Err(format!(
+                "a pair with an address in its record reads {:?}, not idle",
+                open.recovery
+            ));
+        }
+        if open.last.is_some() {
+            return Err(format!(
+                "a stop whose cause is gone still names {:?} as last",
+                open.last
+            ));
+        }
+        runner.machine.network_changed();
+        let changed = peer.state().ok_or("the peer runner has no state")?;
+        if !matches!(changed.recovery, mahbot_peers::peer::Recovery::Idle) {
+            return Err(format!(
+                "a network change with an address in the record left the stopped pair reading \
+                 {:?}, not idle",
+                changed.recovery
+            ));
+        }
+        if changed.last.is_some() {
+            return Err(format!(
+                "a network change with an address in the record still names {:?} as last",
+                changed.last
+            ));
+        }
+        if runner.machine.peer(&right.fingerprint()).is_err() {
+            return Err("a pair that is eligible again refused its runner".to_owned());
+        }
+        let right_runner = Runner::bare(&sim, None, &right, Some(binding(RIGHT_ASSISTANT)?))?;
+        right_runner.run();
+        right_runner.run_peer(&left)?;
+        runner.run();
+        runner.run_peer(&right)?;
+        crate::pairing::connected(&sim, &runner, &right_runner, &left, &right).await?;
         Ok(())
     })
 }
@@ -2504,9 +2590,32 @@ pub(crate) fn a_learned_address_reopens_a_stop() -> Result<(), String> {
                  with nowhere to dial"
             ));
         }
+        left_manager.network_changed(&left_endpoint);
+        if !matches!(
+            left_manager.recovery(&right.fingerprint()),
+            Recovery::Stopped {
+                cause: StopCause::Nowhere
+            }
+        ) {
+            return Err(
+                "a network change with still nowhere to dial cleared the stop instead of keeping \
+                 it"
+                .to_owned(),
+            );
+        }
         left.reopen_records()?
             .record_address(&right.fingerprint(), right.addr(), NOW)
             .str_err()?;
+        left_manager.network_changed(&left_endpoint);
+        match left_manager.recovery(&right.fingerprint()) {
+            Recovery::Waiting { dial: 0, .. } => {}
+            other => {
+                return Err(format!(
+                    "a network change with an address in the record left the stopped pair \
+                     reading `{other}`, not re-opened for a fresh dial"
+                ));
+            }
+        }
         sim.clock().advance(TRUST_POLL).await;
         let (state, failure) = left_manager
             .ensure(&left_endpoint, &right.fingerprint())
@@ -3434,7 +3543,7 @@ pub(crate) fn a_network_change_does_not_refund_a_used_up_episode() -> Result<(),
                 tokio::task::yield_now().await;
                 spent += Duration::from_millis(50);
             }
-            managed.connections.network_changed();
+            managed.connections.network_changed(&managed.endpoint);
             dial.abort();
             for _ in 0..8 {
                 tokio::task::yield_now().await;
@@ -3480,7 +3589,7 @@ pub(crate) fn a_network_change_does_not_refund_a_used_up_episode() -> Result<(),
                     "a pair with no dial in flight reads `{state}`, not a used-up episode"
                 ));
             }
-            managed.connections.network_changed();
+            managed.connections.network_changed(&managed.endpoint);
             let now = sim.clock().now();
             match managed.connections.recovery(&right.fingerprint()) {
                 Recovery::Waiting {
@@ -3512,7 +3621,7 @@ pub(crate) fn a_network_change_does_not_refund_a_used_up_episode() -> Result<(),
                     "a pair mid-episode reads `{state}`, not a wait with no dial in flight"
                 ));
             };
-            managed.connections.network_changed();
+            managed.connections.network_changed(&managed.endpoint);
             let now = sim.clock().now();
             match managed.connections.recovery(&right.fingerprint()) {
                 Recovery::Waiting { dial: 0, until, .. } if until <= now => {}

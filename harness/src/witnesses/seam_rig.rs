@@ -259,6 +259,10 @@ pub(crate) fn an_unreadable_record_keeps_a_stop() -> Result<(), String> {
                 .then_some(()))
         })
         .await?;
+        let good = left
+            .storage()
+            .read_record(&right.fingerprint())
+            .map_err(io_error)?;
         left_runner
             .machine
             .rights()
@@ -284,6 +288,57 @@ pub(crate) fn an_unreadable_record_keeps_a_stop() -> Result<(), String> {
         }
         if state.trouble.is_none() {
             return Err("the unreadable record is not reported beside the stop".to_owned());
+        }
+        // A repaired, trusted record leaves the pair idle and eligible for a keeper again.
+        left.storage()
+            .write_record(&right.fingerprint(), &good)
+            .map_err(io_error)?;
+        let repaired = runner.state().ok_or("the machine is gone")?;
+        if !matches!(repaired.recovery, Recovery::Idle) {
+            return Err(format!(
+                "a repaired record still reads `{:?}`, not idle",
+                repaired.recovery
+            ));
+        }
+        if repaired.trouble.is_some() {
+            return Err(format!(
+                "a repaired record still reports `{:?}` as trouble",
+                repaired.trouble
+            ));
+        }
+        if repaired.last.is_some() {
+            return Err(format!(
+                "a repaired record still names `{:?}` as last",
+                repaired.last
+            ));
+        }
+        if left_runner.machine.peer(&right.fingerprint()).is_err() {
+            return Err("a repaired, trusted pair refused its runner".to_owned());
+        }
+        // A removed record leaves the peer unpaired: a trouble and not a stop the library keeps.
+        left.storage()
+            .remove_record(&right.fingerprint())
+            .map_err(io_error)?;
+        let unpaired = runner.state().ok_or("the machine is gone")?;
+        if !matches!(unpaired.recovery, Recovery::Idle) {
+            return Err(format!(
+                "a removed record reads `{:?}`, not idle",
+                unpaired.recovery
+            ));
+        }
+        if !matches!(unpaired.trouble, Some(Refusal::NotPaired)) {
+            return Err(format!(
+                "a removed record reports `{:?}`, not an unpaired pair",
+                unpaired.trouble
+            ));
+        }
+        match left_runner.machine.peer(&right.fingerprint()) {
+            Err(Refusal::NotPaired) => {}
+            other => {
+                return Err(format!(
+                    "a removed record answered {other:?}, not not-paired"
+                ));
+            }
         }
         Ok(())
     })

@@ -34,7 +34,7 @@ use crate::peer::messages::{Deliveries, Envelope, MessageError, Messages};
 use crate::peer::moment::Moment;
 use crate::peer::pair::{Opening, Outcome, PairError, Person};
 use crate::peer::presence::{Presence, Registration};
-use crate::peer::record::{Limits, LimitsError, RecordError, RecordStore};
+use crate::peer::record::{Limits, LimitsError, PeerRecord, RecordError, RecordStore};
 use crate::peer::recovery::Recovery as Pacing;
 use crate::peer::refusal::Refusal;
 use crate::peer::rights::{Floor, Rights, RightsError, Supplies};
@@ -495,7 +495,8 @@ pub enum Recovery {
         dials: u32,
         last: Option<Refusal>,
     },
-    /// A stop that still holds and that nothing dials past by itself.
+    /// A stop that still holds and that nothing dials past by itself; a stop whose cause has gone
+    /// is reported as `Idle` and re-evaluated by the next keeper.
     Stopped {
         cause: Refusal,
     },
@@ -1139,10 +1140,12 @@ impl Machine {
         Ok(runner)
     }
 
-    /// A beacon dial in flight when the change lands is closed unregistered, and the next round
-    /// dials for the attempt that replaced it.
+    /// This machine's network changed: live connections close so the keeper dials again, and a
+    /// pair stopped with nowhere to dial is re-evaluated (it re-opens only when it has somewhere
+    /// to dial again). A beacon dial in flight when the change lands is closed unregistered, and
+    /// the next round dials for the attempt that replaced it.
     pub fn network_changed(&self) {
-        self.inner.connections.network_changed();
+        self.inner.connections.network_changed(&self.inner.endpoint);
     }
 
     /// Runs the accept loop, the beacon registration and the cadence; one of each per machine, so a
@@ -1616,22 +1619,13 @@ impl Peer {
 
     fn state_of(inner: &Inner, peer: &Fingerprint) -> PeerState {
         let (recovery, route) = inner.connections.recovery_and_route(peer);
-        let last = match &recovery {
-            Pacing::Stopped { cause } => Some(crate::peer::refusal::from_stop(cause.clone())),
-            // A tunnel's refusal describes the tunnel, not the pair: while a direct path carries
-            // the pair, it is not what is wrong now.
-            _ => inner
-                .connections
-                .last_failure(peer)
-                .map(crate::peer::refusal::from_connect)
-                .filter(|last| {
-                    route != Some(Route::Direct)
-                        || !matches!(last, Refusal::Tunnel { .. } | Refusal::TunnelLost { .. })
-                }),
-        };
         let mut trouble = None;
         let looked = match inner.store.reread(peer) {
-            Ok(Some(record)) => Looked::Found(Box::new(record)),
+            Ok(Some(record)) if record.is_paired() => Looked::Paired(Box::new(record)),
+            Ok(Some(record)) => {
+                trouble = Some(Refusal::NotPaired);
+                Looked::Unpaired(Box::new(record))
+            }
             Ok(None) => {
                 trouble = Some(Refusal::NotPaired);
                 Looked::Missing
@@ -1643,7 +1637,7 @@ impl Peer {
         };
         let now = inner.moment.now();
         let (rights, live_rights) = match &looked {
-            Looked::Found(record) => (
+            Looked::Paired(record) | Looked::Unpaired(record) => (
                 record
                     .rights()
                     .iter()
@@ -1665,13 +1659,32 @@ impl Peer {
             inner.connections.watched(peer),
             inner.runtime.now(),
         );
-        // A stop whose cause a person has since removed is no longer a stop: nothing dials until
-        // the product runs the runner again, and that is `Idle`.
-        if let Recovery::Stopped { cause } = &public
-            && !stop_still_holds(cause, &looked, inner.store.limits())
-        {
-            public = Recovery::Idle;
+        // A stop whose cause is gone is no longer a stop: an unreadable record that reads again,
+        // a record removed or no longer paired (the peer is unpaired, a trouble and not a stop),
+        // or a pair with somewhere to dial again. Nothing dials until the product runs the runner
+        // again, and that is `Idle`.
+        if let Recovery::Stopped { cause } = &public {
+            let effective = stop_cause(cause, &looked, inner.store.limits(), |record| {
+                inner.connections.reachable(Some(record), &inner.endpoint)
+            });
+            public = match effective {
+                Some(cause) => Recovery::Stopped { cause },
+                None => Recovery::Idle,
+            };
         }
+        let last = match &public {
+            Recovery::Stopped { cause } => Some(cause.clone()),
+            // A tunnel's refusal describes the tunnel, not the pair: while a direct path carries
+            // the pair, it is not what is wrong now.
+            _ => inner
+                .connections
+                .last_failure(peer)
+                .map(crate::peer::refusal::from_connect)
+                .filter(|last| {
+                    route != Some(Route::Direct)
+                        || !matches!(last, Refusal::Tunnel { .. } | Refusal::TunnelLost { .. })
+                }),
+        };
         let held_rights = inner.connections.held_rights(peer);
         PeerState {
             peer: *peer,
@@ -1695,6 +1708,17 @@ impl Peer {
     /// adopted after it stopped watching is left alone. A peer that refuses this machine's key is
     /// not a decision: an address taken over by another machine can change, so the recovery policy
     /// retries it.
+    ///
+    /// A runner that ends on a stop refusal — the record refused trust (`TrustWithdrawn`, `Closed`,
+    /// `NotPaired`, `RecordUnusable`) or the pair had nowhere to dial (`Nowhere`) — names the
+    /// cause. While it still holds the pair reads `Recovery::Stopped { cause }`; when the record
+    /// became unreadable under a live runner, the reader half can end it with `RecordUnusable`
+    /// while the projection reads `Idle` with `trouble: RecordUnusable`. A stop is re-evaluated
+    /// when its cause is gone: `peer.state().recovery` no longer reads `Stopped` (it reads `Idle`
+    /// when nothing is dialling; a removed record reads `Idle` with `trouble: NotPaired` and
+    /// `machine.peer` answers `Err(NotPaired)` until the peer is paired again). Run the runner
+    /// again when the named cause is gone and `machine.peer` answers the peer again; do not
+    /// restart a runner on every non-stopped projection, and the crate restarts nothing itself.
     #[allow(
         clippy::manual_async_fn,
         reason = "an `async fn` cannot say `Send`, and the product spawns this future"
@@ -1938,24 +1962,39 @@ fn progress(recovery: &Pacing, watched: bool, now: std::time::Instant) -> Recove
 }
 
 enum Looked {
-    Found(Box<crate::peer::record::PeerRecord>),
+    Paired(Box<PeerRecord>),
+    Unpaired(Box<PeerRecord>),
     Missing,
     Unreadable,
 }
 
-/// Only the causes a person can remove are re-asked; a record that could not be read leaves every
-/// stop standing, because nothing then says the cause has gone.
-fn stop_still_holds(cause: &Refusal, looked: &Looked, limits: crate::peer::record::Limits) -> bool {
+/// The stop that still holds once the record is re-read, or `None` when its cause is gone. An
+/// unreadable record leaves the stop standing because nothing then says the cause has gone; a
+/// missing or unpaired record is a fact about the pair, not a stop; a readable record that is
+/// withdrawn or closed is stopped by that untrusted state whatever the old cause was; and a
+/// trusted record has lost every untrusted cause, so only a `Nowhere` stop is re-asked against the
+/// address it holds now.
+fn stop_cause(
+    cause: &Refusal,
+    looked: &Looked,
+    limits: Limits,
+    reachable: impl FnOnce(&PeerRecord) -> bool,
+) -> Option<Refusal> {
     let record = match looked {
-        Looked::Unreadable => return true,
-        Looked::Found(record) => Some(&**record),
-        Looked::Missing => None,
+        Looked::Unreadable => return Some(cause.clone()),
+        Looked::Missing | Looked::Unpaired(_) => return None,
+        Looked::Paired(record) => &**record,
     };
+    if let Some(untrusted) = record.untrusted(&limits) {
+        return Some(Refusal::from(untrusted));
+    }
     match cause {
-        Refusal::TrustWithdrawn => record.is_some_and(super::record::PeerRecord::is_withdrawn),
-        Refusal::Closed => record.is_some_and(|record| record.is_closed(&limits)),
-        Refusal::NotPaired => !record.is_some_and(crate::peer::record::PeerRecord::is_paired),
-        _ => true,
+        Refusal::TrustWithdrawn
+        | Refusal::Closed
+        | Refusal::NotPaired
+        | Refusal::RecordUnusable { .. } => None,
+        Refusal::Nowhere => (!reachable(record)).then_some(Refusal::Nowhere),
+        _ => Some(cause.clone()),
     }
 }
 

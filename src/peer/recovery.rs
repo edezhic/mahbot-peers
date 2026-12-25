@@ -318,8 +318,9 @@ pub enum Recovery {
 pub enum StopCause {
     /// A person decides trust, so only a person's restoration re-opens it, which `ensure` notices.
     NotTrusted(NotTrustedCause),
-    /// What re-opens it is proof that the peer is somewhere — a dial that reached it, or the peer's
-    /// own connection, whose source address the record then holds.
+    /// What re-opens it is proof that the peer is somewhere — a dial that reached it, the peer's
+    /// own connection, whose source address the record then holds, or a network change that finds
+    /// a usable address in the record.
     Nowhere,
 }
 
@@ -535,7 +536,8 @@ impl Recovery {
 
     /// A stopped pair is not woken — trust is a person's business, and a pair with nowhere to dial
     /// has nothing to dial; `trust_restored` and `located` are how a stop whose cause has gone
-    /// comes back. Neither is a connected one.
+    /// comes back, the latter on a learned address or a network change that finds one. Neither is
+    /// a connected one.
     pub(crate) fn wake(&mut self, now: Instant) {
         match self {
             Self::Unwatched | Self::Connected | Self::Dialling { .. } | Self::Stopped { .. } => {}

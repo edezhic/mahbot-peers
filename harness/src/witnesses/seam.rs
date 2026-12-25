@@ -1146,6 +1146,12 @@ pub(crate) fn a_restored_pair_is_idle_before_restart() -> Result<(), String> {
                 restored.recovery
             ));
         }
+        if restored.last.is_some() {
+            return Err(format!(
+                "the restored pair still names {:?} as last",
+                restored.last
+            ));
+        }
         Ok(())
     })
 }
@@ -2065,6 +2071,7 @@ pub(crate) fn a_record_that_went_away_ends_the_runner() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::start().await?;
         pair.connected().await?;
+        let held = pair.right_runner.peer(&pair.left)?;
         pair.right
             .storage()
             .remove_record(&pair.left.fingerprint())
@@ -2074,6 +2081,34 @@ pub(crate) fn a_record_that_went_away_ends_the_runner() -> Result<(), String> {
             .ok_or("the peer runner did not end")?;
         if reason != Refusal::NotPaired {
             return Err(format!("the runner ended as {reason}, not as not-paired"));
+        }
+        // A removed record leaves the peer unpaired: a trouble and not a stop the library keeps.
+        let state = held.state().ok_or("the peer runner has no state")?;
+        if !matches!(state.recovery, Recovery::Idle) {
+            return Err(format!(
+                "a removed record left the pair reading {:?}, not idle",
+                state.recovery
+            ));
+        }
+        if !matches!(state.trouble, Some(Refusal::NotPaired)) {
+            return Err(format!(
+                "a removed record reports {:?}, not an unpaired pair",
+                state.trouble
+            ));
+        }
+        if state.last.is_some() {
+            return Err(format!(
+                "a removed record still names {:?} as last",
+                state.last
+            ));
+        }
+        match pair.right_runner.machine.peer(&pair.left.fingerprint()) {
+            Err(Refusal::NotPaired) => {}
+            other => {
+                return Err(format!(
+                    "a removed record answered {other:?}, not not-paired"
+                ));
+            }
         }
         Ok(())
     })
