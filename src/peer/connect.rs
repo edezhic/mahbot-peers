@@ -1620,6 +1620,7 @@ impl Connections {
             endpoint,
             connection,
             link,
+            closing: mut guard,
         } = tunnelled;
         if let Err(refused) = self.standing(peer).dialled(*peer) {
             connection.close(0u32.into(), record_cause(&refused));
@@ -1681,6 +1682,7 @@ impl Connections {
             Ok(Some((connection, kept_this))) => {
                 if kept_this {
                     self.claim(peer, &fact);
+                    guard.disarm();
                 }
                 Ok(connection)
             }

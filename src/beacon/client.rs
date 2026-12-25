@@ -142,6 +142,16 @@ impl Session {
         self.connection.close(0u32.into(), reason);
     }
 
+    /// A guard that closes this session on drop unless disarmed: an abandoned setup must not
+    /// leave the beacon holding the connection.
+    pub(crate) fn closing(&self, reason: &'static [u8]) -> Closing {
+        Closing {
+            connection: self.connection.clone(),
+            reason,
+            armed: true,
+        }
+    }
+
     /// The beacon records the handle and the address it observes on this connection, never what
     /// the frame says. The latest registration of a handle wins, so a session that registers
     /// itself displaces the one `Presence` keeps until its next refresh.
@@ -357,6 +367,29 @@ impl fmt::Debug for Session {
             .field("me", &self.me.fingerprint())
             .field("close_reason", &self.connection.close_reason())
             .finish_non_exhaustive()
+    }
+}
+
+/// Closes a session on drop unless disarmed. Holding it beside a setup future makes abandoning
+/// the future close the session, as a failed setup does.
+pub(crate) struct Closing {
+    connection: Connection,
+    reason: &'static [u8],
+    armed: bool,
+}
+
+impl Closing {
+    /// The pair adopted the connection; its watcher owns the beacon session from here on.
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        if self.armed {
+            self.connection.close(0u32.into(), self.reason);
+        }
     }
 }
 

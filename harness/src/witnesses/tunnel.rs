@@ -27,6 +27,7 @@ use mahbot_beacon::server::TUNNEL_HOLD;
 
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
+use crate::link::FaultPlan;
 use crate::machine::Machine;
 use crate::messages::{Collected, NOW};
 use crate::pairing::{self, LEFT_ASSISTANT, RIGHT_ASSISTANT};
@@ -467,9 +468,102 @@ pub(crate) fn a_tunnel_of_another_build_is_refused() -> Result<(), String> {
     })
 }
 
+/// A dial that abandons a tunnel setup once the beacon carries the pair, and the beacon frees the
+/// carried place promptly rather than at its hold.
+async fn abandoned_setup(sim: &Sim, beacon: &TestBeacon) -> Result<(), String> {
+    let outcome = {
+        let left = sim.machine().map_err(io_error)?;
+        let right = sim.machine().map_err(io_error)?;
+        pair_without_address(&left, &right)?;
+        let left_managed = Managed::start(sim, beacon, &left, &left.records())?;
+        let right_managed = Managed::start(sim, beacon, &right, &right.records())?;
+        sim.link().blocks(left.addr(), right.addr());
+        sim.link().blocks(right.addr(), left.addr());
+        // With every datagram on the clock, the setup stays in flight between advances, so the
+        // case can drop it while it is carried and not yet adopted.
+        sim.link()
+            .set_plan(FaultPlan::Latency(Duration::from_millis(200)));
+        let left_peer = right.fingerprint();
+        let right_peer = left.fingerprint();
+        let left_dial = spawn_dial(sim, &left_managed, left_peer);
+        let right_dial = spawn_dial(sim, &right_managed, right_peer);
+        let abort = || {
+            left_dial.abort();
+            right_dial.abort();
+        };
+        let carried = sim
+            .clock()
+            .advance_until(Duration::from_secs(120), Duration::from_millis(10), || {
+                rendered(beacon, sim).contains(" carried ")
+            })
+            .await;
+        if !carried {
+            abort();
+            return Err("the beacon never carried the tunnel the case abandons".to_owned());
+        }
+        // A side reading the peer's version has finished the tunnel handshake and not adopted.
+        let exchanging = sim
+            .clock()
+            .advance_until(Duration::from_secs(60), Duration::from_millis(10), || {
+                exchanging(&left_managed.connections) > 0
+                    || exchanging(&right_managed.connections) > 0
+            })
+            .await;
+        if !exchanging {
+            abort();
+            return Err("the tunnel setup never reached the version exchange".to_owned());
+        }
+        if left_dial.is_finished() || right_dial.is_finished() {
+            abort();
+            return Err("the dial finished before the case could abandon it".to_owned());
+        }
+        for (side, manager, peer) in [
+            ("left", &left_managed.connections, left_peer),
+            ("right", &right_managed.connections, right_peer),
+        ] {
+            if manager.route(&peer) == Some(Route::Beacon) {
+                abort();
+                return Err(format!(
+                    "the {side} side adopted the tunnel before it was abandoned"
+                ));
+            }
+        }
+        abort();
+        let _ = left_dial.await;
+        let _ = right_dial.await;
+        let released = sim
+            .clock()
+            .advance_until(Duration::from_secs(5), Duration::from_millis(50), || {
+                !rendered(beacon, sim).contains(" carried ")
+            })
+            .await;
+        if !released {
+            return Err(format!(
+                "an abandoned tunnel setup kept the beacon's carried place, not freed within 5s \
+                 of its {TUNNEL_HOLD:?} hold"
+            ));
+        }
+        Ok(())
+    };
+    sim.link().set_plan(FaultPlan::Clean);
+    outcome
+}
+
+fn spawn_dial(
+    sim: &Sim,
+    managed: &Managed,
+    peer: mahbot_peers::identity::PeerId,
+) -> tokio::task::JoinHandle<Result<Connection, ConnectFailure>> {
+    let clock = sim.clock().clone();
+    let connections = Arc::clone(&managed.connections);
+    let endpoint = managed.endpoint.clone();
+    tokio::spawn(async move { crate::connect::dial(&clock, &connections, &endpoint, &peer).await })
+}
+
 pub(crate) fn tunnel_teardown() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
+        abandoned_setup(&sim, &beacon).await?;
         let pair = tunnelled(&sim, &beacon).await?;
         pair.assert_tunnelled()?;
         pair.left_keeper.abort();

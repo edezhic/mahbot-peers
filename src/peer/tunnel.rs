@@ -17,8 +17,8 @@ use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, Connection, Endpoint, RecvStream, Runtime, SendStream, UdpPoller};
 
 use crate::beacon::{
-    Beacon, BeaconError, Handle, Refusal as BeaconRefusal, TUNNEL_EXPIRED_CODE, TUNNEL_LIMIT_CODE,
-    TUNNEL_PEER_GONE_CODE, Tunnel, sleep, timeout, tunnel_handles_for,
+    Beacon, BeaconError, Closing, Handle, Refusal as BeaconRefusal, Session, TUNNEL_EXPIRED_CODE,
+    TUNNEL_LIMIT_CODE, TUNNEL_PEER_GONE_CODE, Tunnel, sleep, timeout, tunnel_handles_for,
 };
 use crate::identity::{Fingerprint, Identity};
 use crate::net::{SERVER_NAME, Transport};
@@ -89,10 +89,13 @@ pub struct Tunnelled {
     pub endpoint: Endpoint,
     pub connection: Connection,
     pub link: Arc<Socket>,
+    /// Armed until the pair adopts the connection: dropping the setup closes the beacon session.
+    pub(crate) closing: Closing,
 }
 
 /// The caller adopts the connection as it adopts any other, and hands the endpoint to the watcher
-/// that ends with it. `Unavailable` names which of its five facts.
+/// that ends with it. `Unavailable` names which of its five facts. Dropping the future before
+/// adoption closes the beacon session, as a failed attempt does.
 pub async fn open(
     beacon: &Beacon,
     peer: &Fingerprint,
@@ -108,17 +111,11 @@ pub async fn open(
         Some(Err(error)) => return Err(Unavailable::Beacon(error.to_string())),
         None => return Err(Unavailable::Beacon("the beacon did not answer".to_owned())),
     };
-    let outcome = tunnelled(&session, peer, me, runtime, policy, transport, moment).await;
-    if outcome.is_err() {
-        // A failed attempt must not leave the beacon holding a connection — and a slot — until its
-        // idle timeout.
-        session.close(b"no tunnel was made");
-    }
-    outcome
+    tunnelled(&session, peer, me, runtime, policy, transport, moment).await
 }
 
 async fn tunnelled(
-    session: &crate::beacon::Session,
+    session: &Session,
     peer: &Fingerprint,
     me: &Identity,
     runtime: &Arc<dyn Runtime>,
@@ -126,6 +123,7 @@ async fn tunnelled(
     transport: &Transport,
     moment: &dyn Moment,
 ) -> Result<Tunnelled, Unavailable> {
+    let closing = session.closing(b"no tunnel was made");
     let peer_id = *peer;
     let deadline = runtime.now() + PAIR_BUDGET;
     let mut refused = None;
@@ -223,13 +221,14 @@ async fn tunnelled(
         endpoint,
         connection,
         link,
+        closing,
     })
 }
 
 /// The three epoch asks raced: the first that pairs wins and the others are dropped. When none
 /// pairs, the answers fold into the one fact the stage acts on.
 async fn ask_epochs(
-    session: &crate::beacon::Session,
+    session: &Session,
     from: [Handle; 3],
     to: [Handle; 3],
     left: Duration,

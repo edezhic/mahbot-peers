@@ -24,6 +24,7 @@ pub(crate) mod client;
 mod time;
 pub mod wire;
 
+pub(crate) use client::Closing;
 pub use client::{Beacon, Session, Tunnel};
 pub use time::{sleep, timeout};
 // The rig reads the wire items and the beacon's own server builds them; the library alone reads
