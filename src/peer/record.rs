@@ -841,12 +841,13 @@ impl RecordStore {
         }
     }
 
-    /// `None` for a trusted pair; a missing record is `NotPaired` unless the in-memory failure
-    /// count closed that key, in which case it is `Closed` as it would be with a file.
-    pub(crate) fn untrusted(&self, peer: &PeerId) -> Result<Option<Untrusted>, RecordError> {
-        match self.reread(peer)? {
-            Some(record) => Ok(record.untrusted(&self.inner.limits)),
-            None => Ok(Some(self.absent(peer))),
+    /// The verdict for a record already read: `None` when it vouches for the pair; a missing
+    /// record is `NotPaired` unless the in-memory failure count closed that key, in which case it
+    /// is `Closed` as it would be with a file.
+    pub(crate) fn verdict(&self, peer: &PeerId, record: Option<PeerRecord>) -> Option<Untrusted> {
+        match record {
+            Some(record) => record.untrusted(&self.inner.limits),
+            None => Some(self.absent(peer)),
         }
     }
 
@@ -2430,13 +2431,16 @@ fn read_u64(tag: u8, body: &[u8]) -> Result<u64, RecordMalformed> {
 
 impl RecordError {
     /// A fault `deferrable` calls the moment's is the machine's to retry, and this machine's own
-    /// binding value and a root the host mistyped are no person's to repair either.
+    /// binding value and a root the host mistyped are no person's to repair either. A record file
+    /// the OS refused to read is the exception: its text names the file and the repair, so it is
+    /// a person's even though the read is retried.
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
             Self::Insecure { reason, .. } => reason.person_can_help(),
             Self::Claim { reason, .. } => reason.person_can_help(),
             Self::Binding { .. } | Self::RootMissing { .. } => false,
+            Self::Unreadable { .. } => true,
             other => !other.deferrable(),
         }
     }

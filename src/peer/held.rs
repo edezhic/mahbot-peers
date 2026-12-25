@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use crate::identity::PeerId;
 use crate::peer::access::{Capability, Label, Standing};
-use crate::peer::record::{PeerRecord, RecordStore, Timestamp};
+use crate::peer::record::{Limits, PeerRecord, Timestamp};
 use crate::peer::wake::Signal;
 
 pub(crate) use wire::{PUSH_FRAME_BYTES, PUSH_MAGIC, decode_push, encode_push};
@@ -124,19 +124,16 @@ impl Projection {
         }
     }
 
-    /// `None` when there is no trusted, paired record to project; a withdrawn record grants
-    /// nothing and projects as empty, as does a paired record with no rights under its pair.
-    pub(crate) fn of_store(store: &RecordStore, peer: &PeerId, now: Timestamp) -> Option<Self> {
-        let Ok(Some(record)) = store.reread(peer) else {
-            return None;
-        };
+    /// `None` when the record does not vouch for the pair; a withdrawn record grants nothing and
+    /// projects as empty, as does a paired record with no rights under its pair.
+    pub(crate) fn of(record: &PeerRecord, limits: &Limits, now: Timestamp) -> Option<Self> {
         if record.is_withdrawn() {
             return Some(Self::empty());
         }
-        if record.untrusted(&store.limits()).is_some() {
+        if record.untrusted(limits).is_some() {
             return None;
         }
-        Some(Self::of_record(&record, now))
+        Some(Self::of_record(record, now))
     }
 
     /// The wait until the earliest live term ends.

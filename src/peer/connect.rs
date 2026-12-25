@@ -22,7 +22,7 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use quinn::{Connection, ConnectionError, Endpoint, Incoming, Runtime};
@@ -35,8 +35,10 @@ use crate::peer::binding;
 use crate::peer::held::{self, HeldRight, HeldStatus, Projection};
 use crate::peer::presence::{Looked, Presence};
 use crate::peer::rate::Rate;
-use crate::peer::record::{PeerRecord, RecordError, RecordStore, Timestamp};
-use crate::peer::recovery::{ConnectFailure, NotTrustedCause, Recovery, StopCause, recheck};
+use crate::peer::record::{PeerRecord, RecordError, RecordStore, Timestamp, Untrusted};
+use crate::peer::recovery::{
+    ConnectFailure, NotTrustedCause, RECOVERY_FIRST_GAP, Recovery, StopCause, recheck,
+};
 use crate::peer::refusal::Refusal;
 use crate::peer::rights::Rights;
 use crate::peer::stream::{self, either};
@@ -533,17 +535,25 @@ impl Leg<'_> {
     }
 }
 
+/// Why a paced read of the pair's record did not answer the record; see [`Connections::record`].
+pub(crate) enum RecordFault {
+    /// A read that failed in a way that may pass, or a read the policy says is not due yet: the
+    /// fault to answer until the next read is due.
+    Deferred(ConnectFailure),
+    /// A record a person must look at: it never becomes trust, and it is not a network state.
+    Unusable(RecordError),
+}
+
 /// What one read of the pair's record answers; see [`Connections::standing`].
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum RecordRead {
     /// A person paired the two and nothing has taken it away.
     Trusted(PeerRecord),
-    /// The read failed in a way that may pass; not a decision about the peer.
-    Deferred {
-        detail: String,
-    },
+    /// The read failed in a way that may pass; it is paced like any other failure and does not
+    /// stop the pair.
+    Deferred(ConnectFailure),
     /// A record a person must look at: it never becomes trust, and it is not a network state.
-    Unreadable(RecordError),
+    Unusable(RecordError),
     Refused(NotTrustedCause),
 }
 
@@ -553,8 +563,8 @@ impl RecordRead {
     fn dialled(self, peer: Fingerprint) -> Result<PeerRecord, ConnectFailure> {
         match self {
             Self::Trusted(record) => Ok(record),
-            Self::Deferred { detail } => Err(ConnectFailure::Deferred { peer, detail }),
-            Self::Unreadable(error) => Err(ConnectFailure::NotTrusted {
+            Self::Deferred(failure) => Err(failure),
+            Self::Unusable(error) => Err(ConnectFailure::NotTrusted {
                 peer,
                 cause: unreadable(&error),
             }),
@@ -574,7 +584,9 @@ fn unreadable(error: &RecordError) -> NotTrustedCause {
 fn adoption_refused(failure: &ConnectFailure) -> bool {
     matches!(
         failure,
-        ConnectFailure::NotTrusted { .. } | ConnectFailure::Deferred { .. }
+        ConnectFailure::NotTrusted { .. }
+            | ConnectFailure::Deferred { .. }
+            | ConnectFailure::RecordUnreadable { .. }
     )
 }
 
@@ -583,6 +595,7 @@ fn record_cause(failure: &ConnectFailure) -> &'static [u8] {
     match failure {
         ConnectFailure::NotTrusted { cause, .. } => cause_text(cause),
         ConnectFailure::Deferred { .. } => DEFERRED_CAUSE.as_bytes(),
+        ConnectFailure::RecordUnreadable { .. } => UNREADABLE_CAUSE.as_bytes(),
         _ => unreachable!("only a record read failure reaches adoption"),
     }
 }
@@ -590,7 +603,7 @@ fn record_cause(failure: &ConnectFailure) -> &'static [u8] {
 /// Why a request's record read ended without a record that vouches for the pair.
 pub(crate) enum Unvouched {
     /// A record this build cannot read, in the read's own words.
-    Unreadable(RecordError),
+    Unusable(RecordError),
     Refused(Refusal),
 }
 
@@ -641,7 +654,7 @@ impl fmt::Display for Vanish {
 /// Why a caller could not vouch the pair's record or reach its live connection.
 pub(crate) enum ReachFault {
     /// A record this build cannot read, in the read's own words.
-    Unreadable(RecordError),
+    Unusable(RecordError),
     Refused(Refusal),
     /// No connection became ready within [`REACH_BUDGET`], and the manager names no reason.
     NotReached,
@@ -660,6 +673,32 @@ impl Unreached {
             Self::Named(failure) => Some(crate::peer::refusal::from_connect(failure)),
             Self::Unprepared => None,
         }
+    }
+}
+
+/// The machine's connection manager as the rights layer sees it: a weak link filled once the
+/// machine is built, so a record read goes through the one owner of the recovery policy. A
+/// `Rights` built without a machine reads the record directly.
+#[derive(Clone, Default)]
+pub(crate) struct ConnectionsLink {
+    connections: Arc<Mutex<Option<Weak<Connections>>>>,
+}
+
+impl ConnectionsLink {
+    pub(crate) fn attach(&self, connections: &Arc<Connections>) {
+        *self
+            .connections
+            .lock()
+            .expect("the connections link is not poisoned") = Some(Arc::downgrade(connections));
+    }
+
+    #[must_use]
+    pub(crate) fn get(&self) -> Option<Arc<Connections>> {
+        self.connections
+            .lock()
+            .expect("the connections link is not poisoned")
+            .as_ref()
+            .and_then(Weak::upgrade)
     }
 }
 
@@ -779,8 +818,10 @@ impl Connections {
         self
     }
 
-    /// Hand the manager the rights a claim's default is issued through.
-    pub(crate) fn attach_rights(&self, rights: Arc<crate::peer::rights::Rights>) {
+    /// Hand the manager the rights a claim's default is issued through, and point those rights at
+    /// this manager so every record read they make is paced by the pair's recovery policy.
+    pub(crate) fn attach_rights(self: &Arc<Self>, rights: Arc<Rights>) {
+        rights.attach_connections(self);
         *self.rights.lock().expect("the rights slot is not poisoned") = Some(rights);
     }
 
@@ -921,6 +962,47 @@ impl Connections {
         }
     }
 
+    /// A failed record read whose backoff has not elapsed: the moment the policy reads the record
+    /// again, and the fault to answer until then. A read is due when this is `None`.
+    pub(crate) fn record_wait(&self, peer: &PeerId) -> Option<(Instant, ConnectFailure)> {
+        let now = self.runtime.now();
+        let retry = self.retry();
+        retry.get(peer)?.record_wait(now)
+    }
+
+    /// The wait a record fault on file leaves, or `fallback` when the policy holds none.
+    pub(crate) fn record_pause(&self, peer: &PeerId, fallback: Duration) -> Duration {
+        self.record_wait(peer).map_or(fallback, |(until, _)| {
+            until.saturating_duration_since(self.runtime.now())
+        })
+    }
+
+    /// The pair's record, read only when the recovery policy says the next read is due.
+    ///
+    /// This is the one place the record is read for the pair: a failed read is folded into the
+    /// pair's episode, so a fault that persists backs off with the episode and is retried at the
+    /// sparse re-check, and a read the policy says is not due yet answers the fault on file without
+    /// touching the disk and without moving the episode. A pair stopped by a decision has no
+    /// episode, so its record is read on demand.
+    pub(crate) fn record(&self, peer: &PeerId) -> Result<Option<PeerRecord>, RecordFault> {
+        if let Some((_, failure)) = self.record_wait(peer) {
+            return Err(RecordFault::Deferred(failure));
+        }
+        match self.store.reread(peer) {
+            Ok(record) => Ok(record),
+            Err(error) if error.deferrable() => {
+                Err(RecordFault::Deferred(self.record_failure(peer, &error)))
+            }
+            Err(error) => Err(RecordFault::Unusable(error)),
+        }
+    }
+
+    /// Whether the pair's record vouches for `peer`, from the one paced read: `None` when it does.
+    pub(crate) fn untrusted(&self, peer: &PeerId) -> Result<Option<Untrusted>, Refusal> {
+        let record = self.record(peer)?;
+        Ok(self.store.verdict(peer, record))
+    }
+
     /// This round's answer to whether [`Self::ensure`] has anything to do now: updates the watch
     /// bookkeeping and reports whether the dial is due, while [`Self::ensure`] takes the dialling
     /// claim.
@@ -931,7 +1013,7 @@ impl Connections {
         };
         watched.touched = now;
         let state = watched.report();
-        state.due(now)
+        (now >= watched.earliest(now) && state.due(now))
             || match state {
                 // The projection re-evaluates a `Nowhere` stop against the record at once, so a
                 // keeper started for an address written by another handle must not be answered the
@@ -944,11 +1026,12 @@ impl Connections {
             }
     }
 
-    /// A reason to start over arrived for `peer` — a fresh address, a caller asking, a person's act
-    /// — so the next dial is due at once rather than on the episode's curve.
+    /// A reason to dial again arrived for `peer` — a fresh address, a caller asking, a person's act
+    /// — so a waiting or used-up episode's next dial is pulled forward, but never closer than
+    /// `RECOVERY_FIRST_GAP` after the last dial began.
     pub fn wake(&self, peer: &PeerId) {
-        // A dial nobody finished is settled first: a reason to start over cannot be weighed against
-        // a dial still in flight.
+        // A dial nobody finished is settled first: a reason to dial cannot be weighed against a
+        // dial still in flight.
         self.settle_stale(peer);
         let now = self.runtime.now();
         // A person's act is news, so a stop's cause is asked about at once rather than after a
@@ -960,11 +1043,12 @@ impl Connections {
     }
 
     /// Something wants `peer` up now — a message waiting, a transfer starting — so a waiting or
-    /// exhausted episode's next dial is made due at once; it dials nothing itself.
+    /// exhausted episode's next dial is pulled forward, but never closer than the floor; it dials
+    /// nothing itself, and a record fault keeps its own backoff.
     pub(crate) fn hurry(&self, peer: &PeerId) {
         self.settle_stale(peer);
         let now = self.runtime.now();
-        self.transition(*peer, |state| state.hurry_exhausted(now));
+        self.adjust(*peer, now, |watched| watched.hurry(now));
     }
 
     #[must_use]
@@ -1596,11 +1680,10 @@ impl Connections {
         started: Started,
         budget: Duration,
     ) -> binding::Greeting {
-        let store = self.store.clone();
-        let moment = Arc::clone(&self.moment);
-        let peer_id = *peer;
-        let projection = move || {
-            Projection::of_store(&store, &peer_id, moment.now()).unwrap_or_else(Projection::empty)
+        let projection = || {
+            self.attached_rights()
+                .and_then(|rights| rights.projection(peer))
+                .unwrap_or_else(Projection::empty)
         };
         let _exchanging = Exchanging::new(&self.exchanges);
         match binding::exchange(
@@ -1718,8 +1801,8 @@ impl Connections {
     }
 
     /// Take one incoming connection. A record this machine could not read just now is not a
-    /// refusal: the connection is closed with a deferral cause; one whose record is unreadable is
-    /// closed with that refusal's cause.
+    /// refusal: the connection is closed with that failure's cause; one whose record is unreadable
+    /// is closed with that refusal's cause.
     async fn accept(&self, incoming: Incoming) {
         let started = self.runtime.now();
         let Some(Ok(connection)) = timeout(&*self.runtime, DEFAULT_CONNECT_BUDGET, async move {
@@ -1769,10 +1852,13 @@ impl Connections {
                     self.note_address(&peer, kept.remote_address());
                     self.claim(&peer, &fact);
                     // An authenticated connection from the peer is a reason to stop waiting: the
-                    // pair is up.
-                    self.transition(peer, |state| {
-                        state.adopted();
-                        state.located(self.runtime.now());
+                    // pair is up. The reopen clamps like every other, so the wait never sits below
+                    // the floor.
+                    let now = self.runtime.now();
+                    self.adjust(peer, now, |watched| {
+                        watched.state.adopted();
+                        watched.state.located(now);
+                        watched.clamp(now);
                     });
                 }
             }
@@ -1822,13 +1908,14 @@ impl Connections {
     /// Keep the pair with `peer` connected until nothing can dial it again by itself. A pair that
     /// stays up is never re-dialled: the keeper watches it in rounds of [`TRUST_POLL`], asking the
     /// record each round, and dials again once the connection is gone. A pair that is down is
-    /// dialled in episodes whose gaps grow, capped, and then once a `RECOVERY_RECHECK`.
+    /// dialled in episodes whose gaps grow, capped, and then once a `RECOVERY_RECHECK`; no dial
+    /// starts sooner than `RECOVERY_FIRST_GAP` after the last one began.
     ///
     /// It returns at a stop — [`StopCause::NotTrusted`] or [`StopCause::Nowhere`]; everything else
     /// is a state that can pass. A connection that carried anything and then died is a link failure
-    /// and the next dial is due at once. One that ends before the pair carried anything, inside
-    /// [`KEEPER_SETTLE`] and not by a timeout, is a strike, bounded by `RECOVERY_DIALS`; a timeout
-    /// is a stall, paced by the growing stall gap.
+    /// whose next dial still respects the floor. One that ends before the pair carried anything,
+    /// inside [`KEEPER_SETTLE`] and not by a timeout, is a strike, bounded by `RECOVERY_DIALS`; a
+    /// timeout is a stall, paced by the growing stall gap.
     pub async fn keep_connected(&self, endpoint: &Endpoint, peer: &Fingerprint) -> StopCause {
         let owned = Mutex::new(None);
         self.keep_connected_watched(endpoint, peer, &owned).await
@@ -1852,21 +1939,20 @@ impl Connections {
             // Read before the trust check, so a coordination payload that arrives while this round
             // runs is not missed.
             let generation = self.coordination_generation(peer);
-            // A pair whose trust is gone is not one to keep: close what is live and stop.
-            let standing = self.standing(peer);
-            match standing {
-                RecordRead::Trusted(_) => {}
-                RecordRead::Deferred { .. } => {
-                    // A local read that failed this instant is not the peer's fault and not a
-                    // reason to stop: the round waits.
-                    self.deferral_pause(None).await;
-                    continue;
-                }
-                RecordRead::Unreadable(error) => {
-                    return self.refused(peer, unreadable(&error));
-                }
-                RecordRead::Refused(cause) => {
-                    return self.refused(peer, cause);
+            // A pair whose trust is gone is not one to keep: close what is live and stop. A read
+            // that failed backs off like any other failure, so the file is not read again until
+            // the policy's wait is over; a live connection is still watched in the meantime.
+            let mut record_fault = self.record_wait(peer).is_some();
+            if !record_fault {
+                match self.standing(peer) {
+                    RecordRead::Trusted(_) => {}
+                    RecordRead::Deferred(_) => record_fault = true,
+                    RecordRead::Unusable(error) => {
+                        return self.refused(peer, unreadable(&error));
+                    }
+                    RecordRead::Refused(cause) => {
+                        return self.refused(peer, cause);
+                    }
                 }
             }
             if let Some((connection, watch)) = self.judgeable(peer)
@@ -1876,7 +1962,8 @@ impl Connections {
                 self.watch(peer, &connection, &watch).await;
                 continue;
             }
-            if !self.somewhere_to_dial(peer, endpoint)
+            if !record_fault
+                && !self.somewhere_to_dial(peer, endpoint)
                 && self
                     .retry()
                     .get(peer)
@@ -1985,20 +2072,21 @@ impl Connections {
                 let reachable = self.somewhere_to_dial(peer, endpoint);
                 // A stop whose cause has gone is not a stop: a person restored trust, or an address
                 // arrived.
-                self.transition(*peer, |state| {
-                    state.trust_restored(now);
+                self.adjust(*peer, now, |watched| {
+                    watched.state.trust_restored(now);
                     if reachable {
-                        state.located(now);
+                        watched.state.located(now);
                     }
+                    watched.clamp(now);
                 });
                 record
             }
-            RecordRead::Deferred { .. } => {
-                // `standing` already folded the deferral into the state, so nothing is written
+            RecordRead::Deferred(_) => {
+                // `standing` already folded the failed read into the state, so nothing is written
                 // here.
                 return self.state_and_reason(peer);
             }
-            RecordRead::Unreadable(error) => {
+            RecordRead::Unusable(error) => {
                 // A refusal is a decision and not a network state that passes: nothing will dial it
                 // again by itself.
                 self.refused(peer, unreadable(&error));
@@ -2017,7 +2105,7 @@ impl Connections {
                 .entry(*peer)
                 .or_insert_with(|| Watched::unwatched(now));
             watched.touched = now;
-            if watched.dialing.is_some() {
+            if watched.dialing.is_some() || now < watched.earliest(now) {
                 None
             } else {
                 watched.state.begin(now, self.recheck).map(|dial| {
@@ -2025,6 +2113,7 @@ impl Connections {
                     watched.token = watched.token.wrapping_add(1);
                     watched.dialing = Some(token);
                     watched.dial = dial;
+                    watched.last_dial = Some(now);
                     token
                 })
             }
@@ -2090,7 +2179,7 @@ impl Connections {
         let deadline = now + REACH_BUDGET;
         match self.vouched(peer, now + REQUEST_RECORD_READ).await {
             Ok(_) => {}
-            Err(Unvouched::Unreadable(error)) => return Err(ReachFault::Unreadable(error)),
+            Err(Unvouched::Unusable(error)) => return Err(ReachFault::Unusable(error)),
             Err(Unvouched::Refused(refusal)) => return Err(ReachFault::Refused(refusal)),
         }
         match self.reach(endpoint, peer, deadline).await {
@@ -2133,7 +2222,7 @@ impl Connections {
                         return Ok(traffic);
                     }
                     if let Some(failure) = failed
-                        && !matches!(failure, ConnectFailure::Deferred { .. })
+                        && !failure.is_record_fault()
                         && state != Recovery::Connected
                         && self.live(peer).is_none()
                     {
@@ -2178,7 +2267,8 @@ impl Connections {
     }
 
     /// Fold an adoption refusal into the policy: a trust refusal stops the pair without counting a
-    /// failed dial, and a deferred read gives the dial back. Answers whether the failure was one.
+    /// failed dial, and a failed record read was already folded into the episode by the read
+    /// itself. Answers whether the failure was one.
     fn adoption_failure(
         &self,
         dialing: &Dialling<'_>,
@@ -2190,11 +2280,8 @@ impl Connections {
                 self.stop_refused(peer, cause.clone(), Some(dialing));
                 true
             }
-            ConnectFailure::Deferred { .. } => {
-                let now = self.runtime.now();
-                self.fold(dialing, |watched| {
-                    watched.deferred_dial(now, failure.clone());
-                });
+            ConnectFailure::Deferred { .. } | ConnectFailure::RecordUnreadable { .. } => {
+                self.fold(dialing, |_| {});
                 true
             }
             _ => false,
@@ -2229,11 +2316,9 @@ impl Connections {
         (state, answer)
     }
 
-    /// Wait out a deferrable fault: one keeper round, which is the gap the policy named for it.
-    pub(crate) async fn deferral_pause(&self, deadline: Option<Instant>) {
-        let round = deadline.map_or(TRUST_POLL, |deadline| {
-            deadline.saturating_duration_since(self.runtime.now())
-        });
+    /// Wait out a record fault until `deadline`, one keeper round at a time.
+    pub(crate) async fn deferral_pause(&self, deadline: Instant) {
+        let round = deadline.saturating_duration_since(self.runtime.now());
         pause(self, round).await;
     }
 
@@ -2380,6 +2465,7 @@ impl Connections {
             watched.touched = now;
             if keeper {
                 watched.state.settled(now);
+                watched.clamp(now);
             } else {
                 watched.state = Recovery::Unwatched;
             }
@@ -2503,9 +2589,13 @@ impl Connections {
         self.settle_stale(peer);
         self.adjust(*peer, now, |watched| {
             watched.rearmed = Some(now);
-            // Replaying coordination may bring a wait forward, but only inside the episode: a used-up
-            // episode keeps its slow re-check, so replay cannot re-arm faster than recovery pacing.
-            watched.state.hurry(now);
+            // Replaying coordination may bring a dial forward, but only inside the episode and
+            // never inside the floor: a used-up episode keeps its slow re-check, so replay cannot
+            // re-arm faster than recovery pacing, and a record fault keeps its own backoff.
+            if watched.record_wait(now).is_none() {
+                watched.state.hurry(now);
+            }
+            watched.clamp(now);
         });
     }
 
@@ -2523,8 +2613,9 @@ impl Connections {
         }
     }
 
-    /// The record that vouches for `peer`, waiting out a fault of the moment until `reading` says
-    /// otherwise.
+    /// The record that vouches for `peer`, asked of the one paced read and waited out until
+    /// `reading` says otherwise: the file is read again when the policy's wait is over, and a
+    /// request that meets the fault on file answers it at `reading` without reading the file again.
     pub(crate) async fn vouched(
         &self,
         peer: &PeerId,
@@ -2533,49 +2624,63 @@ impl Connections {
         loop {
             match self.standing(peer) {
                 RecordRead::Trusted(record) => return Ok(record),
-                RecordRead::Unreadable(error) => return Err(Unvouched::Unreadable(error)),
+                RecordRead::Unusable(error) => return Err(Unvouched::Unusable(error)),
                 RecordRead::Refused(cause) => {
                     return Err(Unvouched::Refused(crate::peer::refusal::from_not_trusted(
                         cause,
                     )));
                 }
-                RecordRead::Deferred { detail } => {
-                    let failure = ConnectFailure::Deferred {
-                        peer: *peer,
-                        detail,
+                RecordRead::Deferred(failure) => {
+                    let Some((until, _)) = self.record_wait(peer) else {
+                        // A stopped pair has no episode to back off in: its record is read on
+                        // demand, and the fault on file is the answer now.
+                        return Err(Unvouched::Refused(crate::peer::refusal::from_connect(
+                            failure,
+                        )));
                     };
                     if self.runtime.now() >= reading {
-                        let (_, named) = self.state_and_reason(peer);
                         return Err(Unvouched::Refused(crate::peer::refusal::from_connect(
-                            named.unwrap_or(failure),
+                            failure,
                         )));
                     }
-                    self.deferral_pause(Some(reading)).await;
+                    self.deferral_pause(reading.min(until)).await;
                 }
             }
         }
     }
 
-    pub(crate) fn standing(&self, peer: &PeerId) -> RecordRead {
-        let limits = self.store.limits();
-        let record = match self.store.reread(peer) {
-            Ok(record) => record,
-            Err(error) if error.deferrable() => {
-                let detail = error.to_string();
-                let now = self.runtime.now();
-                let failure = ConnectFailure::Deferred {
-                    peer: *peer,
-                    detail: detail.clone(),
-                };
-                self.transition(*peer, |state| state.deferred(now, failure));
-                return RecordRead::Deferred { detail };
+    /// Fold a deferrable record-read failure into the pair's recovery policy and name it: a
+    /// record a person repairs is named as such, a fault of the moment stays momentary.
+    fn record_failure(&self, peer: &PeerId, error: &RecordError) -> ConnectFailure {
+        let detail = error.to_string();
+        let now = self.runtime.now();
+        let failure = if error.person_can_help() {
+            ConnectFailure::RecordUnreadable {
+                peer: *peer,
+                detail,
             }
-            Err(error) => return RecordRead::Unreadable(error),
+        } else {
+            ConnectFailure::Deferred {
+                peer: *peer,
+                detail,
+            }
+        };
+        self.adjust(*peer, now, |watched| {
+            watched.record_fault(now, failure.clone(), self.recheck);
+        });
+        failure
+    }
+
+    pub(crate) fn standing(&self, peer: &PeerId) -> RecordRead {
+        let record = match self.record(peer) {
+            Ok(record) => record,
+            Err(RecordFault::Deferred(failure)) => return RecordRead::Deferred(failure),
+            Err(RecordFault::Unusable(error)) => return RecordRead::Unusable(error),
         };
         let Some(record) = record else {
             return RecordRead::Refused(self.store.absent(peer).into());
         };
-        match record.untrusted(&limits) {
+        match record.untrusted(&self.store.limits()) {
             None => RecordRead::Trusted(record),
             Some(untrusted) => RecordRead::Refused(untrusted.into()),
         }
@@ -2664,7 +2769,7 @@ impl Connections {
         let Some(rights) = self.attached_rights() else {
             return;
         };
-        if let Ok(Some(record)) = self.store.reread(peer)
+        if let Ok(Some(record)) = self.record(peer)
             && record.is_paired()
             && !record.is_withdrawn()
             && let Some(claim) = record.claim()
@@ -2826,7 +2931,7 @@ impl Connections {
         };
         let records: BTreeMap<PeerId, Option<PeerRecord>> = stopped
             .into_iter()
-            .map(|peer| (peer, self.store.reread(&peer).ok().flatten()))
+            .map(|peer| (peer, self.record(&peer).ok().flatten()))
             .collect();
         let mut retry = self.retry();
         for (peer, watched) in retry.iter_mut() {
@@ -2869,7 +2974,7 @@ impl Connections {
 
     /// Keep one connection for the pair: the one the machine with the smaller fingerprint started
     /// is kept and the other is dropped, and a live direct connection always beats a tunnelled one.
-    /// The record is read at the adoption moment: only a pair trusted then adopts, and a deferrable,
+    /// The record is read at the adoption moment: only a pair trusted then adopts, and a failed,
     /// unreadable or refused read closes the newcomer and answers [`ConnectFailure`] with no
     /// adoption transition, address or claim. A connection that closed before reaching here cannot
     /// take the pair: with no existing entry it answers `Ok(None)` and inserts nothing, and with
@@ -2885,8 +2990,8 @@ impl Connections {
     ) -> Result<Option<(Connection, bool)>, ConnectFailure> {
         self.start_liveness();
         let preferred = self.preferred_starter(&peer);
-        // The record is read before the connection lock: `standing` may fold a deferral into the
-        // recovery map and read the file. A trust stop bumps the pair's generation under the
+        // The record is read before the connection lock: `standing` may fold a failed read into
+        // the recovery map and read the file. A trust stop bumps the pair's generation under the
         // connection lock, so a stop between the read and the insert makes the read repeat rather
         // than adopting after it.
         let mut pairs = loop {
@@ -3017,6 +3122,9 @@ struct Watched {
     checked: Option<Instant>,
     /// When a coordination payload last made the next dial due; see [`Connections::rearm`].
     rearmed: Option<Instant>,
+    /// When the last dial began, so no reason to dial can start the next one sooner than
+    /// `RECOVERY_FIRST_GAP` after it; an explicit network change clears it.
+    last_dial: Option<Instant>,
     stalls: u32,
     /// The last refusal this pair met — by a dial, or by a tunnel the beacon ended — kept even when
     /// a connection comes up; [`Watched::reached`] clears a version refusal once the pair reaches
@@ -3036,21 +3144,36 @@ impl Watched {
             keepers: 0,
             checked: None,
             rearmed: None,
+            last_dial: None,
             stalls: 0,
             last: None,
             touched: now,
         }
     }
 
+    /// The earliest the next dial may begin: `RECOVERY_FIRST_GAP` after the last one began, or
+    /// `now` when no dial is on record or the gap has passed.
+    fn earliest(&self, now: Instant) -> Instant {
+        self.last_dial
+            .map_or(now, |at| (at + RECOVERY_FIRST_GAP).max(now))
+    }
+
+    /// A reason to dial cannot move the next dial earlier than the floor.
+    fn clamp(&mut self, now: Instant) {
+        let earliest = self.earliest(now);
+        self.state.not_before(earliest);
+    }
+
     /// The pair got use of its connection: the episode is over and the run of stalls with it.
     fn used(&mut self, now: Instant) {
         self.touched = now;
         self.state.settled(now);
+        self.clamp(now);
         self.stalls = 0;
     }
 
     /// The pair used its connection and then lost it for a reason worth naming: the next dial is
-    /// due at once.
+    /// pulled forward to no sooner than the floor.
     fn dropped(&mut self, now: Instant, failure: ConnectFailure) {
         self.used(now);
         self.last = Some(failure);
@@ -3118,11 +3241,37 @@ impl Watched {
         self.state.already_carried(now);
     }
 
-    /// A dial whose adoption read was deferred: nothing is decided about the peer, and the dial is
-    /// given back.
-    fn deferred_dial(&mut self, now: Instant, failure: ConnectFailure) {
-        self.touched = now;
-        self.state.deferred_dial(now, failure);
+    /// A record read that failed: paced like any other failure, so a fault that persists backs off
+    /// with the episode and is retried at the sparse re-check. A fault met while a dial is in
+    /// flight or a connection stands is folded into the episode beside it. A stop is a decision
+    /// and a record does not move it, so a stopped pair has no episode to back off in: the library
+    /// retries nothing for it, and its record is read on demand at the caller's cadence — the same
+    /// read a healthy pair's projection makes.
+    fn record_fault(&mut self, now: Instant, failure: ConnectFailure, recheck: Duration) {
+        if matches!(self.state, Recovery::Stopped { .. }) {
+            return;
+        }
+        self.judged(now, &failure);
+        self.state.record_fault(now, failure, recheck);
+    }
+
+    /// The wait a failed record read earned while it lasts: the record is read again at `until`,
+    /// and until then the fault on file is the answer. The episode is the one wait: a record
+    /// fault is folded into it, so a pair that is stopped or connected has none of its own.
+    fn record_wait(&self, now: Instant) -> Option<(Instant, ConnectFailure)> {
+        match &self.state {
+            Recovery::Waiting {
+                until,
+                last: Some(failure),
+                ..
+            }
+            | Recovery::Exhausted {
+                until,
+                last: Some(failure),
+                ..
+            } if failure.is_record_fault() && now < *until => Some((*until, failure.clone())),
+            _ => None,
+        }
     }
 
     /// A connection the pair did not get to use, ended by a timeout or after the settle window: the
@@ -3143,28 +3292,41 @@ impl Watched {
         self.touched = now;
         self.stalls = 0;
         self.state.restarted(now);
+        self.clamp(now);
         self.checked = None;
     }
 
-    /// A reason to start over: a fresh address for the peer, a person asking again, or this
-    /// machine's network moving. Answers whether the state was woken (no dial is in flight).
-    fn wake(&mut self, now: Instant) -> bool {
+    /// A reason to dial again — a fresh address for the peer, a caller asking, a person's act —
+    /// pulls a waiting or used-up episode's next dial forward, never closer than the floor. A
+    /// record fault keeps its own backoff.
+    fn wake(&mut self, now: Instant) {
         self.touched = now;
         self.stalls = 0;
-        if self.dialing.is_none() {
-            self.state.wake(now);
-            true
-        } else {
-            false
-        }
+        self.hurry(now);
     }
 
-    /// This machine's network moved: waiting and used-up episodes start over, and a pair stopped
-    /// with nowhere to dial re-opens only when `reachable` says it has somewhere to dial again.
+    /// Something wants the pair up now: the next dial is pulled forward, never closer than the
+    /// floor, and a record fault keeps its own backoff.
+    fn hurry(&mut self, now: Instant) {
+        if self.record_wait(now).is_none() {
+            self.state.hurry_exhausted(now);
+        }
+        self.clamp(now);
+    }
+
+    /// This machine's network moved: waiting and used-up episodes start over with the floor
+    /// cleared, because the product knows the network changed, and a pair stopped with nowhere to
+    /// dial re-opens only when `reachable` says it has somewhere to dial again.
     fn network_changed(&mut self, now: Instant, reachable: bool) {
         self.checked = None;
-        if self.wake(now) && reachable {
-            self.state.located(now);
+        self.stalls = 0;
+        self.touched = now;
+        self.last_dial = None;
+        if self.dialing.is_none() {
+            self.state.network_changed(now);
+            if reachable {
+                self.state.located(now);
+            }
         }
     }
 
@@ -3299,7 +3461,7 @@ fn cause_text(cause: &NotTrustedCause) -> &'static [u8] {
         NotTrustedCause::Withdrawn => TRUST_WITHDRAWN_CAUSE.as_bytes(),
         NotTrustedCause::Closed => b"the pair is closed on this machine until a person clears it",
         NotTrustedCause::NoRecord => b"not a paired peer",
-        NotTrustedCause::Unreadable { .. } => b"the pair's record cannot be read on this machine",
+        NotTrustedCause::Unreadable { .. } => UNREADABLE_CAUSE.as_bytes(),
     }
 }
 
@@ -3377,6 +3539,9 @@ const UNFINISHED_CAUSE: &str = "the peer did not answer the version exchange";
 
 /// What a connection is closed with when this machine could not read the peer's record just now.
 const DEFERRED_CAUSE: &str = "this machine could not read the peer's record just now";
+
+/// What a connection is closed with when the peer's record is one this machine cannot read.
+const UNREADABLE_CAUSE: &str = "the pair's record cannot be read on this machine";
 
 /// What the keeper closes a connection with when the peer has stopped answering for this machine's
 /// bound.

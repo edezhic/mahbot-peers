@@ -324,6 +324,18 @@ pub(crate) fn an_action_to_a_peer_that_is_not_there_names_the_failure() -> Resul
         sim.clock().advance(Duration::from_secs(1)).await;
         sim.clock().settle().await;
         sim.link().silence(ready.main.addr());
+        let before = match ready
+            .laptop_managed
+            .connections
+            .recovery(&ready.main.fingerprint())
+        {
+            Recovery::Waiting { dial, .. } | Recovery::Exhausted { dials: dial, .. } => dial,
+            other => {
+                return Err(format!(
+                    "the pair reads `{other}` before the ask, not a wait after the connection"
+                ));
+            }
+        };
         let actions = Arc::clone(&ready.laptop_messages.actions);
         let connections = Arc::clone(&ready.laptop_managed.connections);
         let endpoint = ready.laptop_managed.endpoint.clone();
@@ -360,10 +372,11 @@ pub(crate) fn an_action_to_a_peer_that_is_not_there_names_the_failure() -> Resul
             .connections
             .recovery(&ready.main.fingerprint())
         {
-            Recovery::Waiting { dial: 1, .. } => {}
+            Recovery::Waiting { dial, .. } if dial == before.saturating_add(1) => {}
             other => {
                 return Err(format!(
-                    "one ask left the pair reading `{other}`, not the one dial it made"
+                    "one ask left the pair reading `{other}`, not one more dial in the episode it \
+                     already had ({before})"
                 ));
             }
         }
@@ -708,21 +721,30 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
             .await
             .map_err(|error| format!("the request's task failed: {error}"))?;
         match &answered {
-            Err(error @ ActionError::Refused(Refusal::Momentary { detail })) => {
+            Err(error @ ActionError::Refused(Refusal::RecordUnusable { detail })) => {
                 if !detail.contains(&record) {
-                    return Err(format!("the deferral does not name the record: {detail}"));
+                    return Err(format!(
+                        "the record fault does not name the record: {detail}"
+                    ));
                 }
                 let words = error.to_string();
                 if words.contains("not trusted") || words.contains("deferred") {
-                    return Err(format!("a deferral's sentence reads `{words}`"));
+                    return Err(format!("a record fault's sentence reads `{words}`"));
                 }
             }
             other => {
                 return Err(format!(
                     "a record fault still unread after the 30-second record-read window was \
-                     answered `{other:?}`, not as a deferral naming the record"
+                     answered `{other:?}`, not as a record to repair naming the file"
                 ));
             }
+        }
+        if let Err(ActionError::Refused(refusal)) = &answered
+            && !refusal.person_can_help()
+        {
+            return Err(format!(
+                "a record a person repairs says no person can help: {refusal}"
+            ));
         }
         let state = ready
             .laptop_managed
@@ -733,20 +755,120 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
                 "a deferred fault stopped the pair: it reads `{state}`"
             ));
         }
+        // A request whose record fault is still backing off does not read the file at its own
+        // deadline: the policy's next read happens when the episode says, and the request answers
+        // the fault on file without moving it.
+        let started = sim.clock().now();
         let mut asked = ask(&ready, id(2));
+        let first_read = match ready
+            .laptop_managed
+            .connections
+            .recovery(&ready.main.fingerprint())
+        {
+            Recovery::Waiting { until, .. } | Recovery::Exhausted { until, .. } => until,
+            other => {
+                return Err(format!(
+                    "a record fault on file reads `{other}`, not a wait for its next read"
+                ));
+            }
+        };
         let early = sim
             .clock()
-            .drive(reserved.saturating_sub(TRUST_POLL), &mut asked)
+            .drive(
+                first_read
+                    .saturating_duration_since(started)
+                    .saturating_add(Duration::from_millis(500)),
+                &mut asked,
+            )
             .await;
         if let Some(answered) = early {
             let answered =
                 answered.map_err(|error| format!("the request's task failed: {error}"))?;
             return Err(format!(
-                "an action answered a deferred record fault while the fault was still on file: {answered:?}"
+                "an action answered a deferred record fault before its 30-second record-read \
+                 window: {answered:?}"
             ));
         }
+        let after_read = match ready
+            .laptop_managed
+            .connections
+            .recovery(&ready.main.fingerprint())
+        {
+            Recovery::Exhausted { until, .. } | Recovery::Waiting { until, .. } => until,
+            other => {
+                return Err(format!(
+                    "the policy's next record read left the pair reading `{other}`, not a record \
+                     fault"
+                ));
+            }
+        };
+        let left = (started + reserved).saturating_duration_since(sim.clock().now());
+        let early = sim
+            .clock()
+            .drive(left.saturating_sub(Duration::from_millis(10)), &mut asked)
+            .await;
+        if let Some(answered) = early {
+            let answered =
+                answered.map_err(|error| format!("the request's task failed: {error}"))?;
+            return Err(format!(
+                "an action answered a deferred record fault before its 30-second record-read \
+                 window: {answered:?}"
+            ));
+        }
+        let answered = sim
+            .clock()
+            .drive(Duration::from_millis(20), &mut asked)
+            .await
+            .ok_or("an action with a record fault on file never answered its 30-second window")?
+            .map_err(|error| format!("the request's task failed: {error}"))?;
+        match &answered {
+            Err(ActionError::Refused(Refusal::RecordUnusable { detail }))
+                if detail.contains(&record) => {}
+            other => {
+                return Err(format!(
+                    "an action with a record fault still on file was answered `{other:?}`, not \
+                     the record to repair naming the file"
+                ));
+            }
+        }
+        match ready
+            .laptop_managed
+            .connections
+            .recovery(&ready.main.fingerprint())
+        {
+            Recovery::Exhausted { until, .. } | Recovery::Waiting { until, .. }
+                if until == after_read => {}
+            other => {
+                return Err(format!(
+                    "an action's record-read deadline moved the episode's next read: the pair \
+                     reads `{other}`, not the moment {after_read:?} the policy set"
+                ));
+            }
+        }
+        // A repaired record is picked up at the policy's next read, and the ask dials.
+        let now = sim.clock().now();
+        let next_read = match ready
+            .laptop_managed
+            .connections
+            .recovery(&ready.main.fingerprint())
+        {
+            Recovery::Exhausted { until, .. } | Recovery::Waiting { until, .. } => until,
+            other => {
+                return Err(format!(
+                    "the record fault left the pair reading `{other}`, not a wait for its next read"
+                ));
+            }
+        };
+        sim.clock()
+            .advance(
+                next_read
+                    .saturating_duration_since(now)
+                    .saturating_sub(Duration::from_secs(1)),
+            )
+            .await;
         let traced = sim.link().trace().len();
         hidden.restore().map_err(io_error)?;
+        let asked = ask(&ready, id(3));
         let answered = within(&sim, LONG, asked)
             .await?
             .map_err(|error| format!("the request's task did not finish: {error}"))?;
@@ -785,7 +907,7 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
         sim.clock().advance(Duration::from_secs(1)).await;
         sim.clock().settle().await;
         sim.link().silence(ready.main.addr());
-        let asked = ask(&ready, id(3));
+        let asked = ask(&ready, id(4));
         let first = within(&sim, LONG, asked)
             .await?
             .map_err(|error| format!("the request's task did not finish: {error}"))?;
@@ -805,7 +927,13 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
             }
             | Recovery::Exhausted {
                 last: Some(last), ..
-            } if !matches!(last, ConnectFailure::Deferred { .. }) => last,
+            } if !matches!(
+                last,
+                ConnectFailure::Deferred { .. } | ConnectFailure::RecordUnreadable { .. }
+            ) =>
+            {
+                last
+            }
             other => {
                 return Err(format!(
                     "the ask that met a silent peer left the pair reading `{other}`, not a \
@@ -818,19 +946,18 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
             .storage()
             .hide_records_dir()
             .map_err(io_error)?;
-        let asked = ask(&ready, id(4));
+        let asked = ask(&ready, id(5));
         spend_budget(&sim, &asked).await?;
         let answered = asked
             .await
             .map_err(|error| format!("the request's task failed: {error}"))?;
         match &answered {
-            Err(ActionError::Refused(named))
-                if *named == mahbot_peers::internals::peer::refusal::from_connect(real.clone()) => {
-            }
+            Err(ActionError::Refused(Refusal::RecordUnusable { detail }))
+                if detail.contains(&record) => {}
             other => {
                 return Err(format!(
                     "a record fault over a pair whose last dial met `{real}` was answered \
-                     `{other:?}`: the answer is not the reason the pair is down"
+                     `{other:?}`, not the record's own failure naming the file"
                 ));
             }
         }
@@ -840,15 +967,45 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
             .recovery(&ready.main.fingerprint())
         {
             Recovery::Waiting {
-                last: Some(last), ..
+                last: Some(ConnectFailure::RecordUnreadable { detail, .. }),
+                ..
             }
             | Recovery::Exhausted {
-                last: Some(last), ..
-            } if last == real => {}
+                last: Some(ConnectFailure::RecordUnreadable { detail, .. }),
+                ..
+            } if detail.contains(&record) => {}
             other => {
                 return Err(format!(
-                    "the answer named `{real}` while the state reads `{other}`"
+                    "the answer named the record fault while the state reads `{other}`"
                 ));
+            }
+        }
+        // A one-shot verb reads the same file: it names the record to a person rather than a
+        // momentary fault.
+        match messages::send(
+            &ready.laptop_messages.messages,
+            &ready.main.fingerprint(),
+            b"behind a record that cannot be read",
+        ) {
+            Err(error) => {
+                let words = error.to_string();
+                if !error.person_can_help() {
+                    return Err(format!(
+                        "a one-shot verb over an unreadable record says no person can help: {words}"
+                    ));
+                }
+                match Refusal::from(error) {
+                    Refusal::RecordUnusable { detail } if detail.contains(&record) => {}
+                    other => {
+                        return Err(format!(
+                            "a one-shot verb over an unreadable record was refused as `{other:?}`, \
+                             not as a record to repair naming the file"
+                        ));
+                    }
+                }
+            }
+            Ok(_) => {
+                return Err("a message was queued over a record the OS refused to read".to_owned());
             }
         }
         hidden.restore().map_err(io_error)?;

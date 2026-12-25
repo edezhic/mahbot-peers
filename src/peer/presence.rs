@@ -1205,7 +1205,6 @@ async fn keep(inner: Arc<Inner>, run: u64) {
         match session.register(handle).await {
             Ok(lifetime) => {
                 let lifetime = lifetime.min(MAX_REGISTRATION_LIFETIME);
-                dials = 0;
                 // An attempt superseded during the round-trip wins.
                 if !inner.set(token, Status::Registered) {
                     continue;
@@ -1214,15 +1213,26 @@ async fn keep(inner: Arc<Inner>, run: u64) {
                 if let Ok(address) = session.observed_address().await {
                     inner.set_observed(token, address);
                 }
-                // A session that closes ends the wait, so the next round dials instead of
-                // refreshing it; the refresh minimum is a floor even then, so a beacon that
-                // closes at once cannot make registration run faster.
-                timeout(
-                    &*inner.runtime(),
-                    (lifetime / 3).max(MIN_REFRESH),
-                    session.closed(),
-                )
-                .await;
+                // A session that closes before its next refresh is due is a failed presence
+                // attempt: it advances the backoff, so a beacon that accepts a registration and
+                // closes at once cannot drive a loop. A deliberate renew or stop moves the token,
+                // and that close is not a failure.
+                let refresh = (lifetime / 3).max(MIN_REFRESH);
+                let closed = timeout(&*inner.runtime(), refresh, session.closed())
+                    .await
+                    .is_some();
+                if closed {
+                    if inner.moved(token) {
+                        continue;
+                    }
+                    inner.close(token, b"the beacon closed the session before its refresh");
+                    let error = BeaconError::Transport(
+                        "the beacon closed the session before its next refresh was due".to_owned(),
+                    );
+                    inner.failed_dial(&mut dials, &error, token).await;
+                    continue;
+                }
+                dials = 0;
                 let spent = inner
                     .runtime()
                     .now()
@@ -1271,8 +1281,8 @@ impl Inner {
     /// A beacon of another version is `VersionMismatch`, one with no room `Full`, everything else
     /// `Unreachable`.
     async fn failed_dial(&self, dials: &mut u32, error: &BeaconError, token: u64) {
-        *dials = dials.saturating_add(1).min(RECOVERY_DIALS);
-        let wait = after(*dials, recheck(&self.beacon.me()));
+        let next = dials.saturating_add(1).min(RECOVERY_DIALS);
+        let wait = after(next, recheck(&self.beacon.me()));
         let retry_at = self.runtime().now() + wait;
         let state = match error {
             BeaconError::VersionMismatch { beacon, spoken } => Status::VersionMismatch {
@@ -1282,18 +1292,20 @@ impl Inner {
             },
             BeaconError::Full => Status::Full {
                 retry_at,
-                dials: *dials,
+                dials: next,
             },
             _ => Status::Unreachable {
                 retry_at,
-                dials: *dials,
+                dials: next,
                 last: error.to_string(),
             },
         };
-        let reported = self.set(token, state);
-        if !reported {
+        // A deliberate renew or stop moved the token, so nothing is written and the attempt is not
+        // counted as failed.
+        if !self.set(token, state) {
             return;
         }
+        *dials = next;
         timeout(
             &*self.runtime(),
             wait,

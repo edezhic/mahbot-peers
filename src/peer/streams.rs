@@ -416,7 +416,7 @@ impl Drop for LiveSlot {
 /// The byte-stream layer of one machine: the right, the live-stream ceiling and the window that
 /// gate opens, and the handler that receives an opened stream.
 pub(crate) struct Streams {
-    rights: Rights,
+    pub(crate) rights: Rights,
     floor: Arc<dyn Floor>,
     moment: Arc<dyn Moment>,
     handler: Option<Arc<dyn StreamHandler>>,
@@ -522,7 +522,7 @@ impl Streams {
             .reach_vouched(endpoint, peer, now)
             .await
             .map_err(|fault| match fault {
-                ReachFault::Unreadable(error) => error.into(),
+                ReachFault::Unusable(error) => error.into(),
                 ReachFault::Refused(refusal) => StreamError::Refused(refusal),
                 ReachFault::NotReached => StreamError::NotReached,
             })?;

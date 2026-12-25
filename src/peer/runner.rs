@@ -21,7 +21,7 @@ use crate::peer::access::{Binding, Capability, Claim, Label, Right};
 use crate::peer::actions::{ActionAnswer, ActionError, ActionId, Actions, Executor};
 use crate::peer::audit::{AuditError, AuditLog};
 use crate::peer::budget::Budget;
-use crate::peer::connect::{Connections, MACHINE_GONE_CAUSE, OwnedConnection};
+use crate::peer::connect::{Connections, MACHINE_GONE_CAUSE, OwnedConnection, RecordFault};
 use crate::peer::folder::{
     Fetched, FileRead, Folder, FolderChange, FolderConfigError, FolderEntry, FolderError,
     FolderName, FolderPath, FolderSink, FolderSource, FolderWatch, Folders, MAX_FETCH_DESTINATIONS,
@@ -1020,6 +1020,19 @@ impl Machine {
         });
         connections.declares(config.declared.iter().copied());
         connections.attach_rights(Arc::clone(&rights));
+        // Every layer's rights reads the record through the manager, so a failed read is paced by
+        // the pair's recovery policy wherever it is met.
+        for layer in [
+            &messages.rights,
+            &actions.rights,
+            &tools.rights,
+            &transfers.rights,
+            &views.rights,
+            &folders.rights,
+            &streams.rights,
+        ] {
+            layer.attach_connections(&connections);
+        }
         Ok(Arc::new(Self {
             inner: Arc::new(Inner {
                 identity,
@@ -1073,7 +1086,7 @@ impl Machine {
         };
         let mut peers = Vec::new();
         for peer in listed {
-            match self.inner.store.reread(&peer) {
+            match self.inner.connections.record(&peer) {
                 Ok(Some(record)) if record.is_paired() => peers.push(PairedPeer {
                     peer,
                     assistant: record
@@ -1082,10 +1095,10 @@ impl Machine {
                     trouble: None,
                 }),
                 Ok(_) => {}
-                Err(error) => peers.push(PairedPeer {
+                Err(fault) => peers.push(PairedPeer {
                     peer,
                     assistant: None,
-                    trouble: Some(Refusal::from(error)),
+                    trouble: Some(fault.into()),
                 }),
             }
         }
@@ -1124,7 +1137,7 @@ impl Machine {
             .peers
             .lock()
             .expect("the peer map is not poisoned");
-        if let Some(untrusted) = self.inner.store.untrusted(&id).map_err(Refusal::from)? {
+        if let Some(untrusted) = self.inner.connections.untrusted(&id)? {
             return Err(untrusted.into());
         }
         if let Some(existing) = peers.get(&id).and_then(Weak::upgrade) {
@@ -1294,9 +1307,9 @@ impl Machine {
     /// `None` when no claim has arrived. A claim on file always reads: it is decoded before it is
     /// stored, so bytes this build cannot read are refused then rather than kept.
     pub fn claim(&self, peer: &Fingerprint) -> Result<Option<Claim>, Refusal> {
-        match self.inner.store.reread(peer) {
+        match self.inner.connections.record(peer) {
             Ok(record) => Ok(record.and_then(|record| record.claim())),
-            Err(error) => Err(Refusal::from(error)),
+            Err(fault) => Err(fault.into()),
         }
     }
 
@@ -1620,7 +1633,7 @@ impl Peer {
     fn state_of(inner: &Inner, peer: &Fingerprint) -> PeerState {
         let (recovery, route) = inner.connections.recovery_and_route(peer);
         let mut trouble = None;
-        let looked = match inner.store.reread(peer) {
+        let looked = match inner.connections.record(peer) {
             Ok(Some(record)) if record.is_paired() => Looked::Paired(Box::new(record)),
             Ok(Some(record)) => {
                 trouble = Some(Refusal::NotPaired);
@@ -1630,8 +1643,8 @@ impl Peer {
                 trouble = Some(Refusal::NotPaired);
                 Looked::Missing
             }
-            Err(error) => {
-                trouble = Some(Refusal::from(error));
+            Err(fault) => {
+                trouble = Some(fault.into());
                 Looked::Unreadable
             }
         };
@@ -1888,10 +1901,12 @@ impl Drop for Running {
             && !machine.stopped.load(Ordering::SeqCst)
         {
             let close_live = self.close_live
-                || match machine.store.untrusted(&peer.id) {
-                    Ok(None) => false,
-                    Ok(Some(_)) => true,
-                    Err(error) => !error.deferrable(),
+                || match machine.connections.record(&peer.id) {
+                    Ok(record) => machine.store.verdict(&peer.id, record).is_some(),
+                    // A fault of the moment leaves a connection a request adopted alone; a
+                    // record this machine cannot read is a decision and closes it.
+                    Err(RecordFault::Deferred(_)) => false,
+                    Err(RecordFault::Unusable(_)) => true,
                 };
             if close_live {
                 machine.connections.disconnect(&peer.id);

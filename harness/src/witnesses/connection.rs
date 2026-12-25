@@ -1293,6 +1293,25 @@ pub(crate) fn keeper_retries_a_failed_dial() -> Result<(), String> {
         if keeper.is_finished() {
             return Err("the keeper stopped after one failed dial".to_owned());
         }
+        // A product request on a used-up pair leaves the episode used up with its count; the floor
+        // it cannot cross is witnessed in `keeper_redials_a_used_connection`.
+        managed_left.connections.wake(&right.fingerprint());
+        match managed_left.connections.recovery(&right.fingerprint()) {
+            Recovery::Exhausted { dials, .. } => {
+                if dials != RECOVERY_DIALS {
+                    return Err(format!(
+                        "a product request moved a used-up episode's count from {RECOVERY_DIALS} \
+                         to {dials}"
+                    ));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "a product request on a used-up episode left it reading `{other}`, not still \
+                     used up"
+                ));
+            }
+        }
         let before = managed_left.connections.recovery(&right.fingerprint());
         let Recovery::Exhausted {
             until: before_until,
@@ -1562,17 +1581,28 @@ pub(crate) fn keeper_redials_a_used_connection() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
         let (left, right, left_store, _) = paired_machines(&sim)?;
-        let (closer, accepted) = closing_peer(&sim, &right, |_, _| Duration::from_secs(1))?;
+        // The first connection carries a little and drops inside the dial floor; the rest last a
+        // second, so the case proves both that a carried link is redialled and that the floor
+        // holds for a carried drop and a product request alike.
+        let (closer, accepted) = closing_peer(&sim, &right, |_, index| {
+            if index == 0 {
+                Duration::from_millis(500)
+            } else {
+                Duration::from_secs(1)
+            }
+        })?;
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
         let keeper = spawn_keeper(&managed_left, &right);
         let enough = RECOVERY_DIALS as usize + 2;
+        let peer = right.fingerprint();
         let mut carried: Option<usize> = None;
+        let mut floor_held = false;
         within(&sim, Duration::from_secs(600), async {
             loop {
                 if keeper.is_finished() || accepted.load(Ordering::SeqCst) >= enough {
-                    return;
+                    return Ok::<(), String>(());
                 }
-                if let Some(traffic) = managed_left.connections.traffic(&right.fingerprint())
+                if let Some(traffic) = managed_left.connections.traffic(&peer)
                     && carried != Some(traffic.connection().stable_id())
                 {
                     carried = Some(traffic.connection().stable_id());
@@ -1580,17 +1610,47 @@ pub(crate) fn keeper_redials_a_used_connection() -> Result<(), String> {
                     tokio::spawn(async move {
                         let _ = carries(&connection).await;
                     });
+                } else if carried.is_some()
+                    && managed_left.connections.live(&peer).is_none()
+                    && !floor_held
+                {
+                    let now = sim.clock().now();
+                    // A product request cannot dial before the floor either.
+                    managed_left.connections.wake(&peer);
+                    match managed_left.connections.recovery(&peer) {
+                        Recovery::Waiting { dial: 0, until, .. } if until > now => {
+                            if until.saturating_duration_since(now) > RECOVERY_FIRST_GAP {
+                                return Err(format!(
+                                    "a carried connection's drop waits past the floor: {until:?} \
+                                     from {now:?}"
+                                ));
+                            }
+                            floor_held = true;
+                        }
+                        Recovery::Dialling { .. } => {}
+                        other => {
+                            return Err(format!(
+                                "a carried connection's drop reads `{other}`, not a wait for the \
+                                 floor"
+                            ));
+                        }
+                    }
                 }
                 tokio::task::yield_now().await;
             }
         })
-        .await?;
+        .await??;
         closer.abort();
         if keeper.is_finished() {
             let end = keeper.await.str_err()?;
             return Err(format!(
                 "the keeper stopped on a connection that carried traffic: {end}"
             ));
+        }
+        if !floor_held {
+            return Err(
+                "no carried connection was dropped inside the floor to witness it".to_owned(),
+            );
         }
         keeper.abort();
         Ok(())
@@ -1691,7 +1751,7 @@ pub(crate) fn a_transient_record_fault_defers_the_dial() -> Result<(), String> {
             .map_err(io_error)?;
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
         let hidden = left.storage().hide_records_dir().map_err(io_error)?;
-        match within(
+        let failure = match within(
             &sim,
             Duration::from_secs(60),
             crate::connect::dial(
@@ -1703,48 +1763,121 @@ pub(crate) fn a_transient_record_fault_defers_the_dial() -> Result<(), String> {
         )
         .await?
         {
-            Err(ConnectFailure::Deferred { peer, detail }) => {
-                if peer != right.fingerprint() {
+            Err(failure @ ConnectFailure::RecordUnreadable { .. }) => {
+                let ConnectFailure::RecordUnreadable { peer, detail } = &failure else {
+                    unreachable!("the arm matched a record fault")
+                };
+                if *peer != right.fingerprint() {
                     return Err(format!(
-                        "a deferred dial names {peer}, not the peer that was dialled"
+                        "a record fault names {peer}, not the peer that was dialled"
                     ));
                 }
                 if !detail.contains(&record) {
-                    return Err(format!("the deferral does not name the record: {detail}"));
+                    return Err(format!(
+                        "the record fault does not name the record: {detail}"
+                    ));
                 }
+                failure
             }
             other => {
                 return Err(format!(
-                    "a record the OS refused was reported as {other:?}, not as deferred"
+                    "a record the OS refused was reported as {other:?}, not as an unreadable \
+                     record"
+                ));
+            }
+        };
+        match mahbot_peers::internals::peer::refusal::from_connect(failure) {
+            Refusal::RecordUnusable { detail } if detail.contains(&record) => {}
+            other => {
+                return Err(format!(
+                    "a record the OS refused is refused as `{other:?}`, not as a record to repair"
                 ));
             }
         }
+        // A record read that keeps failing is paced like any other failure: each failed read
+        // spends a dial, waits its growing gap and reaches the sparse re-check, without stopping
+        // the pair.
         let keeper = spawn_keeper(&managed_left, &right);
-        let mut dials = Vec::new();
-        for _ in 0..4 {
-            sim.clock().advance(TRUST_POLL).await;
-            tokio::task::yield_now().await;
+        let mut seen = 0u32;
+        let mut waits: Vec<Duration> = Vec::new();
+        let mut spent = Duration::ZERO;
+        loop {
             let state = managed_left.connections.recovery(&right.fingerprint());
-            let words = state.to_string();
-            if words.contains("not trusted") || words.contains("deferred") {
-                return Err(format!("a deferred wait's sentence reads `{words}`"));
+            match &state {
+                Recovery::Waiting {
+                    dial,
+                    last: Some(ConnectFailure::RecordUnreadable { detail, .. }),
+                    until,
+                } => {
+                    if !detail.contains(&record) {
+                        return Err(format!("the state does not name the record: {detail}"));
+                    }
+                    if *dial < seen {
+                        return Err(format!(
+                            "the record-fault episode went from dial {seen} back to {dial}"
+                        ));
+                    }
+                    if *dial > seen {
+                        if *dial != seen + 1 {
+                            return Err(format!(
+                                "the record-fault episode jumped from dial {seen} to {dial}"
+                            ));
+                        }
+                        let expected = RECOVERY_FIRST_GAP * (1u32 << (*dial - 1));
+                        let wait = until.saturating_duration_since(sim.clock().now());
+                        if wait > expected || wait + SAMPLE * 3 < expected {
+                            return Err(format!(
+                                "the wait after failed read {dial} is {wait:?}, not the \
+                                 {expected:?} its dial earned"
+                            ));
+                        }
+                        waits.push(wait);
+                        seen = *dial;
+                    }
+                }
+                Recovery::Exhausted {
+                    dials,
+                    last: Some(ConnectFailure::RecordUnreadable { detail, .. }),
+                    until,
+                } => {
+                    if !detail.contains(&record) {
+                        return Err(format!("the state does not name the record: {detail}"));
+                    }
+                    if *dials != RECOVERY_DIALS {
+                        return Err(format!(
+                            "the record-fault episode used up after {dials} dials, not \
+                             {RECOVERY_DIALS}"
+                        ));
+                    }
+                    let wait = until.saturating_duration_since(sim.clock().now());
+                    if wait.is_zero() || wait > RECOVERY_RECHECK {
+                        return Err(format!(
+                            "the used-up record-fault episode waits {wait:?}, not at most \
+                             {RECOVERY_RECHECK:?}"
+                        ));
+                    }
+                    break;
+                }
+                Recovery::Stopped { cause } => {
+                    return Err(format!("a record the OS refused stopped the pair: {cause}"));
+                }
+                _ => {}
             }
-            let Recovery::Waiting {
-                dial,
-                last: Some(ConnectFailure::Deferred { detail, .. }),
-                ..
-            } = state
-            else {
+            if spent >= Duration::from_secs(600) {
                 return Err(format!(
-                    "a deferred dial reads `{state}`, not a wait after an unreadable record"
-                ));
-            };
-            if !detail.contains(&record) {
-                return Err(format!(
-                    "the deferred state does not name the record: {detail}"
+                    "the record-fault episode was never used up: the pair reads `{state}` after \
+                     {spent:?}"
                 ));
             }
-            dials.push(dial);
+            sim.clock().advance(SAMPLE).await;
+            tokio::task::yield_now().await;
+            spent += SAMPLE;
+        }
+        if waits.len() < 4 {
+            return Err(format!(
+                "the record-fault episode's waits were sampled {} times: {waits:?}",
+                waits.len()
+            ));
         }
         if keeper.is_finished() {
             let end = keeper.await.str_err()?;
@@ -1752,26 +1885,19 @@ pub(crate) fn a_transient_record_fault_defers_the_dial() -> Result<(), String> {
                 "the keeper stopped on a record the OS refused: {end}"
             ));
         }
-        let [first, .., last] = &dials[..] else {
-            return Err("the case observed no dial".to_owned());
-        };
-        if first != last || *last >= RECOVERY_DIALS {
-            return Err(format!(
-                "the deferred dial was counted: {dials:?}, with {RECOVERY_DIALS} using up an \
-                 episode"
-            ));
-        }
         keeper.abort();
         hidden.restore().map_err(io_error)?;
         let dialling = spawn_keeper(&managed_left, &right);
-        let mut real = None;
         drive_until(&sim, Duration::from_secs(120), || {
             let state = managed_left.connections.recovery(&right.fingerprint());
             match &state {
                 Recovery::Waiting {
                     last: Some(last), ..
-                } if !matches!(last, ConnectFailure::Deferred { .. }) => {
-                    real = Some(last.clone());
+                } if !matches!(
+                    last,
+                    ConnectFailure::Deferred { .. } | ConnectFailure::RecordUnreadable { .. }
+                ) =>
+                {
                     Ok(())
                 }
                 _ => Err(format!(
@@ -1780,9 +1906,6 @@ pub(crate) fn a_transient_record_fault_defers_the_dial() -> Result<(), String> {
             }
         })
         .await?;
-        let Some(real) = real else {
-            return Err("the pair never named the failure its first real dial met".to_owned());
-        };
         dialling.abort();
         let hidden = left.storage().hide_records_dir().map_err(io_error)?;
         sim.clock().advance(TRUST_POLL).await;
@@ -1795,26 +1918,34 @@ pub(crate) fn a_transient_record_fault_defers_the_dial() -> Result<(), String> {
             Recovery::Exhausted { last, .. } => last.clone(),
             _ => None,
         };
-        if state_last.as_ref() != Some(&real) {
+        let Some(record_failure) = state_last else {
             return Err(format!(
-                "a local record fault replaced the reason the last dial met: the state reads \
-                 `{state}`, not `{real}`"
+                "a failed record read did not name the record in the state: it reads `{state}`"
+            ));
+        };
+        let ConnectFailure::RecordUnreadable { detail, .. } = &record_failure else {
+            return Err(format!(
+                "a failed record read did not name the record in the state: it reads `{state}`"
+            ));
+        };
+        if !detail.contains(&record) {
+            return Err(format!(
+                "the record fault does not name the record: {detail}"
             ));
         }
-        if named.as_ref() != Some(&real) {
+        if named.as_ref() != Some(&record_failure) {
             return Err(format!(
-                "the ask was deferred, but the answer names `{named:?}` while the state reads \
-                 `{state}`"
+                "the ask was answered `{named:?}` while the state reads `{state}`"
             ));
         }
         let moved = match &state {
             Recovery::Waiting { until, .. } => until.saturating_duration_since(sim.clock().now()),
             _ => Duration::ZERO,
         };
-        if moved.is_zero() || moved >= RECOVERY_RECHECK {
+        if moved.is_zero() || moved > RECOVERY_RECHECK {
             return Err(format!(
-                "the ask left a {moved:?} wait, not the short one a deferral earns: the state \
-                 reads `{state}`"
+                "the ask left a {moved:?} wait, not the backoff the failed read earned: the \
+                 state reads `{state}`"
             ));
         }
         match crate::connect::dial(
@@ -1825,11 +1956,11 @@ pub(crate) fn a_transient_record_fault_defers_the_dial() -> Result<(), String> {
         )
         .await
         {
-            Err(named) if named == real => {}
+            Err(named) if named == record_failure => {}
             other => {
                 return Err(format!(
-                    "a one-shot dial under a record fault was answered `{other:?}`, not \
-                     `{real}`: the answer is not the reason the pair is down"
+                    "a one-shot dial under a record fault was answered `{other:?}`, not the \
+                     record's own failure"
                 ));
             }
         }
@@ -2660,18 +2791,13 @@ async fn restore_then_no_strike(
         .restore_trust(&pair(peer, &label("admin")?), egor)
         .str_err()?;
     managed.connections.wake(&peer.fingerprint());
-    let (state, failure) = within(
-        sim,
-        Duration::from_secs(60),
-        managed
-            .connections
-            .ensure(&managed.endpoint, &peer.fingerprint()),
-    )
-    .await?;
-    if failure.is_some() || state != Recovery::Connected {
-        return Err(format!(
-            "{context} met `{state}` and `{failure:?}`, not a connection"
-        ));
+    managed
+        .dial(sim, &peer.fingerprint(), Duration::from_secs(60))
+        .await
+        .map_err(|failure| format!("{context} met `{failure}`, not a connection"))?;
+    let state = managed.connections.recovery(&peer.fingerprint());
+    if state != Recovery::Connected {
+        return Err(format!("{context} met `{state}`, not a connection"));
     }
     managed.disconnect(&peer.fingerprint())?;
     let (state, _) = within(
@@ -3042,19 +3168,17 @@ pub(crate) fn a_restored_trust_is_dialled_again() -> Result<(), String> {
         left.rights()?
             .restore_trust(&pair(&right, &label("admin")?), person("egor")?)
             .str_err()?;
-        let (state, failed) = within(
-            &sim,
-            Duration::from_secs(60),
-            managed_left
-                .connections
-                .ensure(&managed_left.endpoint, &right.fingerprint()),
+        crate::connect::dial(
+            sim.clock(),
+            &managed_left.connections,
+            &managed_left.endpoint,
+            &right.fingerprint(),
         )
-        .await?;
-        if let Some(failure) = failed {
-            return Err(format!(
-                "a stop left by a keeper outlived the restored trust: the dial met `{failure}`"
-            ));
-        }
+        .await
+        .map_err(|failure| {
+            format!("a stop left by a keeper outlived the restored trust: the dial met `{failure}`")
+        })?;
+        let state = managed_left.connections.recovery(&right.fingerprint());
         if state != Recovery::Connected {
             return Err(format!(
                 "the pair reads `{state}` after a keeper's stop was re-opened, not connected"

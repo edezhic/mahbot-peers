@@ -362,6 +362,7 @@ pub(crate) fn from_connect(failure: crate::peer::recovery::ConnectFailure) -> Re
         },
         ConnectFailure::NotTrusted { cause, .. } => from_not_trusted(cause),
         ConnectFailure::Deferred { detail, .. } => Refusal::Momentary { detail },
+        ConnectFailure::RecordUnreadable { detail, .. } => Refusal::RecordUnusable { detail },
         ConnectFailure::Ended { address, cause, .. } => Refusal::Lost { address, cause },
         ConnectFailure::TunnelEnded { cause, .. } => Refusal::TunnelLost { cause },
         ConnectFailure::TunnelRefused { reason, .. } => Refusal::Tunnel { reason },
@@ -493,10 +494,20 @@ impl From<crate::peer::rights::RightsError> for Refusal {
     fn from(error: crate::peer::rights::RightsError) -> Self {
         use crate::peer::rights::RightsError;
         match error {
-            RightsError::Refused(refusal) => refusal,
+            RightsError::Refused(refusal) | RightsError::Paced(refusal) => refusal,
             RightsError::Record(error) => error.into(),
             RightsError::NotSupplied { capability } => Self::NotSupplied { capability },
             other => split(other.deferrable(), other.person_can_help(), &other),
+        }
+    }
+}
+
+impl From<crate::peer::connect::RecordFault> for Refusal {
+    fn from(fault: crate::peer::connect::RecordFault) -> Self {
+        use crate::peer::connect::RecordFault;
+        match fault {
+            RecordFault::Deferred(failure) => from_connect(failure),
+            RecordFault::Unusable(error) => error.into(),
         }
     }
 }
@@ -505,8 +516,11 @@ impl From<crate::peer::record::RecordError> for Refusal {
     fn from(error: crate::peer::record::RecordError) -> Self {
         use crate::peer::record::RecordError;
         if error.deferrable() {
-            return Self::Momentary {
-                detail: error.to_string(),
+            let detail = error.to_string();
+            return if error.person_can_help() {
+                Self::RecordUnusable { detail }
+            } else {
+                Self::Momentary { detail }
             };
         }
         if matches!(error, RecordError::TrustWithdrawn { .. }) {

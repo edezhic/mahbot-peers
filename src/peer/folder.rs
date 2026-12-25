@@ -1116,7 +1116,7 @@ impl WatchTable {
     reason = "`folders` is the exposed folders map and `fetch_sinks` its named destinations"
 )]
 pub(crate) struct Folders {
-    rights: Rights,
+    pub(crate) rights: Rights,
     floor: Arc<dyn Floor>,
     moment: Arc<dyn Moment>,
     folders: BTreeMap<FolderName, Arc<dyn Folder>>,
@@ -1352,7 +1352,7 @@ impl Folders {
             .reach_vouched(endpoint, peer, now)
             .await
             .map_err(|fault| match fault {
-                ReachFault::Unreadable(error) => error.into(),
+                ReachFault::Unusable(error) => error.into(),
                 ReachFault::Refused(refusal) => FolderError::Refused(refusal),
                 ReachFault::NotReached => FolderError::NotReached,
             })

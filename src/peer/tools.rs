@@ -362,7 +362,7 @@ impl Listing {
 /// The tools layer of one machine: the catalogue it serves and the window it answers in.
 pub(crate) struct Tools {
     catalogue: Arc<Catalogue>,
-    rights: Rights,
+    pub(crate) rights: Rights,
     floor: Arc<dyn Floor>,
     moment: Arc<dyn Moment>,
     runtime: Arc<dyn Runtime>,
@@ -428,7 +428,7 @@ impl Tools {
         let now = self.runtime.now();
         let (traffic, deadline) = match connections.reach_vouched(endpoint, peer, now).await {
             Ok(reached) => reached,
-            Err(ReachFault::Unreadable(error)) => return Err(error.into()),
+            Err(ReachFault::Unusable(error)) => return Err(error.into()),
             Err(ReachFault::Refused(refusal)) => return Err(refusal),
             // Nothing was named: no connection became ready within the budget.
             Err(ReachFault::NotReached) => return Ok(Listing::NotReached),

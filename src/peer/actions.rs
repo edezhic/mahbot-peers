@@ -446,7 +446,7 @@ pub struct ActionMark {
 
 /// The action layer of one machine, built once per storage root over its `actions/` directory.
 pub struct Actions {
-    rights: Rights,
+    pub(crate) rights: Rights,
     floor: Arc<dyn Floor>,
     moment: Arc<dyn Moment>,
     executor: Option<Arc<dyn Executor>>,
@@ -589,7 +589,7 @@ impl Actions {
         // The record is read through the manager, the one place a read is classified.
         let record = match connections.vouched(peer, reading).await {
             Ok(record) => record,
-            Err(Unvouched::Unreadable(error)) => return Err(error.into()),
+            Err(Unvouched::Unusable(error)) => return Err(error.into()),
             Err(Unvouched::Refused(refusal)) => return Err(ActionError::Refused(refusal)),
         };
         let now = self.moment.now();
@@ -660,7 +660,6 @@ impl Actions {
     fn last_withdrawal(&self, peer: &Fingerprint) -> Result<Option<Timestamp>, ActionError> {
         Ok(self
             .rights
-            .records()
             .reread(peer)?
             .and_then(|record| record.last_withdrawn_at()))
     }
@@ -1302,9 +1301,7 @@ impl From<RecordError> for ActionError {
     fn from(error: RecordError) -> Self {
         match error {
             RecordError::RootMissing { path } => Self::RootMissing { path },
-            RecordError::Unreadable { path, source } | RecordError::Io { path, source } => {
-                Self::Io { path, source }
-            }
+            RecordError::Io { path, source } => Self::Io { path, source },
             RecordError::Insecure { path, reason } => Self::Insecure { path, reason },
             other => Self::Record(other),
         }

@@ -493,7 +493,7 @@ pub mod peer {
         use crate::peer::connect::{Connections, Traffic};
 
         pub fn attach_rights(
-            connections: &Connections,
+            connections: &std::sync::Arc<Connections>,
             rights: std::sync::Arc<crate::peer::rights::Rights>,
         ) {
             connections.attach_rights(rights);

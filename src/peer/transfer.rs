@@ -844,7 +844,7 @@ impl Bounds {
 }
 
 pub struct Transfers {
-    rights: Rights,
+    pub(crate) rights: Rights,
     floor: Arc<dyn Floor>,
     moment: Arc<dyn Moment>,
     sink: Option<Arc<dyn Sink>>,
@@ -1031,7 +1031,7 @@ impl Transfers {
         if offering.length > MAX_TRANSFER_BYTES {
             return Err(TransferError::TooLarge);
         }
-        if let Some(why) = self.rights.records().untrusted(peer)? {
+        if let Some(why) = self.rights.untrusted(peer)? {
             return Err(why.into());
         }
         let owned = {
@@ -1253,7 +1253,7 @@ impl Transfers {
             if shared.stopped() {
                 return TransferState::Stopped;
             }
-            match self.rights.records().reread(&peer) {
+            match self.rights.reread(&peer) {
                 Ok(Some(record)) if record.is_withdrawn() => {
                     return TransferState::failed(TransferFailure::TrustWithdrawn);
                 }
@@ -1261,14 +1261,24 @@ impl Transfers {
                 Ok(None) => {
                     return TransferState::failed(TransferFailure::TrustWithdrawn);
                 }
-                Err(_) => {
+                // A failed record read is paced with the pair's episode, like any other failure:
+                // the file is not read again until the policy's wait is over.
+                Err(RightsError::Paced(_)) => {
+                    let pause = connections.record_pause(&peer, TRANSFER_POLL);
                     if let Some(state) = self
-                        .wait_out(
-                            shared,
-                            &mut bounds,
-                            TRANSFER_POLL,
-                            TransferFailure::NoProgress,
-                        )
+                        .wait_out(shared, &mut bounds, pause, TransferFailure::NoProgress)
+                        .await
+                    {
+                        return state;
+                    }
+                    continue;
+                }
+                // A record a person must repair is a decision, not a retry: the wait bound ends
+                // the transfer without the file being read again.
+                Err(_) => {
+                    let left = TRANSFER_WAIT.saturating_sub(bounds.waited);
+                    if let Some(state) = self
+                        .wait_out(shared, &mut bounds, left, TransferFailure::NoProgress)
                         .await
                     {
                         return state;
@@ -2339,7 +2349,7 @@ impl Transfers {
     }
 
     fn same_pair(&self, peer: &Fingerprint, pair: &Pair) -> Result<bool, TransferError> {
-        let Some(record) = self.rights.records().reread(peer)? else {
+        let Some(record) = self.rights.reread(peer)? else {
             return Ok(false);
         };
         Ok(record.pair().as_ref() == Some(pair))

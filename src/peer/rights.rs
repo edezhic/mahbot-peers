@@ -15,10 +15,13 @@ use std::time::Duration;
 use crate::identity::Fingerprint;
 use crate::peer::access::{Binding, Capability, Issuer, Pair, PersonName, Right, Standing};
 use crate::peer::audit::{Act, AuditError, AuditLog, Entry, GrantKind};
+use crate::peer::connect::{Connections, ConnectionsLink, RecordFault};
 use crate::peer::folder::FolderName;
 use crate::peer::held::Projection;
 use crate::peer::moment::Moment;
-use crate::peer::record::{Locked, MAX_DURATION, PeerRecord, RecordError, RecordStore, Timestamp};
+use crate::peer::record::{
+    Locked, MAX_DURATION, PeerRecord, RecordError, RecordStore, Timestamp, Untrusted,
+};
 use crate::peer::store::Locking;
 
 pub use crate::peer::refusal::Step;
@@ -257,6 +260,9 @@ pub struct Rights {
     acts: Arc<Mutex<()>>,
     /// The per-peer change signals every layer's `Rights` over the same store shares.
     changes: Arc<crate::peer::held::Changes>,
+    /// The machine's connections, once a machine is built over this handle: every record read is
+    /// paced by the pair's recovery policy. A handle built without a machine reads directly.
+    connections: ConnectionsLink,
 }
 
 impl Rights {
@@ -275,7 +281,14 @@ impl Rights {
             moment,
             acts: Arc::new(Mutex::new(())),
             changes,
+            connections: ConnectionsLink::default(),
         }
+    }
+
+    /// Point this handle at the machine's connections, so every record read it makes is paced by
+    /// the pair's recovery policy.
+    pub(crate) fn attach_connections(&self, connections: &Arc<Connections>) {
+        self.connections.attach(connections);
     }
 
     /// The peer runner wakes on this when a right of `peer` changed and the projection must be
@@ -311,15 +324,12 @@ impl Rights {
     /// machine sees it now; `None` when there is no trusted, paired record, and empty when the
     /// trust is withdrawn.
     pub(crate) fn projection(&self, peer: &Fingerprint) -> Option<Projection> {
-        crate::peer::held::Projection::of_store(&self.records, peer, self.moment.now())
+        let record = self.reread(peer).ok()??;
+        crate::peer::held::Projection::of(&record, &self.records.limits(), self.moment.now())
     }
 
     fn acts(&self) -> MutexGuard<'_, ()> {
         self.acts.lock().expect("the act lock is not poisoned")
-    }
-
-    pub(crate) const fn records(&self) -> &RecordStore {
-        &self.records
     }
 
     /// A refusal is appended to the log before it is returned; an allowance is not, because it
@@ -336,11 +346,34 @@ impl Rights {
         self.decide_asked(question, floor, now, Asked::Act, None)
     }
 
+    /// The peer's record, asked of the machine's one paced read: a failed read is folded into the
+    /// pair's recovery episode, so the file is not read again until the policy's wait is over, and
+    /// a read inside that wait answers the fault on file without touching the file.
+    pub(crate) fn reread(&self, peer: &Fingerprint) -> Result<Option<PeerRecord>, RightsError> {
+        let Some(connections) = self.connections.get() else {
+            return Ok(self.records.reread(peer)?);
+        };
+        match connections.record(peer) {
+            Ok(record) => Ok(record),
+            Err(RecordFault::Deferred(failure)) => Err(RightsError::Paced(
+                crate::peer::refusal::from_connect(failure),
+            )),
+            Err(RecordFault::Unusable(error)) => Err(RightsError::Record(error)),
+        }
+    }
+
+    /// Whether the peer's record vouches for the pair, from the same paced read: `None` when it
+    /// does, the refusal when it does not.
+    pub(crate) fn untrusted(&self, peer: &Fingerprint) -> Result<Option<Untrusted>, RightsError> {
+        let record = self.reread(peer)?;
+        Ok(self.records.verdict(peer, record))
+    }
+
     /// The sender's question, answered from one fresh read: the record must be trusted and name
     /// a pair. A row is an inbound grant, never a permission this machine needs in order to
     /// speak.
     pub(crate) fn writing(&self, peer: &Fingerprint) -> Result<Writing, RightsError> {
-        let Some(record) = self.records.reread(peer)? else {
+        let Some(record) = self.reread(peer)? else {
             return Ok(Writing::Untrusted);
         };
         if !record.trusted(&self.records.limits()) {
@@ -451,7 +484,7 @@ impl Rights {
         capability: Capability,
         now: Timestamp,
     ) -> Result<Recheck, RightsError> {
-        let Some(record) = self.records.reread(peer)? else {
+        let Some(record) = self.reread(peer)? else {
             return Ok(Recheck::Gone);
         };
         if record.untrusted(&self.records.limits()).is_some() {
@@ -492,7 +525,7 @@ impl Rights {
         asked: Asked,
         folder: Option<&FolderName>,
     ) -> Result<Admission, RightsError> {
-        let Some(record) = self.records.reread(peer)? else {
+        let Some(record) = self.reread(peer)? else {
             return Ok(Admission::Refused(self.records.absent(peer).into()));
         };
         let pair = record.pair();
@@ -535,7 +568,7 @@ impl Rights {
         if !authenticated {
             return refuse(Refusal::NotAuthenticated);
         }
-        let Some(record) = self.records.reread(pair.peer())? else {
+        let Some(record) = self.reread(pair.peer())? else {
             return refuse(self.records.absent(pair.peer()).into());
         };
         if let Some(untrusted) = record.untrusted(&self.records.limits()) {
@@ -977,13 +1010,15 @@ impl Rights {
             Err(error) => return Err(RightsError::Record(error)),
         };
         for peer in peers {
-            let record = match self.records.reread(&peer) {
+            let record = match self.reread(&peer) {
                 Ok(Some(record)) => record,
                 Ok(None) => continue,
-                Err(error) if error.is_file_fault() => continue,
+                Err(error) if error.is_file_fault() || matches!(error, RightsError::Paced(_)) => {
+                    continue;
+                }
                 Err(error) => {
                     if first_error.is_none() {
-                        first_error = Some(RightsError::Record(error));
+                        first_error = Some(error);
                     }
                     continue;
                 }
@@ -1017,7 +1052,6 @@ impl Rights {
     pub fn rights(&self, pair: &Pair) -> Result<Vec<Right>, RightsError> {
         let now = self.moment.now();
         Ok(self
-            .records
             .reread(pair.peer())?
             .map(|record| {
                 record
@@ -1032,7 +1066,6 @@ impl Rights {
     pub fn live(&self, pair: &Pair) -> Result<Vec<Right>, RightsError> {
         let now = self.moment.now();
         Ok(self
-            .records
             .reread(pair.peer())?
             .map(|record| live_rows(record.rights_of(pair), self.supplies, now))
             .unwrap_or_default())
@@ -1101,7 +1134,7 @@ impl Rights {
         capability: Capability,
         folder: Option<FolderName>,
     ) -> Result<(), RightsError> {
-        let Some(record) = self.records.reread(peer)? else {
+        let Some(record) = self.reread(peer)? else {
             return Ok(());
         };
         let Some(pair) = record.pair() else {
@@ -1111,7 +1144,7 @@ impl Rights {
     }
 
     pub fn bound_pair(&self, peer: &Fingerprint) -> Result<Option<Pair>, RightsError> {
-        let Some(record) = self.records.reread(peer)? else {
+        let Some(record) = self.reread(peer)? else {
             return Ok(None);
         };
         Ok(record
@@ -1213,6 +1246,9 @@ fn issued(act: DefaultAct) -> Option<Right> {
 #[non_exhaustive]
 pub enum RightsError {
     Record(RecordError),
+    /// A record read that failed and is backing off with the pair's recovery episode: the fault
+    /// to answer until the policy's wait is over.
+    Paced(Refusal),
     Audit(AuditError),
     Refused(Refusal),
     NotWithdrawn {
@@ -1250,6 +1286,7 @@ impl RightsError {
     pub fn deferrable(&self) -> bool {
         match self {
             Self::Record(error) => error.deferrable(),
+            Self::Paced(_) => true,
             Self::Audit(error) => error.deferrable(),
             Self::Refused(_)
             | Self::NotWithdrawn { .. }
@@ -1264,6 +1301,7 @@ impl fmt::Display for RightsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Record(error) => write!(f, "{error}"),
+            Self::Paced(refusal) => write!(f, "{refusal}"),
             Self::Audit(error) => write!(f, "{error}"),
             Self::Refused(refusal) => refusal.fmt(f),
             Self::NotWithdrawn { peer } => write!(
@@ -1293,6 +1331,7 @@ impl std::error::Error for RightsError {
             Self::Record(error) => Some(error),
             Self::Audit(error) => Some(error),
             Self::Refused(_)
+            | Self::Paced(_)
             | Self::NotWithdrawn { .. }
             | Self::NoSuchRight { .. }
             | Self::NotSupplied { .. }
@@ -1329,7 +1368,7 @@ impl RightsError {
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
-            Self::Refused(refusal) => refusal.person_can_help(),
+            Self::Refused(refusal) | Self::Paced(refusal) => refusal.person_can_help(),
             Self::Record(error) => error.person_can_help(),
             Self::Audit(error) => error.person_can_help(),
             Self::NotWithdrawn { .. } | Self::NotSupplied { .. } => false,

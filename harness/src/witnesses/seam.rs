@@ -2048,6 +2048,14 @@ pub(crate) fn a_momentary_fault_does_not_end_the_runner() -> Result<(), String> 
         let pair = SeamPair::start().await?;
         pair.connected().await?;
         let hidden = pair.right.storage().hide_records_dir().map_err(io_error)?;
+        // A message offered to the machine whose record the OS refuses meets the fault on its
+        // admission path, which defers it: a record fault is no decision to end the reading
+        // service over.
+        let body = b"a record fault on the way in is not a decision";
+        pair.left_runner
+            .machine
+            .send(&pair.right.fingerprint(), body)
+            .str_err()?;
         for _ in 0..20 {
             pair.sim.clock().advance(Duration::from_millis(500)).await;
             tokio::task::yield_now().await;
@@ -2063,7 +2071,10 @@ pub(crate) fn a_momentary_fault_does_not_end_the_runner() -> Result<(), String> 
                 .is_some_and(|state| state.route.is_some())
                 .then_some(()))
         })
-        .await
+        .await?;
+        pair.drained(&pair.left_runner, &pair.right).await?;
+        pair.receives(&pair.right_deliveries, &pair.left, body)
+            .await
     })
 }
 
@@ -2250,6 +2261,21 @@ pub(crate) fn a_momentary_record_fault_reads_as_momentary() -> Result<(), String
             }
         }
         hidden.restore().map_err(io_error)?;
+        // A read inside the wait the fault earned answers the fault on file without touching the
+        // disk, and the restored record is read again when the wait is over.
+        let inside = pair.left_runner.state();
+        if !inside
+            .peers
+            .iter()
+            .any(|peer| matches!(&peer.trouble, Some(Refusal::Momentary { .. })))
+        {
+            return Err(
+                "a projection read inside the record-fault wait did not answer the fault on file"
+                    .to_owned(),
+            );
+        }
+        pair.sim.clock().advance(Duration::from_secs(1)).await;
+        pair.sim.clock().settle().await;
         let state = pair.left_runner.state();
         if state.unread.is_some() || state.trouble.is_some() {
             return Err(format!(
@@ -2261,6 +2287,11 @@ pub(crate) fn a_momentary_record_fault_reads_as_momentary() -> Result<(), String
             return Err(format!(
                 "the restored read answers {} peers, not the paired one",
                 state.peers.len()
+            ));
+        }
+        if let Some(trouble) = state.peers.iter().find_map(|peer| peer.trouble.as_ref()) {
+            return Err(format!(
+                "the restored read still reports {trouble:?} for the paired peer"
             ));
         }
         if pair

@@ -1999,8 +1999,8 @@ pub(crate) fn the_beacon_limits_one_sender_to_a_stated_rate() -> Result<(), Stri
     Ok(())
 }
 
-/// A beacon that answers fast and closes at once cannot drive registration refreshes faster than
-/// the stated floor, and a beacon that answers an enormous lifetime cannot push the refresh past
+/// A beacon that answers fast and closes at once advances the presence backoff instead of driving
+/// a one-second loop, and a beacon that answers an enormous lifetime cannot push the refresh past
 /// its own registration TTL.
 pub(crate) fn the_beacon_cannot_drive_refresh_faster_than_the_floor() -> Result<(), String> {
     block_on(async {
@@ -2040,10 +2040,20 @@ pub(crate) fn the_beacon_cannot_drive_refresh_faster_than_the_floor() -> Result<
         .await??;
         sim.clock().advance(Duration::from_secs(5)).await;
         let count = requests.load(Ordering::SeqCst);
+        let state = presence.state();
         drop(presence);
-        if count == 0 || count > 7 {
+        if count == 0 || count > 4 {
             return Err(format!(
-                "a fast-closing beacon drove {count} registrations in five seconds"
+                "a fast-closing beacon drove {count} registrations in five seconds, not the \
+                 backoff's few"
+            ));
+        }
+        if !matches!(
+            state,
+            Registration::Unreachable { dials, after, .. } if dials >= 2 && !after.is_zero()
+        ) {
+            return Err(format!(
+                "a fast-closing beacon left presence reading `{state}`, not a growing backoff"
             ));
         }
 

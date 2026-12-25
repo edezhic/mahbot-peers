@@ -733,7 +733,7 @@ impl Drop for Place {
 /// The screen layer: the viewer's starts and the watched machine's service, each view its own
 /// handle.
 pub struct Views {
-    rights: Rights,
+    pub(crate) rights: Rights,
     floor: Arc<dyn Floor>,
     moment: Arc<dyn Moment>,
     capture: Option<Arc<dyn Capture>>,

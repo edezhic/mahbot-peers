@@ -363,7 +363,7 @@ pub struct Sweep {
 
 /// The message layer of one machine, built once per storage root over that root's queues.
 pub struct Messages {
-    rights: Rights,
+    pub(crate) rights: Rights,
     floor: Arc<dyn Floor>,
     moment: Arc<dyn Moment>,
     /// Where an inbound message goes; `None` on a machine that takes none.
@@ -474,7 +474,7 @@ impl Messages {
     /// Compose a message for `peer` and queue it. The record is re-read first, so a forgotten,
     /// untrusted or closed peer is refused before anything is written; the queue appends it.
     pub(crate) fn send(&self, peer: &Fingerprint, body: &[u8]) -> Result<Envelope, MessageError> {
-        if let Some(why) = self.rights.records().untrusted(peer)? {
+        if let Some(why) = self.rights.untrusted(peer)? {
             return Err(why.into());
         }
         checked_body_len(body.len())?;
@@ -609,7 +609,20 @@ impl Messages {
                 continue;
             };
             // The gate before the queue: a pair that may not be spoken to pays for no head read.
-            let writing = self.rights.writing(&peer)?;
+            // A failed record read is paced with the pair's episode: the gate answers the fault
+            // on file until the policy's wait is over, without reading the file again.
+            let writing = match self.rights.writing(&peer) {
+                Ok(writing) => writing,
+                Err(RightsError::Paced(_)) => {
+                    sleep(
+                        &*self.runtime,
+                        connections.record_pause(&peer, MESSAGE_POLL),
+                    )
+                    .await;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             if !matches!(writing, Writing::Allowed(_)) {
                 sleep(&*self.runtime, MESSAGE_POLL).await;
                 continue;
@@ -680,7 +693,6 @@ impl Messages {
         let now = self.moment.now();
         let withdrawn = self
             .rights
-            .records()
             .reread(peer)?
             .is_some_and(|record| record.is_withdrawn());
         let mut sweep = Sweep::default();
@@ -1144,9 +1156,7 @@ impl From<RecordError> for MessageError {
     fn from(error: RecordError) -> Self {
         match error {
             RecordError::RootMissing { path } => Self::RootMissing { path },
-            RecordError::Unreadable { path, source } | RecordError::Io { path, source } => {
-                Self::Io { path, source }
-            }
+            RecordError::Io { path, source } => Self::Io { path, source },
             RecordError::Insecure { path, reason } => Self::Insecure { path, reason },
             other => Self::Record(other),
         }

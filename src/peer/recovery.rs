@@ -1,10 +1,12 @@
 //! The one retry policy for a pair: episodes of dials, doubling gaps, and the state a caller reads.
 //! An episode dials at once, then doubles from `RECOVERY_FIRST_GAP` for at most `RECOVERY_DIALS`
 //! dials, then dials once a `RECOVERY_RECHECK` — a peer that keeps refusing is never dialled at
-//! handshake rate. A connection that carried nothing is paced on the same growing gap and spends no
-//! dial; a beacon status (`Carried`) spends none either; trust and nowhere-to-dial are stops. A
-//! connection a trust stop closed is not judged a failed dial: restoring trust starts a fresh
-//! episode with no strike from that close.
+//! handshake rate. No reason to dial starts the next one sooner than `RECOVERY_FIRST_GAP` after
+//! the last one began; an explicit network change is the one exception. A connection that carried
+//! nothing is paced on the same growing gap and spends no dial; a beacon status (`Carried`) spends
+//! none either; a record read that failed spends a dial and backs off like any other failure; trust
+//! and nowhere-to-dial are stops. A connection a trust stop closed is not judged a failed dial:
+//! restoring trust starts a fresh episode with no strike from that close.
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -59,9 +61,15 @@ pub enum ConnectFailure {
         peer: Fingerprint,
         cause: NotTrustedCause,
     },
-    /// Nothing is decided about the peer: no dial is counted against it and a live connection
-    /// stands.
+    /// A fault of the moment while reading the record; it is paced like any other failure and a
+    /// live connection stands.
     Deferred {
+        peer: Fingerprint,
+        detail: String,
+    },
+    /// The pair's record file cannot be read and is a person's to repair; the pair is not stopped
+    /// and the read is retried with the episode's backoff.
+    RecordUnreadable {
         peer: Fingerprint,
         detail: String,
     },
@@ -100,6 +108,13 @@ pub(crate) const CARRIED: &str = "the beacon already carries this pair, so this 
 
 /// The one sentence for a pair with nowhere to dial, so the places that word it cannot drift apart.
 pub(crate) const NOWHERE: &str = "no beacon is configured and no address is remembered";
+
+impl ConnectFailure {
+    /// A failed read of the pair's record, which is paced like a failed dial.
+    pub(crate) fn is_record_fault(&self) -> bool {
+        matches!(self, Self::Deferred { .. } | Self::RecordUnreadable { .. })
+    }
+}
 
 impl fmt::Display for ConnectFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -160,6 +175,11 @@ impl fmt::Display for ConnectFailure {
                 f,
                 "this machine could not read {peer}'s record this instant — {detail}; \
                  nothing is decided about the peer, and the pair is not refused"
+            ),
+            Self::RecordUnreadable { peer, detail } => write!(
+                f,
+                "{peer}'s record cannot be read — {detail}; the pair is not stopped, and the \
+                 record is read again after a growing wait"
             ),
             Self::Nowhere { peer } => write!(f, "there is nowhere to dial {peer}: {NOWHERE}"),
             Self::Ended {
@@ -248,8 +268,7 @@ pub(crate) fn recheck(me: &PeerId) -> Duration {
 const RECHECK_SPREAD_MICROS: u64 =
     RECHECK_SPREAD.as_secs() * 1_000_000 + RECHECK_SPREAD.subsec_micros() as u64;
 
-/// One keeper round, so the wait a caller takes after a fault is exactly the moment the policy
-/// named.
+/// One keeper round, the wait after a dial given back for a beacon status.
 const DEFERRED_GAP: Duration = TRUST_POLL;
 
 /// One place, because the pair's recovery and this machine's registration use the same policy.
@@ -289,8 +308,8 @@ pub enum Recovery {
     /// after a connection the pair did not use: the count belongs to the episode.
     Waiting {
         until: Instant,
-        /// A connection the pair held and never used does not add one, neither does a local fault
-        /// that deferred a dial, and neither does a status the beacon answered.
+        /// A connection the pair held and never used does not add one, and neither does a status
+        /// the beacon answered; a failed record read does.
         dial: u32,
         /// Not always what earned this wait: a status earns the wait without becoming the reason.
         /// An arrival is not a dial, so its answer is `PeerState::last`.
@@ -344,8 +363,13 @@ impl Recovery {
             return None;
         }
         match self {
-            Self::Exhausted { until, dials, .. } => {
+            Self::Exhausted { until, dials, last } => {
                 *until = now + recheck;
+                // The read that began this re-check succeeded, so a record fault on file is
+                // disproved and the wait is the re-check's own, not a record read's.
+                if last.as_ref().is_some_and(ConnectFailure::is_record_fault) {
+                    *last = None;
+                }
                 Some(*dials)
             }
             Self::Waiting { dial, last, .. } => {
@@ -389,7 +413,7 @@ impl Recovery {
     }
 
     /// The episode is spent at once. `reached` never changes the episode state: what reopens a
-    /// spent one is `restarted`, `wake`, `settled`, `located` or `trust_restored`.
+    /// spent one is `restarted`, `network_changed`, `settled`, `located` or `trust_restored`.
     pub(crate) fn spent(&mut self, now: Instant, failure: ConnectFailure, recheck: Duration) {
         let dials = match self {
             Self::Dialling { .. } | Self::Waiting { .. } => RECOVERY_DIALS,
@@ -404,24 +428,17 @@ impl Recovery {
     }
 
     /// Give a dial in flight back without counting it, and move the wait to one keeper round.
-    /// `failure` is recorded only when no dial remains in the episode.
-    fn give_back(&mut self, now: Instant, failure: Option<ConnectFailure>) {
+    fn give_back(&mut self, now: Instant) {
         let Self::Dialling { dial, last } = self else {
             return;
         };
-        let dial = dial.saturating_sub(1);
-        let last = if dial == 0 {
-            failure.or_else(|| last.clone())
-        } else {
-            last.clone()
-        };
-        *self = Self::waiting(now + DEFERRED_GAP, dial, last);
+        *self = Self::waiting(now + DEFERRED_GAP, dial.saturating_sub(1), last.clone());
     }
 
     /// The dial is given back, the status is recorded nowhere, and only the wait moves, to one
     /// keeper round.
     pub(crate) fn already_carried(&mut self, now: Instant) {
-        self.give_back(now, None);
+        self.give_back(now);
     }
 
     /// A peer that went quiet is not a strike: counting it would turn a peer built with a shorter
@@ -453,33 +470,28 @@ impl Recovery {
         *self = Self::waiting(now + after(stalls, recheck), dial, Some(failure));
     }
 
-    /// The dial is deferred, not failed: it does not count against the peer and does not stop the
-    /// pair.
-    pub(crate) fn deferred(&mut self, now: Instant, failure: ConnectFailure) {
-        let soonest = now + DEFERRED_GAP;
-        *self = match self {
-            Self::Stopped { .. } | Self::Dialling { .. } | Self::Exhausted { .. } => return,
-            Self::Unwatched | Self::Connected => Self::waiting(soonest, 0, Some(failure)),
-            Self::Waiting { until, dial, last } => {
-                // A wait with no dial behind it keeps the gap it already had: a fault never
-                // shortens it.
-                let last = if *dial == 0 {
-                    Some(failure)
-                } else {
-                    last.clone()
-                };
-                Self::waiting((*until).max(soonest), *dial, last)
-            }
-        };
+    /// A record read that failed is paced like any other failure: it spends a dial and backs off
+    /// with the episode, so a fault that persists reaches the sparse recheck instead of being
+    /// retried every keeper round. It never stops the pair: the file may be repaired.
+    pub(crate) fn record_fault(
+        &mut self,
+        now: Instant,
+        failure: ConnectFailure,
+        recheck: Duration,
+    ) {
+        // A pair no keeper has watched is at dial 0, so the first failed read spends dial 1.
+        if matches!(self, Self::Unwatched) {
+            *self = Self::waiting(now, 0, None);
+        }
+        self.failed(now, failure, recheck);
     }
 
-    /// A dial whose adoption read was deferred: the dial is given back, never counted against the
-    /// peer, and the next dial waits one round.
-    pub(crate) fn deferred_dial(&mut self, now: Instant, failure: ConnectFailure) {
-        if matches!(self, Self::Dialling { .. }) {
-            self.give_back(now, Some(failure));
-        } else {
-            self.deferred(now, failure);
+    /// A reason to dial never moves the next dial earlier than the floor.
+    pub(crate) fn not_before(&mut self, earliest: Instant) {
+        if let Self::Waiting { until, .. } | Self::Exhausted { until, .. } = self
+            && *until < earliest
+        {
+            *until = earliest;
         }
     }
 
@@ -504,9 +516,10 @@ impl Recovery {
         }
     }
 
-    /// A connection that carried anything and then died is a link failure, so the dial that follows
-    /// is not made to wait out a gap it did not earn. `settled` does not clear a stop: `restarted`,
-    /// `located` and `trust_restored` are what reopen one.
+    /// A connection that carried anything and then died ends the episode; the caller still holds
+    /// the floor, so the dial that follows waits no less than `RECOVERY_FIRST_GAP` after the last
+    /// one began. `settled` does not clear a stop: `restarted`, `located` and `trust_restored` are
+    /// what reopen one.
     pub(crate) fn settled(&mut self, now: Instant) {
         if !matches!(self, Self::Stopped { .. }) {
             *self = Self::waiting(now, 0, None);
@@ -534,11 +547,11 @@ impl Recovery {
         *self = Self::waiting(now, 0, None);
     }
 
-    /// A stopped pair is not woken — trust is a person's business, and a pair with nowhere to dial
-    /// has nothing to dial; `trust_restored` and `located` are how a stop whose cause has gone
-    /// comes back, the latter on a learned address or a network change that finds one. Neither is
-    /// a connected one.
-    pub(crate) fn wake(&mut self, now: Instant) {
+    /// An explicit network change starts a waiting or used-up episode over: the product knows the
+    /// network moved, so the pair dials at once. A stopped pair is not woken — trust is a person's
+    /// business, and a pair with nowhere to dial has nothing to dial; `trust_restored` and
+    /// `located` are how a stop whose cause has gone comes back.
+    pub(crate) fn network_changed(&mut self, now: Instant) {
         match self {
             Self::Unwatched | Self::Connected | Self::Dialling { .. } | Self::Stopped { .. } => {}
             Self::Waiting { .. } | Self::Exhausted { .. } => *self = Self::waiting(now, 0, None),
@@ -585,8 +598,8 @@ impl Recovery {
         }
     }
 
-    /// The last dial's failure, or — when no dial has run — the local fault that deferred the next
-    /// one, or the stop's cause; `None` while a dial is in flight.
+    /// The last dial's failure, or the record read that failed, or the stop's cause; `None` while
+    /// a dial is in flight.
     pub(crate) fn down(&self, peer: Fingerprint) -> Option<ConnectFailure> {
         match self {
             Self::Waiting { last, .. } | Self::Exhausted { last, .. } => last.clone(),
@@ -613,12 +626,8 @@ impl fmt::Display for Recovery {
             Self::Waiting { dial, last, .. } => {
                 if *dial == 0 {
                     f.write_str("waiting to dial")?;
-                    match last {
-                        Some(last @ ConnectFailure::Deferred { .. }) => {
-                            write!(f, ", held up by a local fault: {last}")?;
-                        }
-                        Some(last) => write!(f, ", the pair already met {last}")?,
-                        None => {}
+                    if let Some(last) = last {
+                        write!(f, ", the pair already met {last}")?;
                     }
                 } else {
                     write!(
