@@ -220,13 +220,20 @@ bytes are released, and an answer that cannot be carried is refused locally with
 slow-down answer. The ceiling is per peer and per direction, so one peer's in-flight bytes neither
 refuse another peer nor its own opposite direction.
 
-One root is one machine, and two roots are two peers even on one machine. The root must already exist
-and is never created. `Machine::open` resolves the storage root once and uses that resolved path for
-the machine's life, so a relative or symlinked root stays one place even if the working directory
-changes or the link is retargeted; resolution is of the pathname, so retargeting the link or renaming
-the resolved directory needs a restart. `peer::paths` stays the unresolved backup inventory: it builds
-paths from the root you pass, so resolve the root the same way before naming files for a backup.
-Everything the crate keeps durably is under it: `identity.key`
+One root is one machine, and two roots are two peers even on one machine. A direct dial target that
+is loopback is never dialled, whether the product declared it, the record learned it or a peer or
+the beacon offered it; declaring a loopback address is accepted and advertised like any other
+declared address, but it is not a dial target. The configured beacon endpoint is not filtered and is
+dialled as given, and a tunnel is carried over the beacon session rather than dialled, so two
+instances on one computer cannot connect directly over 127.0.0.1: they meet through a beacon tunnel —
+run locally when their sockets are loopback-bound — or over a non-loopback address of that machine.
+
+The root must already exist and is never created. `Machine::open` resolves the storage root once and
+uses that resolved path for the machine's life, so a relative or symlinked root stays one place even
+if the working directory changes or the link is retargeted; resolution is of the pathname, so
+retargeting the link or renaming the resolved directory needs a restart. `peer::paths` stays the
+unresolved backup inventory: it builds paths from the root you pass, so resolve the root the same
+way before naming files for a backup. Everything the crate keeps durably is under it: `identity.key`
 (`peer::paths::identity`), `peers/<64 hex>.record` with the one lock `peers/lock`, `messages/`
 and `actions/`, each with a directory `lock` guarding a fresh peer's journal creation and a
 `<64 hex>.lock` per peer. Those four formats are permanent and private to the account the product
