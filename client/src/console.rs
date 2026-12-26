@@ -5,8 +5,8 @@
 
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{
-    Acceptance, Act, Capability, Deliveries, Delivery, Entry, Label, Outcome, PairedPeer,
-    PeerState, Recovery, Refusal, Registration, Right, Rights, Route, Standing,
+    Acceptance, Capability, Deliveries, Delivery, Label, Outcome, PairedPeer, PeerState, Recovery,
+    Refusal, Registration, Right, Rights, Route, Standing,
 };
 
 const CAPABILITIES: &str = "write, take-files, work, put-files";
@@ -305,49 +305,6 @@ pub fn trouble_line(peer: Option<Fingerprint>, trouble: &Refusal) -> String {
     match peer {
         Some(peer) => format!("trouble  {peer}: {}", escaped(trouble)),
         None => format!("trouble  {}", escaped(trouble)),
-    }
-}
-
-#[must_use]
-pub fn audit_line(entry: &Entry) -> Option<String> {
-    match &entry.act {
-        Act::Refused {
-            pair,
-            capability,
-            refusal,
-            folder,
-            ..
-        } => {
-            let place = match folder {
-                Some(folder) => format!(" in folder {}", escaped(folder)),
-                None => String::new(),
-            };
-            Some(format!(
-                "audit {} refused {capability} for {}{place}: {}",
-                entry.at,
-                pair.peer(),
-                escaped(refusal)
-            ))
-        }
-        Act::Withdrawn {
-            pair,
-            capability,
-            by,
-        } => Some(format!(
-            "audit {} withdrew {capability} for {}, by {by}",
-            entry.at,
-            pair.peer()
-        )),
-        Act::MessageRefused {
-            peer,
-            count,
-            reason,
-            ..
-        } => Some(format!(
-            "audit {} dropped message {count} to {peer}: {reason}",
-            entry.at
-        )),
-        _ => None,
     }
 }
 

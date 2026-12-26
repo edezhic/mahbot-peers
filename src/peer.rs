@@ -11,10 +11,10 @@ use std::time::Duration;
 
 pub(crate) mod access;
 pub(crate) mod actions;
-pub(crate) mod audit;
 pub(crate) mod binding;
 pub(crate) mod budget;
 pub(crate) mod connect;
+pub(crate) mod event;
 pub(crate) mod file;
 pub(crate) mod folder;
 pub(crate) mod held;
@@ -77,9 +77,6 @@ pub use access::{
 pub use actions::{
     ACTION_ID_BYTES, ActionAnswer, ActionError, ActionId, ActionMalformed, ActionMark, Actions,
     Executed, Execution, ExecutionFuture, Executor, MAX_ACTION_BODY_BYTES, MAX_RESULT_BYTES,
-};
-pub use audit::{
-    Act, AuditError, AuditLog, DropReason, Dropped, Entry, GrantKind, RefusedReason, Removed,
 };
 pub use file::{
     Digest, FILE_CHUNK, FILE_STALL, FILE_WAIT, FileOutcome, Held, MAX_FILE_BYTES, Read, Settled,

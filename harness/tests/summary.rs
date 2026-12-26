@@ -351,7 +351,7 @@ fn the_rig_mechanism_is_one() {
 fn the_capability_inventory_holds_its_floor() {
     let capabilities = capabilities();
     assert!(
-        capabilities.len() >= 390,
+        capabilities.len() >= 373,
         "the inventory shrank to {} capabilities",
         capabilities.len()
     );

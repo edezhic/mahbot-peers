@@ -1,8 +1,7 @@
 //! The one vocabulary for a pair that is not working: one spelling per fact, and
 //! `Refusal::person_can_help` and `Refusal::retry` answer the two independent questions — whether a
 //! person's act can change it, and whether trying again later with nobody changing anything may
-//! succeed, with the shortest relative wait the library knows. The audit log's numeric codes are a
-//! closed set, one per fact, and are not this type's rendering.
+//! succeed, with the shortest relative wait the library knows.
 
 use std::fmt;
 use std::net::SocketAddr;

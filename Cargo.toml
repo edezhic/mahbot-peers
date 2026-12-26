@@ -50,6 +50,9 @@ windows-sys = { version = "0.61", features = [
 # The crypto provider: the library and the rig must ask for one version.
 aws-lc-rs = "1.19"
 rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std"] }
+# The events the product subscribes to; the library owns no destination. 0.1.39 is the first
+# release whose event macros accept `name:`.
+tracing = { version = "0.1.39", default-features = false, features = ["std"] }
 
 [dependencies]
 # No runtime feature: the caller hands in a `quinn::Runtime` and a socket, so none may leak in.
@@ -62,6 +65,7 @@ aws-lc-rs.workspace = true
 # Private-file staging: a temporary file flushed, then renamed without replace, mode 0600.
 tempfile = "3"
 zeroize = "1.9"
+tracing.workspace = true
 
 # The key file's access checks; libc lacks Darwin's `sys/acl.h` calls, declared in `unix.rs` here.
 [target.'cfg(unix)'.dependencies]

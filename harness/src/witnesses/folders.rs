@@ -13,14 +13,13 @@ use mahbot_peers::internals::peer::streams::{
     clear_live_streams, seed_inbound_stream, seed_outbound_stream,
 };
 use mahbot_peers::peer::{
-    Act, ActionAnswer, ActionId, Capability, Digest, FILE_CHUNK, Fetched, FileOutcome, FileRead,
-    Folder, FolderConfigError, FolderEntry, FolderError, FolderName, FolderNameError, FolderPath,
+    ActionAnswer, ActionId, Capability, Digest, FILE_CHUNK, Fetched, FileOutcome, FileRead, Folder,
+    FolderConfigError, FolderEntry, FolderError, FolderName, FolderNameError, FolderPath,
     FolderPathError, FolderRequest, FolderSink, FolderSource, Limits, Listings,
     MAX_FETCH_DESTINATIONS, MAX_FILE_BYTES, MAX_FILE_READ_BYTES, MAX_FOLDER_COMPONENT_BYTES,
     MAX_FOLDER_ENTRIES, MAX_FOLDER_LISTING_BYTES, MAX_FOLDER_NAME_BYTES, MAX_FOLDER_PATH_BYTES,
     MAX_FOLDERS, MAX_IN_FLIGHT_BYTES, MAX_LIVE_STREAMS, MIN_THROTTLE_WAIT, MachineError, OnStale,
-    Pair, PersonName, Read, Recovery, Refusal, Retry, Step, Stream, StreamError, StreamHandler,
-    Transport,
+    Pair, PersonName, Read, Recovery, Retry, Step, Stream, StreamError, StreamHandler, Transport,
 };
 
 use crate::actions::Executions;
@@ -33,7 +32,7 @@ use crate::runner::{Runner, Supplies};
 use crate::sim::{Sim, poll_until, within, within_by};
 use crate::streams::Accepted;
 
-use super::support::{StrErr, answer_exchange, audit_acts, field, io_error, pair_both};
+use super::support::{StrErr, answer_exchange, field, io_error, pair_both};
 
 const BUDGET: Duration = Duration::from_secs(120);
 
@@ -208,10 +207,6 @@ impl Duo {
             .withdraw(&self.pair_right()?, capability, person_name("egor")?)
             .map(|_| ())
             .str_err()
-    }
-
-    fn acts(&self) -> Result<Vec<Act>, String> {
-        audit_acts(self.right_runner.machine.audit())
     }
 
     async fn list_folders(&self) -> Result<Result<Vec<FolderName>, FolderError>, String> {
@@ -454,22 +449,9 @@ pub(crate) fn folder_lists_reads_and_writes() -> Result<(), String> {
             return Err("a whole read did not answer the file and eof".to_owned());
         }
         let absent = path("absent.txt")?;
-        let reads_before = duo
-            .acts()?
-            .iter()
-            .filter(|act| matches!(act, Act::FileRead { .. }))
-            .count();
         let missing = duo.read_file(&folder_name(), &absent, 0, 64).await?;
         if !matches!(missing, Err(FolderError::NotFound)) {
             return Err(format!("reading a missing file answered {missing:?}"));
-        }
-        let reads_after = duo
-            .acts()?
-            .iter()
-            .filter(|act| matches!(act, Act::FileRead { .. }))
-            .count();
-        if reads_after != reads_before {
-            return Err("a missing read left an audit row".to_owned());
         }
         let pushed = b"pushed bytes";
         let source = BytesSource::new(pushed.to_vec());
@@ -498,40 +480,6 @@ pub(crate) fn folder_lists_reads_and_writes() -> Result<(), String> {
         .str_err()?;
         if duo.right_folder.get("empty.txt").as_deref() != Some(b"".as_slice()) {
             return Err("an empty file did not land".to_owned());
-        }
-        let acts = duo.acts()?;
-        if !acts.iter().any(|act| {
-            matches!(
-                act,
-                Act::FolderListed {
-                    folder: Some(folder),
-                    ..
-                } if folder == &folder_name()
-            )
-        }) {
-            return Err("the listing left no audit row naming the folder".to_owned());
-        }
-        if !acts.iter().any(|act| {
-            matches!(
-                act,
-                Act::FileRead {
-                    folder,
-                    ..
-                } if folder == &folder_name()
-            )
-        }) {
-            return Err("the read left no audit row naming the folder".to_owned());
-        }
-        if !acts.iter().any(|act| {
-            matches!(
-                act,
-                Act::FileWritten {
-                    folder,
-                    ..
-                } if folder == &folder_name()
-            )
-        }) {
-            return Err("the write left no audit row naming the folder".to_owned());
         }
         Ok(())
     })
@@ -573,18 +521,6 @@ pub(crate) fn folder_write_never_overwrites_and_replace_does() -> Result<(), Str
         if duo.right_folder.get("a.txt").as_deref() != Some(fresh.as_slice()) {
             return Err("a replacement did not overwrite the file".to_owned());
         }
-        let acts = duo.acts()?;
-        if !acts.iter().any(|act| {
-            matches!(
-                act,
-                Act::FileReplaced {
-                    folder,
-                    ..
-                } if folder == &folder_name()
-            )
-        }) {
-            return Err("the replacement left no audit row naming the folder".to_owned());
-        }
         Ok(())
     })
 }
@@ -620,34 +556,11 @@ pub(crate) fn folder_deletes_and_renames() -> Result<(), String> {
         if !matches!(conflict, Err(FolderError::Conflict)) {
             return Err(format!("a rename over a file answered {conflict:?}"));
         }
-        let acts = duo.acts()?;
-        if !acts.iter().any(|act| {
-            matches!(
-                act,
-                Act::FileDeleted {
-                    folder,
-                    ..
-                } if folder == &folder_name()
-            )
-        }) {
-            return Err("the delete left no audit row naming the folder".to_owned());
-        }
-        if !acts.iter().any(|act| {
-            matches!(
-                act,
-                Act::FileRenamed {
-                    folder,
-                    ..
-                } if folder == &folder_name()
-            )
-        }) {
-            return Err("the rename left no audit row naming the folder".to_owned());
-        }
         Ok(())
     })
 }
 
-pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
+pub(crate) fn folder_ops_are_gated() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, true).await?;
         duo.right_folder.put("a.txt", b"hello")?;
@@ -715,14 +628,6 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
         .await?;
         clear_budget(&duo.right_runner.machine);
         duo.grant(Capability::WRITE)?;
-        let acts = duo.acts()?;
-        let refusals = acts
-            .iter()
-            .filter(|act| matches!(act, Act::Refused { .. }))
-            .count();
-        if refusals < 3 {
-            return Err(format!("only {refusals} refusals were audited"));
-        }
         duo.grant(Capability::TAKE_FILES)?;
         let listed = duo.list_folder(&folder_name()).await?.str_err()?;
         if listed.len() != 1 {
@@ -1413,18 +1318,6 @@ pub(crate) fn fetch_resumes_from_partial() -> Result<(), String> {
         if duo.left_sink.writes.load(Ordering::SeqCst) == 0 {
             return Err("a resumed fetch wrote no chunk".to_owned());
         }
-        let acts = duo.acts()?;
-        if !acts.iter().any(|act| {
-            matches!(
-                act,
-                Act::FileFetched {
-                    folder,
-                    ..
-                } if folder == &folder_name()
-            )
-        }) {
-            return Err("the fetch left no audit row naming the folder".to_owned());
-        }
         duo.right_folder.put("empty.bin", b"")?;
         let empty_name = path("empty.bin")?;
         let empty = duo
@@ -1551,18 +1444,6 @@ pub(crate) fn stream_moves_bytes_both_ways() -> Result<(), String> {
         if end.is_some() {
             return Err("a finished stream delivered another byte".to_owned());
         }
-        let acts = duo.acts()?;
-        if !acts.iter().any(|act| {
-            matches!(
-                act,
-                Act::StreamOpened {
-                    capability: Capability::TAKE_FILES,
-                    ..
-                }
-            )
-        }) {
-            return Err("the stream open left no audit row".to_owned());
-        }
         Ok(())
     })
 }
@@ -1609,14 +1490,10 @@ pub(crate) fn stream_is_gated_and_withdrawn() -> Result<(), String> {
         seed_streams(MAX_LIVE_STREAMS, "inbound", || {
             seed_inbound_stream(&duo.right_runner.machine, left_peer)
         })?;
-        let acts_before = duo.acts()?.len();
         refused_by_stream_ceiling(
             duo.stream(Capability::TAKE_FILES).await,
             "a stream past the inbound ceiling",
         )?;
-        if duo.acts()?.len() != acts_before {
-            return Err("a stream refused by the inbound ceiling was audited".to_owned());
-        }
         clear_live_streams(&duo.right_runner.machine);
         seed_streams(MAX_LIVE_STREAMS, "outbound", || {
             seed_outbound_stream(&duo.left_runner.machine, right_peer)
@@ -1868,7 +1745,6 @@ pub(crate) fn stream_ends_with_the_connection() -> Result<(), String> {
                 && right.recovery == Recovery::Connected)
         };
         poll_until(&duo.sim, BUDGET, || Ok(connected()?.then_some(()))).await?;
-        let acts_before = duo.acts()?.len();
 
         duo.sim.clock().advance(hold + Duration::from_secs(3)).await;
         for _ in 0..64 {
@@ -1881,9 +1757,6 @@ pub(crate) fn stream_ends_with_the_connection() -> Result<(), String> {
             return Err(
                 "the replacement connection did not stay the pair's live connection".to_owned(),
             );
-        }
-        if duo.acts()?.len() != acts_before {
-            return Err("a discarded failure from a replaced connection was audited".to_owned());
         }
         request.abort();
         Ok(())
@@ -1973,7 +1846,7 @@ pub(crate) fn multiple_named_folders_are_listed_and_independent() -> Result<(), 
     })
 }
 
-pub(crate) fn folder_name_listing_is_gated_and_audited() -> Result<(), String> {
+pub(crate) fn folder_name_listing_is_gated() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, true).await?;
         let refused = duo.list_folders().await?;
@@ -1986,48 +1859,16 @@ pub(crate) fn folder_name_listing_is_gated_and_audited() -> Result<(), String> {
         ) {
             return Err(format!("list_folders with no right answered {refused:?}"));
         }
-        let acts = duo.acts()?;
-        if !acts.iter().any(|act| {
-            matches!(
-                act,
-                Act::Refused {
-                    capability: Capability::TAKE_FILES,
-                    refusal: Refusal::NoRight {
-                        capability: Capability::TAKE_FILES,
-                    },
-                    folder: None,
-                    ..
-                }
-            )
-        }) {
-            return Err(
-                "a refused folder-name listing was not audited with folder None".to_owned(),
-            );
-        }
         duo.grant(Capability::TAKE_FILES)?;
         let listed = duo.list_folders().await?.str_err()?;
         if listed != vec![folder_name()] {
             return Err(format!("list_folders answered {listed:?}"));
         }
-        let acts = duo.acts()?;
-        if !acts.iter().any(|act| {
-            matches!(
-                act,
-                Act::FolderListed {
-                    capability: Capability::TAKE_FILES,
-                    folder: None,
-                    count: 1,
-                    ..
-                }
-            )
-        }) {
-            return Err("a folder-name listing was not audited with folder None".to_owned());
-        }
         Ok(())
     })
 }
 
-pub(crate) fn unknown_folder_refuses_and_is_audited() -> Result<(), String> {
+pub(crate) fn unknown_folder_refuses() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, true).await?;
         let missing = named("missing");
@@ -2044,33 +1885,6 @@ pub(crate) fn unknown_folder_refuses_and_is_audited() -> Result<(), String> {
             return Err(format!(
                 "an unauthorised unknown-folder listing answered {unauthorised:?}"
             ));
-        }
-        let acts = duo.acts()?;
-        if acts.iter().any(|act| {
-            matches!(
-                act,
-                Act::Refused {
-                    refusal: Refusal::UnknownFolder,
-                    ..
-                }
-            )
-        }) {
-            return Err("an unauthorised caller learned a folder is unknown".to_owned());
-        }
-        if !acts.iter().any(|act| {
-            matches!(
-                act,
-                Act::Refused {
-                    capability: Capability::TAKE_FILES,
-                    refusal: Refusal::NoRight {
-                        capability: Capability::TAKE_FILES,
-                    },
-                    folder: Some(folder),
-                    ..
-                } if folder == &missing
-            )
-        }) {
-            return Err("the unauthorised probe was not audited as a right refusal".to_owned());
         }
         duo.grant(Capability::TAKE_FILES)?;
         duo.grant(Capability::PUT_FILES)?;
@@ -2138,25 +1952,6 @@ pub(crate) fn unknown_folder_refuses_and_is_audited() -> Result<(), String> {
                 "renaming in an unknown folder answered {renamed:?}"
             ));
         }
-        let acts = duo.acts()?;
-        let unknown_rows = acts
-            .iter()
-            .filter(|act| {
-                matches!(
-                    act,
-                    Act::Refused {
-                        refusal: Refusal::UnknownFolder,
-                        folder: Some(folder),
-                        ..
-                    } if folder == &missing
-                )
-            })
-            .count();
-        if unknown_rows != 7 {
-            return Err(format!(
-                "seven unknown-folder operations left {unknown_rows} audit rows"
-            ));
-        }
         Ok(())
     })
 }
@@ -2182,13 +1977,6 @@ pub(crate) fn fetch_unknown_destination_refuses_locally() -> Result<(), String> 
             .is_some_and(FolderError::person_can_help)
         {
             return Err("an unknown fetch destination said a person can help".to_owned());
-        }
-        if duo
-            .acts()?
-            .iter()
-            .any(|act| matches!(act, Act::FileFetched { .. }))
-        {
-            return Err("an unknown fetch destination reached the peer".to_owned());
         }
         let sinkless = Duo::start_with(true, true, false).await?;
         sinkless.grant(Capability::TAKE_FILES)?;
@@ -2346,34 +2134,6 @@ pub(crate) fn a_product_refuses_folder_requests_and_streams() -> Result<(), Stri
         duo.right_folder.put("a.txt", b"hello")?;
         let name = path("a.txt")?;
         let left = duo.left.fingerprint();
-        let refused_audit = |folder: Option<FolderName>| -> Result<bool, String> {
-            let acts = duo.acts()?;
-            Ok(acts.iter().any(|act| {
-                matches!(
-                    act,
-                    Act::Refused {
-                        refusal: Refusal::Product,
-                        folder: named,
-                        ..
-                    } if *named == folder
-                )
-            }))
-        };
-        let effect_rows = |acts: &[Act]| -> usize {
-            acts.iter()
-                .filter(|act| {
-                    matches!(
-                        act,
-                        Act::FileWritten { .. }
-                            | Act::FileReplaced { .. }
-                            | Act::FileDeleted { .. }
-                            | Act::FileRenamed { .. }
-                            | Act::FileFetched { .. }
-                    )
-                })
-                .count()
-        };
-        let before_pre = effect_rows(&duo.acts()?);
         if FolderError::RefusedByProduct.person_can_help() {
             return Err("a product refusal claims a person can mend it".to_owned());
         }
@@ -2393,11 +2153,6 @@ pub(crate) fn a_product_refuses_folder_requests_and_streams() -> Result<(), Stri
         {
             return Err("the folder was not asked about the listing with the peer".to_owned());
         }
-        if !refused_audit(Some(folder_name()))? {
-            return Err(
-                "the refused listing left no product refusal row naming the folder".to_owned(),
-            );
-        }
         duo.right_folder.accept();
 
         gate.refuse_folders(left);
@@ -2407,9 +2162,6 @@ pub(crate) fn a_product_refuses_folder_requests_and_streams() -> Result<(), Stri
         }
         if gate.seen_folders() != vec![left] {
             return Err("the folder-name listing was not asked with the peer".to_owned());
-        }
-        if !refused_audit(None)? {
-            return Err("the refused folder-name listing left no product refusal row".to_owned());
         }
         gate.allow();
 
@@ -2465,12 +2217,14 @@ pub(crate) fn a_product_refuses_folder_requests_and_streams() -> Result<(), Stri
             return Err(format!("a refused rename answered {rename:?}"));
         }
         duo.right_folder.accept();
-        if effect_rows(&duo.acts()?) != before_pre {
-            return Err("a pre-effect product refusal left an effect row".to_owned());
+        if duo.right_folder.get("a.txt").as_deref() != Some(b"hello".as_slice())
+            || duo.right_folder.has("pushed.txt")
+            || duo.right_folder.has("b.txt")
+        {
+            return Err("a pre-effect product refusal changed the folder".to_owned());
         }
 
         // The operation's own answer can refuse too, not only the decision before it.
-        let before_ops = duo.acts()?.len();
         duo.right_folder.refuse_operations(true, false, false);
         let read = duo.read_file(&folder_name(), &name, 0, 5).await?;
         if !matches!(read, Err(FolderError::RefusedByProduct)) {
@@ -2490,10 +2244,16 @@ pub(crate) fn a_product_refuses_folder_requests_and_streams() -> Result<(), Stri
         if !matches!(write, Err(FolderError::RefusedByProduct)) {
             return Err(format!("an operation-refused write answered {write:?}"));
         }
+        if duo.right_folder.has("refused-write.txt") {
+            return Err("an operation-refused write stored the file".to_owned());
+        }
         duo.right_folder.refuse_operations(false, false, true);
         let delete = duo.delete_file(&folder_name(), &name).await?;
         if !matches!(delete, Err(FolderError::RefusedByProduct)) {
             return Err(format!("an operation-refused delete answered {delete:?}"));
+        }
+        if !duo.right_folder.has("a.txt") {
+            return Err("an operation-refused delete removed the file".to_owned());
         }
         let refused_rename = path("refused-rename.txt")?;
         let rename = duo
@@ -2503,38 +2263,8 @@ pub(crate) fn a_product_refuses_folder_requests_and_streams() -> Result<(), Stri
             return Err(format!("an operation-refused rename answered {rename:?}"));
         }
         duo.right_folder.refuse_operations(false, false, false);
-        let acts = duo.acts()?;
-        let added = &acts[before_ops..];
-        let written = added
-            .iter()
-            .filter(|act| matches!(act, Act::FileWritten { .. }))
-            .count();
-        let deleted = added
-            .iter()
-            .filter(|act| matches!(act, Act::FileDeleted { .. }))
-            .count();
-        let renamed = added
-            .iter()
-            .filter(|act| matches!(act, Act::FileRenamed { .. }))
-            .count();
-        let refused = added
-            .iter()
-            .filter(|act| {
-                matches!(
-                    act,
-                    Act::Refused {
-                        refusal: Refusal::Product,
-                        ..
-                    }
-                )
-            })
-            .count();
-        if written != 1 || deleted != 1 || renamed != 1 || refused != 4 {
-            return Err(format!(
-                "the operation-refused folder requests left {written} write, {deleted} delete, \
-                 {renamed} rename and {refused} refusal rows, not one admitted effect and one \
-                 refusal row per request"
-            ));
+        if !duo.right_folder.has("a.txt") || duo.right_folder.has("refused-rename.txt") {
+            return Err("an operation-refused rename changed the folder".to_owned());
         }
 
         duo.right_folder.refuse(left, FolderRequest::Read);
@@ -2553,22 +2283,12 @@ pub(crate) fn a_product_refuses_folder_requests_and_streams() -> Result<(), Stri
         if !matches!(local, Err(FolderError::RefusedByProduct)) {
             return Err(format!("a refusing fetch sink answered {local:?}"));
         }
-        let left_acts = audit_acts(duo.left_runner.machine.audit())?;
-        if !left_acts.iter().any(|act| {
-            matches!(
-                act,
-                Act::Refused {
-                    refusal: Refusal::Product,
-                    ..
-                }
-            )
-        }) {
-            return Err("the local fetch sink refusal left no product refusal row".to_owned());
+        if duo.left_sink.get("a.txt").is_some() {
+            return Err("a refusing fetch sink published the file".to_owned());
         }
         duo.left_sink.accept();
 
         let source_refused = path("source-refused.txt")?;
-        let before_source = left_acts.len();
         let write = duo
             .write_file(
                 &folder_name(),
@@ -2581,23 +2301,13 @@ pub(crate) fn a_product_refuses_folder_requests_and_streams() -> Result<(), Stri
         if !matches!(write, Err(FolderError::RefusedByProduct)) {
             return Err(format!("a refusing write source answered {write:?}"));
         }
-        let left_acts = audit_acts(duo.left_runner.machine.audit())?;
-        if !left_acts[before_source..].iter().any(|act| {
-            matches!(
-                act,
-                Act::Refused {
-                    refusal: Refusal::Product,
-                    ..
-                }
-            )
-        }) {
-            return Err("the local write source refusal left no product refusal row".to_owned());
+        if duo.right_folder.has("source-refused.txt") {
+            return Err("a refusing write source stored the file".to_owned());
         }
 
         let big = path("big.bin")?;
         let bytes = generated(2 * 64 * 1024);
         duo.right_folder.put("big.bin", &bytes)?;
-        let before_mid_fetch = duo.acts()?.len();
         duo.right_folder.refuse_read_from(64 * 1024);
         let mid_fetch = duo
             .fetch(&folder_name(), &big, &landing(), OnStale::Refuse)
@@ -2608,29 +2318,8 @@ pub(crate) fn a_product_refuses_folder_requests_and_streams() -> Result<(), Stri
             ));
         }
         duo.right_folder.allow_reads();
-        let acts = duo.acts()?;
-        let added = &acts[before_mid_fetch..];
-        let fetched_rows = added
-            .iter()
-            .filter(|act| matches!(act, Act::FileFetched { .. }))
-            .count();
-        let refusal_rows = added
-            .iter()
-            .filter(|act| {
-                matches!(
-                    act,
-                    Act::Refused {
-                        refusal: Refusal::Product,
-                        ..
-                    }
-                )
-            })
-            .count();
-        if fetched_rows != 1 || refusal_rows != 1 {
-            return Err(format!(
-                "a fetch refused mid-stream left {fetched_rows} fetch rows and {refusal_rows} \
-                 refusal rows, not one fetch row and one refusal row"
-            ));
+        if duo.left_sink.get("big.bin").is_some() {
+            return Err("a fetch refused mid-stream published the file".to_owned());
         }
 
         duo.right_folder.panic_refuses(true);
@@ -2671,18 +2360,6 @@ pub(crate) fn a_product_refuses_folder_requests_and_streams() -> Result<(), Stri
             .contains(&(left, Capability::TAKE_FILES))
         {
             return Err("the stream handler was not asked with the peer and capability".to_owned());
-        }
-        if !duo.acts()?.iter().any(|act| {
-            matches!(
-                act,
-                Act::Refused {
-                    refusal: Refusal::Product,
-                    capability: Capability::TAKE_FILES,
-                    ..
-                }
-            )
-        }) {
-            return Err("the refused stream open left no product refusal row".to_owned());
         }
         duo.right_streams.accept();
         let opened = duo.stream(Capability::TAKE_FILES).await?;
@@ -2736,35 +2413,11 @@ pub(crate) fn a_panicking_folder_is_a_store_failure() -> Result<(), String> {
         }
         duo.right_folder.panic_operations(false, false, false);
 
-        let acts = duo.acts()?;
-        if acts.iter().any(|act| {
-            matches!(
-                act,
-                Act::Refused {
-                    refusal: Refusal::Product,
-                    ..
-                }
-            )
-        }) {
-            return Err("a panicking folder left a product refusal row".to_owned());
-        }
-        let written = acts
-            .iter()
-            .filter(|act| matches!(act, Act::FileWritten { .. }))
-            .count();
-        let deleted = acts
-            .iter()
-            .filter(|act| matches!(act, Act::FileDeleted { .. }))
-            .count();
-        let renamed = acts
-            .iter()
-            .filter(|act| matches!(act, Act::FileRenamed { .. }))
-            .count();
-        if written != 1 || deleted != 1 || renamed != 1 {
-            return Err(format!(
-                "a panicking folder left {written} write, {deleted} delete and {renamed} rename \
-                 rows, not the one admitted effect row for each"
-            ));
+        if duo.right_folder.has("pushed.txt")
+            || !duo.right_folder.has("a.txt")
+            || duo.right_folder.has("b.txt")
+        {
+            return Err("a panicking folder changed the folder".to_owned());
         }
         Ok(())
     })
@@ -2790,16 +2443,8 @@ pub(crate) fn a_failing_folder_is_a_store_failure() -> Result<(), String> {
         }
         duo.right_folder.fail_done(false);
 
-        if duo.acts()?.iter().any(|act| {
-            matches!(
-                act,
-                Act::Refused {
-                    refusal: Refusal::Product,
-                    ..
-                }
-            )
-        }) {
-            return Err("a failing folder left a product refusal row".to_owned());
+        if !duo.right_folder.has("a.txt") || duo.right_folder.has("b.txt") {
+            return Err("a failing folder changed the folder".to_owned());
         }
         Ok(())
     })

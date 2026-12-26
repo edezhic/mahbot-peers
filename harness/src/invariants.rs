@@ -363,7 +363,7 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "identity.key_is_never_replaced",
-        claim: "no shipped source removes a directory, copies a path or calls `fs::rename` — any can take the key with the path it lives in or clone the identity; the peer record's, audit log's, message queues' and action memories' publishes rename a temporary file of their own into place through `tempfile`, from the configured temporary directory when one is set and beside the destination otherwise, which moves no key and replaces no file but the record, log, queue or memory they just wrote; and no source of the identity module outside its access module truncates, deletes, copies onto or overwrites the key file: the one write path publishes a new file through a temporary — in the configured temporary directory when one is set, beside the destination otherwise — and a publish that would clobber an existing key is not on this list. The access module is where a private file is created, which needs a writable handle, and it cannot reach the key by name",
+        claim: "no shipped source removes a directory, copies a path or calls `fs::rename` — any can take the key with the path it lives in or clone the identity; the peer record's, message queues' and action memories' publishes rename a temporary file of their own into place through `tempfile`, from the configured temporary directory when one is set and beside the destination otherwise, which moves no key and replaces no file but the record, queue or memory they just wrote; and no source of the identity module outside its access module truncates, deletes, copies onto or overwrites the key file: the one write path publishes a new file through a temporary — in the configured temporary directory when one is set, beside the destination otherwise — and a publish that would clobber an existing key is not on this list. The access module is where a private file is created, which needs a writable handle, and it cannot reach the key by name",
         scope: SHIPPED_SCOPE,
         control: "std::fs::remove_dir_all(&root)?;",
         check: no_key_replacement,
@@ -446,7 +446,7 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "folder.capability_from_the_layer",
-        claim: "the folder layer names no `Capability` value of its own and asks no question of its own: its decisions are the `Rights::may_take_files` and `Rights::may_put_file` methods for taking and putting files, whose inputs are the transport's peer, the floor, the moment and the addressed folder for the refusal row, so a file name, a folder name or an operation's body cannot select a capability or reach a grant",
+        claim: "the folder layer names no `Capability` value of its own and asks no question of its own: its decisions are the `Rights::may_take_files` and `Rights::may_put_file` methods for taking and putting files, whose inputs are the transport's peer, the floor, the moment and the addressed folder for the refusal event, so a file name, a folder name or an operation's body cannot select a capability or reach a grant",
         scope: &["src/peer/folder.rs", "src/peer/folder/"],
         control: r#"let capability = Capability::TAKE_FILES;"#,
         check: layer_names_no_capability,

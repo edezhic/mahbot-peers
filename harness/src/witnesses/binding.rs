@@ -127,7 +127,6 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
         let moment = Arc::new(crate::messages::SimMoment::new(main.clock.clone(), older));
         let rights = mahbot_peers::internals::peer::rights::new(
             main.records(),
-            main.audit()?,
             Arc::clone(&moment) as Arc<dyn mahbot_peers::peer::Moment>,
         );
         let decided = |label: &Label| -> Result<Vec<u8>, String> {
@@ -529,9 +528,6 @@ pub(crate) fn an_unreadable_exchange_is_not_adopted() -> Result<(), String> {
         if managed.connections.live(&peer).is_some() {
             return Err("a connection with an unreadable exchange was adopted".to_owned());
         }
-        if !main.audit()?.entries().str_err()?.is_empty() {
-            return Err("a dial with an unreadable exchange wrote an audit row".to_owned());
-        }
         raw.abort();
         let (endpoint, connection, _answer) = raw_peer_exchange_after_answer(
             &sim,
@@ -561,9 +557,6 @@ pub(crate) fn an_unreadable_exchange_is_not_adopted() -> Result<(), String> {
             return Err(
                 "an accepted connection with an unreadable exchange was adopted".to_owned(),
             );
-        }
-        if !main.audit()?.entries().str_err()?.is_empty() {
-            return Err("an accept with an unreadable exchange wrote an audit row".to_owned());
         }
         endpoint.close(0u32.into(), b"done");
         let placeholder = mahbot_peers::internals::peer::PROTOCOL_VERSION.wrapping_add(1);
@@ -631,9 +624,6 @@ pub(crate) fn a_peer_that_answers_no_exchange_is_not_adopted() -> Result<(), Str
         if managed.connections.live(&peer).is_some() {
             return Err("a peer that answered no exchange was adopted".to_owned());
         }
-        if !main.audit()?.entries().str_err()?.is_empty() {
-            return Err("a peer that answered no exchange wrote an audit row".to_owned());
-        }
         raw.abort();
         let (_endpoint, connection) =
             raw_peer(&sim, &laptop, main.fingerprint(), main.addr(), None, None).await?;
@@ -654,11 +644,6 @@ pub(crate) fn a_peer_that_answers_no_exchange_is_not_adopted() -> Result<(), Str
         }
         if managed.connections.live(&peer).is_some() {
             return Err("an accepted connection that answered no exchange was adopted".to_owned());
-        }
-        if !main.audit()?.entries().str_err()?.is_empty() {
-            return Err(
-                "an accepted connection that answered no exchange wrote an audit row".to_owned(),
-            );
         }
         Ok(())
     })
@@ -722,9 +707,6 @@ pub(crate) fn a_copy_whose_exchange_is_unreadable_keeps_its_address() -> Result<
                 "the dial reached {} of the peer's three addresses, not all",
                 answered.load(Ordering::SeqCst)
             ));
-        }
-        if !main.audit()?.entries().str_err()?.is_empty() {
-            return Err("a dial past an unreadable exchange wrote an audit row".to_owned());
         }
         let record = main
             .records()
@@ -1119,7 +1101,6 @@ pub(crate) fn a_withdrawal_by_another_store_refuses_the_next_question() -> Resul
         let first = main.rights()?;
         let second = mahbot_peers::internals::peer::rights::new(
             main.reopen_records()?,
-            main.audit()?,
             crate::messages::layer_moment(main.clock.clone()),
         );
         let egor = person("egor")?;

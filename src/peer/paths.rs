@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 
 use crate::identity::Fingerprint;
 use crate::peer::actions::Actions;
-use crate::peer::audit::AuditLog;
 use crate::peer::messages::Messages;
 use crate::peer::record::RecordStore;
 
@@ -27,16 +26,6 @@ pub fn record(root: &Path, peer: &Fingerprint) -> PathBuf {
 #[must_use]
 pub fn record_lock(root: &Path) -> PathBuf {
     RecordStore::lock_path(root)
-}
-
-#[must_use]
-pub fn audit(root: &Path) -> PathBuf {
-    AuditLog::path_in(root)
-}
-
-#[must_use]
-pub fn audit_lock(root: &Path) -> PathBuf {
-    AuditLog::lock_in(root)
 }
 
 #[must_use]

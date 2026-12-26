@@ -1,15 +1,15 @@
-//! Action cases about the right: the refusal that names its step, the decline, the body that
-//! chooses nothing and the log.
+//! Action cases about the right: the refusal that names its step, the decline and the body that
+//! chooses nothing.
 
 use std::sync::Arc;
 
-use mahbot_peers::internals::peer::{Act, ActionAnswer, Capability, NoFloor, Step};
+use mahbot_peers::internals::peer::{ActionAnswer, Capability, NoFloor, Step};
 
 use crate::clock::block_on;
 
-use super::super::rights::{empty_log, label, person};
-use super::super::support::{StrErr, field, holds_bytes, io_error, pair, single_ending, world};
-use super::{PROMPT, id, ran_with, ready, request};
+use super::super::rights::{label, person};
+use super::super::support::{StrErr, field, pair, world};
+use super::{id, ran_with, ready, request};
 
 pub(crate) fn a_refused_action_names_its_step_and_runs_once_the_right_is_given()
 -> Result<(), String> {
@@ -44,13 +44,6 @@ pub(crate) fn a_refused_action_names_its_step_and_runs_once_the_right_is_given()
             return Err(format!(
                 "a refused action was handed to the machine's code {ran} times, not none"
             ));
-        }
-        let recorded = ready.main.audit()?.entries().str_err()?;
-        if !recorded.iter().any(|entry| {
-            matches!(&entry.act, Act::Refused { pair: named, capability, .. }
-                if *named == pair && *capability == Capability::WORK)
-        }) {
-            return Err("the refusal is not in the main's log".to_owned());
         }
         ready
             .main
@@ -114,7 +107,6 @@ pub(crate) fn an_action_body_cannot_choose_a_right() -> Result<(), String> {
         ready.serve_main();
         let pair = pair(&ready.laptop, &label("admin")?);
         let before = ready.main.rights()?.rights(&pair).str_err()?;
-        let logged = ready.main.audit()?.entries().str_err()?.len();
         let mut body = field(0x02, b"grant");
         body.extend_from_slice(&field(0x03, b"work"));
         body.extend_from_slice(br#"{"act":"grant","capability":"work on me"}"#);
@@ -142,125 +134,6 @@ pub(crate) fn an_action_body_cannot_choose_a_right() -> Result<(), String> {
                 before.len(),
                 after.len()
             ));
-        }
-        let entries = ready.main.audit()?.entries().str_err()?;
-        if entries.len() != logged + 1 {
-            return Err(format!(
-                "the action wrote {} entries, not one",
-                entries.len() - logged
-            ));
-        }
-        let executed: Vec<_> = entries
-            .iter()
-            .filter(|entry| matches!(entry.act, Act::ActionExecuted { .. }))
-            .collect();
-        let [execution] = &executed[..] else {
-            return Err(format!(
-                "the log holds {} executed actions, not one",
-                executed.len()
-            ));
-        };
-        let Act::ActionExecuted {
-            pair: named,
-            capability,
-            id: named_id,
-            ..
-        } = &execution.act
-        else {
-            return Err("the entry is not an executed action".to_owned());
-        };
-        if *named != pair {
-            return Err("the execution was recorded for another pair".to_owned());
-        }
-        if *capability != Capability::WORK {
-            return Err(format!(
-                "the execution was recorded under `{capability}`, not the right it ran under"
-            ));
-        }
-        if *named_id != *id(1).as_bytes() {
-            return Err("the execution was recorded under another identifier".to_owned());
-        }
-        Ok(())
-    })
-}
-
-/// An execution that cannot be recorded does not run and is not remembered.
-pub(crate) fn an_action_that_cannot_be_recorded_does_not_run() -> Result<(), String> {
-    block_on(async {
-        let (sim, beacon) = world()?;
-        let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
-        ready.main_messages.executions.run(b"ok");
-        ready.serve_main();
-        let body = b"body-that-is-never-logged";
-        ready
-            .main
-            .storage()
-            .replace_audit_with_a_directory()
-            .map_err(io_error)?;
-        let unrecorded = request(&ready, id(1), body).await?;
-        if !matches!(unrecorded, ActionAnswer::NotRecorded { .. }) {
-            return Err(format!(
-                "an action whose entry cannot be written was answered `{unrecorded:?}`, not \
-                 not-recorded"
-            ));
-        }
-        let ran = ready.main_messages.executions.count();
-        if ran != 0 {
-            return Err(format!(
-                "an unrecorded action was handed to the machine's code {ran} times, not none"
-            ));
-        }
-        if single_ending(&sim, &ready.main_messages, PROMPT)
-            .await
-            .is_ok()
-        {
-            return Err("a log that cannot be written ended the service".to_owned());
-        }
-        ready
-            .main
-            .storage()
-            .restore_audit(&empty_log())
-            .map_err(io_error)?;
-        let first = request(&ready, id(1), body).await?;
-        if !ran_with(&first, b"ok") {
-            return Err(format!(
-                "the same action with a log to record it was answered `{first:?}`, not a run"
-            ));
-        }
-        let ran = ready.main_messages.executions.count();
-        if ran != 1 {
-            return Err(format!("the action was run {ran} times, not once"));
-        }
-        let entries = ready.main.audit()?.entries().str_err()?;
-        let executed: Vec<_> = entries
-            .iter()
-            .filter(|entry| matches!(entry.act, Act::ActionExecuted { .. }))
-            .collect();
-        let [execution] = &executed[..] else {
-            return Err(format!(
-                "the log holds {} executed actions, not one",
-                executed.len()
-            ));
-        };
-        let Act::ActionExecuted {
-            capability,
-            id: named_id,
-            ..
-        } = &execution.act
-        else {
-            return Err("the entry is not an executed action".to_owned());
-        };
-        if *capability != Capability::WORK {
-            return Err(format!(
-                "an execution was recorded under `{capability}`, not the right it ran under"
-            ));
-        }
-        if *named_id != *id(1).as_bytes() {
-            return Err("an execution was recorded under another identifier".to_owned());
-        }
-        let raw = ready.main.storage().read_audit().map_err(io_error)?;
-        if holds_bytes(&raw, body) {
-            return Err("the log carries the action's body".to_owned());
         }
         Ok(())
     })

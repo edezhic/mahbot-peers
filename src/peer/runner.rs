@@ -19,7 +19,6 @@ use crate::identity::{Fingerprint, Identity, KeyFileError};
 use crate::net::Transport;
 use crate::peer::access::{Binding, Capability, Claim, Label, Right};
 use crate::peer::actions::{ActionAnswer, ActionError, ActionId, Actions, Executor};
-use crate::peer::audit::{AuditError, AuditLog};
 use crate::peer::budget::Budget;
 use crate::peer::connect::{Connections, MACHINE_GONE_CAUSE, OwnedConnection, RecordFault};
 use crate::peer::file::Digest;
@@ -203,8 +202,8 @@ impl MachineConfig {
         self
     }
 
-    /// The directory for the library's own temporary files — the identity key, peer records, the
-    /// audit log, message queues and action memories. It must already exist (the crate never
+    /// The directory for the library's own temporary files — the identity key, peer records,
+    /// message queues and action memories. It must already exist (the crate never
     /// creates it), is resolved once with the storage root, is judged like the root, and must be
     /// on the same filesystem as the root, checked once at open by comparing the resolved
     /// directories' device identity. Resolution is of the pathname, so retargeting a link or
@@ -305,7 +304,6 @@ pub enum MachineError {
     TempDir(TempDirError),
     Limits(LimitsError),
     Record(RecordError),
-    Audit(AuditError),
     Messages(Box<MessageError>),
     Actions(Box<ActionError>),
     Rights(RightsError),
@@ -321,7 +319,6 @@ impl fmt::Display for MachineError {
             Self::TempDir(error) => error.fmt(f),
             Self::Limits(error) => error.fmt(f),
             Self::Record(error) => error.fmt(f),
-            Self::Audit(error) => error.fmt(f),
             Self::Messages(error) => error.fmt(f),
             Self::Actions(error) => error.fmt(f),
             Self::Rights(error) => error.fmt(f),
@@ -358,12 +355,6 @@ impl From<LimitsError> for MachineError {
 impl From<RecordError> for MachineError {
     fn from(error: RecordError) -> Self {
         Self::Record(error)
-    }
-}
-
-impl From<AuditError> for MachineError {
-    fn from(error: AuditError) -> Self {
-        Self::Audit(error)
     }
 }
 
@@ -407,8 +398,8 @@ pub struct MachineState {
     pub registration: Option<Registration>,
     pub peers: Vec<PairedPeer>,
     /// What this machine's own work could not do; a record it could not read is also on the peer
-    /// it belongs to. A damaged audit or badly named record file has no peer of its own and is
-    /// reported here, naming the file and its repair, until the file is gone.
+    /// it belongs to. A badly named record file has no peer of its own and is reported here,
+    /// naming the file and its repair, until the file is gone.
     pub trouble: Option<Refusal>,
     pub unread: Option<Refusal>,
 }
@@ -474,7 +465,6 @@ struct Inner {
     identity: Identity,
     endpoint: Endpoint,
     store: RecordStore,
-    audit: AuditLog,
     rights: Arc<Rights>,
     supplies: Supplies,
     messages: Arc<Messages>,
@@ -541,13 +531,6 @@ fn join_trouble(previous: Option<Refusal>, error: Refusal) -> Refusal {
     crate::peer::refusal::split(retry, can_help, &detail)
 }
 
-fn audit_damage(audit: &AuditLog) -> impl Iterator<Item = Refusal> + '_ {
-    audit
-        .damage()
-        .into_iter()
-        .map(|error| Refusal::from(RightsError::Audit(error)))
-}
-
 fn join_reports(
     mut failed: Option<Refusal>,
     reports: impl IntoIterator<Item = Refusal>,
@@ -558,18 +541,17 @@ fn join_reports(
     failed
 }
 
-/// A damaged durable file with no peer of its own: a badly named record or the audit. Each report
-/// names the file and its repair, and is re-read so deleting the file clears it. The peers are
-/// returned so the cadence sweeps their action memories without listing the directory twice.
-fn file_damage(store: &RecordStore, audit: &AuditLog) -> (Vec<Fingerprint>, Option<Refusal>) {
-    let (peers, failed) = match store.listing() {
+/// A damaged durable file with no peer of its own: a badly named record. Each report names the
+/// file and its repair, and is re-read so deleting the file clears it. The peers are returned so
+/// the cadence sweeps their action memories without listing the directory twice.
+fn file_damage(store: &RecordStore) -> (Vec<Fingerprint>, Option<Refusal>) {
+    match store.listing() {
         Ok(listing) => (
             listing.peers,
             join_reports(None, listing.malformed.into_iter().map(Refusal::from)),
         ),
         Err(error) => (Vec::new(), Some(Refusal::from(error))),
-    };
-    (peers, join_reports(failed, audit_damage(audit)))
+    }
 }
 
 /// A startup fault is shown in the machine's state rather than dropped: the cadence's first round
@@ -637,7 +619,6 @@ fn validate_folders(
 fn open_layers(
     config: &MachineConfig,
     store: &RecordStore,
-    audit: &AuditLog,
     supplies: Supplies,
     staging: &Staging,
 ) -> Result<Layers, MachineError> {
@@ -645,7 +626,6 @@ fn open_layers(
     let messages = Arc::new(Messages::open_staged(
         &config.root,
         store.clone(),
-        audit.clone(),
         Arc::clone(&config.floor),
         Arc::clone(&config.moment),
         config.deliveries.clone(),
@@ -656,7 +636,6 @@ fn open_layers(
     let actions = Arc::new(Actions::open_staged(
         &config.root,
         store.clone(),
-        audit.clone(),
         Arc::clone(&config.floor),
         Arc::clone(&config.moment),
         config.executor.clone(),
@@ -671,7 +650,6 @@ fn open_layers(
     );
     let folders = Arc::new(Folders::open(
         store.clone(),
-        audit.clone(),
         Arc::clone(&config.floor),
         Arc::clone(&config.moment),
         config.folders.clone(),
@@ -682,7 +660,6 @@ fn open_layers(
     ));
     let streams = Arc::new(Streams::open(
         store.clone(),
-        audit.clone(),
         Arc::clone(&config.floor),
         Arc::clone(&config.moment),
         config.streams.clone(),
@@ -706,11 +683,6 @@ fn identity_state(root: &Path) -> Result<Vec<String>, KeyFileError> {
     let records_dir = RecordStore::dir_in(root);
     let records = probe(RecordStore::state_in(root), records_dir.clone())?;
     note_state(&mut found, records, "peer record(s) under", &records_dir);
-    let audit_path = AuditLog::path_in(root);
-    let audit = probe(AuditLog::state_in(root), audit_path.clone())?;
-    if audit {
-        found.push(format!("audit entries in {}", audit_path.display()));
-    }
     let messages_dir = Messages::dir_in(root);
     let messages = probe(Messages::state_in(root), messages_dir.clone())?;
     note_state(
@@ -849,12 +821,6 @@ impl Machine {
                 return Err(error.into());
             }
         }
-        let audit = AuditLog::open_staged(
-            &config.root,
-            crate::peer::audit::Budgets::default(),
-            &staging,
-        )?;
-        sweep_failures.extend(audit.take_sweep_failures());
         let supplies = Supplies {
             write: config.deliveries.is_some(),
             take_files: !config.folders.is_empty(),
@@ -863,7 +829,6 @@ impl Machine {
         };
         let rights = Arc::new(Rights::new(
             store.clone(),
-            audit.clone(),
             supplies,
             Arc::clone(&config.moment),
         ));
@@ -875,7 +840,7 @@ impl Machine {
             }
             note_startup_fault(&trouble, Refusal::from(error));
         }
-        let (_, reports) = file_damage(&store, &audit);
+        let (_, reports) = file_damage(&store);
         if let Some(reports) = reports {
             note_startup_fault(&trouble, reports);
         }
@@ -886,7 +851,7 @@ impl Machine {
             streams,
             budget,
             inbox,
-        } = open_layers(&config, &store, &audit, supplies, &staging)?;
+        } = open_layers(&config, &store, supplies, &staging)?;
         sweep_failures.extend(messages.take_sweep_failures());
         sweep_failures.extend(actions.take_sweep_failures());
         if let Some(sweep) = sweep_trouble(sweep_failures) {
@@ -942,7 +907,6 @@ impl Machine {
                 identity,
                 endpoint,
                 store,
-                audit,
                 rights,
                 supplies,
                 messages,
@@ -1089,7 +1053,6 @@ impl Machine {
             let runtime = Arc::clone(&inner.runtime);
             let moment = Arc::clone(&inner.moment);
             let store = inner.store.clone();
-            let audit = inner.audit.clone();
             let rights = Arc::clone(&inner.rights);
             let messages = Arc::clone(&inner.messages);
             let actions = Arc::clone(&inner.actions);
@@ -1109,7 +1072,7 @@ impl Machine {
                     if let Err(error) = messages.sweep() {
                         failed.get_or_insert_with(|| Refusal::from(error));
                     }
-                    let (peers, reports) = file_damage(&store, &audit);
+                    let (peers, reports) = file_damage(&store);
                     for peer in &peers {
                         if let Err(error) = actions.sweep(peer) {
                             failed.get_or_insert_with(|| Refusal::from(error));
@@ -1148,11 +1111,6 @@ impl Machine {
     #[must_use]
     pub fn rights(&self) -> &Arc<Rights> {
         &self.inner.rights
-    }
-
-    #[must_use]
-    pub fn audit(&self) -> &AuditLog {
-        &self.inner.audit
     }
 
     /// On a machine with a binding the pair is bound as part of the act and the default right
@@ -1828,7 +1786,6 @@ impl MachineError {
             Self::TempDir(error) => error.retry(),
             Self::Limits(error) => error.retry(),
             Self::Record(error) => error.retry(),
-            Self::Audit(error) => error.retry(),
             Self::Messages(error) => error.retry(),
             Self::Actions(error) => error.retry(),
             Self::Rights(error) => error.retry(),
@@ -1845,7 +1802,6 @@ impl MachineError {
             Self::TempDir(error) => error.person_can_help(),
             Self::Limits(error) => error.person_can_help(),
             Self::Record(error) => error.person_can_help(),
-            Self::Audit(error) => error.person_can_help(),
             Self::Messages(error) => error.person_can_help(),
             Self::Actions(error) => error.person_can_help(),
             Self::Rights(error) => error.person_can_help(),

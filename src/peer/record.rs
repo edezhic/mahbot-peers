@@ -845,28 +845,23 @@ impl RecordStore {
             .is_some_and(|pending| pending.failures >= self.inner.limits.max_failures)
     }
 
-    /// Clear an unrecorded key's pending state after `before` succeeds. The caller holds the
-    /// record lock across the check, `before` and the removal, so a concurrent failure or pairing
-    /// for that key cannot land in between; the pending map itself is never held across disk I/O.
-    /// Returns false when the key has nothing pending.
-    pub(crate) fn clear_pending_after<E>(
-        &self,
-        peer: &PeerId,
-        before: impl FnOnce() -> Result<(), E>,
-    ) -> Result<bool, E> {
+    /// Clear an unrecorded key's pending state. The caller holds the record lock across the check
+    /// and the removal, so a concurrent failure or pairing for that key cannot land in between;
+    /// the pending map itself is never held across disk I/O. Returns false when the key has
+    /// nothing pending.
+    pub(crate) fn clear_pending(&self, peer: &PeerId) -> bool {
         let attempt = {
             let pending = self.pending();
             match pending.get(peer) {
                 Some(entry) if entry.failures > 0 || entry.attempt.is_some() => entry.attempt,
-                _ => return Ok(false),
+                _ => return false,
             }
         };
-        before()?;
         self.pending().remove(peer);
         if let Some(attempt) = attempt {
             self.disown_attempt(peer, attempt);
         }
-        Ok(true)
+        true
     }
 
     /// The state of a key with no record file: `Closed` once its in-memory failure count reached
@@ -1572,18 +1567,26 @@ impl Locked<'_> {
 
     /// It does not un-pair, and a record whose only facts were the failures and the attempt is
     /// removed rather than rewritten empty, unless an address fact is held for it.
-    pub(crate) fn clear(&mut self) -> Result<Option<Attempt>, RecordError> {
-        let mut cleared = None;
+    pub(crate) fn clear(&mut self) -> Result<Cleared, RecordError> {
+        let mut cleared = Cleared::Nothing;
         self.change(Absent::Skip, |record, _| {
             if record.failures == 0 && record.attempt.is_none() {
                 return Ok(Change::Nothing);
             }
-            cleared = record.attempt.take();
+            cleared = Cleared::Wrote(record.attempt.take());
             record.failures = 0;
             Ok(Change::Write)
         })?;
         Ok(cleared)
     }
+}
+
+/// What clearing a record's failures and attempt did.
+pub(crate) enum Cleared {
+    /// Nothing was there to clear.
+    Nothing,
+    /// The failures were cleared, with the attempt when there was one.
+    Wrote(Option<Attempt>),
 }
 
 pub(crate) enum Change {
@@ -1600,8 +1603,7 @@ enum Absent {
     Refuse(&'static str),
 }
 
-/// The one spelling of the rule an ending's audit row and the stamp it announces both decide
-/// by.
+/// The one spelling of the rule an ending's event and the stamp it announces both decide by.
 fn ends_now(right: &Right, at: Timestamp) -> bool {
     right.ended_at().is_none() && matches!(right.standing(at), Standing::Ended(_))
 }

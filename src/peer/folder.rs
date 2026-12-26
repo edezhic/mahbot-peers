@@ -3,13 +3,9 @@
 //! The receiver decides every operation on its own machine, in one order: authenticate, the
 //! library's supply check (a capability with no supply is refused before the right is read),
 //! right, the floor, then the product's folder supply, which may refuse the request. A refusal
-//! before the effect is one refusal row; an accepted operation's effect row names the folder it
-//! concerns (except `list_names_op`, which names none) and is written before the product is
-//! asked to do the effect — before the product call for delete and rename, before the first
-//! bytes for write, replace and fetch. `read_op` and `list_op` append their row after the
-//! product call, `list_names_op` has no product effect call, and `read_op`'s mid-operation refusal
-//! adds only a refusal row because no effect row exists yet. Any other product refusal
-//! mid-operation leaves the effect row it admitted and adds a refusal row. Listing, reading and
+//! emits one refusal event; an operation's success event is emitted only after the product's effect
+//! succeeded, and names the folder it concerns (except `list_names_op`, which names none). Listing,
+//! reading and
 //! fetching are "take files from me"; writing, replacing, deleting and renaming are "put files on
 //! me"; listing folder names is a "take files" listing of the machine. The library knows nothing
 //! about sync policy: it moves the bytes a product's folder answers for and sorts a listing by
@@ -43,9 +39,9 @@ use crate::beacon::{sleep, timeout};
 use crate::identity::{Fingerprint, PeerId};
 use crate::peer::MIN_THROTTLE_WAIT;
 use crate::peer::access::{Pair, Right, breaks_a_line};
-use crate::peer::audit::{Act, AuditError, AuditLog, Entry};
 use crate::peer::budget::{BUDGET_RETRY, Budget, Charge, Direction};
 use crate::peer::connect::{Connections, REACH_BUDGET, ReachFault, Traffic};
+use crate::peer::event;
 use crate::peer::file::{
     Digest, FILE_CHUNK, FILE_POLL, FILE_STALL, FILE_WAIT, FileOutcome, Held, MAX_FILE_BYTES, Read,
     Settled, Stored,
@@ -572,7 +568,6 @@ pub struct Fetched {
 pub enum FolderError {
     Refused(Refusal),
     Record(RecordError),
-    Audit(AuditError),
     Rights(RightsError),
     RefusedByPeer {
         step: Step,
@@ -618,7 +613,6 @@ impl FolderError {
     pub(crate) fn deferrable(&self) -> bool {
         match self {
             Self::Record(error) => error.deferrable(),
-            Self::Audit(error) => error.deferrable(),
             Self::Rights(error) => error.deferrable(),
             Self::Refused(refusal) => refusal.retry().possible(),
             _ => false,
@@ -632,7 +626,6 @@ impl FolderError {
         match self {
             Self::Refused(refusal) => refusal.retry(),
             Self::Record(error) => error.retry(),
-            Self::Audit(error) => error.retry(),
             Self::Rights(error) => error.retry(),
             Self::RefusedByPeer { retry, .. } | Self::Unauthorised { retry } => *retry,
             Self::NotReached | Self::Lost => Retry::Now,
@@ -661,7 +654,6 @@ impl FolderError {
         match self {
             Self::Refused(refusal) => refusal.person_can_help(),
             Self::Record(error) => error.person_can_help(),
-            Self::Audit(error) => error.person_can_help(),
             Self::Rights(error) => error.person_can_help(),
             Self::RefusedByPeer { step, .. } => step.person_can_help(),
             Self::NotFound
@@ -692,7 +684,6 @@ impl fmt::Display for FolderError {
         match self {
             Self::Refused(refusal) => refusal.fmt(f),
             Self::Record(error) => error.fmt(f),
-            Self::Audit(error) => error.fmt(f),
             Self::Rights(error) => error.fmt(f),
             Self::RefusedByPeer { step, .. } => {
                 write!(f, "the peer refused the folder operation at step {step}")
@@ -734,9 +725,7 @@ impl fmt::Display for FolderError {
                 Some(after) => write!(f, "this operation is limited; retry after {after:?}"),
                 None => f.write_str("the peer's folder table is full; a person there clears it"),
             },
-            Self::Unauthorised { .. } => {
-                f.write_str("the operation was not authorised or could not be recorded")
-            }
+            Self::Unauthorised { .. } => f.write_str("the operation was not authorised"),
         }
     }
 }
@@ -813,7 +802,7 @@ impl fmt::Debug for Folders {
 }
 
 impl Folders {
-    /// Build the layer over the records and the log; each supplied folder is exposed under its
+    /// Build the layer over the records; each supplied folder is exposed under its
     /// name and each fetch sink is a named destination, and without any folder every folder
     /// operation is refused at the floor step.
     #[expect(
@@ -823,7 +812,6 @@ impl Folders {
     #[must_use]
     pub(crate) fn open(
         records: RecordStore,
-        audit: AuditLog,
         floor: Arc<dyn Floor>,
         moment: Arc<dyn Moment>,
         folders: Vec<(FolderName, Arc<dyn Folder>)>,
@@ -839,7 +827,7 @@ impl Folders {
             ..Supplies::NONE
         };
         Self {
-            rights: Rights::new(records, audit, supplies, Arc::clone(&moment)),
+            rights: Rights::new(records, supplies, Arc::clone(&moment)),
             floor,
             moment,
             folders: folders.into_iter().collect(),
@@ -851,17 +839,21 @@ impl Folders {
         }
     }
 
-    /// Write one answer back, finishing the stream only when the write succeeds.
-    ///
-    /// Always answers `Ok(())`; the `Result` exists only so a caller can tail-return it.
-    async fn answer(&self, send: SendStream, answer: &wire::Answer) -> Result<(), FolderError> {
-        stream::write_reply(
+    /// Write one answer back, finishing the stream only when the write succeeds; answers whether
+    /// the reply was sent whole.
+    async fn answer_sent(&self, send: SendStream, answer: &wire::Answer) -> bool {
+        stream::write_reply_sent(
             &*self.runtime,
             send,
             &wire::encode_answer(answer),
             FOLDER_ANSWER_BUDGET,
         )
-        .await;
+        .await
+    }
+
+    /// Write one answer back.
+    async fn answer(&self, send: SendStream, answer: &wire::Answer) -> Result<(), FolderError> {
+        self.answer_sent(send, answer).await;
         Ok(())
     }
 
@@ -874,27 +866,6 @@ impl Folders {
             },
         )
         .await
-    }
-
-    /// Append an operation's audit row before its effect, answering Unauthorised if it fails.
-    async fn audit_row(
-        &self,
-        now: Timestamp,
-        act: Act,
-        send: SendStream,
-    ) -> Result<SendStream, FolderError> {
-        if let Err(error) = self.rights.audit().append(&Entry { at: now, act }) {
-            let _ = self
-                .answer(
-                    send,
-                    &wire::Answer::Unauthorised {
-                        retry: error.retry(),
-                    },
-                )
-                .await;
-            return Err(FolderError::Audit(error));
-        }
-        Ok(send)
     }
 
     async fn reach(
@@ -1218,7 +1189,7 @@ impl Folders {
                 stream::abandon(send, recv, FOLDER_STOP_CODE);
                 if matches!(error, FolderError::RefusedByProduct) {
                     self.rights
-                        .audit_local_put_refusal(peer, Some(folder.clone()))
+                        .note_local_put_refusal(peer, Some(folder))
                         .map_err(FolderError::Rights)?;
                 }
                 return Err(error);
@@ -1491,12 +1462,12 @@ impl Folders {
                     Stored::Accepted => break,
                     Stored::Refused => {
                         settle_unfinished(wrote);
-                        let audit = self
+                        let refusal = self
                             .rights
-                            .audit_local_take_refusal(peer, Some(folder.clone()))
+                            .note_local_take_refusal(peer, Some(folder))
                             .map_err(FolderError::Rights);
                         let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
-                        audit?;
+                        refusal?;
                         return Err(FolderError::RefusedByProduct);
                     }
                     Stored::Failed => {
@@ -1643,16 +1614,11 @@ impl Folders {
         let count = u64::try_from(entries.len()).unwrap_or(u64::MAX);
         drop(entries);
         charge.resize(answer.len());
-        let act = Act::FolderListed {
-            pair,
-            capability: right.capability(),
-            folder: Some(folder.clone()),
-            count,
-            issuer: right.issuer().clone(),
-            expires_at: right.expires_at(),
-        };
-        let send = self.audit_row(now, act, send).await?;
-        stream::write_reply(&*self.runtime, send, &answer, FOLDER_LISTING_BUDGET).await;
+        let replied =
+            stream::write_reply_sent(&*self.runtime, send, &answer, FOLDER_LISTING_BUDGET).await;
+        if replied {
+            event::folder_listed(&pair, &right, Some(&folder), count);
+        }
         Ok(())
     }
 
@@ -1684,26 +1650,24 @@ impl Folders {
         Ok(None)
     }
 
-    /// Admit and resolve one named folder, answering and auditing an unknown
-    /// name or a product refusal.
+    /// Admit and resolve one named folder, answering an unknown name or a product refusal.
     async fn admit_folder<'a>(
         &'a self,
         admission: Result<Admission, RightsError>,
         folder: &FolderName,
         request: FolderRequest,
-        now: Timestamp,
         send: SendStream,
     ) -> Result<Option<(Pair, Right, &'a dyn Folder, SendStream)>, FolderError> {
         let Some((pair, right, send)) = self.admit_request(admission, send).await? else {
             return Ok(None);
         };
         let Some(implementation) = self.folders.get(folder) else {
-            self.refuse_unknown_folder(&pair, &right, folder, now, send)
+            self.refuse_unknown_folder(&pair, &right, folder, send)
                 .await?;
             return Ok(None);
         };
         if Self::folder_refuses(implementation.as_ref(), pair.peer(), folder, request) {
-            self.refuse_product(&pair, &right, Some(folder), now, send)
+            self.refuse_product(&pair, &right, Some(folder), send)
                 .await?;
             return Ok(None);
         }
@@ -1722,8 +1686,7 @@ impl Folders {
         let admission = self
             .rights
             .may_take_files(peer, &*self.floor, now, Some(folder));
-        self.admit_folder(admission, folder, request, now, send)
-            .await
+        self.admit_folder(admission, folder, request, send).await
     }
 
     /// Admit a "put files on me" operation and resolve the named folder.
@@ -1738,8 +1701,7 @@ impl Folders {
         let admission = self
             .rights
             .may_put_file(peer, &*self.floor, now, Some(folder));
-        self.admit_folder(admission, folder, request, now, send)
-            .await
+        self.admit_folder(admission, folder, request, send).await
     }
 
     fn folder_refuses(
@@ -1751,48 +1713,32 @@ impl Folders {
         stream::caught(|| folder.refuses(peer, folder_name, request), true)
     }
 
-    /// Audit a product refusal and answer it with the closed product-refused status.
+    /// Emit a product refusal and answer it with the closed product-refused status.
     async fn refuse_product(
         &self,
         pair: &Pair,
         right: &Right,
         folder: Option<&FolderName>,
-        now: Timestamp,
         send: SendStream,
     ) -> Result<(), FolderError> {
-        if let Err(error) =
-            self.rights
-                .audit_product_refusal(now, pair, right.capability(), folder.cloned())
-        {
-            let _ = self
-                .answer(
-                    send,
-                    &wire::Answer::Unauthorised {
-                        retry: error.retry(),
-                    },
-                )
-                .await;
-            return Err(FolderError::Rights(error));
-        }
+        event::refused(pair, right.capability(), &Refusal::Product, folder);
         self.answer(send, &wire::Answer::RefusedByProduct).await
     }
 
-    /// Audit and answer a refusal for a folder this machine does not expose.
+    /// Emit and answer a refusal for a folder this machine does not expose.
     async fn refuse_unknown_folder(
         &self,
         pair: &Pair,
         right: &Right,
         folder: &FolderName,
-        now: Timestamp,
         send: SendStream,
     ) -> Result<(), FolderError> {
-        let act = Act::Refused {
-            pair: pair.clone(),
-            capability: right.capability(),
-            refusal: Refusal::UnknownFolder,
-            folder: Some(folder.clone()),
-        };
-        let send = self.audit_row(now, act, send).await?;
+        event::refused(
+            pair,
+            right.capability(),
+            &Refusal::UnknownFolder,
+            Some(folder),
+        );
         self.answer(send, &wire::Answer::UnknownFolder).await
     }
 
@@ -1813,7 +1759,7 @@ impl Folders {
             return Ok(());
         };
         if refuses(self.listings.as_ref(), &peer) {
-            return self.refuse_product(&pair, &right, None, now, send).await;
+            return self.refuse_product(&pair, &right, None, send).await;
         }
         let Some(mut charge) = self.budget.charge(&peer, Direction::Inbound, 0) else {
             return self.budget_limit(send).await;
@@ -1827,18 +1773,11 @@ impl Folders {
         }
         let answer = wire::encode_folders_answer(&names, answer_size);
         let count = u64::try_from(names.len()).unwrap_or(u64::MAX);
-        let act = Act::FolderListed {
-            pair,
-            capability: right.capability(),
-            folder: None,
-            count,
-            issuer: right.issuer().clone(),
-            expires_at: right.expires_at(),
-        };
-        let send = self.audit_row(now, act, send).await?;
         drop(names);
         charge.resize(answer.len());
-        stream::write_reply(&*self.runtime, send, &answer, FOLDER_ANSWER_BUDGET).await;
+        if stream::write_reply_sent(&*self.runtime, send, &answer, FOLDER_ANSWER_BUDGET).await {
+            event::folder_listed(&pair, &right, None, count);
+        }
         Ok(())
     }
 
@@ -1902,7 +1841,7 @@ impl Folders {
                 }
                 Read::Refused => {
                     return self
-                        .refuse_product(&pair, &right, Some(&folder_name), now, send)
+                        .refuse_product(&pair, &right, Some(&folder_name), send)
                         .await;
                 }
                 Read::Bytes(_) | Read::Failed => {
@@ -1919,23 +1858,18 @@ impl Folders {
             };
             return self.answer(send, &answer).await;
         }
-        let act = Act::FileRead {
-            pair,
-            capability: right.capability(),
-            folder: folder_name,
-            name: name.as_bytes().to_vec(),
-            offset,
-            length: u64::from(want),
-            issuer: right.issuer().clone(),
-            expires_at: right.expires_at(),
-        };
-        let send = self.audit_row(now, act, send).await?;
-        self.answer(send, &wire::Answer::Read { bytes, eof }).await
+        let replied = self
+            .answer_sent(send, &wire::Answer::Read { bytes, eof })
+            .await;
+        if replied {
+            event::file_read(&pair, &right, &folder_name, &name, offset, u64::from(want));
+        }
+        Ok(())
     }
 
     #[expect(
         clippy::too_many_lines,
-        reason = "one write is the right and the row, the held answer, the bounded byte loop and \
+        reason = "one write is the right and the event, the held answer, the bounded byte loop and \
                   the one terminal verdict, each with the bound that ends it"
     )]
     #[expect(
@@ -1988,30 +1922,6 @@ impl Folders {
         let Some(_charge) = self.budget.charge(&peer, Direction::Inbound, buffer_len) else {
             return self.budget_limit(send).await;
         };
-        let act = if replace {
-            Act::FileReplaced {
-                pair: pair.clone(),
-                capability: right.capability(),
-                folder: folder_name.clone(),
-                name: name.as_bytes().to_vec(),
-                length,
-                digest: *digest.as_bytes(),
-                issuer: right.issuer().clone(),
-                expires_at: right.expires_at(),
-            }
-        } else {
-            Act::FileWritten {
-                pair: pair.clone(),
-                capability: right.capability(),
-                folder: folder_name.clone(),
-                name: name.as_bytes().to_vec(),
-                length,
-                digest: *digest.as_bytes(),
-                issuer: right.issuer().clone(),
-                expires_at: right.expires_at(),
-            }
-        };
-        send = self.audit_row(now, act, send).await?;
         let resume = wire::encode_answer(&wire::Answer::Resume { have });
         if !stream::write_whole(&*self.runtime, &mut send, &resume, FOLDER_ANSWER_BUDGET).await {
             return Ok(());
@@ -2053,7 +1963,7 @@ impl Folders {
                     Stored::Refused => {
                         let _ = settle_folder(folder, &name, FileOutcome::Unfinished);
                         return self
-                            .refuse_product(&pair, &right, Some(&folder_name), now, send)
+                            .refuse_product(&pair, &right, Some(&folder_name), send)
                             .await;
                     }
                     Stored::Failed => {
@@ -2082,7 +1992,15 @@ impl Folders {
         } else {
             verdict
         };
-        self.answer(send, &verdict).await
+        let replied = self.answer_sent(send, &verdict).await;
+        if replied && matches!(&verdict, wire::Answer::Complete) {
+            if replace {
+                event::file_replaced(&pair, &right, &folder_name, &name, length, digest);
+            } else {
+                event::file_written(&pair, &right, &folder_name, &name, length, digest);
+            }
+        }
+        Ok(())
     }
 
     async fn delete_op(
@@ -2105,22 +2023,13 @@ impl Folders {
         if let Some(answer) = holds_answer(folder, &name, Presence::Held) {
             return self.answer(send, &answer).await;
         }
-        let act = Act::FileDeleted {
-            pair: pair.clone(),
-            capability: right.capability(),
-            folder: folder_name.clone(),
-            name: name.as_bytes().to_vec(),
-            issuer: right.issuer().clone(),
-            expires_at: right.expires_at(),
-        };
-        let send = self.audit_row(now, act, send).await?;
         let Some(done) = stream::caught_option(|| folder.remove(&name)) else {
             return self.answer(send, &wire::Answer::StoreFailed).await;
         };
         let answer = match done {
             FolderDone::Refused => {
                 return self
-                    .refuse_product(&pair, &right, Some(&folder_name), now, send)
+                    .refuse_product(&pair, &right, Some(&folder_name), send)
                     .await;
             }
             FolderDone::Done => wire::Answer::Complete,
@@ -2128,7 +2037,11 @@ impl Folders {
             FolderDone::Conflict => wire::Answer::Conflict,
             FolderDone::Failed => wire::Answer::StoreFailed,
         };
-        self.answer(send, &answer).await
+        let replied = self.answer_sent(send, &answer).await;
+        if replied && matches!(&answer, wire::Answer::Complete) {
+            event::file_deleted(&pair, &right, &folder_name, &name);
+        }
+        Ok(())
     }
 
     async fn rename_op(
@@ -2157,23 +2070,13 @@ impl Folders {
         {
             return self.answer(send, &answer).await;
         }
-        let act = Act::FileRenamed {
-            pair: pair.clone(),
-            capability: right.capability(),
-            folder: folder_name.clone(),
-            name: from.as_bytes().to_vec(),
-            to: to.as_bytes().to_vec(),
-            issuer: right.issuer().clone(),
-            expires_at: right.expires_at(),
-        };
-        let send = self.audit_row(now, act, send).await?;
         let Some(done) = stream::caught_option(|| folder.rename(&from, &to)) else {
             return self.answer(send, &wire::Answer::StoreFailed).await;
         };
         let answer = match done {
             FolderDone::Refused => {
                 return self
-                    .refuse_product(&pair, &right, Some(&folder_name), now, send)
+                    .refuse_product(&pair, &right, Some(&folder_name), send)
                     .await;
             }
             FolderDone::Done => wire::Answer::Complete,
@@ -2181,12 +2084,16 @@ impl Folders {
             FolderDone::Conflict => wire::Answer::Conflict,
             FolderDone::Failed => wire::Answer::StoreFailed,
         };
-        self.answer(send, &answer).await
+        let replied = self.answer_sent(send, &answer).await;
+        if replied && matches!(&answer, wire::Answer::Complete) {
+            event::file_renamed(&pair, &right, &folder_name, &from, &to);
+        }
+        Ok(())
     }
 
     #[expect(
         clippy::too_many_lines,
-        reason = "one fetch is the right and the row, the listing lookup, the second frame and the \
+        reason = "one fetch is the right and the event, the listing lookup, the second frame and the \
                   bounded byte loop, each with the bound that ends it"
     )]
     async fn fetch_op(
@@ -2224,17 +2131,6 @@ impl Folders {
         if entry.size > MAX_FILE_BYTES {
             return self.answer(send, &wire::Answer::TooLarge).await;
         }
-        let act = Act::FileFetched {
-            pair: pair.clone(),
-            capability: right.capability(),
-            folder: folder_name.clone(),
-            name: name.as_bytes().to_vec(),
-            length: entry.size,
-            digest: *entry.digest.as_bytes(),
-            issuer: right.issuer().clone(),
-            expires_at: right.expires_at(),
-        };
-        send = self.audit_row(now, act, send).await?;
         let file = wire::encode_answer(&wire::Answer::File {
             length: entry.size,
             digest: entry.digest,
@@ -2292,15 +2188,12 @@ impl Folders {
                     sleep(&*self.runtime, FILE_POLL).await;
                 }
                 Read::Refused => {
-                    if let Err(error) = self.rights.audit_product_refusal(
-                        now,
+                    event::refused(
                         &pair,
                         right.capability(),
-                        Some(folder_name.clone()),
-                    ) {
-                        let _ = send.reset(VarInt::from_u32(FOLDER_FAILED_CODE));
-                        return Err(FolderError::Rights(error));
-                    }
+                        &Refusal::Product,
+                        Some(&folder_name),
+                    );
                     let _ = send.reset(VarInt::from_u32(FOLDER_REFUSED_CODE));
                     return Ok(());
                 }
@@ -2310,7 +2203,9 @@ impl Folders {
                 }
             }
         }
-        let _ = send.finish();
+        if send.finish().is_ok() {
+            event::file_fetched(&pair, &right, &folder_name, &name, entry.size, entry.digest);
+        }
         Ok(())
     }
 }

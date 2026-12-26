@@ -21,7 +21,7 @@ use crate::sim::{within, within_by};
 
 use super::super::rights::{label, person};
 use super::super::support::{
-    StrErr, field, holds_bytes, io_error, messaging_pair, pair, single_ending, world,
+    Captured, CapturedEvent, StrErr, field, io_error, messaging_pair, pair, single_ending, world,
 };
 use super::{
     LONG, NOW, PROMPT, RUN_STEP, Ready, id, ran_with, ready, request, wait_for_executions,
@@ -39,8 +39,23 @@ const ENTRY_BYTES: usize = 3 + (3 + 16) + (3 + 8);
 /// One cut record: its field header and the moment it drops before.
 const CUT_BYTES: usize = 3 + 8;
 
-/// A body or result marker that must never appear in the audit log.
-const MARKER: &[u8] = b"ACTION-CONTENT-NEVER-IN-THE-AUDIT";
+/// A recognisable marker placed in an action's body or result; no event may carry it.
+const MARKER: &str = "ACTION-CONTENT-NEVER-CARRIED";
+
+/// The library's events carry no action body or result: the recognisable marker placed in both
+/// appears in none of them, and the capture itself saw the run's event.
+fn no_event_carries_content(events: &[CapturedEvent]) -> Result<(), String> {
+    if !events.iter().any(|event| event.name == "action_executed") {
+        return Err("the run emitted no action_executed event to inspect".to_owned());
+    }
+    if let Some(event) = events.iter().find(|event| event.fields.contains(MARKER)) {
+        return Err(format!(
+            "the {} event carried an action's body or result: {}",
+            event.name, event.fields
+        ));
+    }
+    Ok(())
+}
 
 fn entry(id: ActionId, at: Timestamp, extra: &[u8]) -> Vec<u8> {
     let mut body = field(0x01, id.as_bytes());
@@ -534,7 +549,9 @@ pub(crate) fn a_full_memory_refuses_rather_than_forgetting() -> Result<(), Strin
 }
 
 pub(crate) fn a_result_too_large_to_carry_is_answered_and_remembered() -> Result<(), String> {
-    block_on(async {
+    let captured = Captured::default();
+    let _guard = tracing::subscriber::set_default(captured.clone());
+    let result = block_on(async {
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready
@@ -585,7 +602,7 @@ pub(crate) fn a_result_too_large_to_carry_is_answered_and_remembered() -> Result
             ));
         }
         let mut at_cap_expected = vec![b'y'; MAX_RESULT_BYTES];
-        at_cap_expected[..MARKER.len()].copy_from_slice(MARKER);
+        at_cap_expected[..MARKER.len()].copy_from_slice(MARKER.as_bytes());
         ready.main_messages.executions.run(at_cap_expected.clone());
         let at_cap = request(&ready, id(2), b"echo").await?;
         if !ran_with(&at_cap, &at_cap_expected) {
@@ -595,16 +612,16 @@ pub(crate) fn a_result_too_large_to_carry_is_answered_and_remembered() -> Result
                 MAX_RESULT_BYTES
             ));
         }
-        let raw = ready.main.storage().read_audit().map_err(io_error)?;
-        if holds_bytes(&raw, MARKER) {
-            return Err("the audit log carried the result of an action".to_owned());
-        }
         Ok(())
-    })
+    });
+    result?;
+    no_event_carries_content(&captured.events())
 }
 
 pub(crate) fn a_body_is_handed_over_as_written() -> Result<(), String> {
-    block_on(async {
+    let captured = Captured::default();
+    let _guard = tracing::subscriber::set_default(captured.clone());
+    let result = block_on(async {
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         let body = "line\ncaf\u{e9}\tand a tab\n".as_bytes();
@@ -642,7 +659,7 @@ pub(crate) fn a_body_is_handed_over_as_written() -> Result<(), String> {
             ));
         }
         let mut exact = vec![b'y'; MAX_ACTION_BODY_BYTES];
-        exact[..MARKER.len()].copy_from_slice(MARKER);
+        exact[..MARKER.len()].copy_from_slice(MARKER.as_bytes());
         let ran = request(&ready, id(3), &exact).await?;
         if !ran_with(&ran, b"ok") {
             return Err(format!(
@@ -663,10 +680,6 @@ pub(crate) fn a_body_is_handed_over_as_written() -> Result<(), String> {
         if last.id != id(3) {
             return Err("the body at the cap was handed over under another identifier".to_owned());
         }
-        let raw = ready.main.storage().read_audit().map_err(io_error)?;
-        if holds_bytes(&raw, MARKER) {
-            return Err("the audit log carried the body of an action".to_owned());
-        }
         let too_long = vec![b'x'; MAX_ACTION_BODY_BYTES + 1];
         match request(&ready, id(2), &too_long).await {
             Err(error) if error.contains("more than") => {}
@@ -677,7 +690,9 @@ pub(crate) fn a_body_is_handed_over_as_written() -> Result<(), String> {
             }
         }
         Ok(())
-    })
+    });
+    result?;
+    no_event_carries_content(&captured.events())
 }
 
 pub(crate) fn a_withdrawn_trust_clears_the_action_memory() -> Result<(), String> {

@@ -1237,21 +1237,6 @@ fn platform_capabilities() -> Vec<Capability> {
         "the case replaces `peers/` with a symbolic link: this host has no unix links, and the access-list state it would need instead has its own entry (`library.peer.record.windows_dacl`)",
         PEER_RECORD_SYMLINK_HOW,
     );
-    let audit_before_effect = host_dependent(
-        "library.peer.audit.before_effect",
-        "the case makes the record write fail by closing a directory to writes with a unix mode: this host has no mode bits, and the access-list state it would need instead has its own entry (`library.peer.record.windows_dacl`)",
-        AUDIT_BEFORE_EFFECT_HOW,
-    );
-    let audit_private = host_dependent(
-        "library.peer.audit.private",
-        "the case sets a unix mode on the log: this host has no mode bits, and the access-list state it would need instead has its own entry (`library.peer.audit.windows_dacl`)",
-        AUDIT_PRIVATE_HOW,
-    );
-    let audit_private_on_write = host_dependent(
-        "library.peer.audit.private_on_write",
-        "the case sets a unix mode on the log between two appends: this host has no mode bits, and the access-list state it would need instead has its own entry (`library.peer.audit.windows_dacl`)",
-        AUDIT_PRIVATE_ON_WRITE_HOW,
-    );
     let unreadable_record = host_dependent(
         "library.peer.connect.unreadable_record",
         "the case makes a record unreadable by loosening its unix mode: this host has no mode bits, and the access-list state it would need instead has its own entry (`library.peer.record.windows_dacl`)",
@@ -1313,9 +1298,6 @@ fn platform_capabilities() -> Vec<Capability> {
         ),
         peer_record_insecure,
         peer_record_insecure_dir,
-        audit_before_effect,
-        audit_private,
-        audit_private_on_write,
         unreadable_record,
         peer_record_private_dir,
         peer_record_symlink,
@@ -1388,12 +1370,6 @@ const PEER_RECORD_INSECURE_DIR_HOW: &str = "In a scratch root, run the case `pee
 
 const PEER_RECORD_SYMLINK_HOW: &str = "In a scratch root, run the case `peer_record_refuses_a_symlinked_directory` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it writes one record, renames `peers/` aside and puts a symbolic link in its place, then opens the store again, which refuses with `it is a symbolic link, which is never followed`. Replacing the link with the real directory makes the same store open and the pairing readable.";
 
-const AUDIT_BEFORE_EFFECT_HOW: &str = "In a scratch root, run the case `the_audit_is_written_before_the_record_changes` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it closes the record's directory to writes with `chmod 555`, grants a right, sees the record write fail, and reads the log — the grant is there and the right is not; `chmod 700` on the same directory restores it.";
-
-const AUDIT_PRIVATE_HOW: &str = "In a scratch root, run the case `the_audit_is_private_to_the_account` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it writes one entry, `chmod 644` on `audit.log` in the scratch root, and opens the log again, which refuses with `is not private`. `chmod 600` on the same file in the same scratch root makes the same log open and the entry readable.";
-
-const AUDIT_PRIVATE_ON_WRITE_HOW: &str = "In a scratch root, run the case `the_audit_rechecks_privacy_on_every_append` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it opens the log and appends one entry, `chmod 644` on `audit.log` in the scratch root, and appends again, which refuses with `is not private` and names the file. `chmod 600` on the same file in the same scratch root makes the next append land and the entry readable.";
-
 const MESSAGES_PRIVATE_HOW: &str = "In a scratch root, run the case `a_message_file_is_private_to_the_account` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it opens the message layer on an empty root, which creates `messages/` mode 0700, and queues one message; `chmod 777` on the `messages/` directory in the scratch root makes the next open refuse with `is not private`, and `chmod 700` on the same directory opens it again; `chmod 644` on the queue file makes `pending` refuse with `is not private`, and `chmod 600` on the same file reads the queue.";
 
 const ACTIONS_PRIVATE_HOW: &str = "In a scratch root, run the case `an_action_file_is_private_to_the_account` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it opens the action layer on an empty root, which creates `actions/` mode 0700, and records one identifier; `chmod 777` on the `actions/` directory in the scratch root makes the next open refuse with `is not private`, and `chmod 700` on the same directory opens it again; `chmod 644` on the memory file makes `unknown` refuse with `is not private`, and `chmod 600` on the same file reads it.";
@@ -1404,7 +1380,7 @@ const UNREADABLE_RECORD_HOW: &str = "In a scratch root, run the case `an_unreada
 
 const RECORD_FAULT_WHY: &str = "the case produces the fault by putting an empty directory where the records directory belongs and closing it to every account, so a record read through it is refused by the operating system before a byte is seen. A unix host answers that as an I/O fault. Whether a Windows host does the same is unverified: this workspace has no Windows host, and the reader answers only a missing path as \"no record\", so a host that reports this path as one that does not resolve would see a refusal instead of the record fault. The directory that carries the fault is `peers/` itself, not a record's own path: a directory at a record's path is a different state — the reader refuses a non-regular file as insecure before it reads a byte, on every platform, and that is a decision rather than a record fault. The fault cannot be arranged on such a host without an access-list edit, and this suite builds none. The Windows reader and writer are type-checked for both Windows targets by `windows-check`, which any host builds";
 
-const LATE_DECISION_HOW: &str = "In a scratch root, run the case `a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot_be_read_ends` (`cargo test -p mahbot-peers-harness -- --ignored` on a unix host runs it): it pairs two machines with a folder exposed; it makes the receiving machine's audit log read-only so a first folder request's stream task meets `AuditError::Io` and files that fault of the moment; it restores the mode and replaces the audit log with bytes that are not a log, so a second folder request's stream task meets the folder layer's `FolderError::Audit(AuditError::Malformed)`; and it moves no clock between the two faults, so the next round takes the decision the one cell holds and the receiving peer runner ends with the folder layer's refusal. A cell per round would have carried both faults into the round that started the reader, and the service would never end. Nothing in the scratch root is kept";
+const LATE_DECISION_HOW: &str = "In a scratch root, run the case `a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot_be_read_ends` (`cargo test -p mahbot-peers-harness -- --ignored` on a unix host runs it): it pairs two machines with a folder exposed; it hides the receiving machine's `peers/` directory so a first folder request's stream task meets a deferrable record fault and files that fault of the moment; it restores the directory, lets the record-fault wait pass, and overwrites the receiving machine's record for the sender with bytes that are not a record, so a second folder request's stream task meets the rights layer's malformed-record decision and files it in the same cell; the next round takes the decision the one cell holds and the receiving peer runner ends with the refusal naming that record. A cell per round would have carried both faults into the round that started the reader, and the service would never end. Nothing in the scratch root is kept";
 
 const TRANSIENT_RECORD_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_defers_the_dial` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, replaces the `peers` directory of one machine's scratch root with an empty directory no account may enter, and dials — the answer is `Refusal::RecordUnusable` naming the record file, the keeper keeps running, each failed read spends a dial and waits the growing gap until the episode's sparse re-check, the pair is never stopped, and the directory is put back when the case ends. Nothing in the scratch root is kept.";
 
@@ -1733,24 +1709,7 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.held.push_term_renewal"),
     Capability::witnessed("library.peer.held.push_term_shortening"),
     Capability::witnessed("library.peer.held.push_rebind"),
-    Capability::witnessed("library.peer.audit.torn_tail"),
-    Capability::witnessed("library.peer.audit.torn_tail_on_append"),
-    Capability::witnessed("library.peer.audit.person_room"),
-    Capability::witnessed("library.peer.audit.peer_fairness"),
-    Capability::witnessed("library.peer.audit.never_jams"),
-    Capability::witnessed("library.peer.audit.no_room_removed"),
-    Capability::witnessed("library.peer.audit.over_cap_repaired"),
-    Capability::witnessed("library.peer.audit.missing_is_empty"),
-    Capability::witnessed("library.peer.audit.torn_tail_past_cap"),
-    Capability::unproducible(
-        "library.peer.audit.private_on_create",
-        "no case can observe an instant that does not exist: the window was a race between creating the file and tightening its mode, and the suite holds one account, so it cannot watch a second one open the file between the two; what a case can show is the final rule, which `library.peer.audit.private` does",
-        "on a host with a second account, run the process that opens the log on an empty root in a loop, and from the second account loop opening the same path: every open either fails with `ENOENT` before the publish or with `EACCES` after it, never succeeds, and `ls -l` on the file shows `-rw-------` from the instant it exists",
-    ),
-    Capability::witnessed("library.peer.audit.torn_header"),
-    Capability::witnessed("library.peer.audit.entry_shape"),
     Capability::witnessed("library.peer.rights.steps"),
-    Capability::witnessed("library.peer.audit.every_act"),
     Capability::witnessed("library.peer.record.unknown_capability"),
     Capability::witnessed("library.peer.access.claim_newest"),
     Capability::witnessed("library.peer.access.fact_damage"),
@@ -1827,11 +1786,6 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.actions.source_has_no_capability"),
     Capability::witnessed("library.peer.actions.one_budget"),
     Capability::witnessed("library.peer.actions.connect_failure"),
-    Capability::witnessed("library.peer.actions.audit_first"),
-    Capability::witnessed("library.peer.actions.audit_full_stops"),
-    Capability::witnessed("library.peer.actions.audit_entry"),
-    Capability::witnessed("library.peer.actions.audit_no_body"),
-    Capability::witnessed("library.peer.actions.audit_no_result"),
     Capability::witnessed("library.peer.actions.execution_budget_used"),
     Capability::witnessed("library.peer.actions.tunnel_quiet_run"),
     Capability::witnessed("library.peer.actions.slow_path"),
@@ -1864,16 +1818,6 @@ const CAPABILITIES: &[Capability] = &[
         "library.peer.record.windows_dacl",
         "no case builds the access-list state the Windows reader refuses: granting a second account read access needs an elevated prompt and a second account, and the suite spawns no process and holds one account; the rule is type-checked for both Windows targets, and the first run on Windows is the operator's. The first open on an empty root is not a refusal: the store gives the `peers/` directory it creates the explicit three-account list, with inheritance switched off, before it reads it",
         "in a scratch root on Windows, open the store once on an empty root — it creates `peers/`, and `icacls \"%peers%\"` shows the owner, SYSTEM and Administrators with no `(I)` entries — then run `icacls` to grant a second account read access to one `*.record` file and reopen the store: the refusal names the file and the account; repeat on the `peers/` directory itself, which the store checks on every open; `icacls \"%record%\" /inheritance:r /grant:r \"%USERNAME%\":F` restores it and the same store opens",
-    ),
-    Capability::unproducible(
-        "library.peer.audit.crash_mid_append",
-        "the suite starts no process, so it cannot kill one between the append's flush and the record's write; the order is what the case can prove — the entry is flushed before the record changes — and what a crash can still leave is a recorded act that did not happen",
-        "in a scratch root, run a process that grants and withdraws one right in a loop and kill it with SIGKILL at a random instant; reopen the log — every complete entry is there, at most the last is cut back, and every grant on file has either the right it names or a later refusal of it",
-    ),
-    Capability::unproducible(
-        "library.peer.audit.windows_dacl",
-        "no case builds the access-list state the Windows reader refuses: granting a second account read access needs an elevated prompt and a second account, and the suite spawns no process and holds one account; the rule is type-checked for both Windows targets",
-        "in a scratch root on Windows, open the log once on an empty root — it creates `audit.log`, and `icacls \"%audit%\"` shows the owner, SYSTEM and Administrators with no `(I)` entries — then run `icacls` to grant a second account read access and reopen: the refusal names the file and the account; `icacls \"%audit%\" /inheritance:r /grant:r \"%USERNAME%\":F` restores it and the same log opens",
     ),
     Capability::witnessed("harness.machine.restart"),
     Capability::unproducible(
@@ -2062,7 +2006,7 @@ pub fn seam_file_violations(seam_text: &str) -> Vec<Violation> {
 /// Every entry that records a procedure has it judged, so this is the count the tables compose
 /// on every host; a `with_procedure` dropped from a witnessed entry leaves that entry's case
 /// passing, and the floor is what notices.
-const PROCEDURE_FLOOR: usize = 41;
+const PROCEDURE_FLOOR: usize = 35;
 
 /// An entry with no witness and a witness with no entry are each a violation; an entry declared
 /// unproducible here cannot be witnessed on this host.

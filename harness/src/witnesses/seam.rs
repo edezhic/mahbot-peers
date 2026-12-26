@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mahbot_peers::peer::{
-    Act, ActionAnswer, ActionId, Binding, Capability, Envelope, Issuer, Label, MessageError,
-    Opening, Outcome, Pair, Peer, PersonName, Recovery, Refusal, RefusedReason, Registration,
-    Retry, RightsError, Standing, Step, TunnelReason,
+    ActionAnswer, ActionId, Binding, Capability, Envelope, Issuer, Label, MessageError, Opening,
+    Outcome, Pair, Peer, PersonName, Recovery, Refusal, Registration, Retry, RightsError, Standing,
+    Step, TunnelReason,
 };
 #[cfg(unix)]
 use mahbot_peers::peer::{Confirmation, Person};
@@ -33,7 +33,7 @@ use super::peer::Shown;
 #[cfg(unix)]
 use super::support::PAIR_RECORD_PAUSE;
 use super::support::io_error;
-use super::support::{StrErr, moment_now, registered_at, right_standing, world};
+use super::support::{Captured, StrErr, moment_now, named, registered_at, right_standing, world};
 
 struct SeamPair {
     sim: Sim,
@@ -199,53 +199,44 @@ impl SeamPair {
     fn refused_once(
         &self,
         envelope: &Envelope,
-        expected: impl Fn(&Refusal) -> bool,
+        expected: impl Fn(&str) -> bool,
+        captured: &Captured,
     ) -> Result<(), String> {
-        let id = *envelope.id().as_bytes();
-        let drops = self
-            .right
-            .audit()?
-            .entries()
-            .str_err()?
-            .into_iter()
-            .filter(|entry| {
-                matches!(
-                    entry.act,
-                    Act::MessageRefused {
-                        id: dropped,
-                        reason: RefusedReason::Rights,
-                        ..
-                    } if dropped == id
-                )
-            })
-            .count();
-        if drops != 1 {
-            return Err(format!(
-                "the sender recorded {drops} refusals of one message, not one"
-            ));
+        let pending = self
+            .right_runner
+            .machine
+            .messages()
+            .pending(&self.left.fingerprint())
+            .str_err()?;
+        if pending.iter().any(|queued| queued.id() == envelope.id()) {
+            return Err("the refused message is still queued on the sender".to_owned());
         }
-        let refusals: Vec<Refusal> = self
-            .left
-            .audit()?
-            .entries()
-            .str_err()?
+        let held = self
+            .left_runner
+            .peer_state(&self.right)
+            .ok_or("the machine keeps no runner for the peer")?;
+        if held
+            .live_rights
+            .iter()
+            .any(|right| right.capability() == Capability::WRITE)
+        {
+            return Err(
+                "the refusing machine holds a live write-to-me right for the sender".to_owned(),
+            );
+        }
+        let events = captured.events();
+        let refusals: Vec<&str> = named(&events, "refused")
             .into_iter()
-            .filter_map(|entry| match entry.act {
-                Act::Refused {
-                    capability: Capability::WRITE,
-                    refusal,
-                    ..
-                } => Some(refusal),
-                _ => None,
-            })
+            .filter(|fields| fields.contains("capability=write"))
             .collect();
         match refusals.as_slice() {
-            [refusal] if expected(refusal) => Ok(()),
-            [refusal] => Err(format!(
-                "the machine that refused the message recorded `{refusal}`, not the refusal this case expects"
+            [fields] if expected(fields) => Ok(()),
+            [fields] => Err(format!(
+                "the machine that refused the message emitted `{fields}`, not the refusal this \
+                 case expects"
             )),
             _ => Err(format!(
-                "the machine that refused the message recorded {} refusals, not one",
+                "the machine that refused the message emitted {} refusal events, not one",
                 refusals.len()
             )),
         }
@@ -258,18 +249,35 @@ impl SeamPair {
             .await;
     }
 
-    /// The claim lands and the default's own entry cannot while the log is a directory, so the pair
-    /// stays named and rightless until the next connection.
+    /// The claim lands and no default is issued, so the pair stays named and rightless: the far
+    /// side's fact is filed as the claim first, and the records lock is held while the connection
+    /// arrives so the default's own write cannot land.
     async fn named_by_claim_alone(&self) -> Result<(), String> {
-        let log = self.left.storage().read_audit().map_err(io_error)?;
+        let fact = self
+            .right
+            .reopen_records()?
+            .reread(&self.left.fingerprint())
+            .str_err()?
+            .and_then(|record| record.binding().map(|binding| binding.fact().encode()))
+            .ok_or("the right machine holds no binding for the left")?
+            .str_err()?;
         self.left
-            .storage()
-            .replace_audit_with_a_directory()
-            .map_err(io_error)?;
+            .records()
+            .record_claim(&self.right.fingerprint(), &fact)
+            .str_err()?;
+        let lock = self.hold_records()?;
         self.left_runner.run_peer(&self.right)?;
         self.right_runner.run_peer(&self.left)?;
         self.connected().await?;
-        self.claim().await?;
+        drop(lock);
+        let claim = self.claim().await?;
+        let expected = Label::new(RIGHT_LABEL).str_err()?;
+        if claim.fact().label() != &expected {
+            return Err(format!(
+                "the claim names `{}`, not the label the far side bound this machine to",
+                claim.fact().label()
+            ));
+        }
         let held = self
             .left_runner
             .peer_state(&self.right)
@@ -280,7 +288,7 @@ impl SeamPair {
                 held.rights.len()
             ));
         }
-        self.left.storage().restore_audit(&log).map_err(io_error)
+        Ok(())
     }
 
     async fn connected(&self) -> Result<(), String> {
@@ -299,6 +307,18 @@ impl SeamPair {
             self.left.fingerprint(),
             &Label::new(RIGHT_LABEL).str_err()?,
         ))
+    }
+
+    fn hold_records(&self) -> Result<std::fs::File, String> {
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(mahbot_peers::peer::paths::record_lock(
+                self.left.root.path(),
+            ))
+            .map_err(io_error)?;
+        lock.try_lock().str_err()?;
+        Ok(lock)
     }
 
     fn grant_receiving(
@@ -583,7 +603,7 @@ pub(crate) fn a_product_binds_from_the_claim_without_a_second_ceremony() -> Resu
     })
 }
 
-/// A machine with a binding and no sink issues no default and spends no act; the refusal is
+/// A machine with a binding and no sink issues no default; the refusal is
 /// [`Refusal::NotSupplied`], asked before any row's standing.
 pub(crate) fn a_bound_machine_with_no_delivery_sink_refuses_a_message_once() -> Result<(), String> {
     block_on(async {
@@ -597,11 +617,15 @@ pub(crate) fn a_bound_machine_with_no_delivery_sink_refuses_a_message_once() -> 
             .machine
             .send(&pair.left.fingerprint(), b"nobody is here to take this")
             .str_err()?;
+        let captured = Captured::default();
+        let _guard = tracing::subscriber::set_default(captured.clone());
         pair.drained(&pair.right_runner, &pair.left).await?;
         pair.rounds().await;
-        pair.refused_once(&envelope, |refusal| {
-            matches!(refusal, Refusal::NotSupplied { .. })
-        })
+        pair.refused_once(
+            &envelope,
+            |fields| fields.contains("this machine has no supply for write"),
+            &captured,
+        )
     })
 }
 
@@ -635,11 +659,15 @@ pub(crate) fn a_sinkless_machine_refuses_at_use_and_still_sends() -> Result<(), 
             .machine
             .send(&pair.left.fingerprint(), b"a row this machine cannot serve")
             .str_err()?;
+        let captured = Captured::default();
+        let _guard = tracing::subscriber::set_default(captured.clone());
         pair.drained(&pair.right_runner, &pair.left).await?;
         pair.rounds().await;
-        pair.refused_once(&envelope, |refusal| {
-            matches!(refusal, Refusal::NotSupplied { capability } if *capability == Capability::WRITE)
-        })?;
+        pair.refused_once(
+            &envelope,
+            |fields| fields.contains("this machine has no supply for write"),
+            &captured,
+        )?;
         let on_file = pair.left.rights()?.rights(&left_pair).str_err()?;
         if on_file.len() != 1 {
             return Err(format!(
@@ -695,14 +723,7 @@ pub(crate) fn a_claim_a_held_record_kept_out_is_carried_by_the_next_connection()
     block_on(async {
         let pair = SeamPair::registered_unbound(Supplies::default()).await?;
         pair.ceremony().await?;
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(mahbot_peers::peer::paths::record_lock(
-                pair.left.root.path(),
-            ))
-            .map_err(io_error)?;
-        lock.try_lock().str_err()?;
+        let lock = pair.hold_records()?;
         pair.left_runner.run_peer(&pair.right)?;
         pair.right_runner.run_peer(&pair.left)?;
         pair.connected().await?;
@@ -743,10 +764,14 @@ pub(crate) fn a_pair_named_before_its_default_is_issued_refuses_a_message() -> R
             .machine
             .send(&peer, b"named, but no write to me yet")
             .str_err()?;
+        let captured = Captured::default();
+        let _guard = tracing::subscriber::set_default(captured.clone());
         pair.drained(&pair.right_runner, &pair.left).await?;
-        pair.refused_once(&envelope, |refusal| {
-            matches!(refusal, Refusal::NoRight { .. })
-        })
+        pair.refused_once(
+            &envelope,
+            |fields| fields.contains("the pair holds no right to write"),
+            &captured,
+        )
     })
 }
 
@@ -1388,12 +1413,6 @@ pub(crate) fn paths_name_a_backup() -> Result<(), String> {
         }
         Ok(())
     };
-    named(mahbot_peers::peer::paths::audit(root), "audit", "audit.log")?;
-    named(
-        mahbot_peers::peer::paths::audit_lock(root),
-        "audit lock",
-        "audit.lock",
-    )?;
     named(mahbot_peers::peer::paths::records(root), "records", "peers")?;
     named(
         mahbot_peers::peer::paths::messages(root),
@@ -1442,7 +1461,6 @@ pub(crate) fn paths_name_a_backup() -> Result<(), String> {
     )?;
     let absent = root.join("absent-root");
     let _ = mahbot_peers::peer::paths::records(&absent);
-    let _ = mahbot_peers::peer::paths::audit(&absent);
     let _ = mahbot_peers::peer::paths::identity(&absent);
     if absent.exists() {
         return Err("a path call created the root it named".to_owned());
@@ -1541,10 +1559,6 @@ pub(crate) fn the_persons_acts_through_the_seam() -> Result<(), String> {
             .rights()
             .restore_trust(&pair.sending_pair()?, egor.clone())
             .str_err()?;
-        let entries = pair.right_runner.machine.audit().entries().str_err()?;
-        if entries.is_empty() {
-            return Err("the audit holds nothing after the acts".to_owned());
-        }
         // A send answers the lock before the clear and the unpaired fact after it.
         let locked = SeamPair::registered().await?;
         reject_every_comparison(&locked).await?;

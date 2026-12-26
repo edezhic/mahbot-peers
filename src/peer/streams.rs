@@ -1,6 +1,6 @@
 //! A peer asks for one bidirectional stream under the capability its product names, and after the
 //! single answer frame both sides exchange raw bytes: no framing, no meaning and nothing durable.
-//! The granting machine checks the right, the floor, the product's handler and the audit once
+//! The granting machine checks the right, the floor and the product's handler once
 //! before the allowed answer leaves, then re-reads the right every `TRUST_POLL`; a withdrawal, an
 //! ending, a rebind or a lost pair stops both halves, and a local stop resets the stream. Every
 //! read and write is sliced by `STREAM_POLL` so a stop or a withdrawal is noticed within it, and
@@ -25,10 +25,10 @@ use quinn::{Connection, Endpoint, ReadError, RecvStream, Runtime, SendStream, Va
 use crate::beacon::{sleep, timeout};
 use crate::identity::{Fingerprint, PeerId};
 use crate::peer::MIN_THROTTLE_WAIT;
-use crate::peer::access::{Capability, Pair};
-use crate::peer::audit::{Act, AuditError, AuditLog, Entry};
+use crate::peer::access::{Capability, Pair, Right};
 use crate::peer::budget::Direction;
 use crate::peer::connect::{Connections, REACH_BUDGET, ReachFault, TRUST_POLL, Traffic};
+use crate::peer::event;
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp};
 use crate::peer::refusal::{Refusal, Step};
@@ -173,7 +173,6 @@ pub enum StreamError {
     },
     Malformed,
     Record(RecordError),
-    Audit(AuditError),
     Rights(RightsError),
 }
 
@@ -184,7 +183,6 @@ impl StreamError {
     pub(crate) fn deferrable(&self) -> bool {
         match self {
             Self::Record(error) => error.deferrable(),
-            Self::Audit(error) => error.deferrable(),
             Self::Rights(error) => error.deferrable(),
             Self::Refused(refusal) => refusal.retry().possible(),
             _ => false,
@@ -198,7 +196,6 @@ impl StreamError {
         match self {
             Self::Refused(refusal) => refusal.retry(),
             Self::Record(error) => error.retry(),
-            Self::Audit(error) => error.retry(),
             Self::Rights(error) => error.retry(),
             Self::RefusedByPeer { retry, .. } | Self::Unauthorised { retry } => *retry,
             Self::NotReached | Self::Lost | Self::Busy => Retry::Now,
@@ -227,7 +224,6 @@ impl StreamError {
             | Self::PairGone
             | Self::Unauthorised { .. } => true,
             Self::Record(error) => error.person_can_help(),
-            Self::Audit(error) => error.person_can_help(),
             Self::Rights(error) => error.person_can_help(),
             Self::NotReached
             | Self::Lost
@@ -274,7 +270,6 @@ impl fmt::Display for StreamError {
             Self::Unauthorised { .. } => f.write_str("the stream could not be authorised"),
             Self::Malformed => f.write_str("the stream's frame is not one this build reads"),
             Self::Record(error) => error.fmt(f),
-            Self::Audit(error) => error.fmt(f),
             Self::Rights(error) => error.fmt(f),
         }
     }
@@ -314,9 +309,6 @@ fn repeated(error: &StreamError) -> StreamError {
         StreamError::Unauthorised { retry } => StreamError::Unauthorised { retry: *retry },
         StreamError::Malformed => StreamError::Malformed,
         StreamError::Record(error) => StreamError::Unauthorised {
-            retry: error.retry(),
-        },
-        StreamError::Audit(error) => StreamError::Unauthorised {
             retry: error.retry(),
         },
         StreamError::Rights(error) => StreamError::Unauthorised {
@@ -472,11 +464,10 @@ impl fmt::Debug for Streams {
 }
 
 impl Streams {
-    /// Build the layer over the records and the log; a supplied handler serves the capabilities
+    /// Build the layer over the records; a supplied handler serves the capabilities
     /// the machine serves, and without one every open is refused at the floor step as unsupplied.
     pub(crate) fn open(
         records: RecordStore,
-        audit: AuditLog,
         floor: Arc<dyn Floor>,
         moment: Arc<dyn Moment>,
         handler: Option<Arc<dyn StreamHandler>>,
@@ -489,7 +480,7 @@ impl Streams {
             Supplies::NONE
         };
         Self {
-            rights: Rights::new(records, audit, supplies, Arc::clone(&moment)),
+            rights: Rights::new(records, supplies, Arc::clone(&moment)),
             floor,
             moment,
             handler,
@@ -673,8 +664,8 @@ impl Streams {
             refuse(&*self.runtime, send, recv, &Answer::Malformed, left()).await;
             return Ok(());
         };
-        let (pair, slot) = match self.decide(&peer, capability) {
-            Opened::Allowed { pair, slot } => (pair, slot),
+        let (pair, right, slot) = match self.decide(&peer, capability) {
+            Opened::Allowed { pair, right, slot } => (pair, right, slot),
             Opened::Answer(answer) => {
                 refuse(&*self.runtime, send, recv, &answer, left()).await;
                 return Ok(());
@@ -701,7 +692,7 @@ impl Streams {
         traffic.took();
         let guard = StreamGuard {
             rights: self.rights.clone(),
-            pair,
+            pair: pair.clone(),
             capability,
             checked: Mutex::new(self.runtime.now()),
         };
@@ -723,14 +714,18 @@ impl Streams {
             .handler
             .as_ref()
             .expect("a stream handler gates admission");
-        // A handler that panics may not hold its stream, so it is stopped here.
+        // A handler that panics may not hold its stream, so it is stopped here; the event names
+        // only a stream the handler actually took.
         if stream::caught_option(|| handler.opened(stream)).is_none() {
             guard_handle.stop();
+        } else {
+            event::stream_opened(&pair, &right);
         }
         Ok(())
     }
 
-    /// Decide one open, auditing the allowance once before anything is granted.
+    /// Decide one open, carrying the allowed right to be emitted once the handler takes the
+    /// stream.
     fn decide(&self, peer: &Fingerprint, capability: Capability) -> Opened {
         let now = self.moment.now();
         let (pair, right) = match self
@@ -756,27 +751,12 @@ impl Streams {
             return Opened::Answer(Answer::TooManyStreams);
         };
         if self.refuses(peer, capability) {
-            if let Err(error) =
-                self.rights
-                    .audit_product_refusal(now, &pair, right.capability(), None)
-            {
-                return Opened::Failed(StreamError::Rights(error));
-            }
+            event::refused(&pair, right.capability(), &Refusal::Product, None);
             return Opened::Answer(Answer::RefusedByProduct);
-        }
-        if let Err(error) = self.rights.audit().append(&Entry {
-            at: now,
-            act: Act::StreamOpened {
-                pair: pair.clone(),
-                capability: right.capability(),
-                issuer: right.issuer().clone(),
-                expires_at: right.expires_at(),
-            },
-        }) {
-            return Opened::Failed(StreamError::Audit(error));
         }
         Opened::Allowed {
             pair,
+            right,
             slot: reservation.commit(),
         }
     }
@@ -806,7 +786,11 @@ impl Streams {
 
 /// What deciding one open answered, before the answer leaves or the handler is called.
 enum Opened {
-    Allowed { pair: Pair, slot: LiveSlot },
+    Allowed {
+        pair: Pair,
+        right: Right,
+        slot: LiveSlot,
+    },
     Answer(Answer),
     Failed(StreamError),
 }

@@ -81,7 +81,6 @@ pub fn layer_moment(clock: crate::clock::MockClock) -> Arc<SimMoment> {
 
 pub struct Collected {
     delivered: Mutex<Vec<Delivery>>,
-    refused: Mutex<Vec<Delivery>>,
     refusing: AtomicBool,
 }
 
@@ -89,7 +88,6 @@ impl Default for Collected {
     fn default() -> Self {
         Self {
             delivered: Mutex::new(Vec::new()),
-            refused: Mutex::new(Vec::new()),
             refusing: AtomicBool::new(false),
         }
     }
@@ -109,22 +107,6 @@ impl Collected {
     #[must_use]
     pub fn take(&self) -> Vec<Delivery> {
         std::mem::take(&mut *self.lock())
-    }
-
-    #[must_use]
-    pub fn refused_deliveries(&self) -> Vec<Delivery> {
-        self.refused
-            .lock()
-            .expect("the refusal sink is not poisoned")
-            .clone()
-    }
-
-    #[must_use]
-    pub fn refused_len(&self) -> usize {
-        self.refused
-            .lock()
-            .expect("the refusal sink is not poisoned")
-            .len()
     }
 
     #[must_use]
@@ -155,10 +137,6 @@ impl Collected {
 impl Deliveries for Collected {
     fn deliver(&self, delivery: Delivery) -> Acceptance {
         if self.refusing.load(Ordering::SeqCst) {
-            self.refused
-                .lock()
-                .expect("the refusal sink is not poisoned")
-                .push(delivery);
             return Acceptance::Refused;
         }
         self.lock().push(delivery);
@@ -277,18 +255,6 @@ pub async fn wait_for(
 ) -> Result<Vec<Delivery>, String> {
     wait_until(sim, count, budget, "delivered", || {
         (collected.len(), collected.deliveries())
-    })
-    .await
-}
-
-pub async fn wait_for_refused(
-    sim: &Sim,
-    collected: &Collected,
-    count: usize,
-    budget: Duration,
-) -> Result<Vec<Delivery>, String> {
-    wait_until(sim, count, budget, "refused", || {
-        (collected.refused_len(), collected.refused_deliveries())
     })
     .await
 }

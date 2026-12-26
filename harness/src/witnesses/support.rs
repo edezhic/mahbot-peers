@@ -1,9 +1,9 @@
 //! Helpers shared by the cases in this module tree.
 
-use std::fmt::Display;
+use std::fmt::{Display, Write as _};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mahbot_peers::internals::beacon::{
@@ -13,17 +13,13 @@ use mahbot_peers::internals::identity::PeerId;
 #[cfg(unix)]
 pub(crate) use mahbot_peers::internals::peer::pair::PAIR_RECORD_PAUSE;
 use mahbot_peers::internals::peer::presence::open as open_presence;
-use mahbot_peers::internals::peer::refusal_step;
 pub(crate) use mahbot_peers::internals::peer::rights::right_standing;
 use mahbot_peers::internals::peer::{
     ConnectFailure, Connections, MAX_EXCHANGE_BYTES, NoFloor, Presence, RecordStore, Recovery,
     Route, StopCause,
 };
 use mahbot_peers::peer::Moment;
-use mahbot_peers::peer::{
-    Act, AuditLog, Binding, Capability, Floor, Label, Pair, Refusal, RefusedReason, Registration,
-    Step,
-};
+use mahbot_peers::peer::{Binding, Floor, Label, Pair, Registration};
 use quinn::Connection;
 
 use crate::beacon::TestBeacon;
@@ -51,12 +47,73 @@ impl<T, E: Display> StrErr<T> for Result<T, E> {
     }
 }
 
-/// The acts an audit log holds, in order.
-pub(crate) fn audit_acts(audit: &AuditLog) -> Result<Vec<Act>, String> {
-    audit
-        .entries()
-        .map(|entries| entries.into_iter().map(|entry| entry.act).collect())
-        .str_err()
+/// One event the library emitted: its metadata name and its fields rendered as `name=value`.
+#[derive(Clone, Debug)]
+pub(crate) struct CapturedEvent {
+    pub(crate) name: &'static str,
+    pub(crate) fields: String,
+}
+
+/// A subscriber that keeps every event emitted on this thread, so a case can assert what the
+/// library's events carry without a real destination. Install it with
+/// `tracing::subscriber::set_default` and read the events it captured.
+#[derive(Clone, Default)]
+pub(crate) struct Captured(Arc<Mutex<Vec<CapturedEvent>>>);
+
+impl Captured {
+    pub(crate) fn events(&self) -> Vec<CapturedEvent> {
+        self.0
+            .lock()
+            .expect("the captured event list is not poisoned")
+            .clone()
+    }
+}
+
+impl tracing::Subscriber for Captured {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = Rendered(String::new());
+        event.record(&mut fields);
+        self.0
+            .lock()
+            .expect("the captured event list is not poisoned")
+            .push(CapturedEvent {
+                name: event.metadata().name(),
+                fields: fields.0,
+            });
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+struct Rendered(String);
+
+impl tracing::field::Visit for Rendered {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        let _ = write!(self.0, " {}={value:?}", field.name());
+    }
+}
+
+/// The fields of every captured event with `name`, as the rig rendered them.
+pub(crate) fn named<'a>(events: &'a [CapturedEvent], name: &str) -> Vec<&'a str> {
+    events
+        .iter()
+        .filter(|event| event.name == name)
+        .map(|event| event.fields.as_str())
+        .collect()
 }
 
 /// A fresh simulation and a beacon over its link and clock. The beacon holds clones, not the
@@ -609,59 +666,6 @@ pub(crate) fn source(path: &str, text: &str) -> Source {
 
 pub(crate) fn temp_root() -> Result<tempfile::TempDir, String> {
     crate::root::identity_dir().map_err(io_error)
-}
-
-/// The sender's log holds the class of the refusal and never the host's sentence, the receiver's
-/// the host's own words at the floor's step.
-pub(super) async fn floor_refused(
-    sim: &crate::sim::Sim,
-    sender: &AuditLog,
-    receiver: &AuditLog,
-    peer: PeerId,
-    capability: Capability,
-    words: &str,
-) -> Result<(), String> {
-    let reason = poll_until(sim, Duration::from_secs(120), || {
-        let entries = sender.entries().str_err()?;
-        Ok(entries.iter().find_map(|entry| match &entry.act {
-            Act::MessageRefused {
-                peer: refused,
-                reason,
-                ..
-            } if *refused == peer => Some(*reason),
-            _ => None,
-        }))
-    })
-    .await?;
-    if reason != RefusedReason::Rights {
-        return Err(format!(
-            "the sender's log holds `{reason}` for a message the host's floor refused"
-        ));
-    }
-    let there = receiver.entries().str_err()?;
-    let refusal = there
-        .iter()
-        .find_map(|entry| match &entry.act {
-            Act::Refused {
-                capability: refused,
-                refusal,
-                ..
-            } if *refused == capability => Some(refusal.clone()),
-            _ => None,
-        })
-        .ok_or_else(|| "the receiver recorded no refusal of the message".to_owned())?;
-    if refusal_step(&refusal) != Step::Floor {
-        return Err(format!(
-            "the receiver recorded the refusal at the `{}` step, not the floor",
-            refusal_step(&refusal)
-        ));
-    }
-    match &refusal {
-        Refusal::Floor { reason } if reason == words => Ok(()),
-        other => Err(format!(
-            "the receiver's floor refused in `{other}`, not in the host's own words"
-        )),
-    }
 }
 
 pub(crate) fn signed_introduction(

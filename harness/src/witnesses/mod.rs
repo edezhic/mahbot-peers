@@ -85,11 +85,6 @@ pub const UNIX_WITNESSES: &[Witness] = &[
         identity::a_root_others_can_write_is_refused
     ),
     witness!(
-        "the_audit_is_written_before_the_record_changes",
-        ["library.peer.audit.before_effect"],
-        rights::the_audit_is_written_before_the_record_changes
-    ),
-    witness!(
         "peer_record_refuses_other_readers",
         ["library.peer.record.insecure_file"],
         peer::peer_record_refuses_other_readers
@@ -108,16 +103,6 @@ pub const UNIX_WITNESSES: &[Witness] = &[
         "peer_record_refuses_a_symlinked_directory",
         ["library.peer.record.symlinked_directory"],
         peer::peer_record_refuses_a_symlinked_directory
-    ),
-    witness!(
-        "the_audit_is_private_to_the_account",
-        ["library.peer.audit.private"],
-        rights::the_audit_is_private_to_the_account
-    ),
-    witness!(
-        "the_audit_rechecks_privacy_on_every_append",
-        ["library.peer.audit.private_on_write"],
-        rights::the_audit_rechecks_privacy_on_every_append
     ),
     witness!(
         "an_unreadable_record_is_not_an_unpaired_machine",
@@ -962,59 +947,9 @@ const WITNESSES: &[Witness] = &[
         rights::a_question_for_a_pair_the_machine_left_is_refused
     ),
     witness!(
-        "the_audit_discards_a_torn_tail",
-        ["library.peer.audit.torn_tail"],
-        rights::the_audit_discards_a_torn_tail
-    ),
-    witness!(
-        "an_append_cuts_a_torn_tail_left_by_another_process",
-        ["library.peer.audit.torn_tail_on_append"],
-        rights::an_append_cuts_a_torn_tail_left_by_another_process
-    ),
-    witness!(
-        slow: "a_torn_tail_past_the_cap_is_cut_before_the_cap_is_judged",
-        ["library.peer.audit.torn_tail_past_cap"],
-        rights::a_torn_tail_past_the_cap_is_cut_before_the_cap_is_judged
-    ),
-    witness!(
-        "a_full_log_makes_room_and_a_peer_keeps_to_its_own",
-        [
-            "library.peer.audit.person_room",
-            "library.peer.audit.peer_fairness",
-            "library.peer.audit.never_jams",
-            "library.peer.audit.no_room_removed"
-        ],
-        rights::a_full_log_makes_room_and_a_peer_keeps_to_its_own
-    ),
-    witness!(
-        "a_log_over_its_cap_is_brought_back_under_it",
-        ["library.peer.audit.over_cap_repaired"],
-        rights::a_log_over_its_cap_is_brought_back_under_it
-    ),
-    witness!(
-        "a_missing_log_reads_as_empty_and_is_recreated",
-        ["library.peer.audit.missing_is_empty"],
-        rights::a_missing_log_reads_as_empty_and_is_recreated
-    ),
-    witness!(
-        "the_audit_repairs_a_torn_header",
-        ["library.peer.audit.torn_header"],
-        rights::the_audit_repairs_a_torn_header
-    ),
-    witness!(
-        "an_audit_entry_this_build_does_not_write_is_refused",
-        ["library.peer.audit.entry_shape"],
-        rights::an_audit_entry_this_build_does_not_write_is_refused
-    ),
-    witness!(
         "every_refusal_names_its_own_step",
         ["library.peer.rights.steps"],
         rights::every_refusal_names_its_own_step
-    ),
-    witness!(
-        "the_audit_records_every_act",
-        ["library.peer.audit.every_act"],
-        rights::the_audit_records_every_act
     ),
     witness!(
         "a_right_for_an_unknown_capability_is_refused",
@@ -1199,9 +1134,9 @@ const WITNESSES: &[Witness] = &[
         messages::the_product_decides_a_queued_messages_lifetime
     ),
     witness!(
-        "a_withdrawn_trust_drops_the_queue_and_records_it",
+        "a_withdrawn_trust_drops_the_queue",
         ["library.peer.messages.trust_withdrawn"],
-        messages::a_withdrawn_trust_drops_the_queue_and_records_it
+        messages::a_withdrawn_trust_drops_the_queue
     ),
     witness!(
         "the_same_envelope_reaches_the_caller_once",
@@ -1364,10 +1299,7 @@ const WITNESSES: &[Witness] = &[
     ),
     witness!(
         "a_result_too_large_to_carry_is_answered_and_remembered",
-        [
-            "library.peer.actions.result_bounded",
-            "library.peer.actions.audit_no_result"
-        ],
+        ["library.peer.actions.result_bounded"],
         actions::memory::a_result_too_large_to_carry_is_answered_and_remembered
     ),
     witness!(
@@ -1408,16 +1340,6 @@ const WITNESSES: &[Witness] = &[
         "an_action_body_cannot_reach_a_capability_by_source",
         ["library.peer.actions.source_has_no_capability"],
         checks::an_action_body_cannot_reach_a_capability_by_source
-    ),
-    witness!(
-        "an_action_that_cannot_be_recorded_does_not_run",
-        [
-            "library.peer.actions.audit_first",
-            "library.peer.actions.audit_full_stops",
-            "library.peer.actions.audit_entry",
-            "library.peer.actions.audit_no_body"
-        ],
-        actions::rights::an_action_that_cannot_be_recorded_does_not_run
     ),
     witness!(
         "a_message_and_an_action_share_one_connection",
@@ -1644,9 +1566,9 @@ const WITNESSES: &[Witness] = &[
         folders::folder_deletes_and_renames
     ),
     witness!(
-        "folder_ops_are_gated_and_audited",
+        "folder_ops_are_gated",
         ["library.peer.folder.rights"],
-        folders::folder_ops_are_gated_and_audited
+        folders::folder_ops_are_gated
     ),
     witness!(
         "folder_without_supply_is_unsupplied",
@@ -1727,14 +1649,14 @@ const WITNESSES: &[Witness] = &[
         folders::multiple_named_folders_are_listed_and_independent
     ),
     witness!(
-        "folder_name_listing_is_gated_and_audited",
+        "folder_name_listing_is_gated",
         ["library.peer.folder.name_listing"],
-        folders::folder_name_listing_is_gated_and_audited
+        folders::folder_name_listing_is_gated
     ),
     witness!(
-        "unknown_folder_refuses_and_is_audited",
+        "unknown_folder_refuses",
         ["library.peer.folder.unknown"],
-        folders::unknown_folder_refuses_and_is_audited
+        folders::unknown_folder_refuses
     ),
     witness!(
         "fetch_unknown_destination_refuses_locally",

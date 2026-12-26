@@ -40,9 +40,9 @@ use crate::raw::{Rogue, RogueBeacon};
 
 use super::connection::Managed;
 use super::support::{
-    StrErr, answer_exchange_bytes, io_error, moment_now, open_session as session, pair_both,
-    pair_without_address, paired_tunnels, record_pair, rendered, spawn_keeper, unreadable_exchange,
-    world,
+    Captured, StrErr, answer_exchange_bytes, io_error, moment_now, named, open_session as session,
+    pair_both, pair_without_address, paired_tunnels, record_pair, rendered, spawn_keeper,
+    unreadable_exchange, world,
 };
 
 struct TunnelPair {
@@ -433,9 +433,6 @@ pub(crate) fn a_tunnel_whose_exchange_is_unreadable_is_not_adopted() -> Result<(
                 "a tunnel whose exchange is unreadable left the pair reading `{state}`, not an \
                  ordinary failed dial"
             ));
-        }
-        if !main.audit()?.entries().str_err()?.is_empty() {
-            return Err("a tunnel whose exchange is unreadable wrote an audit row".to_owned());
         }
         let refusal = mahbot_peers::internals::peer::refusal::from_connect(failure);
         match &refusal {
@@ -1553,11 +1550,13 @@ pub(crate) fn a_floor_holds_over_the_tunnel() -> Result<(), String> {
             Arc::new(|_pair: &Pair, capability: Capability| {
                 (capability == Capability::WRITE).then(|| words.to_owned())
             });
+        let delivered = Collected::new();
         let (left_runner, right_runner) = pairing::runners(
             &scaffold,
             Supplies::default(),
             Supplies {
                 floor,
+                deliveries: Some(Arc::clone(&delivered) as Arc<dyn mahbot_peers::peer::Deliveries>),
                 ..Supplies::default()
             },
             Some(pairing::binding(LEFT_LABEL)?),
@@ -1573,19 +1572,46 @@ pub(crate) fn a_floor_holds_over_the_tunnel() -> Result<(), String> {
             .link()
             .blocks(scaffold.right.addr(), scaffold.left.addr());
         pairing::joined_over(&scaffold, &left_runner, &right_runner, Route::Beacon).await?;
+        let captured = Captured::default();
+        let _guard = tracing::subscriber::set_default(captured.clone());
         left_runner
             .machine
             .send(&scaffold.right.fingerprint(), b"will you take this?")
             .str_err()?;
-        super::support::floor_refused(
-            &scaffold.sim,
-            left_runner.machine.audit(),
-            right_runner.machine.audit(),
-            scaffold.right.fingerprint(),
-            Capability::WRITE,
-            words,
-        )
+        poll_until(&scaffold.sim, Duration::from_secs(120), || {
+            let pending = left_runner
+                .machine
+                .messages()
+                .pending(&scaffold.right.fingerprint())
+                .str_err()?;
+            Ok(pending.is_empty().then_some(()))
+        })
         .await?;
+        if !delivered.take().is_empty() {
+            return Err("the host's floor refused the message but it was delivered".to_owned());
+        }
+        let events = captured.events();
+        let sender = format!("peer={}", scaffold.right.fingerprint());
+        let refused = named(&events, "message_refused");
+        if !refused
+            .iter()
+            .any(|fields| fields.contains(&sender) && fields.contains("reason=\"rights\""))
+        {
+            return Err(format!(
+                "the sender emitted no rights refusal of a message the host's floor refused: \
+                 {refused:?}"
+            ));
+        }
+        let expected = format!("refusal=the floor refused: {words}");
+        let floors = named(&events, "refused");
+        if !floors
+            .iter()
+            .any(|fields| fields.contains("capability=write") && fields.contains(&expected))
+        {
+            return Err(format!(
+                "the receiver's refusal event did not name the host's own floor wording: {floors:?}"
+            ));
+        }
         Ok(())
     })
 }

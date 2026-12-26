@@ -284,7 +284,6 @@ pub mod peer {
         use quinn::Runtime;
 
         use crate::peer::actions::{ActionAnswer, ActionError, Actions, Executor, Remembered};
-        use crate::peer::audit::AuditLog;
         use crate::peer::moment::Moment;
         use crate::peer::record::{RecordStore, Timestamp};
         use crate::peer::rights::Floor;
@@ -299,7 +298,6 @@ pub mod peer {
         pub fn open(
             root: &Path,
             records: RecordStore,
-            audit: AuditLog,
             floor: Arc<dyn Floor>,
             moment: Arc<dyn Moment>,
             executor: Arc<dyn Executor>,
@@ -308,7 +306,6 @@ pub mod peer {
             Actions::open(
                 root,
                 records,
-                audit,
                 floor,
                 moment,
                 Some(executor),
@@ -390,41 +387,6 @@ pub mod peer {
         }
     }
 
-    pub mod audit {
-        pub use crate::peer::audit::{MAX_LOG_BYTES, PEER_BUDGET, PERSON_BUDGET, Removed};
-
-        pub const HEADER_LEN: usize = crate::peer::audit::HEADER_LEN;
-
-        pub const MAX_ENTRY_BYTES: u32 = crate::peer::audit::MAX_ENTRY_BYTES;
-
-        use crate::peer::audit::{AuditError, AuditLog, Budgets};
-
-        /// The crate's own header, so a case cannot drift from the layout it is testing.
-        #[must_use]
-        pub fn empty(person: u64, peer: u64) -> Vec<u8> {
-            crate::peer::audit::empty(Budgets { person, peer })
-        }
-
-        pub fn open(root: &std::path::Path) -> Result<AuditLog, AuditError> {
-            AuditLog::open(root)
-        }
-
-        pub fn open_with(
-            root: &std::path::Path,
-            person: u64,
-            peer: u64,
-        ) -> Result<AuditLog, AuditError> {
-            AuditLog::open_with(root, Budgets { person, peer })
-        }
-
-        /// The faults the open handle holds for the log's own files, as the machine's report sees
-        /// them.
-        #[must_use]
-        pub fn damage(log: &AuditLog) -> Vec<AuditError> {
-            log.damage()
-        }
-    }
-
     /// Attach the rights the manager issues the default through, as the machine does.
     pub mod connect {
         use crate::peer::connect::{Connections, Traffic};
@@ -459,7 +421,6 @@ pub mod peer {
 
         use quinn::Runtime;
 
-        use crate::peer::audit::AuditLog;
         use crate::peer::messages::{Answer, Deliveries, MessageError, Messages};
         use crate::peer::moment::Moment;
         use crate::peer::record::RecordStore;
@@ -468,7 +429,6 @@ pub mod peer {
         pub fn open(
             root: &Path,
             records: RecordStore,
-            audit: AuditLog,
             floor: Arc<dyn Floor>,
             moment: Arc<dyn Moment>,
             deliveries: Option<Arc<dyn Deliveries>>,
@@ -477,7 +437,6 @@ pub mod peer {
             Messages::open(
                 root,
                 records,
-                audit,
                 floor,
                 moment,
                 deliveries,
@@ -540,7 +499,6 @@ pub mod peer {
 
     /// A product asks no question itself; the rig drives the decision to witness it.
     pub mod rights {
-        use crate::peer::audit::AuditLog;
         use crate::peer::record::RecordStore;
 
         use crate::peer::rights::decision::{Decision, Question};
@@ -573,10 +531,9 @@ pub mod peer {
         #[must_use]
         pub fn new(
             records: RecordStore,
-            audit: AuditLog,
             moment: std::sync::Arc<dyn crate::peer::moment::Moment>,
         ) -> Rights {
-            Rights::new(records, audit, Supplies::ALL, moment)
+            Rights::new(records, Supplies::ALL, moment)
         }
 
         #[must_use]
@@ -585,11 +542,6 @@ pub mod peer {
             now: crate::peer::record::Timestamp,
         ) -> crate::peer::access::Standing {
             right.standing(now)
-        }
-
-        #[must_use]
-        pub const fn audit(rights: &Rights) -> &AuditLog {
-            rights.audit()
         }
     }
 

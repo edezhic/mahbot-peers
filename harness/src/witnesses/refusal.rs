@@ -8,11 +8,10 @@ use mahbot_peers::internals::beacon::{BeaconError, Refusal as BeaconRefusal};
 use mahbot_peers::internals::identity::access::{symbolic_link, unreadable_access};
 use mahbot_peers::internals::peer::ConnectFailure;
 use mahbot_peers::peer::{
-    ActionAnswer, ActionError, ActionMalformed, AuditError, Capability, DropReason, FactError,
-    FolderError, FramingFault, Label, LabelError, MAX_FOLDER_ENTRIES, MAX_LIVE_STREAMS,
-    MessageError, MessageMalformed, Pair, PairError, RecordError, RecordMalformed, Refusal,
-    RefusedReason, Retry, RightsError, Step, StreamError, TempDirError, Timestamp, TransportError,
-    TunnelReason,
+    ActionAnswer, ActionError, ActionMalformed, Capability, FactError, FolderError, FramingFault,
+    Label, LabelError, MAX_FOLDER_ENTRIES, MAX_LIVE_STREAMS, MessageError, MessageMalformed, Pair,
+    PairError, RecordError, RecordMalformed, Refusal, Retry, RightsError, Step, StreamError,
+    TempDirError, Timestamp, TransportError, TunnelReason,
 };
 
 use super::support::StrErr;
@@ -31,7 +30,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
     let io_error = || io::Error::other("the operating system refused");
 
     let record = || RecordError::RootMissing { path: path() };
-    let audit = || AuditError::RootMissing { path: path() };
     let rights = || RightsError::NotSupplied {
         capability: Capability::WORK,
     };
@@ -128,7 +126,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             MessageError::Busy { peer },
             MessageError::Delivery { peer },
             MessageError::Record(record()),
-            MessageError::Audit(audit()),
             MessageError::Rights(rights()),
             MessageError::Frame {
                 reason: FramingFault::Truncated,
@@ -195,7 +192,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             },
             ActionError::Execution { peer },
             ActionError::Record(record()),
-            ActionError::Audit(audit()),
             ActionError::Rights(rights()),
             ActionError::Frame {
                 reason: FramingFault::Magic,
@@ -209,7 +205,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
         vec![
             FolderError::Refused(refused()),
             FolderError::Record(record()),
-            FolderError::Audit(audit()),
             FolderError::Rights(rights()),
             FolderError::RefusedByPeer {
                 step: Step::Right,
@@ -281,7 +276,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             },
             StreamError::Malformed,
             StreamError::Record(record()),
-            StreamError::Audit(audit()),
             StreamError::Rights(rights()),
         ],
         StreamError::person_can_help,
@@ -291,7 +285,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
         "RightsError",
         vec![
             RightsError::Record(record()),
-            RightsError::Audit(audit()),
             RightsError::Refused(refused()),
             RightsError::Paced(Refusal::Momentary {
                 detail: "a paced record read".to_owned(),
@@ -332,7 +325,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
 
     for (what, answer) in [
         ("a missing storage root", record().person_can_help()),
-        ("a missing storage root's log", audit().person_can_help()),
         (
             "a body past the cap",
             MessageError::Body {
@@ -349,16 +341,8 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             "a label the host passed that no person can be shown",
             LabelError::Empty.person_can_help(),
         ),
-        (
-            "a message the receiver refused",
-            RefusedReason::Rights.person_can_help(),
-        ),
         ("a product's refusal", Refusal::Product.person_can_help()),
         ("the product step", Step::Product.person_can_help()),
-        (
-            "a product's message refusal",
-            RefusedReason::Product.person_can_help(),
-        ),
         (
             "a product-refused folder operation",
             FolderError::RefusedByProduct.person_can_help(),
@@ -596,16 +580,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
         Some(true),
     )?;
     answers(
-        "an unrecorded action",
-        ActionAnswer::NotRecorded {
-            retry: Retry::After(Duration::from_secs(2)),
-        },
-        |answer| answer.retry().unwrap_or(Retry::Never),
-        |answer| answer.person_can_help().unwrap_or(false),
-        Retry::After(Duration::from_secs(2)),
-        Some(true),
-    )?;
-    answers(
         "an unauthorised folder operation",
         FolderError::Unauthorised {
             retry: Retry::After(Duration::from_secs(2)),
@@ -641,29 +615,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
         Retry::Now,
         Some(false),
     )?;
-    for (what, reason, want) in [
-        ("a right refusal", RefusedReason::Rights, Retry::Never),
-        ("a product refusal", RefusedReason::Product, Retry::Never),
-        (
-            "an unreadable message",
-            RefusedReason::Unreadable,
-            Retry::Never,
-        ),
-    ] {
-        if reason.retry() != want {
-            return Err(format!(
-                "{what} answers retry {:?}, not {want:?}",
-                reason.retry()
-            ));
-        }
-    }
-    if DropReason::TrustWithdrawn.retry() != Retry::Never {
-        return Err(format!(
-            "a withdrawn trust answers retry {:?}, not {:?}",
-            DropReason::TrustWithdrawn.retry(),
-            Retry::Never
-        ));
-    }
     for (what, reason, want) in [
         (
             "a tunnel at capacity",
@@ -743,17 +694,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             },
             ActionError::retry,
             ActionError::person_can_help,
-            Retry::Never,
-            Some(true),
-        )?;
-        answers(
-            "an audit write the OS refused",
-            AuditError::Io {
-                path: path(),
-                source: io_of(),
-            },
-            AuditError::retry,
-            AuditError::person_can_help,
             Retry::Never,
             Some(true),
         )?;

@@ -16,8 +16,7 @@ use mahbot_peers::internals::keyfile;
 use mahbot_peers::internals::peer::RecordStore;
 use mahbot_peers::peer::paths;
 use mahbot_peers::peer::{
-    Actions, AuditError, AuditLog, Deliveries, Executor, Floor, Limits, Messages, Moment,
-    RecordError,
+    Actions, Deliveries, Executor, Floor, Limits, Messages, Moment, RecordError,
 };
 use tempfile::TempDir;
 
@@ -93,17 +92,6 @@ impl Root {
             path: self.dir.path().to_owned(),
         })?;
         RecordStore::open(self.dir.path(), Limits::default())
-    }
-
-    pub(crate) fn audit(&self) -> Result<AuditLog, String> {
-        self.audit_typed().map_err(|error| error.to_string())
-    }
-
-    pub(crate) fn audit_typed(&self) -> Result<AuditLog, AuditError> {
-        self.ensure_alive().map_err(|_| AuditError::RootMissing {
-            path: self.dir.path().to_owned(),
-        })?;
-        mahbot_peers::internals::peer::audit::open(self.dir.path())
     }
 
     /// The record's own module names the file, so this works on a record the store would refuse.
@@ -215,7 +203,6 @@ impl Root {
     pub(crate) fn messages(
         &self,
         records: RecordStore,
-        audit: AuditLog,
         floor: Arc<dyn Floor>,
         moment: Arc<dyn Moment>,
         deliveries: Arc<dyn Deliveries>,
@@ -225,7 +212,6 @@ impl Root {
         mahbot_peers::internals::peer::messages::open(
             self.dir.path(),
             records,
-            audit,
             floor,
             moment,
             Some(deliveries),
@@ -354,7 +340,6 @@ impl Root {
     pub(crate) fn actions(
         &self,
         records: RecordStore,
-        audit: AuditLog,
         floor: Arc<dyn Floor>,
         moment: Arc<dyn Moment>,
         executor: Arc<dyn Executor>,
@@ -364,7 +349,6 @@ impl Root {
         mahbot_peers::internals::peer::actions::open(
             self.dir.path(),
             records,
-            audit,
             floor,
             moment,
             executor,
@@ -403,47 +387,6 @@ impl Root {
     #[cfg(unix)]
     pub(crate) fn replace_action_dir_with_a_link(&self) -> io::Result<()> {
         self.replace_store_dir_with_a_link(&ACTIONS_STORE)
-    }
-
-    pub(crate) fn read_audit(&self) -> io::Result<Vec<u8>> {
-        self.read(&self.audit_name()?)
-    }
-
-    pub(crate) fn write_audit(&self, bytes: &[u8]) -> io::Result<()> {
-        self.write(&self.audit_name()?, bytes)
-    }
-
-    pub(crate) fn replace_audit_with_a_directory(&self) -> io::Result<()> {
-        self.replace_with_a_directory(&self.audit_name()?)
-    }
-
-    pub(crate) fn remove_audit(&self) -> io::Result<()> {
-        self.ensure_alive()?;
-        fs::remove_file(self.resolve(&self.audit_name()?)?)
-    }
-    #[cfg(unix)]
-    pub(crate) fn set_audit_mode(&self, mode: u32) -> io::Result<()> {
-        let path = self.resolve(&self.audit_name()?)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))
-    }
-
-    pub(crate) fn restore_audit(&self, bytes: &[u8]) -> io::Result<()> {
-        let path = self.resolve(&self.audit_name()?)?;
-        self.ensure_alive()?;
-        fs::remove_dir(path)?;
-        self.write_audit(bytes)
-    }
-
-    fn replace_with_a_directory(&self, name: &str) -> io::Result<()> {
-        let path = self.resolve(name)?;
-        self.ensure_alive()?;
-        fs::remove_file(&path)?;
-        fs::create_dir(&path)
-    }
-
-    pub(crate) fn audit_name(&self) -> io::Result<String> {
-        self.ensure_alive()?;
-        self.relative(&paths::audit(self.dir.path()))
     }
 
     fn relative(&self, path: &Path) -> io::Result<String> {

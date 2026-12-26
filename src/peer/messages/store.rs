@@ -574,9 +574,9 @@ impl MessageStore {
     }
 
     /// Take one offered message: hand it to `deliver`, then remember it if the caller kept it. A
-    /// product refusal is reported as [`Outcome::Refused`]; the caller audits it and then calls
-    /// [`MessageStore::note_refused`] before answering. It runs with no lock held, so a slow
-    /// caller delays that peer's later messages only.
+    /// product refusal is reported as [`Outcome::Refused`]; the caller emits its refusal event and
+    /// then calls [`MessageStore::note_refused`] before answering. It runs with no lock held, so a
+    /// slow caller delays that peer's later messages only.
     pub(crate) fn accept(
         &self,
         sender: &PeerId,
@@ -708,47 +708,24 @@ impl MessageStore {
         })
     }
 
-    /// Drop every queued message for a withdrawn peer, recording them before the removal: the
-    /// removal re-reads the queue, so an entry may name a message that went in between, never a
-    /// silent drop.
-    pub(crate) fn drop_queue(
-        &self,
-        peer: &PeerId,
-        record: impl FnOnce(&[Envelope]),
-    ) -> Result<usize, MessageError> {
+    /// Drop every queued message for a withdrawn peer, returning the envelopes it removed: a
+    /// message queued after the removal is kept for the next sweep, never dropped silently.
+    pub(crate) fn drop_queue(&self, peer: &PeerId) -> Result<Vec<Envelope>, MessageError> {
         if !self.files.present(peer).map_err(fault)? {
             self.forget_cached(peer);
-            return Ok(0);
+            return Ok(Vec::new());
         }
-        // The snapshot takes the file lock, then gives it back before the audit log is written: a
-        // log that will not take its lock must not keep bodies on disk.
-        let dropped: Vec<Envelope> = {
-            let _held = self.lock(peer)?;
-            self.with_cached(peer, |cached| {
-                Ok(cached.file.queued.iter().map(Queued::envelope).collect())
-            })?
-        };
-        if dropped.is_empty() {
-            return Ok(0);
-        }
-        record(&dropped);
-        let ids: Vec<EnvelopeId> = dropped.iter().map(Envelope::id).collect();
         let _held = self.lock(peer)?;
         self.with_cached(peer, |cached| {
-            let present: Vec<EnvelopeId> = ids
-                .iter()
-                .copied()
-                .filter(|id| cached.file.queued.iter().any(|queued| queued.id == *id))
-                .collect();
-            cached
-                .file
-                .queued
-                .retain(|queued| !ids.contains(&queued.id));
-            let removed = present.len();
-            if removed == 0 {
-                return Ok(0);
+            if cached.file.queued.is_empty() {
+                return Ok(Vec::new());
             }
-            let records: Vec<u8> = present.iter().flat_map(|id| removed_record(*id)).collect();
+            let removed: Vec<Envelope> = cached.file.queued.iter().map(Queued::envelope).collect();
+            let records: Vec<u8> = removed
+                .iter()
+                .flat_map(|envelope| removed_record(envelope.id()))
+                .collect();
+            cached.file.queued.clear();
             cached.publish_entries();
             self.commit(peer, cached, &records)?;
             Ok(removed)

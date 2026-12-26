@@ -13,9 +13,7 @@ use std::time::Duration;
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::internals::identity::{Identity, PeerId};
 use mahbot_peers::internals::peer::RecordStore;
-use mahbot_peers::peer::{
-    Actions, AuditError, AuditLog, Executor, Floor, Moment, RecordError, Rights,
-};
+use mahbot_peers::peer::{Actions, Executor, Floor, Moment, RecordError, Rights};
 
 use crate::connect::Unclaimed;
 use crate::link::{Link, LinkedSocket};
@@ -130,16 +128,11 @@ impl Machine {
         self.root.records_with(limits)
     }
 
-    pub fn audit(&self) -> Result<mahbot_peers::peer::AuditLog, String> {
-        self.root.audit()
-    }
-
-    /// The rights handle over this machine's records and log, and the layer clock it reads.
+    /// The rights handle over this machine's records, and the layer clock it reads.
     pub fn rights_with_moment(&self) -> Result<(Rights, Arc<SimMoment>), String> {
         let moment = layer_moment(self.clock.clone());
         let rights = mahbot_peers::internals::peer::rights::new(
             self.records.clone(),
-            self.audit()?,
             Arc::clone(&moment) as Arc<dyn Moment>,
         );
         Ok((rights, moment))
@@ -157,7 +150,6 @@ impl Machine {
     ) -> Result<mahbot_peers::peer::Messages, String> {
         self.root.messages(
             self.records.clone(),
-            self.audit()?,
             floor,
             moment,
             deliveries,
@@ -173,7 +165,6 @@ impl Machine {
     ) -> Result<Actions, String> {
         self.root.actions(
             self.records.clone(),
-            self.audit()?,
             floor,
             moment,
             executor,
@@ -287,37 +278,8 @@ pub struct Storage<'a> {
 }
 
 impl<'a> Storage<'a> {
-    pub fn audit(&self) -> Result<AuditLog, AuditError> {
-        self.root.audit_typed()
-    }
-
     pub fn records_typed(&self) -> Result<RecordStore, RecordError> {
         self.root.records_typed()
-    }
-
-    pub fn read_audit(&self) -> io::Result<Vec<u8>> {
-        self.root.read_audit()
-    }
-
-    pub fn write_audit(&self, bytes: &[u8]) -> io::Result<()> {
-        self.root.write_audit(bytes)
-    }
-
-    /// A hard fault rather than the cap's refusal, so the next append is refused by the filesystem.
-    pub fn replace_audit_with_a_directory(&self) -> io::Result<()> {
-        self.root.replace_audit_with_a_directory()
-    }
-    pub fn restore_audit(&self, bytes: &[u8]) -> io::Result<()> {
-        self.root.restore_audit(bytes)
-    }
-
-    pub fn remove_audit(&self) -> io::Result<()> {
-        self.root.remove_audit()
-    }
-
-    #[cfg(unix)]
-    pub fn set_audit_mode(&self, mode: u32) -> io::Result<()> {
-        self.root.set_audit_mode(mode)
     }
 
     /// The record's own module names the file, so a case never spells a record's path.

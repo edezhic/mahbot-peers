@@ -8,10 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::internals::beacon::Introduction;
 use mahbot_peers::internals::identity::{
-    ENCRYPTION_SECRET_LEN, Identity, PUBLIC_KEY_LEN, PublicKey, SEED_LEN, sealed_key,
+    ENCRYPTION_SECRET_LEN, Identity, PUBLIC_KEY_LEN, PeerId, PublicKey, SEED_LEN, sealed_key,
 };
 use mahbot_peers::internals::keyfile::{self, KeyFileError, Malformed};
-use mahbot_peers::internals::peer::audit::{self, PEER_BUDGET, PERSON_BUDGET};
 use mahbot_peers::internals::peer::{RecordStore, staging_scope};
 use mahbot_peers::peer::paths;
 use mahbot_peers::peer::{
@@ -202,6 +201,7 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
         fs::create_dir_all(state_root.path().join(dir)).str_err()?;
         fs::write(state_root.path().join(dir).join(name), bytes).str_err()?;
     }
+    // An audit log left behind by an older build is inert and is not identity-owned state.
     fs::write(state_root.path().join("audit.log"), b"an audit entry").str_err()?;
     let refusal = match open(state_root.path()) {
         Err(error) => error,
@@ -215,7 +215,7 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
     let state_resolved = fs::canonicalize(state_root.path()).str_err()?;
     let found = match &refusal {
         MachineError::Identity(KeyFileError::StateWithoutKey { root, found })
-            if *root == state_resolved && found.len() == 4 =>
+            if *root == state_resolved && found.len() == 3 =>
         {
             found.clone()
         }
@@ -246,9 +246,7 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
     for dir in ["peers", "messages", "actions"] {
         fs::create_dir_all(fresh.path().join(dir)).str_err()?;
     }
-    for lock in ["peers/lock", "audit.lock"] {
-        root::write_private(&fresh.path().join(lock), b"").str_err()?;
-    }
+    root::write_private(&fresh.path().join("peers/lock"), b"").str_err()?;
     let peer = "1".repeat(64);
     let live_peer = "2".repeat(64);
     let orphan = "3".repeat(64);
@@ -295,7 +293,6 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
     let creation_action_lock = hold("actions/lock")?;
     let always_swept = [
         "peers/.peer.a1B2c3".to_owned(),
-        ".audit.a1B2c3".to_owned(),
         format!("messages/.messages.{peer}.a1B2c3"),
         format!("actions/.actions.{peer}.d4E5f6"),
     ];
@@ -310,11 +307,6 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
     }
     let identity_temp = ".identity.key.a1B2c3";
     root::write_private(&fresh.path().join(identity_temp), b"temporary").str_err()?;
-    root::write_private(
-        &fresh.path().join("audit.log"),
-        &audit::empty(PERSON_BUDGET, PEER_BUDGET),
-    )
-    .str_err()?;
     if let Err(error) = open(fresh.path()) {
         return Err(format!(
             "a root with no key and no identity-owned state did not mint a fresh machine: {error}"
@@ -403,21 +395,24 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
         root::write_private(&staged_root.path().join(lock), b"").str_err()?;
     }
     let staged_temps = [
-        format!(".audit.{staged_scope}.a1B2c3"),
         format!(".peer.{staged_scope}.d4E5f6"),
         format!(".messages.{staged_peer}.{staged_scope}.g7H8i9"),
         format!(".actions.{staged_peer}.{staged_scope}.j1K2l3"),
     ];
     let foreign_temps = [
-        format!(".audit.{other_scope}.x9Y8z7"),
-        ".audit.z9Y8x7".to_owned(),
+        format!(".peer.{other_scope}.x9Y8z7"),
+        ".peer.z9Y8x7".to_owned(),
     ];
     for name in staged_temps.iter().chain(&foreign_temps) {
         root::write_private(&staging.path().join(name), b"temporary").str_err()?;
     }
     let staged_identity_temp = format!(".identity.key.{staged_scope}.m4N5o6");
     root::write_private(&staging.path().join(&staged_identity_temp), b"temporary").str_err()?;
-    root::write_private(&staged_root.path().join(".audit.p7Q8r9"), b"temporary").str_err()?;
+    root::write_private(
+        &staged_root.path().join("peers").join(".peer.p7Q8r9"),
+        b"temporary",
+    )
+    .str_err()?;
     if let Err(error) = open_with_temp(staged_root.path(), staging.path()) {
         return Err(format!(
             "an open with a configured temporary directory failed: {error}"
@@ -440,7 +435,12 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
             ));
         }
     }
-    if staged_root.path().join(".audit.p7Q8r9").exists() {
+    if staged_root
+        .path()
+        .join("peers")
+        .join(".peer.p7Q8r9")
+        .exists()
+    {
         return Err(
             "the open with a temporary directory stopped sweeping the default place".to_owned(),
         );
@@ -565,18 +565,21 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
         }
         fs::remove_file(&link).str_err()?;
         std::os::unix::fs::symlink(elsewhere.path(), &link).str_err()?;
-        // The running machine keeps the target it resolved at open: a damaged audit log in that
-        // target is seen, not the retargeted link's fresh one.
-        let audit_at = target.path().join("audit.log");
-        let original = fs::read(&audit_at).str_err()?;
-        fs::write(&audit_at, b"not an audit log").str_err()?;
-        if machine.audit().entries().is_ok() {
+        // The running machine keeps the target it resolved at open: a damaged peer record in that
+        // target is seen, not the retargeted link's fresh root.
+        let probe_hex = "1".repeat(64);
+        let probe_id = PeerId::from_hex(&probe_hex).ok_or("a peer id is 64 hex digits")?;
+        let probe = Fingerprint::from_hex(&probe_hex).ok_or("a fingerprint is 64 hex digits")?;
+        fs::create_dir_all(paths::records(target.path())).str_err()?;
+        let record_at = paths::record(target.path(), &probe_id);
+        root::write_private(&record_at, b"not a record").str_err()?;
+        if machine.claim(&probe).is_ok() {
             return Err(
-                "the machine read the retargeted link's audit log, not its resolved target"
+                "the machine read the retargeted link's record store, not its resolved target"
                     .to_owned(),
             );
         }
-        fs::write(&audit_at, &original).str_err()?;
+        fs::remove_file(&record_at).str_err()?;
         if machine.identity() != fingerprint {
             return Err("retargeting the link changed the running machine's identity".to_owned());
         }

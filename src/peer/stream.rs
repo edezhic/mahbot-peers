@@ -353,13 +353,22 @@ async fn read_answer(
 
 pub(crate) async fn write_reply(
     runtime: &dyn Runtime,
-    mut send: SendStream,
+    send: SendStream,
     bytes: &[u8],
     budget: Duration,
 ) {
-    if write_whole(runtime, &mut send, bytes, budget).await {
-        let _ = send.finish();
-    }
+    let _ = write_reply_sent(runtime, send, bytes, budget).await;
+}
+
+/// Write one reply frame and finish the stream; answers whether both succeeded.
+#[must_use]
+pub(crate) async fn write_reply_sent(
+    runtime: &dyn Runtime,
+    mut send: SendStream,
+    bytes: &[u8],
+    budget: Duration,
+) -> bool {
+    write_whole(runtime, &mut send, bytes, budget).await && send.finish().is_ok()
 }
 
 /// One ending reaches whoever started them: the tunnel's watcher joins two finite futures the same

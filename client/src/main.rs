@@ -26,9 +26,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{
-    AuditError, BeaconConfig, Binding, Capability, Confirmation, Label, Machine, MachineConfig,
-    MachineState, Moment, NoFloor, Opening, Outcome, Pair, PairError, PairedPeer, Peer, PeerState,
-    Person, PersonName, Recovery, Refusal, Timestamp,
+    BeaconConfig, Binding, Capability, Confirmation, Label, Machine, MachineConfig, MachineState,
+    Moment, NoFloor, Opening, Outcome, Pair, PairError, PairedPeer, Peer, PeerState, Person,
+    PersonName, Recovery, Refusal, Timestamp,
 };
 use quinn::{Runtime, TokioRuntime};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -36,10 +36,6 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 const TICK: Duration = Duration::from_secs(2);
-
-const AUDIT_FIRST_ROWS: usize = 20;
-
-const AUDIT_EVERY: u32 = 5;
 
 const PAIR_WAIT: Duration = Duration::from_secs(300);
 
@@ -50,7 +46,7 @@ const SOCKET_BUFFER: usize = 4 * 1024 * 1024;
 
 const USAGE: &str = "\
 usage: mahbot-peers-client --root DIR --label LABEL --listen ADDR:PORT
-                           [--beacon ADDR:PORT --pin FINGERPRINT]
+                           [--beacon ADDR:PORT --pin FINGERPRINT] [--events FILE]
 ";
 
 fn main() -> ExitCode {
@@ -67,6 +63,9 @@ fn main() -> ExitCode {
         }
     };
     if let Err(error) = check_directories(&invocation) {
+        return fail(error);
+    }
+    if let Err(error) = install_events(invocation.events.as_deref()) {
         return fail(error);
     }
     // A mistake the operator can mend without the network is settled before the fetch.
@@ -102,6 +101,108 @@ fn say(error: &impl std::fmt::Display) {
     println!("{}", console::escaped(error));
 }
 
+/// Install the one subscriber: the library's events on the console and, when asked, appended to a
+/// file. The library itself owns no destination.
+fn install_events(path: Option<&Path>) -> Result<(), String> {
+    use tracing_subscriber::filter::{LevelFilter, Targets};
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    let filter = Targets::new().with_target("mahbot_peers", LevelFilter::INFO);
+    let console = tracing_subscriber::fmt::layer()
+        .with_writer(std::io::stdout)
+        .with_ansi(false)
+        .fmt_fields(EscapedFields);
+    let file = match path {
+        Some(path) => {
+            use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|error| {
+                    format!(
+                        "the events file {} could not be opened: {error}",
+                        path.display()
+                    )
+                })?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|error| {
+                    format!(
+                        "the events file {} could not be made private: {error}",
+                        path.display()
+                    )
+                })?;
+            Some(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(Mutex::new(file))
+                    .with_ansi(false)
+                    .fmt_fields(EscapedFields),
+            )
+        }
+        None => None,
+    };
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(console)
+        .with(file)
+        .try_init()
+        .map_err(|error| format!("the events subscriber could not be installed: {error}"))
+}
+
+/// Format each event field with every control character escaped, so a far-side refusal's wording
+/// cannot forge a line or move the cursor in the client's output.
+struct EscapedFields;
+
+impl<'writer> tracing_subscriber::fmt::FormatFields<'writer> for EscapedFields {
+    fn format_fields<R: tracing_subscriber::field::RecordFields>(
+        &self,
+        writer: tracing_subscriber::fmt::format::Writer<'writer>,
+        fields: R,
+    ) -> std::fmt::Result {
+        let mut visitor = EscapedVisitor {
+            writer,
+            first: true,
+            result: Ok(()),
+        };
+        fields.record(&mut visitor);
+        visitor.result
+    }
+}
+
+struct EscapedVisitor<'writer> {
+    writer: tracing_subscriber::fmt::format::Writer<'writer>,
+    first: bool,
+    result: std::fmt::Result,
+}
+
+impl EscapedVisitor<'_> {
+    fn write(&mut self, field: &tracing::field::Field, value: &str) {
+        if self.result.is_err() {
+            return;
+        }
+        let pad = if self.first {
+            self.first = false;
+            ""
+        } else {
+            " "
+        };
+        self.result = write!(self.writer, "{pad}{}={value}", field.name());
+    }
+}
+
+impl tracing::field::Visit for EscapedVisitor<'_> {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.write(field, &console::escaped(value));
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.write(field, &console::escaped(format_args!("{value:?}")));
+    }
+}
+
 enum Arguments {
     Help,
     Run(Invocation),
@@ -112,6 +213,7 @@ struct Invocation {
     label: Label,
     listen: SocketAddr,
     beacon: Option<BeaconConfig>,
+    events: Option<PathBuf>,
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Arguments, String> {
@@ -120,6 +222,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Arguments, Strin
     let mut listen = None;
     let mut beacon = None;
     let mut pin = None;
+    let mut events = None;
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "-h" | "--help" => return Ok(Arguments::Help),
@@ -161,6 +264,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Arguments, Strin
                     .ok_or_else(|| format!("--pin is not 64 lowercase hex characters: {text}"))?;
                 set(&mut pin, fingerprint, "--pin")?;
             }
+            "--events" => {
+                let text = value(&mut args, "--events")?;
+                set(&mut events, PathBuf::from(text), "--events")?;
+            }
             other => {
                 return Err(format!("{other} is not an argument this client takes"));
             }
@@ -179,6 +286,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Arguments, Strin
         label,
         listen,
         beacon,
+        events,
     }))
 }
 
@@ -632,11 +740,8 @@ fn report_pair(outcome: Result<Outcome, PairError>) {
 async fn tick(machine: Arc<Machine>, mut printed: String) {
     let mut ticks = tokio::time::interval(TICK);
     let running: Arc<Mutex<BTreeSet<Fingerprint>>> = Arc::new(Mutex::new(BTreeSet::new()));
-    let mut rows: Option<u64> = None;
-    let mut round: u32 = 0;
     loop {
         ticks.tick().await;
-        round = round.wrapping_add(1);
         let state = machine.state();
         let shown = shown_peers(&machine, &state);
         start_loops(&shown, &running);
@@ -644,9 +749,6 @@ async fn tick(machine: Arc<Machine>, mut printed: String) {
         if block != printed {
             print!("{block}");
             printed = block;
-        }
-        if round.is_multiple_of(AUDIT_EVERY) {
-            tail_audit(&machine, &mut rows);
         }
     }
 }
@@ -733,63 +835,4 @@ fn status_block(state: &MachineState, shown: &[Shown]) -> String {
     let mut text = lines.join("\n");
     text.push('\n');
     text
-}
-
-fn read_audit<T>(result: Result<T, AuditError>, complained: &mut bool) -> Option<T> {
-    match result {
-        Ok(value) => Some(value),
-        Err(error) => {
-            if !*complained {
-                *complained = true;
-                println!(
-                    "audit: the log could not be read: {}",
-                    console::escaped(&error)
-                );
-            }
-            None
-        }
-    }
-}
-
-/// `rows` is the total-ever count of audit rows already accounted for — printed plus the baseline
-/// the first tick deliberately skips — so compaction cannot make a row print twice or vanish.
-fn tail_audit(machine: &Machine, rows: &mut Option<u64>) {
-    let audit = machine.audit();
-    let mut complained = false;
-    let Some(before) = read_audit(audit.removed(), &mut complained) else {
-        return;
-    };
-    let Some(mut entries) = read_audit(audit.entries(), &mut complained) else {
-        return;
-    };
-    let Some(mut removed) = read_audit(audit.removed(), &mut complained) else {
-        return;
-    };
-    if before != removed {
-        // Compaction landed between the two reads; one fresh snapshot is accepted as it stands.
-        let Some(fresh) = read_audit(audit.entries(), &mut complained) else {
-            return;
-        };
-        let Some(after) = read_audit(audit.removed(), &mut complained) else {
-            return;
-        };
-        entries = fresh;
-        removed = after;
-    }
-    let removed = removed.person + removed.peer;
-    let total = removed + entries.len() as u64;
-    let start = match *rows {
-        Some(already) if already <= total => already.saturating_sub(removed),
-        Some(_) => entries.len() as u64,
-        None => entries.len().saturating_sub(AUDIT_FIRST_ROWS) as u64,
-    };
-    let start = usize::try_from(start)
-        .unwrap_or(usize::MAX)
-        .min(entries.len());
-    for entry in &entries[start..] {
-        if let Some(line) = console::audit_line(entry) {
-            println!("{line}");
-        }
-    }
-    *rows = Some(total);
 }

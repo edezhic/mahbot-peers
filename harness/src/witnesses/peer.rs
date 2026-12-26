@@ -13,11 +13,11 @@ use mahbot_peers::internals::peer::pair::{
 };
 use mahbot_peers::internals::peer::presence::{coordination_generation, route as route_push};
 use mahbot_peers::internals::peer::{
-    COMPARISON_SYMBOLS, Capability, Confirmation, ConnectFailure, Issuer, Label, Limits,
-    LimitsError, MAX_LABEL_BYTES, MAX_PUSH_SENDERS, MAX_STRANGER_HELD, NotTrustedCause,
-    PROTOCOL_VERSION, Pair, Person, PersonName, Presence, RecordError, RecordMalformed,
-    RecordStore, Recovery, Retry, RightsError, SENDER_PUSH_BURST, STRANGER_PUSH_BURST, StopCause,
-    Timestamp, coordination_payload, held_candidates,
+    COMPARISON_SYMBOLS, Capability, Confirmation, ConnectFailure, Label, Limits, LimitsError,
+    MAX_LABEL_BYTES, MAX_PUSH_SENDERS, MAX_STRANGER_HELD, NotTrustedCause, PROTOCOL_VERSION, Pair,
+    Person, PersonName, Presence, RecordError, RecordMalformed, RecordStore, Recovery, Retry,
+    SENDER_PUSH_BURST, STRANGER_PUSH_BURST, StopCause, Timestamp, coordination_payload,
+    held_candidates,
 };
 use mahbot_peers::peer::Refusal;
 
@@ -1909,7 +1909,6 @@ pub(crate) fn pairing_closes_after_three_rejections() -> Result<(), String> {
         drop(managed);
         mahbot_peers::internals::peer::rights::new(
             left_store.clone(),
-            left.audit()?,
             crate::messages::layer_moment(left.clock.clone()),
         )
         .clear_attempt_lock(&right.fingerprint(), person("egor")?)
@@ -2498,76 +2497,6 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
             return Err("three dropped rejections did not close the pair".to_owned());
         }
 
-        // A binding commits with the pair: when the audit row the default needs cannot be written,
-        // nothing is recorded as paired and no record file is left; once repaired, the pair, its
-        // binding and the default right land together.
-        let left = sim.machine().map_err(io_error)?;
-        let right = sim.machine().map_err(io_error)?;
-        let left_runner =
-            crate::runner::Runner::bare(&sim, Some(&live), &left, Some(pairing::binding("left")?))?;
-        let right_runner = crate::runner::Runner::bare(
-            &sim,
-            Some(&live),
-            &right,
-            Some(pairing::binding("right")?),
-        )?;
-        left_runner.run();
-        right_runner.run();
-        pairing::registered(&sim, &left_runner, &right_runner).await?;
-        left.storage()
-            .write_audit(b"not an audit log")
-            .map_err(io_error)?;
-        let (left_outcome, _right_outcome) = within(&sim, PAIRING_BUDGET, async {
-            tokio::join!(
-                left_runner
-                    .machine
-                    .pair(Opening::Initiate(right.fingerprint()), Shown::accepting()),
-                right_runner
-                    .machine
-                    .pair(Opening::Respond, Shown::accepting()),
-            )
-        })
-        .await?;
-        if !matches!(left_outcome, Err(PairError::Rights(RightsError::Audit(_)))) {
-            return Err(format!(
-                "a failed binding commit ended {left_outcome:?}, not an audit refusal"
-            ));
-        }
-        if left.records().is_paired(&right.fingerprint())
-            || left
-                .storage()
-                .record_exists(&right.fingerprint())
-                .map_err(io_error)?
-        {
-            return Err("a failed binding commit still recorded the pair".to_owned());
-        }
-        left.storage().remove_audit().map_err(io_error)?;
-        pairing::ceremony(
-            &sim,
-            &left_runner,
-            &right_runner,
-            &right,
-            Shown::accepting(),
-            Shown::accepting(),
-        )
-        .await?;
-        let record = left
-            .records()
-            .reread(&right.fingerprint())
-            .str_err()?
-            .ok_or("the repaired pairing recorded no pair")?;
-        if !record.is_paired() || record.binding().is_none() {
-            return Err("the repaired pairing did not record the pair and its binding".to_owned());
-        }
-        let Some(pair) = record.pair() else {
-            return Err("the repaired pairing recorded no binding".to_owned());
-        };
-        if record
-            .right(&pair, Capability::WRITE)
-            .is_none_or(|right| right.issuer() != &Issuer::Default)
-        {
-            return Err("the repaired pairing did not issue the default write right".to_owned());
-        }
         Ok(())
     })
 }

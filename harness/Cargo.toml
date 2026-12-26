@@ -18,3 +18,4 @@ rustls.workspace = true
 tokio = { version = "1.54", default-features = false, features = ["rt", "macros"] }
 aws-lc-rs.workspace = true
 tempfile = "3"
+tracing.workspace = true

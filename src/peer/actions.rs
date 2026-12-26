@@ -34,9 +34,9 @@ use crate::hex;
 use crate::identity::Fingerprint;
 use crate::peer::FramingFault;
 use crate::peer::access::{Pair, Right};
-use crate::peer::audit::{Act, AuditError, AuditLog, Entry};
 use crate::peer::budget::{BUDGET_RETRY, Budget, Charge, Direction};
 use crate::peer::connect::{Connections, DIAL_BUDGET, REQUEST_RECORD_READ, Traffic, Unvouched};
+use crate::peer::event;
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp};
 use crate::peer::refusal::Refusal;
@@ -266,10 +266,6 @@ pub enum ActionAnswer {
     /// The journal is full: a new identifier is refused rather than an old one forgotten. Entries
     /// expire with the journal's retention, so a retry later may succeed.
     MemoryFull,
-    /// The execution could not be recorded in the log, so it did not run.
-    NotRecorded {
-        retry: Retry,
-    },
     Busy,
     /// The frame's bytes are not one this build reads, so nothing ran and the identifier is not
     /// spent.
@@ -292,7 +288,7 @@ impl ActionAnswer {
     pub fn retry(&self) -> Option<Retry> {
         match self {
             Self::Ran { .. } | Self::RanNotCarried | Self::AlreadyExecuted | Self::NotRun => None,
-            Self::Refused { retry, .. } | Self::NotRecorded { retry } => Some(*retry),
+            Self::Refused { retry, .. } => Some(*retry),
             Self::NotReady | Self::MemoryFull => Some(Retry::Later),
             Self::Unknown | Self::Unreadable => Some(Retry::Never),
             Self::SlowDown { retry_after } => Some(Retry::After(*retry_after)),
@@ -306,7 +302,7 @@ impl ActionAnswer {
         match self {
             Self::Ran { .. } | Self::RanNotCarried | Self::AlreadyExecuted | Self::NotRun => None,
             Self::Refused { step, .. } => Some(step.person_can_help()),
-            Self::NotReady | Self::Busy | Self::MemoryFull | Self::NotRecorded { .. } => Some(true),
+            Self::NotReady | Self::Busy | Self::MemoryFull => Some(true),
             Self::Unknown | Self::SlowDown { .. } | Self::Unreadable => Some(false),
         }
     }
@@ -334,7 +330,6 @@ impl fmt::Debug for ActionAnswer {
                 .field("retry_after", retry_after)
                 .finish(),
             Self::MemoryFull => f.write_str("MemoryFull"),
-            Self::NotRecorded { .. } => f.write_str("NotRecorded"),
             Self::Busy => f.write_str("Busy"),
             Self::Unreadable => f.write_str("Unreadable"),
         }
@@ -415,14 +410,9 @@ impl Actions {
     /// must fail loudly, not answer an empty memory. `actions/` is created on the first start, and
     /// a peer whose journal is missing beside its lock marker is refused as [`ActionError::Missing`].
     #[cfg_attr(not(feature = "internals"), allow(dead_code))]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one supply per product surface, named at the one call site that wires them"
-    )]
     pub(crate) fn open(
         root: &Path,
         records: RecordStore,
-        audit: AuditLog,
         floor: Arc<dyn Floor>,
         moment: Arc<dyn Moment>,
         executor: Option<Arc<dyn Executor>>,
@@ -432,7 +422,6 @@ impl Actions {
         Self::open_staged(
             root,
             records,
-            audit,
             floor,
             moment,
             executor,
@@ -450,7 +439,6 @@ impl Actions {
     pub(crate) fn open_staged(
         root: &Path,
         records: RecordStore,
-        audit: AuditLog,
         floor: Arc<dyn Floor>,
         moment: Arc<dyn Moment>,
         executor: Option<Arc<dyn Executor>>,
@@ -464,7 +452,7 @@ impl Actions {
             ..Supplies::NONE
         };
         Ok(Self {
-            rights: Rights::new(records, audit, supplies, Arc::clone(&moment)),
+            rights: Rights::new(records, supplies, Arc::clone(&moment)),
             floor,
             moment,
             executor,
@@ -723,69 +711,30 @@ impl Actions {
             }
             Err(error) => return Err(error),
         }
-        // The identifier is remembered before its run, and the execution recorded before it runs.
-        let entry = Entry {
-            at: now,
-            act: Act::ActionExecuted {
-                pair: pair.clone(),
-                capability: right.capability(),
-                id: *id.as_bytes(),
-                issuer: right.issuer().clone(),
-                expires_at: right.expires_at(),
-            },
-        };
-        match self.rights.audit().append(&entry) {
-            Ok(()) => {}
-            // Nothing ran, so the identifier is released and the sender is told why.
-            Err(error @ AuditError::TooLarge { .. }) => {
-                return self
-                    .release_then_answer(
-                        peer,
-                        id,
-                        since,
-                        ActionAnswer::NotRecorded {
-                            retry: error.retry(),
-                        },
-                        send,
-                    )
-                    .await;
-            }
-            Err(error) => {
-                // The log's refusal leaves the round to whoever started it, after the reply.
-                // A memory that cannot be released leaves the identifier spent.
-                let _ = self
-                    .release_then_answer(
-                        peer,
-                        id,
-                        since,
-                        ActionAnswer::NotRecorded {
-                            retry: error.retry(),
-                        },
-                        send,
-                    )
-                    .await;
-                return Err(ActionError::Audit(error));
-            }
-        }
+        // The identifier is remembered before its run, so a repeat is refused even if the run
+        // ends without an answer.
         let execution = Execution {
             peer,
             pair,
             id,
             body: action.into_body(),
         };
-        self.run(execution, since, send, charge).await
+        self.run(execution, &right, since, send, charge).await
     }
 
     /// Run one recorded action and answer exactly once on `send`; the execution's charge is held
-    /// until the run ends, however it ends.
+    /// until the run ends, however it ends. The execution event is emitted only when the executor
+    /// answers `Ran`.
     async fn run(
         &self,
         execution: Execution,
+        right: &Right,
         since: Option<Timestamp>,
         send: SendStream,
         mut charge: Charge,
     ) -> Result<(), ActionError> {
         let peer = execution.peer;
+        let pair = execution.pair.clone();
         let id = execution.id;
         let executor = self
             .executor
@@ -801,6 +750,7 @@ impl Actions {
         .await;
         match ran {
             Some(Ok(Executed::Ran { result })) => {
+                event::action_executed(&pair, right, id);
                 let answer = if result.len() > MAX_RESULT_BYTES || !charge.resize(result.len()) {
                     drop(result);
                     charge.resize(0);
@@ -1078,8 +1028,6 @@ pub enum ActionError {
         peer: Fingerprint,
     },
     Record(RecordError),
-    /// The log refused, in the log's own words.
-    Audit(AuditError),
     Rights(RightsError),
     /// The bytes are not a frame this layer writes; a frame's refusal is the sender's to mend.
     Frame {
@@ -1098,7 +1046,6 @@ impl ActionError {
             Self::Refused(refusal) => refusal.retry(),
             Self::NotSent { .. } | Self::Unprepared { .. } | Self::Busy { .. } => Retry::Now,
             Self::Record(error) => error.retry(),
-            Self::Audit(error) => error.retry(),
             Self::Rights(error) => error.retry(),
             Self::RootMissing { .. }
             | Self::Malformed { .. }
@@ -1119,7 +1066,6 @@ impl ActionError {
             Self::Io { .. } | Self::Busy { .. } => true,
             Self::Refused(refusal) => refusal.retry().possible(),
             Self::Record(error) => error.deferrable(),
-            Self::Audit(error) => error.deferrable(),
             Self::Rights(error) => error.deferrable(),
             Self::Insecure { reason, .. } => !reason.person_can_help(),
             Self::Malformed { .. }
@@ -1191,7 +1137,6 @@ impl fmt::Display for ActionError {
                 "the machine's own code panicked while running an action for {peer}, so the service stopped"
             ),
             Self::Record(error) => write!(f, "the peer's record: {error}"),
-            Self::Audit(error) => write!(f, "the log: {error}"),
             Self::Rights(error) => write!(f, "the decision: {error}"),
             Self::Frame { reason } => {
                 write!(f, "the bytes are not what this layer writes: {reason}")
@@ -1205,7 +1150,6 @@ impl std::error::Error for ActionError {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::Record(error) => Some(error),
-            Self::Audit(error) => Some(error),
             Self::Rights(error) => Some(error),
             Self::Untraced { source, .. } => Some(source.as_ref()),
             Self::RootMissing { .. }
@@ -1249,7 +1193,6 @@ impl ActionError {
         match self {
             Self::Refused(refusal) => refusal.person_can_help(),
             Self::Record(error) => error.person_can_help(),
-            Self::Audit(error) => error.person_can_help(),
             Self::Rights(error) => error.person_can_help(),
             Self::Insecure { reason, .. } => reason.person_can_help(),
             Self::Malformed { reason, .. } => reason.person_can_help(),

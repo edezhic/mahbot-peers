@@ -6,7 +6,7 @@
 //! [`Messages::prune`], and [`Messages::waiting`] reports how long each has waited; `TAKEN_RETENTION`
 //! ages taken identifiers as the backstop that keeps at-least-once delivery bounded. A message is
 //! delivered at least once: `Deliveries::deliver` runs before the identifier is recorded; only a
-//! remembered one suppresses, and a product's refusal drops it at the sender with a refusal row
+//! remembered one suppresses, and a product's refusal drops it at the sender with a refusal event
 //! while a refusal a retry may pass keeps it queued. The right and the floor are settled before the
 //! budget; an offered body is then charged to the peer's shared in-flight budget by its size
 //! before it is read, and a body the budget cannot hold is answered `Throttled` with the shortest
@@ -32,9 +32,9 @@ use crate::identity::Fingerprint;
 use crate::identity::access::Insecurity;
 use crate::peer::MIN_THROTTLE_WAIT;
 use crate::peer::access::{Pair, Right};
-use crate::peer::audit::{Act, AuditError, AuditLog, DropReason, Dropped, Entry, RefusedReason};
 use crate::peer::budget::{BUDGET_RETRY, Budget, Direction};
 use crate::peer::connect::{Connections, TRUST_POLL, Traffic};
+use crate::peer::event;
 use crate::peer::messages::store::{MessageStore, Outcome};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp, Untrusted};
@@ -256,7 +256,8 @@ pub enum Answer {
     Refused {
         retry: Retry,
     },
-    /// The receiving machine's product refused it; the sender drops the message and audits it.
+    /// The receiving machine's product refused it; the sender drops the message and emits a
+    /// refusal event.
     RefusedByProduct,
     Throttled {
         /// How long until the receiver's window turns or its in-flight budget has room, at least
@@ -388,14 +389,9 @@ impl Messages {
     /// must fail loudly, not answer an empty queue. `messages/` is created on the first start, and
     /// a peer whose journal is missing beside its lock marker is refused as [`MessageError::Missing`].
     #[cfg_attr(not(feature = "internals"), allow(dead_code))]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one supply per product surface, named at the one call site that wires them"
-    )]
     pub(crate) fn open(
         root: &Path,
         records: RecordStore,
-        audit: AuditLog,
         floor: Arc<dyn Floor>,
         moment: Arc<dyn Moment>,
         deliveries: Option<Arc<dyn Deliveries>>,
@@ -405,7 +401,6 @@ impl Messages {
         Self::open_staged(
             root,
             records,
-            audit,
             floor,
             moment,
             deliveries,
@@ -423,7 +418,6 @@ impl Messages {
     pub(crate) fn open_staged(
         root: &Path,
         records: RecordStore,
-        audit: AuditLog,
         floor: Arc<dyn Floor>,
         moment: Arc<dyn Moment>,
         deliveries: Option<Arc<dyn Deliveries>>,
@@ -435,7 +429,6 @@ impl Messages {
         // The sink serves "write to me"; `Rights` is built from the same field, so both agree.
         let rights = Rights::new(
             records,
-            audit,
             Supplies {
                 write: deliveries.is_some(),
                 ..Supplies::NONE
@@ -696,26 +689,19 @@ impl Messages {
             .is_some_and(|record| record.is_withdrawn());
         let mut sweep = Sweep::default();
         if withdrawn {
-            sweep.withdrawn = self.store.drop_queue(peer, |dropped| {
-                self.note(now, dropped_acts(peer, dropped));
-            })?;
+            let dropped = self.store.drop_queue(peer)?;
+            for envelope in &dropped {
+                event::message_dropped(peer, envelope.id(), envelope.count(), "trust_withdrawn");
+            }
+            sweep.withdrawn = dropped.len();
         }
         self.store.expire(peer, now)?;
         Ok(sweep)
     }
 
-    /// Write down dropped messages; best effort, and never a reason to keep bodies. The rows are
-    /// already sized to fit the log's entry bound.
-    fn note(&self, at: Timestamp, acts: impl IntoIterator<Item = Act>) {
-        for act in acts {
-            let _ = self.rights.audit().append(&Entry { at, act });
-        }
-    }
-
     /// Apply one offer's answer to the queue, answering whether the head left it. A queue that
     /// cannot be written is not a queue that lost the message, so that refusal goes to whoever
-    /// started the service; a refusal's entry is written before the message leaves, so a crash
-    /// repeats it and a log that will not take it keeps the message.
+    /// started the service; a permanent refusal's event is emitted before the message leaves.
     fn settle(
         &self,
         peer: &Fingerprint,
@@ -733,7 +719,7 @@ impl Messages {
                 None
             }
             // A refusal a retry may pass keeps the message queued; a permanent one drops and
-            // audits it.
+            // emits a refusal event.
             Some(Answer::Refused { retry }) if retry.possible() => {
                 if let Some(wait) = retry.wait()
                     && !wait.is_zero()
@@ -743,9 +729,9 @@ impl Messages {
                 }
                 return Ok(false);
             }
-            Some(Answer::Refused { .. }) => Some(RefusedReason::Rights),
-            Some(Answer::RefusedByProduct) => Some(RefusedReason::Product),
-            Some(Answer::Unreadable) => Some(RefusedReason::Unreadable),
+            Some(Answer::Refused { .. }) => Some("rights"),
+            Some(Answer::RefusedByProduct) => Some("product"),
+            Some(Answer::Unreadable) => Some("unreadable"),
             // Nothing left the queue: the peer asked this machine to wait, or no answer came.
             Some(Answer::Throttled { retry_after }) => {
                 let until = now.plus(retry_after);
@@ -755,10 +741,7 @@ impl Messages {
             None => return Ok(false),
         };
         if let Some(reason) = refusal {
-            self.rights.audit().append(&Entry {
-                at: now,
-                act: refused_act(peer, id, count, reason),
-            })?;
+            event::message_refused(peer, id, count, reason);
         }
         match self.store.remove(peer, &id) {
             Ok(()) => Ok(true),
@@ -796,8 +779,7 @@ impl Messages {
             Ok(Outcome::Accepted) => Ok(Some(Answer::Taken)),
             Ok(Outcome::AlreadyTaken) => Ok(Some(Answer::AlreadyTaken)),
             Ok(Outcome::Refused) => {
-                self.rights
-                    .audit_product_refusal(now, &pair, right.capability(), None)?;
+                event::refused(&pair, right.capability(), &Refusal::Product, None);
                 self.store.note_refused(peer, message.envelope().count())?;
                 Ok(Some(Answer::RefusedByProduct))
             }
@@ -920,28 +902,6 @@ async fn reply(
     Ok(())
 }
 
-/// The rows that record a queue's drop, for the store to append between two holdings of the queue.
-fn dropped_acts(peer: &Fingerprint, dropped: &[Envelope]) -> Vec<Act> {
-    let records: Vec<Dropped> = dropped
-        .iter()
-        .map(|envelope| Dropped {
-            count: envelope.count(),
-            id: *envelope.id().as_bytes(),
-        })
-        .collect();
-    Act::messages_dropped(*peer, &records, DropReason::TrustWithdrawn)
-}
-
-/// The act that records a message a receiver would not take.
-fn refused_act(peer: &Fingerprint, id: EnvelopeId, count: u64, reason: RefusedReason) -> Act {
-    Act::MessageRefused {
-        peer: *peer,
-        id: *id.as_bytes(),
-        count,
-        reason,
-    }
-}
-
 /// Which refusal names a record `trusted` rejects: `trusted` decides, this only names the reason.
 impl From<Untrusted> for MessageError {
     fn from(why: Untrusted) -> Self {
@@ -1009,7 +969,6 @@ pub enum MessageError {
     },
     /// The peer's record refused, in its own words: a record that cannot be parsed keeps its cause.
     Record(RecordError),
-    Audit(AuditError),
     Rights(RightsError),
     /// The bytes are not a frame this layer writes; a frame's refusal is the sender's to mend.
     Frame {
@@ -1030,7 +989,6 @@ impl MessageError {
             Self::Refused(refusal) => refusal.retry(),
             Self::Busy { .. } | Self::Random => Retry::Now,
             Self::Record(error) => error.retry(),
-            Self::Audit(error) => error.retry(),
             Self::Rights(error) => error.retry(),
             Self::RootMissing { .. }
             | Self::Malformed { .. }
@@ -1049,7 +1007,6 @@ impl MessageError {
         match self {
             Self::Io { .. } | Self::Busy { .. } => true,
             Self::Record(error) => error.deferrable(),
-            Self::Audit(error) => error.deferrable(),
             Self::Rights(error) => error.deferrable(),
             Self::Refused(refusal) => refusal.retry().possible(),
             Self::Insecure { reason, .. } => !reason.person_can_help(),
@@ -1137,7 +1094,6 @@ impl fmt::Display for MessageError {
                 "the caller's delivery panicked, so the service stopped taking messages from {peer}"
             ),
             Self::Record(error) => write!(f, "the peer's record: {error}"),
-            Self::Audit(error) => write!(f, "the log: {error}"),
             Self::Rights(error) => write!(f, "the decision: {error}"),
             Self::Random => f.write_str("the system's randomness is unavailable"),
         }
@@ -1149,7 +1105,6 @@ impl std::error::Error for MessageError {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::Record(error) => Some(error),
-            Self::Audit(error) => Some(error),
             Self::Rights(error) => Some(error),
             Self::RootMissing { .. }
             | Self::Insecure { .. }
@@ -1196,24 +1151,10 @@ impl From<RecordError> for MessageError {
     }
 }
 
-impl From<AuditError> for MessageError {
-    fn from(error: AuditError) -> Self {
-        match error {
-            AuditError::RootMissing { path } => Self::RootMissing { path },
-            AuditError::Unreadable { path, source } | AuditError::Io { path, source } => {
-                Self::Io { path, source }
-            }
-            AuditError::Insecure { path, reason } => Self::Insecure { path, reason },
-            other => Self::Audit(other),
-        }
-    }
-}
-
 impl From<RightsError> for MessageError {
     fn from(error: RightsError) -> Self {
         match error {
             RightsError::Record(error) => error.into(),
-            RightsError::Audit(error) => error.into(),
             RightsError::Refused(refusal) => Self::Refused(refusal),
             other => Self::Rights(other),
         }
@@ -1230,7 +1171,6 @@ impl MessageError {
         match self {
             Self::Refused(refusal) => refusal.person_can_help(),
             Self::Record(error) => error.person_can_help(),
-            Self::Audit(error) => error.person_can_help(),
             Self::Rights(error) => error.person_can_help(),
             Self::Insecure { reason, .. } => reason.person_can_help(),
             Self::Malformed { reason, .. } => reason.person_can_help(),

@@ -65,7 +65,7 @@ the beacon and its server through the non-default `internals` feature, which a c
 never enable.
 
 The verbs are `Machine::{send, request, stream, list_folders,
-list_folder, read_file, write_file, replace_file, delete_file, rename_file, fetch, audit, claim,
+list_folder, read_file, write_file, replace_file, delete_file, rename_file, fetch, claim,
 identity, state, network_changed}` and, on `machine.rights()`, the
 person's acts
 `grant`, `withdraw`, `withdraw_trust`, `restore_trust`, `clear_attempt_lock` and `bind`.
@@ -86,8 +86,8 @@ live term the remaining wait the granting machine measured, counted down on this
 relative wait, not an instant). Never-granted capabilities are not listed, gone rights carry no wait,
 and only the connection's pair appears. The projection is informational only: the granting machine
 still checks every request against its own record, so a stale, missing or raced projection grants
-nothing, and the library never pre-refuses a request on it. It lives in memory only, adds no audit
-act and no durable format, and it is pushed as a `mahbot-peer-rights` frame on the pair's
+nothing, and the library never pre-refuses a request on it. It lives in memory only, adds no event
+and no durable format, and it is pushed as a `mahbot-peer-rights` frame on the pair's
 connection. The exchange carries this projection beside the binding fact, and an exchange this
 build cannot read is not adopted.
 
@@ -100,8 +100,8 @@ synchronisation, comparison or conflicts. File names are relative `FolderPath` v
 components, and the product's folder is the boundary that keeps symbolic links inside it. Every
 folder operation names the folder it addresses; `list_folders` returns names only, under the same
 "take files from me" right as a listing, counts against the shared folder-operation start window,
-and is audited as a folder listing with no folder name. An unknown folder name is refused as
-`FolderError::UnknownFolder` after the right and the floor, with a refusal row naming the folder; an
+and emits a folder-listing event with no folder name. An unknown folder name is refused as
+`FolderError::UnknownFolder` after the right and the floor, with a refusal event naming the folder; an
 unknown fetch destination is refused locally before the peer is reached.
 A folder write, replace or fetch uses the shared file-move primitives (`Digest`, `Read`, `Held`,
 `Stored`, `Settled`, `FileOutcome`, `MAX_FILE_BYTES`, `FILE_CHUNK`, `FILE_STALL` and `FILE_WAIT`),
@@ -121,9 +121,10 @@ and the configured temporary directory once when it opens the machine, and the a
 the storage root when judging it; each reads the working directory for a relative path. What is
 resolved is the pathname: retargeting a symbolic link or renaming the resolved directory needs a
 restart. It writes no process-wide value, opens no socket, builds no
-runtime, reads no clock and no environment. Time is the machine's: it is stamped from the `Moment`
-handed to `MachineConfig::new`, and a state you are handed says how long until the next attempt
-rather than when it falls due.
+runtime, reads no clock and no environment. It emits tracing events, which a process-global
+subscriber may collect; the library itself writes nothing. Time is the machine's: it is stamped from
+the `Moment` handed to `MachineConfig::new`, and a state you are handed says how long until the next
+attempt rather than when it falls due.
 `Machine::open` is called inside that runtime too, because the endpoint it builds spawns its driver
 there.
 
@@ -137,10 +138,12 @@ fingerprint, and the looker-up checks the served key's digest against the finger
 anything to it.
 
 It mints the machine's key only when the root has none, and never a second one. If the key is
-missing while the root still holds state that belongs to an identity — a peer record, an audit
-entry, a queued message, a remembered action identifier or a recorded pairing attempt — opening the
+missing while the root still holds state that belongs to an identity — a peer record, a queued
+message, a remembered action identifier or a recorded pairing attempt — opening the
 machine is refused, naming what was found: restore the key, or clear that state to start a new
 machine. Empty files, empty directories, lock files and leftover temporary files are not state; a
+leftover `audit.log`, `audit.lock` or `.audit.*` file from a build that kept an audit log is inert:
+nothing reads or deletes it and it is not state of the machine; a
 leftover of this crate's own interrupted write is swept when the machine opens, under the lock that
 guards that write. It never invents a label, and never executes a message, an
 action body or a file: an action goes to your `Executor`, a message body is opaque, and a folder's
@@ -182,10 +185,10 @@ has waited, a relative wait counted on this machine's clock from when it was que
 verb is gated by trust, so a withdrawn peer's queue can still be dropped or pruned, and an offer
 already in flight may still be taken by the far side. With no age-based drop the queue is bounded
 only by its count and size ceiling, so a product that never prunes eventually gets
-`MessageError::Full` for a full queue. Withdrawing trust still drops the peer's queue and records the
-drop. The taken-identifier memory is the library's backstop for at-least-once delivery:
-`peer::MAX_TAKEN` identifiers are remembered, oldest forgotten first, and `peer::TAKEN_RETENTION`
-ages them out; past it the same message can be delivered again. Wire and format bounds (4 MiB
+`MessageError::Full` for a full queue. Withdrawing trust still drops the peer's queue and emits a
+`message_dropped` event for each dropped message. The taken-identifier memory is the library's
+backstop for at-least-once delivery: `peer::MAX_TAKEN` identifiers are remembered, oldest forgotten
+first, and `peer::TAKEN_RETENTION` ages them out; past it the same message can be delivered again. Wire and format bounds (4 MiB
 message body,
 4 MiB action body and result, 1 GiB file, folder path limits, a 256 KiB folder read, a
 16,384-entry / 8 MiB folder listing — the entry and byte ceilings are independent, so a
@@ -224,10 +227,9 @@ changes or the link is retargeted; resolution is of the pathname, so retargeting
 the resolved directory needs a restart. `peer::paths` stays the unresolved backup inventory: it builds
 paths from the root you pass, so resolve the root the same way before naming files for a backup.
 Everything the crate keeps durably is under it: `identity.key`
-(`peer::paths::identity`), `peers/<64 hex>.record` with the one lock `peers/lock`, `audit.log` with
-`audit.lock` — the log is replaced by a compaction, so a descriptor of it is not a lock — `messages/`
+(`peer::paths::identity`), `peers/<64 hex>.record` with the one lock `peers/lock`, `messages/`
 and `actions/`, each with a directory `lock` guarding a fresh peer's journal creation and a
-`<64 hex>.lock` per peer. Those five formats are permanent and private to the account the product
+`<64 hex>.lock` per peer. Those four formats are permanent and private to the account the product
 runs as: the rule is "no account but the owner can create, remove or rename anything inside", and
 it judges the directory holding the root and every directory the crate creates. The root itself
 must belong to that account, while the directory holding
@@ -235,7 +237,7 @@ it need not, and may be sticky so a scratch root under `/tmp` passes. Reading by
 refusal, because a read bit takes no pair away. Every file and directory is created with that
 protection rather than hardened after it, Windows included. The optional `.temp_dir(path)` names the
 directory for every temporary file the library stages for its own writes — the key, peer records,
-audit log, message queues and action memories — instead of beside each destination; without it a
+message queues and action memories — instead of beside each destination; without it a
 temporary stays a sibling of its destination. The temporary directory must already exist (the crate
 never creates it), is resolved once with the storage root, is judged like the root (no other account
 may modify it or the directory holding it), and must be on the same filesystem as the resolved
@@ -258,46 +260,38 @@ included), never read as an empty queue or memory. A peer that never used the qu
 memory has no marker and is never reported damaged. A peer record is capped at 10 MiB: a write that
 would take it past that ceiling is refused as too large and leaves the file as it was. The numbers
 retired with removed meanings stay retired and are never reused: capability byte 4, the screen
-answer's statuses 3 and 7, the action answer's statuses 7 and 14 and its request field tags 0x02
+answer's statuses 3 and 7, the action answer's statuses 7, 11 and 14 and its request field tags 0x02
 and 0x04, the transfer wire's offer tags 0x01, 0x02 and 0x03, answer tags 0x01 through 0x05,
 statuses 1 through 14 and limit bytes 1 through 4, the folder wire's request op 8, answer status 1
-and its retired event frame (magic, tags, kinds, change kinds and end reasons), the audit's act
-codes 8, 12, 13, 14, 15, 16, 17 and 26 with field tags 0x14, 0x19, 0x1a and 0x1b and drop reason 1,
-the message queue's record tag 0x03, and the beacon's refusal code 1. A record carrying the
-retired right, or an audit log carrying a retired act or field, is damaged and mended by that file's
-existing rule.
+and its retired event frame (magic, tags, kinds, change kinds and end reasons), the message queue's
+record tag 0x03, and the beacon's refusal code 1. A record carrying the retired right is damaged and
+mended by that file's existing rule.
 
 One damaged record file is isolated to that file: opening the machine skips it, every other peer
 keeps working, and the damaged peer is listed in `MachineState.peers` with its own trouble until a
 person deletes the record file, which is left in place and never rewritten. A `.record` file whose
-name is not a peer id is reported beside the peers rather than hiding them; a record or audit file
+name is not a peer id is reported beside the peers rather than hiding them; a record file
 this build cannot read as its own format is damaged like any other damage, and it does not stop the
-machine from opening. The audit is the same: a malformed, unreadable,
-read-only or insecure log does not stop the machine from opening or peers from working, is left in
-place, and is reported in `MachineState.trouble` with the file named and its repair (deleting a
-file this build cannot frame, a link or a non-regular file, making an unreadable or read-only file
-usable by this account or deleting it, and the access repair for a file another account can
-reach). Where an act's audit row is required before the act, a log that cannot record it refuses
-the act; best-effort rows such as drops are left unrecorded rather than stopping the machine. An
+machine from opening. An
 incomplete header or tail repaired by truncation stays the silent torn-write repair it was, not
 damage. These reports stay until the file is gone: a peer's own
-trouble is re-read on every state read, and the audit and badly named record reports on the
+trouble is re-read on every state read, and a badly named record report on the
 machine's thirty-second cadence, so deleting a damaged file clears its report without a restart; no
 new durable file is introduced.
 
 An interrupted publish leaves a temporary beside its destination — or in the configured temporary
-directory when one is set — with the same names: `.identity.key.`, `.audit.` and `.peer.` in the
+directory when one is set — with the same names: `.identity.key.` and `.peer.` in the
 root, `peers/` or the temporary directory, and `.messages.<peer hex>.` or `.actions.<peer hex>.` in
 the per-peer directories or the temporary directory, each followed by six random ASCII alphanumeric
 characters. In the configured temporary directory the name also carries the root's token between
-the prefix and the six characters (`.audit.<token>.<six>`, and after the peer hex for the per-peer
+the prefix and the six characters (`.peer.<token>.<six>`, and after the peer hex for the per-peer
 layers), so a directory shared by several roots is swept only for its own; a sibling keeps the
 shorter name. Opening the machine sweeps its own leftovers from the configured temporary directory
 as well as the default places, under the lock that guards the write they belong to: a busy lock, a
 temporary whose durable file does not exist yet and whose write's lock the opener does not hold,
 and a key temporary while the root has no key yet are left for a later open. Only regular files are
 candidates, never a directory or a link. A removal that fails does not block the open: it is
-reported as startup trouble in `MachineState.trouble` and writes no audit row. This build sweeps
+reported as startup trouble in `MachineState.trouble`. This build sweeps
 only the naming above; a leftover a previous binary wrote under a peer-less name is not removed. The
 beacon's key root is swept the same way when it opens, and a failure there is printed to stderr.
 
@@ -306,15 +300,15 @@ crate flushes the file, then the directory holding its entry — after a create,
 removal — and, when a temporary was staged in the configured temporary directory, that
 directory too, and flushes the parent of every directory it creates, on unix and on Windows
 (a file's own sync does not make its directory entry durable, and on macOS a full sync does not
-either). The covered changes are the key minted, a peer record written or removed, an audit row
-appended or a compaction finished, a message queued or taken, an action identifier remembered, an
+either). The covered changes are the key minted, a peer record written or removed, a message queued
+or taken, an action identifier remembered, an
 attempt in an existing record recorded or cleared. The
 guarantee begins when the crate records the change: a message is durable as taken once the crate
 records the take, not when the product's delivery callback returns — at-least-once delivery
 happens before the take is recorded — and attempts for a peer with no record file stay in memory
 by design. Background writes (address facts, attempt pruning) are covered like public calls.
-Cross-file atomicity is not promised: a crash may leave an audit row for an act whose record did
-not land, as before. Only changes this build makes are covered; a file a previous binary created is
+Cross-file atomicity is not promised: a crash may leave one durable file changed and another not.
+Only changes this build makes are covered; a file a previous binary created is
 not retroactively flushed. If a directory flush fails after the create, rename or removal
 succeeded, the call reports an error — the crate never reports success for a change it could not
 make durable, though what was written may or may not survive a crash. A later operation that
@@ -386,12 +380,10 @@ true, because a person clears or repairs a file on the machine they run. Every p
 is `#[non_exhaustive]`, so a host's match always needs a wildcard. A remote refusal carries its
 precise `Retry` (with the wait) on the wire, and every layer whose answer has a step carries it
 beside the retry; a message refusal carries only its class and retry. A remote answer that the
-receiving machine could not record its decision (`NotRecorded`, `Unauthorised`) carries the
+receiving machine could not authorise (`Unauthorised`) carries the
 receiver's retry. A step alone answers `Step::person_can_help` coarsely, and the answer holding the
-refusal carries the precise retry. `Refusal::Floor` prints "the floor refused: …",
-`Refusal::Product` prints "a product refused the request", and `RefusedReason::Rights` prints "the
-receiver refused the message" while `RefusedReason::Product` prints "the receiver's product refused
-the message".
+refusal carries the precise retry. `Refusal::Floor` prints "the floor refused: …" and
+`Refusal::Product` prints "a product refused the request".
 
 ## Product refusals
 
@@ -400,28 +392,22 @@ authenticate, the library's supply check (a capability with no supply is refused
 step's answer before the right is read), right, the floor, then the product's supply decides per
 request; a product refusal is never a `Step::Floor` refusal, and the `Floor` stays the host's
 per-pair, per-capability policy. A product refusal is its own typed outcome — the sender's product
-learns a message was refused from `Act::MessageRefused { reason: RefusedReason::Product }`,
+learns a message was refused from the `message_refused` event with reason `product`,
 `StreamError::RefusedByProduct` for a raw byte stream open,
 `FolderError::RefusedByProduct` for a folder request, a local fetch sink or a source it reads —
 distinct from a rights refusal, a floor refusal and a store failure;
 its `person_can_help` is false because the other machine's product decided. A product refusal is
-audited as a refusal row with `Refusal::Product` (`Act::Refused`, naming the folder when one is
-named).
-An accepted operation's effect row (`FileWritten`, `FileReplaced`, `FileDeleted`, `FileRenamed`,
-`FileFetched`) is written before the product is asked to do the effect — before the product call for
-delete and rename, before the first bytes for write, replace and fetch. If that append fails the
-request is refused with nothing done, so an effect is never unlogged. A product refusal before the
-effect leaves only `Refusal::Product`; a refusal
-mid-operation after the effect row leaves that row and adds `Refusal::Product`, because the row
-records the operation the library admitted and handed to the product and the refusal row records
-that the product then refused it. A local supply refusal — the requester's own fetch sink, or a
-source it reads — is audited on the machine where it happened with `Refusal::Product` too, wherever
-the product refused.
+emitted as a `refused` event with `Refusal::Product`, naming the folder when one is named.
+A local supply refusal — the requester's own fetch sink, or a source it reads — is emitted on the
+machine where it happened with `Refusal::Product` too, wherever the product refused. Events are
+best-effort: there is no write-before-effect, their order is best-effort, and nothing fails because
+a subscriber is absent or a log cannot be written.
 
 The supplies decide: `Deliveries::deliver` answers `Acceptance::{Taken, NotNow, Refused}`, where
 `NotNow` keeps the message offer coming and `Refused` makes the sender drop the message at once and
-record `Act::MessageRefused { reason: RefusedReason::Product }` in its own log so the sender's
-product can learn of it; `Listings::refuses_folders` refuses the folder-name listing per peer;
+emit `message_refused` with reason `product` so the sender's product can learn of it — events are
+the only place the sender learns an asynchronous message refusal or a message dropped when trust was
+withdrawn; `Listings::refuses_folders` refuses the folder-name listing per peer;
 `Folder::refuses(peer, folder, FolderRequest)` refuses
 a folder listing, read, write, replace, delete or rename per peer and folder, and a folder's
 `Read::Refused` or `FolderDone::Refused` and a folder's or fetch sink's `Stored::Refused` carry the
@@ -449,6 +435,59 @@ graph. Take this crate as a published, versioned release — never a path depend
 because the product itself is published. Cryptography comes from the crate's existing provider; the
 crate adds no system dependency, no external binary and no C toolchain beyond it.
 
+## Events
+
+The library emits ordinary `tracing` events for the acts and refusals it decides; it owns no file,
+budget, retention or durable vocabulary. `tracing` is a plain dependency with no feature gate. A
+product installs a subscriber and decides where, how and how long
+each fact is kept. Every event carries the target `mahbot_peers`, and its name is both the event's
+metadata name and an `event` field with the same value, so a subscriber can filter on either.
+
+Acts are emitted at `INFO`; `refused`, `message_refused` and `message_dropped` are emitted at
+`WARN`. Events are best-effort: their order is best-effort, and nothing in the library fails because
+a subscriber is absent or a destination cannot be written. An event is emitted outside the library's
+locks, so a subscriber never runs while a record lock is held, and an event for a completed act is
+emitted only after the effect it names has happened: a failed write and a product refusal emit no
+success event, and `action_executed` follows the executor's `Ran` answer, so a declined action and a
+run that timed out or panicked emit no success event. A permanently refused offer emits
+`message_refused` once per refused attempt; while another writer holds the sender's queue the
+message stays queued and is retried, so the same `message_id` may appear once per attempt. Bodies
+and results are never carried: message bodies, action bodies and action results stay out of every
+event.
+
+Every event carries `peer`, the peer's fingerprint as 64 lowercase hex characters. Events about a
+pair also carry `label` (the pair's label) and `capability` (the capability's wording); events about
+a grant, an action, a stream or a folder operation also carry `issuer` (`the default` or the
+person's name) and `expires_at` (unix seconds, absent when the right has no term). The table lists
+each event's own fields beyond those.
+
+| event | own fields |
+| --- | --- |
+| `granted` | `kind` (`created`, `widened`, `restored` or `already_held`) |
+| `refused` | `refusal` (the refusal's wording), `folder` (absent when none was named) |
+| `ended` | — |
+| `withdrawn` | `by` (the person's name) |
+| `trust_withdrawn` | `by`, `rights` (the count of rights cleared) |
+| `trust_restored` | `by` |
+| `attempt_lock_cleared` | `by` |
+| `message_refused` | `message_id` (32 hex), `count`, `reason` (`rights`, `unreadable` or `product`) |
+| `message_dropped` | `message_id` (32 hex), `count`, `reason` (`trust_withdrawn`); one event per dropped message |
+| `action_executed` | `action_id` (32 hex) |
+| `stream_opened` | — |
+| `folder_listed` | `folder` (absent for a folder-name listing), `count` |
+| `file_read` | `folder`, `file`, `offset`, `length` |
+| `file_fetched` | `folder`, `file`, `length`, `digest` (64 hex) |
+| `file_written` | `folder`, `file`, `length`, `digest` (64 hex) |
+| `file_replaced` | `folder`, `file`, `length`, `digest` (64 hex) |
+| `file_deleted` | `folder`, `file` |
+| `file_renamed` | `folder`, `file` (the old name), `to` (the new name) |
+
+A refusal is a typed fact returned to the caller and visible in the state projection; only the
+durable record of it is the product's business. Two facts are learned from events only, because the
+sender's product has no returned value for them: that the receiver refused an offered message
+(`message_refused`) and that the sender dropped queued messages because trust was withdrawn
+(`message_dropped`).
+
 ## The client
 
 The member `client` (`mahbot-peers-client`) is the program an operator runs on two machines to reach a
@@ -459,7 +498,7 @@ actions — and is macOS and Linux only.
 cargo build -p mahbot-peers-client   # add --release for a real path
 
 mahbot-peers-client --root DIR --label LABEL --listen ADDR:PORT
-                    [--beacon ADDR:PORT --pin FINGERPRINT]
+                    [--beacon ADDR:PORT --pin FINGERPRINT] [--events FILE]
 ```
 
 A clean machine needs Rust 1.99.1 (`rustup` installs it from `rust-toolchain.toml`), a C compiler and
@@ -473,7 +512,9 @@ pair, and both machines must be given the same label: each side shows its own an
 from the far side. `--listen` is the address and port the client binds and declares; a port of zero
 asks the system for one, and a wildcard address is refused because it declares nothing. `--beacon`
 with `--pin` is a beacon given on the command line, both or neither; with neither, the client fetches
-`https://mahbot.com/beacon.json` over HTTPS and takes both facts from it.
+`https://mahbot.com/beacon.json` over HTTPS and takes both facts from it. The client installs a
+tracing subscriber: the library's events are shown on the console and, when `--events FILE` is
+given, appended to that file; it no longer tails an audit log.
 
 `pair` shows the six symbols, the other machine's fingerprint and what accepting grants, then asks
 `do they match? [y/N]`, and three mismatches close the pair on that machine until a person runs
@@ -481,7 +522,7 @@ with `--pin` is a beacon given on the command line, both or neither; with neithe
 Pairing grants `write` when the machine takes deliveries, has a binding, and has not already bound
 that peer, and grants nothing otherwise. The client exposes no folder, executor or screen, so
 `grant` answers `NotSupplied` for every capability but `write`.
-Every word a far side can write — a message body, a refusal's wording, an audit row — is escaped before
+Every word a far side can write — a message body, a refusal's wording — is escaped before
 it is printed, so nothing a peer wrote can forge a line or move the cursor. A message body may be up
 to 4 MiB, so the client prints a bounded escaped preview of its first bytes and the body's size
 rather than dumping the whole body to the terminal.

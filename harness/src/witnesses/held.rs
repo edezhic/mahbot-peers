@@ -16,7 +16,7 @@ use mahbot_peers::internals::peer::{
     MAX_DURATION, MAX_EXCHANGE_BYTES, PROTOCOL_VERSION, TRUST_POLL,
 };
 use mahbot_peers::peer::{
-    Act, ActionAnswer, ActionId, Binding, Capability, Deliveries, Executor, HeldRight, HeldStatus,
+    ActionAnswer, ActionId, Binding, Capability, Deliveries, Executor, HeldRight, HeldStatus,
     Label, Pair, PersonName,
 };
 
@@ -971,27 +971,6 @@ pub(crate) fn a_stale_projection_refuses_nothing() -> Result<(), String> {
         }
         if asking.is_finished() {
             return Err("the stale projection refused the request locally".to_owned());
-        }
-        let refused = pair
-            .right_runner
-            .machine
-            .audit()
-            .entries()
-            .str_err()?
-            .into_iter()
-            .any(|entry| {
-                matches!(
-                    entry.act,
-                    Act::Refused {
-                        capability: Capability::WORK,
-                        ..
-                    }
-                )
-            });
-        if !refused {
-            return Err(
-                "the granting machine wrote no refusal row for the stale request".to_owned(),
-            );
         }
         pair.sim
             .link()

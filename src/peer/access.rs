@@ -146,6 +146,10 @@ impl PersonName {
     pub(crate) const fn from_label(label: Label) -> Self {
         Self(label)
     }
+
+    pub(crate) fn into_label(self) -> Label {
+        self.0
+    }
 }
 
 impl fmt::Display for PersonName {

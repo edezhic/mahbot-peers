@@ -10,10 +10,9 @@ use mahbot_peers::internals::peer::MAX_MESSAGES_BYTES;
 use mahbot_peers::internals::peer::messages;
 use mahbot_peers::internals::peer::refusal_step;
 use mahbot_peers::internals::peer::{
-    Act, Answer, Capability, Decision, DropReason, Dropped, Envelope, Floor, Gap, MAX_BODY_BYTES,
-    MAX_EXCHANGE_BYTES, MAX_OFFERS_PER_WINDOW, MAX_QUEUE, MESSAGE_WINDOW, Message, MessageError,
-    MessageMalformed, NoFloor, Pair, Question, QueueState, RECOVERY_DIALS, Refusal, RefusedReason,
-    Speaker, Timestamp,
+    Answer, Capability, Decision, Envelope, Floor, Gap, MAX_BODY_BYTES, MAX_EXCHANGE_BYTES,
+    MAX_OFFERS_PER_WINDOW, MAX_QUEUE, MESSAGE_WINDOW, Message, MessageError, MessageMalformed,
+    NoFloor, Pair, Question, QueueState, RECOVERY_DIALS, Refusal, Speaker, Timestamp,
 };
 use mahbot_peers::peer::{Folder, FolderName, MAX_TAKEN, MIN_THROTTLE_WAIT, TAKEN_RETENTION};
 use quinn::Connection;
@@ -23,7 +22,7 @@ use crate::clock::block_on;
 use crate::connect::TrustSet;
 use crate::folders::MemoryFolder;
 use crate::machine::Machine;
-use crate::messages::{Messaging, NOW, wait_for, wait_for_refused, wait_throttled};
+use crate::messages::{Messaging, NOW, wait_for, wait_throttled};
 use crate::pairing;
 use crate::runner::Supplies;
 use crate::sim::{Sim, within};
@@ -31,8 +30,8 @@ use crate::sim::{Sim, within};
 use super::connection::Managed;
 use super::rights::{label, paired_machines, person};
 use super::support::{
-    Ready, StrErr, audit_acts, exchange_frame, holds_bytes, io_error, main_binding, messaging_pair,
-    offer_frame, pair, pair_both, ready, single_ending, spawn_keeper, wait_live, world,
+    Captured, Ready, StrErr, exchange_frame, holds_bytes, io_error, main_binding, messaging_pair,
+    named, offer_frame, pair, pair_both, ready, single_ending, spawn_keeper, wait_live, world,
 };
 
 async fn dial_pair(
@@ -534,28 +533,22 @@ pub(crate) fn the_product_decides_a_queued_messages_lifetime() -> Result<(), Str
                 "the product's own drop and prune on a withdrawn peer's queue dropped {pruned} and left the rest"
             ));
         }
-        let dropped = laptop.audit()?.entries().str_err()?;
-        if dropped
-            .iter()
-            .any(|entry| matches!(entry.act, Act::MessagesDropped { .. }))
-        {
-            return Err(
-                "a product's own drop was recorded as the library dropping a queue".to_owned(),
-            );
-        }
         Ok(())
     })
 }
 
-pub(crate) fn a_withdrawn_trust_drops_the_queue_and_records_it() -> Result<(), String> {
+pub(crate) fn a_withdrawn_trust_drops_the_queue() -> Result<(), String> {
     block_on(async {
         let (_sim, main, laptop, messaging) = messaging_pair()?;
+        let main_peer = main.fingerprint();
         let envelope = messages::send(
             &messaging.messages,
-            &main.fingerprint(),
+            &main_peer,
             b"said to a machine no longer trusted",
         )
         .str_err()?;
+        let captured = Captured::default();
+        let _guard = tracing::subscriber::set_default(captured.clone());
         laptop
             .rights()?
             .withdraw_trust(&main.fingerprint(), person("owner")?)
@@ -577,22 +570,6 @@ pub(crate) fn a_withdrawn_trust_drops_the_queue_and_records_it() -> Result<(), S
                 "a queue for a machine this one no longer trusts is still there".to_owned(),
             );
         }
-        let entries = laptop.audit()?.entries().str_err()?;
-        let named = entries.iter().any(|entry| {
-            matches!(
-                &entry.act,
-                Act::MessagesDropped { peer, dropped, reason: DropReason::TrustWithdrawn }
-                    if *peer == main.fingerprint()
-                        && dropped.as_slice()
-                            == [Dropped {
-                                count: envelope.count(),
-                                id: *envelope.id().as_bytes(),
-                            }]
-            )
-        });
-        if !named {
-            return Err("the withdrawal of trust recorded no dropped queue".to_owned());
-        }
         match messages::send(&messaging.messages, &main.fingerprint(), b"still there?") {
             Err(MessageError::Refused(Refusal::TrustWithdrawn)) => {}
             Err(error) => {
@@ -603,16 +580,15 @@ pub(crate) fn a_withdrawn_trust_drops_the_queue_and_records_it() -> Result<(), S
             Ok(_) => return Err("a message to a withdrawn machine was queued".to_owned()),
         }
 
-        // A whole queue dropped at once is recorded in as many rows as the entry bound needs.
+        // A whole queue dropped at once is gone on the next sweep.
         let (_sim, main, laptop, messaging) = messaging_pair()?;
+        let second_peer = main.fingerprint();
         let mut planted = queue_head(MAX_QUEUE as u64 + 1, 0, MAX_QUEUE as u64);
-        let mut expected = Vec::with_capacity(MAX_QUEUE);
         for index in 0..MAX_QUEUE {
             let mut id = [0u8; 16];
             id[..8].copy_from_slice(&(index as u64).to_be_bytes());
             let count = index as u64 + 1;
             planted.extend_from_slice(&queued_record(&id, count, NOW, b"x"));
-            expected.push(Dropped { count, id });
         }
         laptop
             .storage()
@@ -637,29 +613,39 @@ pub(crate) fn a_withdrawn_trust_drops_the_queue_and_records_it() -> Result<(), S
         {
             return Err("a queue of withdrawn messages is still there".to_owned());
         }
-        let entries = laptop.audit()?.entries().str_err()?;
-        let rows: Vec<&[Dropped]> = entries
+        let events = captured.events();
+        let dropped = named(&events, "message_dropped");
+        let sender = format!("peer={main_peer}");
+        let first = format!("message_id={}", envelope.id());
+        let first_dropped: Vec<&str> = dropped
             .iter()
-            .filter_map(|entry| match &entry.act {
-                Act::MessagesDropped {
-                    peer,
-                    dropped,
-                    reason: DropReason::TrustWithdrawn,
-                } if *peer == main.fingerprint() => Some(dropped.as_slice()),
-                _ => None,
-            })
+            .copied()
+            .filter(|fields| fields.contains(&sender))
             .collect();
-        if rows.len() < 2 {
+        if first_dropped.len() != 1
+            || !first_dropped[0].contains(&first)
+            || !first_dropped[0].contains("reason=\"trust_withdrawn\"")
+        {
             return Err(format!(
-                "a queue of {MAX_QUEUE} dropped messages was recorded in {} rows, not more than one",
-                rows.len()
+                "the sweep emitted {first_dropped:?} for the withdrawn message, not one event \
+                 naming it and the withdrawal"
             ));
         }
-        let recorded: Vec<Dropped> = rows.concat();
-        if recorded != expected {
+        let whole = format!("peer={second_peer}");
+        let whole_dropped: Vec<&str> = dropped
+            .iter()
+            .copied()
+            .filter(|fields| fields.contains(&whole))
+            .collect();
+        if whole_dropped.len() != MAX_QUEUE
+            || whole_dropped
+                .iter()
+                .any(|fields| !fields.contains("reason=\"trust_withdrawn\""))
+        {
             return Err(format!(
-                "the {} recorded drops do not match the {MAX_QUEUE} queued in order",
-                recorded.len()
+                "the whole-queue sweep emitted {} message_dropped events, not one per message \
+                 naming the withdrawal",
+                whole_dropped.len()
             ));
         }
         Ok(())
@@ -670,7 +656,7 @@ pub(crate) fn the_service_sweeps_its_own_queue() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
         let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
-        let envelope = messages::send(
+        messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
             b"for a machine this one stops trusting",
@@ -693,22 +679,6 @@ pub(crate) fn the_service_sweeps_its_own_queue() -> Result<(), String> {
                 "a running service kept {} messages for a machine this one no longer trusts",
                 pending.len()
             ));
-        }
-        let recorded = connected.laptop.audit()?.entries().str_err()?;
-        let named = recorded.iter().any(|entry| {
-            matches!(
-                &entry.act,
-                Act::MessagesDropped { peer, dropped, reason: DropReason::TrustWithdrawn }
-                    if *peer == connected.main.fingerprint()
-                        && dropped.as_slice()
-                            == [Dropped {
-                                count: envelope.count(),
-                                id: *envelope.id().as_bytes(),
-                            }]
-            )
-        });
-        if !named {
-            return Err("the service dropped the queue without recording it".to_owned());
         }
         if !connected.laptop_messages.collected.deliveries().is_empty() {
             return Err("a queue dropped by the service still delivered something".to_owned());
@@ -1017,16 +987,6 @@ pub(crate) fn a_message_the_receiver_took_is_never_recorded_as_a_drop() -> Resul
                 connected.main_messages.collected.len()
             ));
         }
-        let entries = connected.laptop.audit()?.entries().str_err()?;
-        if let Some(entry) = entries
-            .iter()
-            .find(|entry| matches!(entry.act, Act::MessagesDropped { .. }))
-        {
-            return Err(format!(
-                "a message the receiver took was recorded as a drop: {:?}",
-                entry.act
-            ));
-        }
         Ok(())
     })
 }
@@ -1128,13 +1088,6 @@ pub(crate) fn a_rewound_count_is_declared_and_the_message_is_delivered() -> Resu
                 delivered[1].envelope.id(),
                 delivered[1].gap
             ));
-        }
-        let entries = connected.laptop.audit()?.entries().str_err()?;
-        if entries
-            .iter()
-            .any(|entry| matches!(entry.act, Act::MessagesDropped { .. }))
-        {
-            return Err("a rewound message was recorded as dropped".to_owned());
         }
         connected
             .wait_laptop_empty(&sim, Duration::from_secs(120))
@@ -1614,6 +1567,8 @@ pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
             .rights()?
             .withdraw(&bound, Capability::WRITE, owner.clone())
             .str_err()?;
+        let captured = Captured::default();
+        let _guard = tracing::subscriber::set_default(captured.clone());
         messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
@@ -1629,16 +1584,10 @@ pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
         for _ in 0..8 {
             tokio::task::yield_now().await;
         }
-        let refusals = connected
-            .laptop
-            .audit()?
-            .entries()
-            .str_err()?
-            .iter()
-            .filter(|entry| matches!(entry.act, Act::MessageRefused { .. }))
-            .count();
+        let events = captured.events();
+        let refusals = named(&events, "message_refused").len();
         if refusals == 0 {
-            return Err("a refusal met while the queue was held was not written down".to_owned());
+            return Err("a refusal met while the queue was held emitted no event".to_owned());
         }
         if refusals > 15 {
             return Err(format!(
@@ -1759,26 +1708,29 @@ pub(crate) fn a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot
                 "the service's ending does not name {record}: `{text}`"
             ));
         }
-        // A folder stream task's decision outlives its round: a deferred record fault from an
-        // earlier round does not end the service, while a damaged audit log's folder decision does.
+        // A stream task's decision outlives its round: a deferred record fault from an earlier
+        // round does not end the service, while the malformed record's folder decision filed in
+        // the same cell does.
         let scaffold = pairing::scaffold()?;
         let folder = FolderName::new("shared").str_err()?;
+        let folder_impl = MemoryFolder::new();
         let right_supplies = Supplies {
-            folders: vec![(folder.clone(), MemoryFolder::new() as Arc<dyn Folder>)],
+            folders: vec![(folder.clone(), Arc::clone(&folder_impl) as Arc<dyn Folder>)],
             ..Supplies::default()
         };
         let (left_runner, right_runner) =
             pairing::paired(&scaffold, Supplies::default(), right_supplies).await?;
         let right_pair = pair(&scaffold.left, &label(pairing::RIGHT_LABEL)?);
+        let egor = person("egor")?;
         right_runner
             .machine
             .rights()
-            .grant(&right_pair, Capability::TAKE_FILES, person("egor")?, None)
+            .grant(&right_pair, Capability::TAKE_FILES, egor, None)
             .str_err()?;
-        scaffold
+        let hidden = scaffold
             .right
             .storage()
-            .set_audit_mode(0o400)
+            .hide_records_dir()
             .map_err(io_error)?;
         let _first = within(
             &scaffold.sim,
@@ -1794,36 +1746,30 @@ pub(crate) fn a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot
         }
         if right_runner.any_ended() {
             return Err(
-                "an audit log the operating system will not write ended the receiving service \
-                 instead of being retried"
+                "a transient record fault ended the receiving service instead of being retried"
                     .to_owned(),
             );
         }
-        scaffold
-            .right
-            .storage()
-            .set_audit_mode(0o600)
-            .map_err(io_error)?;
-        scaffold
-            .right
-            .storage()
-            .write_audit(b"not an audit")
-            .map_err(io_error)?;
-        let second = within(
-            &scaffold.sim,
-            Duration::from_secs(60),
-            left_runner
-                .machine
-                .list_folder(&scaffold.right.fingerprint(), &folder),
-        )
-        .await
-        .map_err(|error| format!("second folder request: {error}"))?;
-        if !matches!(
-            &second,
-            Err(mahbot_peers::peer::FolderError::Unauthorised { .. })
-        ) {
-            return Err(format!("second folder request answered {second:?}"));
+        hidden.restore().map_err(io_error)?;
+        scaffold.sim.clock().advance(Duration::from_secs(2)).await;
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
         }
+        let left_peer = scaffold.left.fingerprint();
+        let record = scaffold
+            .right
+            .storage()
+            .record_name(&left_peer)
+            .map_err(io_error)?;
+        scaffold
+            .right
+            .root
+            .write_record(&left_peer, b"not a record")
+            .map_err(io_error)?;
+        let sender = Arc::clone(&left_runner.machine);
+        let right_peer = scaffold.right.fingerprint();
+        let asked = folder.clone();
+        let asking = tokio::spawn(async move { sender.list_folder(&right_peer, &asked).await });
         let ending = within(
             &scaffold.sim,
             Duration::from_secs(60),
@@ -1831,14 +1777,15 @@ pub(crate) fn a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot
         )
         .await
         .map_err(|error| format!("waiting for the runner: {error}"))?;
+        asking.abort();
         let Some(refusal) = ending else {
-            return Err(
-                "the receiving service did not end on the folder layer's audit decision".to_owned(),
-            );
+            return Err("the receiving service did not end on the record's decision".to_owned());
         };
         let text = refusal.to_string();
-        if !text.contains("audit") {
-            return Err(format!("the refusal does not name the audit log: `{text}`"));
+        if !text.contains(&record) {
+            return Err(format!(
+                "the refusal does not name the record {record}: `{text}`"
+            ));
         }
         Ok(())
     })
@@ -1852,6 +1799,8 @@ pub(crate) fn the_hosts_floor_refuses_a_message_and_its_words_stay_local() -> Re
             (capability == Capability::WRITE).then(|| words.to_owned())
         });
         let connected = ready(&sim, &beacon, false, floor).await?;
+        let captured = Captured::default();
+        let _guard = tracing::subscriber::set_default(captured.clone());
         messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
@@ -1869,15 +1818,34 @@ pub(crate) fn the_hosts_floor_refuses_a_message_and_its_words_stay_local() -> Re
                 connected.main_messages.collected.len()
             ));
         }
-        super::support::floor_refused(
-            &sim,
-            &connected.laptop.audit()?,
-            &connected.main.audit()?,
-            connected.main.fingerprint(),
-            Capability::WRITE,
-            words,
-        )
-        .await?;
+        let events = captured.events();
+        let sender = format!("peer={}", connected.main.fingerprint());
+        let refused = named(&events, "message_refused");
+        if !refused
+            .iter()
+            .any(|fields| fields.contains(&sender) && fields.contains("reason=\"rights\""))
+        {
+            return Err(format!(
+                "the sender emitted no rights refusal of a message the host's floor refused: \
+                 {refused:?}"
+            ));
+        }
+        if events
+            .iter()
+            .any(|event| event.fields.contains(&sender) && event.fields.contains(words))
+        {
+            return Err("the sender's events carried the host's own floor wording".to_owned());
+        }
+        let expected = format!("refusal=the floor refused: {words}");
+        let floors = named(&events, "refused");
+        if !floors
+            .iter()
+            .any(|fields| fields.contains("capability=write") && fields.contains(&expected))
+        {
+            return Err(format!(
+                "the receiver's refusal event did not name the host's own floor wording: {floors:?}"
+            ));
+        }
         let admin = label("admin")?;
         let question = Question {
             speaker: Speaker::Authenticated(connected.laptop.fingerprint()),
@@ -1930,41 +1898,6 @@ pub(crate) fn a_refusal_is_final_and_the_queue_moves_on() -> Result<(), String> 
         connected
             .wait_laptop_empty(&sim, Duration::from_secs(120))
             .await?;
-        let refused_here = connected.laptop.audit()?.entries().str_err()?;
-        for envelope in &envelopes {
-            let named = refused_here.iter().any(|entry| {
-                matches!(
-                    &entry.act,
-                    Act::MessageRefused { peer, id, count, .. }
-                        if *peer == connected.main.fingerprint()
-                            && *id == *envelope.id().as_bytes()
-                            && *count == envelope.count()
-                )
-            });
-            if !named {
-                return Err(format!(
-                    "the sender recorded no refusal of count {}",
-                    envelope.count()
-                ));
-            }
-        }
-        let refused_there = connected.main.audit()?.entries().str_err()?;
-        let refusals = refused_there
-            .iter()
-            .filter(|entry| {
-                matches!(
-                    &entry.act,
-                    Act::Refused { pair: refused, capability, .. }
-                        if *refused == pair && *capability == Capability::WRITE
-                )
-            })
-            .count();
-        if refusals != envelopes.len() {
-            return Err(format!(
-                "the receiver recorded {refusals} refusals, not {}",
-                envelopes.len()
-            ));
-        }
         sim.clock().advance(Duration::from_secs(5)).await;
         if !connected
             .laptop_messages
@@ -2100,13 +2033,6 @@ pub(crate) fn a_flood_is_throttled_and_the_sender_is_told() -> Result<(), String
             return Err(format!(
                 "the sender's queue wait did not count down: {first:?} became {later:?}"
             ));
-        }
-        let entries = connected.laptop.audit()?.entries().str_err()?;
-        if entries
-            .iter()
-            .any(|entry| matches!(entry.act, Act::MessageRefused { .. }))
-        {
-            return Err("a throttle was recorded as a refusal".to_owned());
         }
         let after = rights.rights(&bound).str_err()?;
         if after != before {
@@ -2591,7 +2517,7 @@ pub(crate) fn a_taken_list_keeps_the_newest_65536() -> Result<(), String> {
 }
 
 /// A receiving product's refusal is its own typed answer; the sender drops the message at once and
-/// records the reason in its own log, so its product can learn of it.
+/// emits the reason in a `message_refused` event, so its product can learn of it.
 pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
@@ -2622,41 +2548,10 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
         if !connected.main_messages.collected.is_empty() {
             return Err("a refusing product still handed the message to its caller".to_owned());
         }
-        let receiver_acts = audit_acts(&connected.main.audit()?)?;
-        if !receiver_acts.iter().any(|act| {
-            matches!(
-                act,
-                Act::Refused {
-                    refusal: Refusal::Product,
-                    capability: Capability::WRITE,
-                    ..
-                }
-            )
-        }) {
-            return Err("the receiving product's refusal left no refusal row".to_owned());
-        }
         connected.serve_laptop();
         connected
             .wait_laptop_empty(&sim, Duration::from_secs(60))
             .await?;
-        let sender_acts = audit_acts(&connected.laptop.audit()?)?;
-        if !sender_acts.iter().any(|act| {
-            matches!(
-                act,
-                Act::MessageRefused {
-                    peer: named,
-                    id,
-                    count,
-                    reason: RefusedReason::Product,
-                } if *named == peer
-                    && *id == *envelope.id().as_bytes()
-                    && *count == envelope.count()
-            )
-        }) {
-            return Err(
-                "the sender's log does not name the product's refusal for the message".to_owned(),
-            );
-        }
         if !connected.main_messages.collected.is_empty() {
             return Err("a refused message reached the receiving product".to_owned());
         }
@@ -2678,101 +2573,6 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
             return Err(format!(
                 "the message after a refused one reported a gap: {:?}",
                 delivered[0].gap
-            ));
-        }
-        connected.main_messages.collected.refuse();
-        let laptop_audit = connected.laptop.storage().read_audit().map_err(io_error)?;
-        connected
-            .laptop
-            .storage()
-            .write_audit(b"not an audit")
-            .map_err(io_error)?;
-        messages::send(
-            &connected.laptop_messages.messages,
-            &peer,
-            b"the sender cannot record the refusal",
-        )
-        .str_err()?;
-        let endings = within(
-            &sim,
-            Duration::from_secs(60),
-            connected.laptop_messages.endings(),
-        )
-        .await?;
-        if !endings
-            .iter()
-            .any(|ending| matches!(ending, Err(text) if text.contains("audit")))
-        {
-            return Err(format!(
-                "a refusal the sender could not audit ended the service as `{endings:?}`, not an audit fault"
-            ));
-        }
-        let kept = connected
-            .laptop_messages
-            .messages
-            .pending(&peer)
-            .str_err()?;
-        if kept.len() != 1 {
-            return Err(format!(
-                "a message whose refusal could not be audited left {} queued messages, not one",
-                kept.len()
-            ));
-        }
-        connected
-            .laptop
-            .storage()
-            .write_audit(&laptop_audit)
-            .map_err(io_error)?;
-        connected.serve_laptop();
-        connected
-            .wait_laptop_empty(&sim, Duration::from_secs(60))
-            .await?;
-        let main_audit = connected.main.storage().read_audit().map_err(io_error)?;
-        connected
-            .main
-            .storage()
-            .write_audit(b"not an audit")
-            .map_err(io_error)?;
-        messages::send(
-            &connected.laptop_messages.messages,
-            &peer,
-            b"the receiver cannot record the refusal",
-        )
-        .str_err()?;
-        let receiver_endings = within(
-            &sim,
-            Duration::from_secs(60),
-            connected.main_messages.endings(),
-        )
-        .await?;
-        if !receiver_endings
-            .iter()
-            .any(|ending| matches!(ending, Err(text) if text.contains("audit")))
-        {
-            return Err(format!(
-                "a receiver refusal the receiver could not audit ended the service as `{receiver_endings:?}`, not an audit fault"
-            ));
-        }
-        let before_retry = connected.main_messages.collected.refused_len();
-        connected
-            .main
-            .storage()
-            .write_audit(&main_audit)
-            .map_err(io_error)?;
-        connected.serve_main();
-        let refused = wait_for_refused(
-            &sim,
-            &connected.main_messages.collected,
-            before_retry + 1,
-            Duration::from_secs(60),
-        )
-        .await?;
-        if let Some(delivery) = refused.last()
-            && delivery.gap.is_some()
-        {
-            return Err(format!(
-                "a refusal the receiver could not audit made the retry report a gap: {:?}",
-                delivery.gap
             ));
         }
         Ok(())

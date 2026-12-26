@@ -163,7 +163,6 @@ impl Managed {
             &connections,
             Arc::new(mahbot_peers::internals::peer::rights::new(
                 store.clone(),
-                machine.audit()?,
                 crate::messages::layer_moment(machine.clock.clone()),
             )),
         );

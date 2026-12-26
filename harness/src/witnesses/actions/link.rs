@@ -8,7 +8,7 @@ use mahbot_peers::internals::net::MAX_STREAMS;
 use mahbot_peers::internals::peer::actions;
 use mahbot_peers::internals::peer::messages;
 use mahbot_peers::internals::peer::{
-    ACTION_BUDGET, ACTION_WINDOW, Act, ActionAnswer, ActionError, Capability, ConnectFailure,
+    ACTION_BUDGET, ACTION_WINDOW, ActionAnswer, ActionError, Capability, ConnectFailure,
     EXECUTION_BUDGET, MAX_ACTION_BODY_BYTES, MAX_ACTIONS_PER_WINDOW, MAX_RESULT_BYTES, NoFloor,
     Recovery, Refusal, Route, Step,
 };
@@ -179,13 +179,6 @@ pub(crate) fn a_malformed_action_is_answered_unreadable() -> Result<(), String> 
                 ready.main_messages.executions.count()
             ));
         }
-        let entries = ready.main.audit()?.entries().str_err()?;
-        if entries
-            .iter()
-            .any(|entry| matches!(entry.act, Act::ActionExecuted { .. }))
-        {
-            return Err("an action nobody could read was recorded as executed".to_owned());
-        }
         Ok(())
     })
 }
@@ -268,13 +261,6 @@ pub(crate) fn a_flood_of_actions_is_throttled_and_messages_are_unaffected() -> R
                 "the message beside the flood arrived as `{}`",
                 String::from_utf8_lossy(&delivered[0].body)
             ));
-        }
-        let entries = ready.laptop.audit()?.entries().str_err()?;
-        if entries
-            .iter()
-            .any(|entry| matches!(entry.act, Act::MessageRefused { .. }))
-        {
-            return Err("a throttle of actions was recorded as a message refusal".to_owned());
         }
         // A new window admits another call once the minute has passed.
         ready
