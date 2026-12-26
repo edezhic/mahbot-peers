@@ -21,7 +21,6 @@ use crate::peer::folder::{self, FolderError, Folders};
 use crate::peer::held;
 use crate::peer::messages::{MessageError, Messages, Offering};
 use crate::peer::rights::RightsError;
-use crate::peer::screen::{self, Views};
 use crate::peer::stream;
 use crate::peer::streams::{self, StreamError, Streams};
 use crate::peer::sweep::Due;
@@ -41,7 +40,6 @@ pub struct Inbox {
     actions: Arc<Actions>,
     tools: Arc<Tools>,
     transfers: Option<Arc<Transfers>>,
-    screens: Option<Arc<Views>>,
     folders: Option<Arc<Folders>>,
     streams: Option<Arc<Streams>>,
     runtime: Arc<dyn Runtime>,
@@ -71,7 +69,6 @@ impl Inbox {
             actions,
             tools,
             transfers: None,
-            screens: None,
             folders: None,
             streams: None,
             runtime,
@@ -81,12 +78,6 @@ impl Inbox {
     #[must_use]
     pub fn with_transfers(mut self, transfers: Arc<Transfers>) -> Self {
         self.transfers = Some(transfers);
-        self
-    }
-
-    #[must_use]
-    pub fn with_screens(mut self, screens: Arc<Views>) -> Self {
-        self.screens = Some(screens);
         self
     }
 
@@ -232,14 +223,6 @@ impl Inbox {
                 .receive(peer, send, recv, prefix)
                 .await
                 .map_err(|error| InboxError::Rights(Box::new(error)))
-        } else if prefix.starts_with(screen::REQUEST_MAGIC) {
-            match &self.screens {
-                Some(screens) => screens
-                    .receive(peer, traffic, send, recv, prefix)
-                    .await
-                    .map_err(|error| InboxError::Rights(Box::new(error))),
-                None => Ok(()),
-            }
         } else if prefix.starts_with(transfer::OFFER_MAGIC) {
             match &self.transfers {
                 Some(transfers) => transfers
@@ -426,8 +409,8 @@ pub enum InboxError {
     Transfers(Box<TransferError>),
     Folders(Box<FolderError>),
     Streams(Box<StreamError>),
-    /// A layer whose only decision is the rights question — the screen layer serving a view, the
-    /// tools layer answering a listing. Their own answers are answers on their streams.
+    /// A layer whose only decision is the rights question — the tools layer answering a listing.
+    /// Its own answers are answers on its stream.
     Rights(Box<RightsError>),
     WrongPeer {
         peer: PeerId,

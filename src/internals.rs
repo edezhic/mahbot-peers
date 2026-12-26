@@ -792,26 +792,26 @@ pub mod peer {
         }
     }
 
-    pub mod screen {
+    pub mod budget {
         use crate::identity::PeerId;
-        use crate::peer::access::Pair;
-        use crate::peer::screen::{Direction, ViewId, Views, Want};
+        use crate::peer::budget::Direction;
+        use crate::peer::runner::Machine;
 
-        /// Fill one live view without a stream; the ceiling witness uses it to reach the bound.
-        pub fn seed_live_view(
-            views: &Views,
-            peer: PeerId,
-            direction: Direction,
-            pair: Option<&Pair>,
-            want: Want,
-        ) -> Option<ViewId> {
-            views.seed_live_view(peer, direction, pair, want)
+        /// Hold `bytes` and one operation place in this machine's inbound in-flight budget.
+        #[must_use]
+        pub fn seed_inbound(machine: &Machine, peer: PeerId, bytes: usize) -> bool {
+            machine.budget().seed(&peer, Direction::Inbound, bytes)
         }
 
-        /// Forget every view and pending reservation; the ceiling witness uses it to reset between
-        /// the two directions.
-        pub fn clear_live_views(views: &Views) {
-            views.clear_live_views();
+        /// Hold `bytes` and one operation place in this machine's outbound in-flight budget.
+        #[must_use]
+        pub fn seed_outbound(machine: &Machine, peer: PeerId, bytes: usize) -> bool {
+            machine.budget().seed(&peer, Direction::Outbound, bytes)
+        }
+
+        /// Forget every seeded in-flight charge in every direction.
+        pub fn clear(machine: &Machine) {
+            machine.budget().clear();
         }
     }
 }

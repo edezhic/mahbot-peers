@@ -26,7 +26,7 @@ pub(crate) const PUSH_FRAME_BYTES: usize =
 impl Projection {
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
-        bytes.push(u8::try_from(self.entries.len()).expect("five capabilities at most"));
+        bytes.push(u8::try_from(self.entries.len()).expect("four capabilities at most"));
         for entry in &self.entries {
             bytes.push(entry.capability.as_byte());
             bytes.push(entry.status.as_byte());

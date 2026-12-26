@@ -2064,7 +2064,6 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.seam.stopped_run_stops_registration"),
     Capability::witnessed("library.peer.seam.stop_during_a_dial"),
     Capability::witnessed("library.peer.seam.startup_prune"),
-    Capability::witnessed("library.peer.screen.views"),
     Capability::witnessed("library.peer.folder.multiple_named"),
     Capability::witnessed("library.peer.folder.name_listing"),
     Capability::witnessed("library.peer.folder.unknown"),
@@ -2104,7 +2103,6 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.folder.panic_store_failure"),
     Capability::witnessed("library.peer.folder.failed_store_failure"),
     Capability::witnessed("library.peer.streams.product_refusal"),
-    Capability::witnessed("library.peer.screen.product_refusal"),
     Capability::witnessed("library.peer.transfer.product_refusal"),
     Capability::witnessed("library.peer.tools.listing_refusal"),
 ];

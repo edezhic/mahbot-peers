@@ -19,16 +19,13 @@ pub const MAX_IN_FLIGHT_BYTES: usize = 32 * 1024 * 1024;
 /// also bounds concurrent work whatever its size.
 const MAX_IN_FLIGHT_OPERATIONS: usize = 1024;
 
-// Every single frame, answer or view the services admit must fit inside one peer's budget, and
-// the live-view ceiling must be reachable inside the operation ceiling.
+// Every single frame or answer the services admit must fit inside one peer's budget.
 const _: () = assert!(MAX_IN_FLIGHT_BYTES >= crate::peer::messages::MAX_MESSAGE_BYTES);
 const _: () = assert!(MAX_IN_FLIGHT_BYTES >= crate::peer::actions::MAX_ACTION_FRAME_BYTES);
 const _: () = assert!(MAX_IN_FLIGHT_BYTES >= crate::peer::actions::MAX_RESULT_BYTES);
 const _: () = assert!(MAX_IN_FLIGHT_BYTES >= crate::peer::actions::ACTION_ANSWER_BYTES);
-const _: () = assert!(MAX_IN_FLIGHT_BYTES >= crate::peer::screen::MAX_FRAME_BYTES);
 const _: () = assert!(MAX_IN_FLIGHT_BYTES >= crate::peer::folder::MAX_FOLDER_LISTING_BYTES);
 const _: () = assert!(MAX_IN_FLIGHT_BYTES >= crate::peer::tools::LISTING_ANSWER_BYTES);
-const _: () = assert!(MAX_IN_FLIGHT_OPERATIONS >= crate::peer::screen::MAX_VIEWS);
 
 /// The wait a budget refusal names: budget is released when an operation finishes, not on a
 /// clock, so a service names its shortest retry wait.
@@ -74,15 +71,42 @@ impl Budget {
         direction: Direction,
         bytes: usize,
     ) -> Option<Charge> {
+        if !self.reserve(peer, direction, bytes) {
+            return None;
+        }
+        Some(Charge {
+            budget: Arc::clone(self),
+            peer: *peer,
+            direction,
+            bytes,
+        })
+    }
+
+    /// Hold `bytes` and one operation place in `direction` without a charge; the rig fills the
+    /// shared budget with it. Released only by [`Budget::clear`].
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn seed(&self, peer: &PeerId, direction: Direction, bytes: usize) -> bool {
+        self.reserve(peer, direction, bytes)
+    }
+
+    /// Forget every in-flight charge in every direction.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn clear(&self) {
+        self.lock().clear();
+    }
+
+    fn reserve(&self, peer: &PeerId, direction: Direction, bytes: usize) -> bool {
         let mut held = self.lock();
         let key = (*peer, direction);
         let current = held.get(&key).copied().unwrap_or_default();
         if current.operations >= MAX_IN_FLIGHT_OPERATIONS {
-            return None;
+            return false;
         }
-        let next = current.bytes.checked_add(bytes)?;
+        let Some(next) = current.bytes.checked_add(bytes) else {
+            return false;
+        };
         if next > MAX_IN_FLIGHT_BYTES {
-            return None;
+            return false;
         }
         held.insert(
             key,
@@ -91,12 +115,7 @@ impl Budget {
                 operations: current.operations + 1,
             },
         );
-        Some(Charge {
-            budget: Arc::clone(self),
-            peer: *peer,
-            direction,
-            bytes,
-        })
+        true
     }
 }
 

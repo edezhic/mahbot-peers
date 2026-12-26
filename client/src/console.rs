@@ -10,7 +10,7 @@ use mahbot_peers::peer::{
     TransferState,
 };
 
-const CAPABILITIES: &str = "write, take-files, work, see-screen, put-files";
+const CAPABILITIES: &str = "write, take-files, work, put-files";
 
 pub enum Command {
     Help,
@@ -150,7 +150,6 @@ fn capability(verb: &str, rest: &str) -> Result<Capability, String> {
         "write" => Ok(Capability::WRITE),
         "take-files" => Ok(Capability::TAKE_FILES),
         "work" => Ok(Capability::WORK),
-        "see-screen" => Ok(Capability::SEE_SCREEN),
         "put-files" => Ok(Capability::PUT_FILES),
         other => Err(format!(
             "`{other}` is not a capability: one of {CAPABILITIES}"

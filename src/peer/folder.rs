@@ -1,5 +1,5 @@
 //! The named folders one machine exposes to a peer, and the files in them: one bidirectional
-//! stream per operation, told from a message, an action, a listing, a transfer, a view or a byte
+//! stream per operation, told from a message, an action, a listing, a transfer or a byte
 //! stream by the frame's magic.
 //! The receiver decides every operation on its own machine, in one order: authenticate, the
 //! library's supply check (a capability with no supply is refused before the right is read),

@@ -16,7 +16,6 @@ pub mod raw;
 pub mod report;
 mod root;
 pub mod runner;
-pub mod screen;
 pub mod sim;
 pub mod streams;
 pub mod transfers;

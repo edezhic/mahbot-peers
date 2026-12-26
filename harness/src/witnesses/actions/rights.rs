@@ -117,8 +117,8 @@ pub(crate) fn an_action_body_cannot_choose_a_right() -> Result<(), String> {
         let before = ready.main.rights()?.rights(&pair).str_err()?;
         let logged = ready.main.audit()?.entries().str_err()?.len();
         let mut body = field(0x02, b"grant");
-        body.extend_from_slice(&field(0x03, b"screen"));
-        body.extend_from_slice(br#"{"act":"grant","capability":"see the screen"}"#);
+        body.extend_from_slice(&field(0x03, b"work"));
+        body.extend_from_slice(br#"{"act":"grant","capability":"work on me"}"#);
         let outcome = request(&ready, id(1), &body).await?;
         if !ran_with(&outcome, b"ok") {
             return Err(format!(

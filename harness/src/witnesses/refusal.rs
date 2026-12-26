@@ -13,7 +13,7 @@ use mahbot_peers::peer::{
     MessageError, MessageMalformed, Pair, PairError, RecordError, RecordMalformed, Refusal,
     RefusedReason, Retry, RightsError, SinkError, Step, StreamError, TempDirError, Timestamp,
     ToolNameError, TransferError, TransferFailure, TransferLimit, TransferNameError,
-    TransportError, TunnelReason, ViewOutcome, ViewRefusal,
+    TransportError, TunnelReason,
 };
 
 use super::support::StrErr;
@@ -415,10 +415,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             "a product-refused transfer",
             TransferFailure::RefusedByProduct.person_can_help(),
         ),
-        (
-            "a product-refused view",
-            ViewRefusal::RefusedByProduct.person_can_help(),
-        ),
     ] {
         if answer {
             return Err(format!("{what} is answered as a person's to repair"));
@@ -726,67 +722,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             ));
         }
     }
-    answers(
-        "a view refused at the right",
-        ViewRefusal::Refused {
-            step: Step::Right,
-            retry: Retry::After(Duration::from_secs(2)),
-        },
-        ViewRefusal::retry,
-        ViewRefusal::person_can_help,
-        Retry::After(Duration::from_secs(2)),
-        Some(true),
-    )?;
-    answers(
-        "a view start window",
-        ViewRefusal::TooManyStarts {
-            retry_after: Duration::from_secs(2),
-        },
-        ViewRefusal::retry,
-        ViewRefusal::person_can_help,
-        Retry::After(Duration::from_secs(2)),
-        Some(false),
-    )?;
-    answers(
-        "a silent view",
-        ViewRefusal::Silent,
-        ViewRefusal::retry,
-        ViewRefusal::person_can_help,
-        Retry::Now,
-        Some(false),
-    )?;
-    answers(
-        "a view ended by a right's term",
-        ViewOutcome::RightEnded { at: NOW },
-        ViewOutcome::retry,
-        ViewOutcome::person_can_help,
-        Retry::Never,
-        Some(true),
-    )?;
-    answers(
-        "a dropped view",
-        ViewOutcome::Dropped,
-        ViewOutcome::retry,
-        ViewOutcome::person_can_help,
-        Retry::Now,
-        Some(false),
-    )?;
-    answers(
-        "a view whose screen went away",
-        ViewOutcome::ScreenGone,
-        ViewOutcome::retry,
-        ViewOutcome::person_can_help,
-        Retry::Never,
-        Some(false),
-    )?;
-    answers(
-        "a view ended without a named cause",
-        ViewOutcome::Unknown,
-        ViewOutcome::retry,
-        ViewOutcome::person_can_help,
-        Retry::Later,
-        Some(false),
-    )?;
     for (what, answer, want_retry, want_person) in [
         (
             "an answer refused at the right",
@@ -902,34 +837,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
         },
         |listing| listing.retry().unwrap_or(Retry::Never),
         |listing| listing.person_can_help().unwrap_or(false),
-        Retry::After(Duration::from_secs(2)),
-        Some(true),
-    )?;
-    answers(
-        "a duplicate view id",
-        ViewRefusal::DuplicateId,
-        ViewRefusal::retry,
-        ViewRefusal::person_can_help,
-        Retry::Later,
-        Some(false),
-    )?;
-    answers(
-        "an unauthorised view",
-        ViewRefusal::Unauthorised {
-            retry: Retry::After(Duration::from_secs(2)),
-        },
-        ViewRefusal::retry,
-        ViewRefusal::person_can_help,
-        Retry::After(Duration::from_secs(2)),
-        Some(true),
-    )?;
-    answers(
-        "an unauthorised view outcome",
-        ViewOutcome::Unauthorised {
-            retry: Retry::After(Duration::from_secs(2)),
-        },
-        ViewOutcome::retry,
-        ViewOutcome::person_can_help,
         Retry::After(Duration::from_secs(2)),
         Some(true),
     )?;
@@ -1318,16 +1225,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
     }
     if Retry::Later.wait().is_some() || !Retry::Later.possible() {
         return Err("a retry later names a wait or is answered as impossible".to_owned());
-    }
-    // A right whose term passed is the same fact in the state answer and in the refusal.
-    let ended = ViewOutcome::RightEnded { at: NOW };
-    if ended.person_can_help() != (Refusal::RightEnded { at: NOW }).person_can_help()
-        || ended.retry() != (Refusal::RightEnded { at: NOW }).retry()
-    {
-        return Err(
-            "a view ended by a right's term answers otherwise than the refusal that names it"
-                .to_owned(),
-        );
     }
     Ok(())
 }

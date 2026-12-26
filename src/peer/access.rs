@@ -1,8 +1,8 @@
 //! The second level of the peer record: the connection, the pair and the rights. A right belongs to
 //! one pair — a machine together with the assistant it is connected to — so a machine moved to
-//! another assistant never inherits the previous pair's rights. The five capabilities are a closed
+//! another assistant never inherits the previous pair's rights. The four capabilities are a closed
 //! list, and the two file capabilities are distinct rights: "take files from me" is byte 2 and "put
-//! files on me" is byte 5.
+//! files on me" is byte 5. Byte 4 is retired and never given another meaning.
 
 use std::fmt;
 
@@ -226,15 +226,14 @@ impl Pair {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Capability(Kind);
 
-/// Each capability's byte, so a value outside the five cannot be held: the discriminants are the
-/// encoding.
+/// Each capability's byte, so a value outside the four cannot be held: the discriminants are the
+/// encoding, and byte 4 stays retired.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 enum Kind {
     Write = 1,
     TakeFiles = 2,
     Work = 3,
-    SeeScreen = 4,
     PutFiles = 5,
 }
 
@@ -245,18 +244,9 @@ impl Capability {
     /// catalogue. The floor is asked with the pair and this capability only, so it cannot say "may
     /// run tools but may not see the catalogue".
     pub const WORK: Self = Self(Kind::Work);
-    /// This build serves watching only. The floor refuses the whole of the capability either way,
-    /// and a machine with no capture supply must not grant it.
-    pub const SEE_SCREEN: Self = Self(Kind::SeeScreen);
     pub const PUT_FILES: Self = Self(Kind::PutFiles);
 
-    pub const ALL: [Self; 5] = [
-        Self::WRITE,
-        Self::TAKE_FILES,
-        Self::WORK,
-        Self::SEE_SCREEN,
-        Self::PUT_FILES,
-    ];
+    pub const ALL: [Self; 4] = [Self::WRITE, Self::TAKE_FILES, Self::WORK, Self::PUT_FILES];
 
     #[must_use]
     pub const fn from_byte(byte: u8) -> Option<Self> {
@@ -283,7 +273,6 @@ impl fmt::Display for Capability {
             Kind::Write => "write to me",
             Kind::TakeFiles => "take files from me",
             Kind::Work => "work on me",
-            Kind::SeeScreen => "see the screen",
             Kind::PutFiles => "put files on me",
         })
     }

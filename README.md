@@ -7,9 +7,9 @@ or a pairing flight: a registration carries sealed key material, every pairing f
 payload is sealed end-to-end to its recipient, and a tunnel is paired by two mutual handle requests.
 They remember each other by key. This crate is the network half — keys, addresses, byte counts,
 the messages one machine queues for another, the actions one asks another to run, the tools one
-offers and lists, the bytes of a whole file in flight and the frames of a screen one machine shows
-another. The product knows people, accounts, rights, what a message means, what an action or a tool runs,
-which directory receives a file, and how to capture and show a screen.
+offers and lists, the bytes of a whole file in flight and raw byte streams. The product knows
+people, accounts, rights, what a message means, what an action or a tool runs and which directory
+receives a file.
 
 The seam is `mahbot_peers::peer`. `mahbot_peers::identity` and `mahbot_peers::peer` are the public
 modules and `peer::paths` the one public submodule; every other module is private, the beacon's
@@ -23,8 +23,8 @@ included. Every public name has exactly one public path — there are no root re
 run without — the storage root, the `peer::AsyncUdpSocket` and `peer::Runtime` the endpoint runs
 over, the `Moment` every layer records from and the host's `Floor` — and a named method adds each
 capability the product may add: `.beacon`, `.deliveries`, `.executor`, `.tools`, `.listings`,
-`.source`, `.sink`, `.folder(name, folder)`, `.fetch_sink(name, sink)`, `.streams`, `.capture`,
-`.frames`, `.watcher`, `.declared`, `.limits`, `.transport`, `.temp_dir(path)` and `.binding`.
+`.source`, `.sink`, `.folder(name, folder)`, `.fetch_sink(name, sink)`, `.streams`, `.declared`,
+`.limits`, `.transport`, `.temp_dir(path)` and `.binding`.
 Folders and fetch destinations are fixed at
 open, each under a short printable ASCII label unique per machine, at most 1024 of each; a
 duplicate name or more than the ceiling is a `MachineError::Folders` the open call refuses. The
@@ -65,7 +65,7 @@ only with it. What the crate closes is reached by the rig,
 the beacon and its server through the non-default `internals` feature, which a consumer build must
 never enable.
 
-The verbs are `Machine::{send, request, invoke, list_tools, offer, view, stream, list_folders,
+The verbs are `Machine::{send, request, invoke, list_tools, offer, stream, list_folders,
 list_folder, read_file, write_file, replace_file, delete_file, rename_file, fetch, watch_folder,
 folder_changed, audit, claim, identity, state, network_changed}` and, on `machine.rights()`, the
 person's acts
@@ -105,15 +105,12 @@ unknown fetch destination is refused locally before the peer is reached. Watches
 and folder, up to 1024 machine-wide, and a change announced for one folder reaches only its watchers.
 A whole-file move
 keeps the one-gibibyte ceiling and the receiver's digest check, and a plain write never overwrites.
-A byte stream is opened under one of the five existing rights named by the product; it is raw bytes
+A byte stream is opened under one of the four existing rights named by the product; it is raw bytes
 after its answer frame, keeps nothing, is bounded by QUIC's flow control and runs at most 1024 live
 streams per peer per direction. Both sides count live streams per peer per direction: the receiving
 side refuses above the ceiling and the opening side refuses locally, each with
 `StreamError::TooManyStreams`; a stream is live until its last handle drops, it is stopped or its
-connection is lost. The stream and the watch end when their right is withdrawn, as a view does. Each
-screen view is its own handle with a library-minted `ViewId`; the capture supply, the frame sink and
-the watcher see that identity, a product stops the view it holds, and up to 1024 live views per peer
-per direction run at once.
+connection is lost. The stream and the watch end when their right is withdrawn.
 
 ## What the product must obey
 
@@ -163,9 +160,9 @@ reports the other digest and answers `conflict` as before.
 
 The library's 1024 ceilings are safety backstops, not product policy: they bound what a product
 that sets no limits can make the machine do, and the product's real limits are its refusals. Per
-peer and per direction the backstops are 1024 concurrent transfers, screen views and raw byte
-streams, 1024 queued messages, and 1024 starts or offers a minute for transfers (and 1024 resumes),
-streams, views, messages and tool listings; a peer may hold one watch per folder, with 1024 watches
+peer and per direction the backstops are 1024 concurrent transfers and raw byte streams, 1024
+queued messages, and 1024 starts or offers a minute for transfers (and 1024 resumes), streams,
+messages and tool listings; a peer may hold one watch per folder, with 1024 watches
 machine-wide and 1024 queued changes per watch; folder-operation starts stay 32,768 a minute. The
 connection admits 8192 concurrent streams over a 64 MiB connection window with an 8 MiB stream
 window. The shipped sink holds 1024 maximum-size files unfinished and
@@ -187,8 +184,8 @@ records a full queue's churn produces before compaction, and is rewritten to its
 its churn room or its dead-record threshold is crossed. The journal's header records its record
 count, and a file beyond the full queue plus churn room, or past the derived record bound, is
 refused from its header and length without being decoded. Wire and format bounds (4 MiB message body,
-4 MiB action body and result, 4 MiB screen frame, 1 GiB file, folder path limits, a 256 KiB folder
-read, a 16,384-entry / 8 MiB folder listing — the entry and byte ceilings are independent, so a
+4 MiB action body and result, 1 GiB file, folder path limits, a 256 KiB folder read, a
+16,384-entry / 8 MiB folder listing — the entry and byte ceilings are independent, so a
 folder with long paths can hit the byte ceiling first — a 32 KiB tool catalogue, retention times),
 liveness bounds (stall, silence, the waiting-transfer wait, the offer-silence threshold of six),
 pre-authentication flood bounds and the beacon's own limits stay technical.
@@ -196,18 +193,17 @@ pre-authentication flood bounds and the beacon's own limits stay technical.
 One shared ceiling bounds what one peer can have in flight at once in one direction:
 `peer::MAX_IN_FLIGHT_BYTES`, 32 MiB, across every service that holds a decoded body or a frame —
 messages, actions and their results, folder listings (with the entries they are built from and
-their encoded answer), reads and chunk buffers, screen frames, tool catalogues and transfer chunks
-— and it is a fixed backstop, not a `Limits` field and not a protocol field. The right and the
+their encoded answer), reads and chunk buffers, tool catalogues and transfer chunks — and it is a
+fixed backstop, not a `Limits` field and not a protocol field. The right and the
 floor are settled before the budget; bytes are then charged before the allocation, an outgoing
 answer or chunk reserves its worst-case room before its request leaves, and a charge is released
 when the operation completes, fails or is cancelled; a running action keeps its charge until its
 execution ends, even if the connection is lost; durable queues, action memories and watches have
 their own ceilings and are not charged. Each direction also admits at most 1024 operations in
-flight at once, so the ceiling bounds concurrent work whatever its size. A live screen view
-reserves its frame cap when admitted and releases it when the view ends. Exceeding the ceiling is
+flight at once, so the ceiling bounds concurrent work whatever its size. Exceeding the ceiling is
 the slow-down answer the service already carries with the shortest retry wait — `Answer::Throttled`
 for a message, `ActionAnswer::SlowDown` for an action, `FolderError::Limit { retry_after: Some(_) }`
-for a folder operation or answer, `ViewRefusal::TooManyStarts` for a view start, the listing
+for a folder operation or answer, the listing
 slow-down for a tool catalogue, and a transfer waiting on the receiver's in-flight capacity
 (`Limit` with a retry wait); a sender whose own outgoing budget is full waits locally for up to
 `TRANSFER_WAIT` and then reports a retrying `TransferFailure::Limit` — never a new wire answer, so
@@ -243,8 +239,8 @@ mount change or a separately mounted subdirectory is not detected. Several roots
 temporary directory: names staged there carry a token derived from the resolved storage root, so
 each root's open sweeps only its own temporaries. A refused or missing temporary
 directory leaves nothing created and no key minted. A finished write is published by one rename and
-both directories — the destination's and the temporary one — are flushed after it. A transfer, a
-view and a catalogue add no format: a view keeps nothing at all and the catalogue lives in memory. A
+both directories — the destination's and the temporary one — are flushed after it. A transfer and a
+catalogue add no format: the catalogue lives in memory. A
 received file is neither the crate's format nor under the root; the shipped sink keeps it in the
 directory you named, and
 what a crash left in `.unfinished` beside it. A message queue is one append-only journal per peer,
@@ -329,8 +325,10 @@ not write is damaged and the repair is deleting what the refusal names — for a
 action memory, that peer's whole store, journal and lock included. Raising a version is the owner's
 decision; no migration or rollback to an older build is offered. The messages queue and the
 audit log carry the bumped versions of this release, so a file written by an older build is refused
-by version and removed by the product or the person. Three numbers stay retired and are never
-reused: the screen answer's statuses 3 and 7 and the audit's act code 8.
+by version and removed by the product or the person. The numbers retired with removed meanings stay
+retired and are never reused: capability byte 4, the screen answer's statuses 3 and 7, and the
+audit's act codes 8, 13 and 14. A record carrying the retired right or an audit log carrying a
+retired act is damaged and mended by that file's existing rule.
 
 The beacon routes by pseudonymous handles, not fingerprints: a handle is the SHA-256 of a domain
 label, an epoch and the fingerprint — one-way, and different in every five-minute epoch. A
@@ -389,9 +387,7 @@ beside the retry; a message refusal carries only its class and retry. A remote a
 receiving machine could not record its decision (`NotRecorded`, `Unauthorised`) carries the
 receiver's retry. A step alone answers `Step::person_can_help` coarsely, and the answer holding the
 refusal carries the precise retry. A status is not a refusal: a transfer already under the same name
-is answered running. A view beyond
-the 1024 live-view ceiling is a typed refusal naming the ceiling, and a second view no longer has an
-already-running answer. `Refusal::Floor` prints "the floor refused: …", `Refusal::Product` prints
+is answered running. `Refusal::Floor` prints "the floor refused: …", `Refusal::Product` prints
 "a product refused the request", and `RefusedReason::Rights` prints "the receiver refused the
 message" while `RefusedReason::Product` prints "the receiver's product refused the message".
 
@@ -406,7 +402,7 @@ learns a message was refused from `Act::MessageRefused { reason: RefusedReason::
 `Listing::RefusedByProduct` for a tool catalogue listing (`Listing::Unauthorised` when the receiver
 could not record its decision), `StreamError::RefusedByProduct` for a raw byte stream open,
 `FolderError::RefusedByProduct` for a folder request, a local fetch sink or a source it reads,
-`ViewRefusal::RefusedByProduct` for a screen view start, and `TransferFailure::RefusedByProduct`
+and `TransferFailure::RefusedByProduct`
 for a whole-file transfer — distinct from a rights refusal, a floor refusal and a store failure;
 its `person_can_help` is false because the other machine's product decided. A product refusal is
 audited as a refusal row with `Refusal::Product` (a tool catalogue listing with
@@ -429,8 +425,7 @@ learn of it; `Listings::refuses_tools` and `Listings::refuses_folders` refuse th
 listing and the folder-name listing per peer; `Folder::refuses(peer, folder, FolderRequest)` refuses
 a folder listing, read, write, replace, delete, rename or watch per peer and folder, and a folder's
 `Read::Refused` or `FolderDone::Refused` and a sink's `Stored::Refused` carry the same class when
-decided during the operation; `Capture::refuses(peer, view)` is told the peer and the view id the
-library minted before the view is admitted; `StreamHandler::refuses(peer, capability)` refuses an
+decided during the operation; `StreamHandler::refuses(peer, capability)` refuses an
 incoming byte stream before it is allowed; `Sink::refuses(peer, name, length)` refuses a whole-file
 transfer offer. Fetch is covered too: the source folder may refuse the read, and the requester's
 own `FolderSink` may refuse locally with `Stored::Refused`. A store failure stays a store failure:
@@ -454,7 +449,7 @@ crate adds no system dependency, no external binary and no C toolchain beyond it
 ## The client
 
 The member `client` (`mahbot-peers-client`) is the program an operator runs on two machines to reach a
-working pair over a real network. It is not a product — no assistant of its own, no screen, no tools, no
+working pair over a real network. It is not a product — no assistant of its own, no tools, no
 actions — and is macOS and Linux only.
 
 ```sh

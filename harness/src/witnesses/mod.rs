@@ -36,7 +36,6 @@ mod peer;
 mod privacy;
 mod refusal;
 mod rights;
-mod screen;
 mod seam;
 mod seam_rig;
 mod support;
@@ -2027,11 +2026,6 @@ const WITNESSES: &[Witness] = &[
         tunnel::carries_everything
     ),
     witness!(
-        "multiple_views_have_ids_and_stop_individually",
-        ["library.peer.screen.views"],
-        screen::multiple_views_have_ids_and_stop_individually
-    ),
-    witness!(
         "teaches_no_address",
         ["library.peer.tunnel.teaches_no_address"],
         tunnel::teaches_no_address
@@ -2426,11 +2420,6 @@ const WITNESSES: &[Witness] = &[
         "a_failing_folder_is_a_store_failure",
         ["library.peer.folder.failed_store_failure"],
         folders::a_failing_folder_is_a_store_failure
-    ),
-    witness!(
-        "capture_refuses_per_peer_and_view",
-        ["library.peer.screen.product_refusal"],
-        screen::capture_refuses_per_peer_and_view
     ),
     witness!(
         "a_product_refuses_a_transfer_offer",

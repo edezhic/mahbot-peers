@@ -31,8 +31,8 @@ use super::{
     MAX_FILE_READ_BYTES, MAX_FOLDER_ENTRIES, MAX_FOLDER_LISTING_BYTES, MAX_FOLDERS,
 };
 
-/// What the inbox tells a folder request from a message, an action, a listing, a transfer, a view
-/// or a byte stream.
+/// What the inbox tells a folder request from a message, an action, a listing, a transfer or a
+/// byte stream.
 pub(crate) const REQUEST_MAGIC: &[u8] = b"mahbot-peer-folder-request";
 
 pub(super) const ANSWER_MAGIC: &[u8] = b"mahbot-peer-folder-answer";

@@ -57,14 +57,6 @@ pub(crate) fn close_frame(bytes: &mut [u8], magic: &[u8]) {
     set_frame_length(bytes, magic, body);
 }
 
-/// One frame's header: its magic, form and body length.
-pub(crate) fn frame_header(magic: &[u8], length: usize) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(magic.len() + FRAME_HEADER_BYTES);
-    open_frame(&mut bytes, magic);
-    set_frame_length(&mut bytes, magic, length);
-    bytes
-}
-
 /// One whole frame in a single allocation.
 pub(crate) fn framed(magic: &[u8], body: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(magic.len() + FRAME_HEADER_BYTES + body.len());
@@ -127,7 +119,7 @@ pub(crate) fn u32_of(tag: u8, body: &[u8]) -> Result<u32, FieldError> {
     fixed(tag, body, "is not four bytes").map(u32::from_be_bytes)
 }
 
-/// A wait in whole seconds; screen intervals are milliseconds and do not come through here.
+/// A wait in whole seconds.
 pub(crate) fn duration_of(tag: u8, body: &[u8]) -> Result<Duration, FieldError> {
     u32_of(tag, body).map(|seconds| Duration::from_secs(u64::from(seconds)))
 }

@@ -7,8 +7,8 @@ use std::time::Duration;
 use mahbot_peers::internals::beacon::{
     Beacon, HANDLE_EPOCH_SECS, Refusal as BeaconRefusal, Response, TUNNEL_EXPIRED_CODE, handle_of,
 };
+use mahbot_peers::internals::peer::budget::{clear as clear_budget, seed_inbound, seed_outbound};
 use mahbot_peers::internals::peer::connect::exchanging;
-use mahbot_peers::internals::peer::screen::{clear_live_views, seed_live_view};
 use mahbot_peers::internals::peer::tunnel::{
     TUNNEL_EXPIRED_CAUSE, TUNNEL_GONE_CAUSE, TUNNEL_LIMIT_CAUSE, TUNNEL_PEER,
 };
@@ -17,9 +17,9 @@ use mahbot_peers::internals::peer::{
 };
 use mahbot_peers::internals::tls::PeerPolicy;
 use mahbot_peers::peer::{
-    ActionAnswer, ActionId, Capability, Catalogue, Direction, Label, Listing, MAX_FRAME_BYTES,
-    MAX_IN_FLIGHT_BYTES, MIN_INTERVAL, MIN_THROTTLE_WAIT, Pair, PersonName,
-    Recovery as StateRecovery, Refusal, Tool, TransferName, TransferState, TunnelReason, Want,
+    ActionAnswer, ActionId, Capability, Catalogue, Label, Listing, MAX_IN_FLIGHT_BYTES,
+    MIN_THROTTLE_WAIT, Pair, PersonName, Recovery as StateRecovery, Refusal, StreamHandler, Tool,
+    TransferName, TransferState, TunnelReason,
 };
 use quinn::Connection;
 
@@ -32,8 +32,8 @@ use crate::machine::Machine;
 use crate::messages::{Collected, NOW};
 use crate::pairing::{self, LEFT_ASSISTANT, RIGHT_ASSISTANT};
 use crate::runner::{SEAM_BUDGET, Supplies};
-use crate::screen::{Reel, Viewer};
 use crate::sim::{Sim, poll_until, within};
+use crate::streams::Accepted;
 use crate::transfers::{Generated, Store};
 
 use crate::raw::{Rogue, RogueBeacon};
@@ -1606,19 +1606,17 @@ pub(crate) fn carries_everything() -> Result<(), String> {
         let scaffold = pairing::scaffold()?;
         let source = Generated::new("tunnel-file", 2 * 1024 * 1024);
         let sink = Store::hashing();
-        let reel = Reel::frames(1, 1024 * 1024);
-        let viewer = Viewer::taking();
+        let streams = Arc::new(Accepted::new());
         let deliveries = Collected::new();
         let left = Supplies {
             source: Some(source.clone()),
-            frames: Some(viewer.clone()),
             tools: Catalogue::new(vec![Tool::new("left-tool", "the left machine's one tool")]),
             ..Supplies::default()
         };
         let right = Supplies {
             deliveries: Some(deliveries.clone()),
             sink: Some(sink.clone()),
-            capture: Some(reel.clone()),
+            streams: Some(Arc::clone(&streams) as Arc<dyn StreamHandler>),
             tools: Catalogue::new(vec![Tool::new(
                 "right-tool",
                 "the right machine's one tool",
@@ -1647,11 +1645,7 @@ pub(crate) fn carries_everything() -> Result<(), String> {
             &Label::new(RIGHT_ASSISTANT).str_err()?,
         );
         let person = PersonName::new("egor").str_err()?;
-        for capability in [
-            Capability::WORK,
-            Capability::PUT_FILES,
-            Capability::SEE_SCREEN,
-        ] {
+        for capability in [Capability::WORK, Capability::PUT_FILES] {
             right_runner
                 .machine
                 .rights()
@@ -1729,54 +1723,46 @@ pub(crate) fn carries_everything() -> Result<(), String> {
             Listing::Catalogue(tools) if tools.iter().any(|tool| tool.name() == "right-tool") => {}
             other => return Err(format!("the listing answered {other:?}")),
         }
-        let view = within(
+        let opened = within(
             &scaffold.sim,
             SEAM_BUDGET,
-            left_runner.machine.view(
-                &scaffold.right.fingerprint(),
-                Want::new(1024 * 1024, MIN_INTERVAL),
-            ),
+            left_runner
+                .machine
+                .stream(&scaffold.right.fingerprint(), Capability::PUT_FILES),
         )
         .await?
-        .map_err(|refusal| format!("the view was refused: {refusal}"))?;
-        poll_until(&scaffold.sim, SEAM_BUDGET, || {
-            Ok((viewer.count() >= 1).then_some(()))
+        .str_err()?;
+        let accepted = poll_until(&scaffold.sim, SEAM_BUDGET, || Ok(streams.take()))
+            .await
+            .str_err()?;
+        let payload = vec![0x5a; 1024 * 1024];
+        let mut got = vec![0u8; payload.len()];
+        let (written, read) = within(&scaffold.sim, SEAM_BUDGET, async {
+            tokio::join!(opened.write_all(&payload), async {
+                let mut filled = 0;
+                while filled < got.len() {
+                    let Some(n) = accepted.read(&mut got[filled..]).await.str_err()? else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                }
+                Ok::<_, String>(filled)
+            })
         })
         .await?;
-        let frames = viewer.frames();
-        if frames
-            .first()
-            .is_none_or(|frame| frame.len() != 1024 * 1024)
-        {
-            return Err(format!(
-                "the view delivered {} frames of {:?} bytes, not one 1 MiB frame",
-                frames.len(),
-                frames.iter().map(Vec::len).collect::<Vec<_>>()
-            ));
+        written.str_err()?;
+        if read? != payload.len() || got != payload {
+            return Err("the stream did not carry the whole 1 MiB payload".to_owned());
         }
-        drop(view);
-        poll_until(&scaffold.sim, SEAM_BUDGET, || {
-            Ok(right_runner
-                .machine
-                .views()
-                .running()
-                .is_empty()
-                .then_some(()))
-        })
-        .await?;
-        let big = MAX_FRAME_BYTES;
-        let views = MAX_IN_FLIGHT_BYTES / big;
-        for _ in 0..views {
-            if seed_live_view(
-                right_runner.machine.views(),
-                scaffold.left.fingerprint(),
-                Direction::Watched,
-                Some(&pair),
-                Want::new(big, MIN_INTERVAL),
-            )
-            .is_none()
-            {
-                return Err("a watched view could not fill the in-flight budget".to_owned());
+        opened.finish().str_err()?;
+        drop(accepted);
+        let big = MAX_IN_FLIGHT_BYTES / 8;
+        for _ in 0..8 {
+            if !seed_inbound(&right_runner.machine, scaffold.left.fingerprint(), big) {
+                return Err("an inbound charge could not fill the in-flight budget".to_owned());
             }
         }
         let budget_name = TransferName::new("tunnel-budget").str_err()?;
@@ -1803,7 +1789,7 @@ pub(crate) fn carries_everything() -> Result<(), String> {
             _ => Ok(None),
         })
         .await?;
-        clear_live_views(right_runner.machine.views());
+        clear_budget(&right_runner.machine);
         poll_until(&scaffold.sim, SEAM_BUDGET, || match throttled.state() {
             TransferState::Finished { .. } => Ok(Some(())),
             TransferState::Failed { failure } => Err(format!(
@@ -1815,17 +1801,9 @@ pub(crate) fn carries_everything() -> Result<(), String> {
         if !sink.finished(&scaffold.left.fingerprint(), &budget_name) {
             return Err("the sink does not hold the released transfer".to_owned());
         }
-        for _ in 0..views {
-            if seed_live_view(
-                left_runner.machine.views(),
-                scaffold.right.fingerprint(),
-                Direction::Watching,
-                None,
-                Want::new(big, MIN_INTERVAL),
-            )
-            .is_none()
-            {
-                return Err("a viewer view could not fill the outgoing in-flight budget".to_owned());
+        for _ in 0..8 {
+            if !seed_outbound(&left_runner.machine, scaffold.right.fingerprint(), big) {
+                return Err("an outbound charge could not fill the in-flight budget".to_owned());
             }
         }
         let sender_name = TransferName::new("tunnel-sender-budget").str_err()?;
@@ -1852,7 +1830,7 @@ pub(crate) fn carries_everything() -> Result<(), String> {
             _ => Ok(None),
         })
         .await?;
-        clear_live_views(left_runner.machine.views());
+        clear_budget(&left_runner.machine);
         poll_until(&scaffold.sim, SEAM_BUDGET, || match paused.state() {
             TransferState::Finished { .. } => Ok(Some(())),
             TransferState::Failed { failure } => Err(format!(

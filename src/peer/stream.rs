@@ -13,7 +13,7 @@ use crate::beacon::timeout;
 use crate::peer::transfer::{Digest, Read, Settled, Stored};
 
 /// The longest magic is `mahbot-peer-transfer-answer`; a whole prefix tells a message from
-/// an action, a listing, a transfer, a screen, a folder, a byte-stream request or the rights push.
+/// an action, a listing, a transfer, a folder, a byte-stream request or the rights push.
 pub(crate) const PREFIX_BYTES: usize = 32;
 
 /// One that writes a byte and stalls spends this bound; the layer that owns the frame spends its

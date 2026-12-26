@@ -1,4 +1,4 @@
-//! The connection level and the rights: the binding, the claim, the five capabilities, the
+//! The connection level and the rights: the binding, the claim, the four capabilities, the
 //! default, the host's floor, withdrawal, return and the audit.
 
 use std::sync::Arc;
@@ -165,7 +165,7 @@ pub(crate) fn default_issues_write_to_me_and_nothing_else() -> Result<(), String
                 file[0].capability()
             ));
         }
-        // Every capability this build knows, not a list a sixth would slip past.
+        // Every capability this build knows, not a list a fifth would slip past.
         for capability in Capability::ALL {
             if capability == Capability::WRITE {
                 continue;
@@ -203,7 +203,7 @@ pub(crate) fn default_issues_write_to_me_and_nothing_else() -> Result<(), String
     })
 }
 
-/// The byte a record carries is five for file ingress; six and nine are no capability at all.
+/// The byte a record carries is five for file ingress; four, six and nine are no capability at all.
 pub(crate) fn the_two_file_permissions_are_distinct() -> Result<(), String> {
     block_on(async {
         if Capability::PUT_FILES.as_byte() != 5 {
@@ -218,7 +218,7 @@ pub(crate) fn the_two_file_permissions_are_distinct() -> Result<(), String> {
                 Capability::from_byte(5)
             ));
         }
-        for unknown in [6u8, 9u8] {
+        for unknown in [4u8, 6u8, 9u8] {
             if let Some(capability) = Capability::from_byte(unknown) {
                 return Err(format!(
                     "byte {unknown} reads as `{capability}`, a capability this build has"
@@ -717,7 +717,7 @@ pub(crate) fn the_hosts_floor_refuses_a_granted_right_and_the_grant_stays() -> R
         let no_right = refused(
             mahbot_peers::internals::peer::rights::decide(
                 &rights,
-                &question(&laptop, &guest, Capability::SEE_SCREEN),
+                &question(&laptop, &guest, Capability::PUT_FILES),
                 &floor,
                 NOW,
             )
@@ -725,7 +725,7 @@ pub(crate) fn the_hosts_floor_refuses_a_granted_right_and_the_grant_stays() -> R
         )?;
         if no_right
             != (Refusal::NoRight {
-                capability: Capability::SEE_SCREEN,
+                capability: Capability::PUT_FILES,
             })
         {
             return Err(format!(
@@ -1329,7 +1329,7 @@ pub(crate) fn every_refusal_names_its_own_step() -> Result<(), String> {
         refusals.push(refused(
             mahbot_peers::internals::peer::rights::decide(
                 &rights,
-                &question(&laptop, &guest, Capability::SEE_SCREEN),
+                &question(&laptop, &guest, Capability::PUT_FILES),
                 &NoFloor,
                 NOW,
             )
@@ -1436,7 +1436,7 @@ pub(crate) fn the_audit_records_every_act() -> Result<(), String> {
             .str_err()?;
         mahbot_peers::internals::peer::rights::decide(
             &rights,
-            &question(&laptop, &guest, Capability::SEE_SCREEN),
+            &question(&laptop, &guest, Capability::PUT_FILES),
             &NoFloor,
             refused_at,
         )
@@ -1459,11 +1459,11 @@ pub(crate) fn the_audit_records_every_act() -> Result<(), String> {
         .str_err()?;
         moment.shift(Duration::from_secs(12));
         rights
-            .grant(&pair, Capability::SEE_SCREEN, egor.clone(), None)
+            .grant(&pair, Capability::PUT_FILES, egor.clone(), None)
             .str_err()?;
         moment.shift(Duration::from_secs(1));
         rights
-            .withdraw(&pair, Capability::SEE_SCREEN, egor.clone())
+            .withdraw(&pair, Capability::PUT_FILES, egor.clone())
             .str_err()?;
         moment.shift(Duration::from_secs(1));
         rights
@@ -1489,7 +1489,7 @@ pub(crate) fn the_audit_records_every_act() -> Result<(), String> {
                 act,
                 Act::Refused {
                     refusal: Refusal::NoRight {
-                        capability: Capability::SEE_SCREEN
+                        capability: Capability::PUT_FILES
                     },
                     ..
                 }
@@ -1503,7 +1503,7 @@ pub(crate) fn the_audit_records_every_act() -> Result<(), String> {
         )?;
         holds(&entries, withdrawn_at, "a withdrawal by egor", |act| {
             matches!(act, Act::Withdrawn { by, capability, .. }
-                if *by == egor && *capability == Capability::SEE_SCREEN)
+                if *by == egor && *capability == Capability::PUT_FILES)
         })?;
         holds(
             &entries,
@@ -1630,7 +1630,7 @@ pub(crate) fn the_audit_is_written_before_the_record_changes() -> Result<(), Str
         main.storage()
             .set_records_dir_mode(0o555)
             .map_err(io_error)?;
-        let refused = rights.grant(&pair, Capability::SEE_SCREEN, egor, None);
+        let refused = rights.grant(&pair, Capability::PUT_FILES, egor, None);
         main.storage()
             .set_records_dir_mode(0o700)
             .map_err(io_error)?;
@@ -1647,7 +1647,7 @@ pub(crate) fn the_audit_is_written_before_the_record_changes() -> Result<(), Str
         match &last.act {
             Act::Granted {
                 capability, kind, ..
-            } if *capability == Capability::SEE_SCREEN && *kind == GrantKind::Created => {}
+            } if *capability == Capability::PUT_FILES && *kind == GrantKind::Created => {}
             other => {
                 return Err(format!(
                     "the log's last entry is {other:?}, not the grant whose write failed"
@@ -1657,7 +1657,7 @@ pub(crate) fn the_audit_is_written_before_the_record_changes() -> Result<(), Str
         let file = rights_on_file(&rights, &pair)?;
         if file
             .iter()
-            .any(|right| right.capability() == Capability::SEE_SCREEN)
+            .any(|right| right.capability() == Capability::PUT_FILES)
         {
             return Err("the failed write left the right on file".to_owned());
         }
@@ -2184,14 +2184,14 @@ pub(crate) fn a_full_log_makes_room_and_a_peer_keeps_to_its_own() -> Result<(), 
             .grant(&pair, Capability::WORK, egor.clone(), None)
             .str_err()?;
         refuse_one(&main, &other, &guest, Capability::WORK)?;
-        refuse_one(&main, &laptop, &guest, Capability::SEE_SCREEN)?;
+        refuse_one(&main, &laptop, &guest, Capability::PUT_FILES)?;
         let log = main.audit()?;
         let held = log.removed().str_err()?;
         if held != (mahbot_peers::internals::peer::audit::Removed::default()) {
             return Err(format!("a log that has given nothing away reads {held:?}"));
         }
         fill_log(&main, SMALL_LOG_BYTES)?;
-        refuse_one(&main, &laptop, &guest, Capability::SEE_SCREEN)?;
+        refuse_one(&main, &laptop, &guest, Capability::PUT_FILES)?;
         let removed = log.removed().str_err()?;
         if removed.peer == 0 {
             return Err(
@@ -2270,7 +2270,7 @@ pub(crate) fn a_log_over_its_cap_is_brought_back_under_it() -> Result<(), String
         rights
             .grant(&pair, Capability::WORK, egor.clone(), None)
             .str_err()?;
-        refuse_one(&main, &laptop, &guest, Capability::SEE_SCREEN)?;
+        refuse_one(&main, &laptop, &guest, Capability::PUT_FILES)?;
         let log = main.audit()?;
         fill_log(&main, SMALL_LOG_BYTES + LEAST_PART)?;
         let over = main.storage().read_audit().map_err(io_error)?.len() as u64;

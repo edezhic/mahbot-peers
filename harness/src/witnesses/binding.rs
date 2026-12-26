@@ -960,7 +960,7 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
         rights
             .grant(
                 &pair,
-                Capability::SEE_SCREEN,
+                Capability::PUT_FILES,
                 egor.clone(),
                 Some(Duration::from_secs(60)),
             )
@@ -982,7 +982,7 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
             pair: pair.clone(),
             capability,
         };
-        for capability in [Capability::WORK, Capability::SEE_SCREEN] {
+        for capability in [Capability::WORK, Capability::PUT_FILES] {
             let decision = mahbot_peers::internals::peer::rights::decide(
                 &rights,
                 &ask(capability),
@@ -1018,7 +1018,7 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(
                 &rights,
-                &ask(Capability::SEE_SCREEN),
+                &ask(Capability::PUT_FILES),
                 &NoFloor,
                 after,
             )

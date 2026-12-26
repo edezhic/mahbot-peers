@@ -7,21 +7,20 @@ use std::time::Duration;
 use mahbot_peers::internals::beacon::sleep;
 use mahbot_peers::internals::identity::PeerId;
 use mahbot_peers::internals::net::MAX_STREAM_BYTES;
+use mahbot_peers::internals::peer::budget::{clear as clear_budget, seed_inbound, seed_outbound};
 use mahbot_peers::internals::peer::folder::seed_live_watch;
-use mahbot_peers::internals::peer::screen::{clear_live_views, seed_live_view};
 use mahbot_peers::internals::peer::streams::{
     clear_live_streams, seed_inbound_stream, seed_outbound_stream,
 };
 use mahbot_peers::peer::{
-    Act, ActionAnswer, ActionId, Capability, ChangeKind, Digest, Direction, Fetched, FileRead,
-    Folder, FolderChange, FolderConfigError, FolderEntry, FolderError, FolderName, FolderNameError,
+    Act, ActionAnswer, ActionId, Capability, ChangeKind, Digest, Fetched, FileRead, Folder,
+    FolderChange, FolderConfigError, FolderEntry, FolderError, FolderName, FolderNameError,
     FolderPath, FolderPathError, FolderRequest, FolderSink, FolderSource, FolderWatch, Limits,
     Listing, Listings, MAX_FETCH_DESTINATIONS, MAX_FILE_READ_BYTES, MAX_FOLDER_COMPONENT_BYTES,
     MAX_FOLDER_ENTRIES, MAX_FOLDER_LISTING_BYTES, MAX_FOLDER_NAME_BYTES, MAX_FOLDER_PATH_BYTES,
-    MAX_FOLDERS, MAX_FRAME_BYTES, MAX_IN_FLIGHT_BYTES, MAX_LIVE_STREAMS, MAX_TRANSFER_BYTES,
-    MAX_WATCH_QUEUE, MAX_WATCHES, MIN_INTERVAL, MIN_THROTTLE_WAIT, MachineError, OnStale, Pair,
-    PersonName, Read, Recovery, Refusal, Retry, Step, Stream, StreamError, StreamHandler,
-    TransferOutcome, Transport, Want,
+    MAX_FOLDERS, MAX_IN_FLIGHT_BYTES, MAX_LIVE_STREAMS, MAX_TRANSFER_BYTES, MAX_WATCH_QUEUE,
+    MAX_WATCHES, MIN_THROTTLE_WAIT, MachineError, OnStale, Pair, PersonName, Read, Recovery,
+    Refusal, Retry, Step, Stream, StreamError, StreamHandler, TransferOutcome, Transport,
 };
 
 use crate::actions::Executions;
@@ -379,6 +378,16 @@ fn seed_streams(count: usize, what: &str, seed: impl Fn() -> bool) -> Result<(),
     Ok(())
 }
 
+/// Fill one machine's shared in-flight budget in one direction with eight equal charges.
+fn fill_budget(seed: impl Fn(usize) -> bool, what: &str) -> Result<(), String> {
+    for _ in 0..8 {
+        if !seed(MAX_IN_FLIGHT_BYTES / 8) {
+            return Err(format!("{what} could not fill the in-flight budget"));
+        }
+    }
+    Ok(())
+}
+
 fn refused_by_stream_ceiling(
     result: Result<Result<Stream, StreamError>, String>,
     what: &str,
@@ -656,22 +665,10 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
         let duo = Duo::start(true, true).await?;
         duo.right_folder.put("a.txt", b"hello")?;
         let name = path("a.txt")?;
-        let pair = duo.pair_right()?;
-        let fill = MAX_FRAME_BYTES;
-        let views = MAX_IN_FLIGHT_BYTES / fill;
-        for _ in 0..views {
-            if seed_live_view(
-                duo.right_runner.machine.views(),
-                duo.left.fingerprint(),
-                Direction::Watched,
-                Some(&pair),
-                Want::new(fill, MIN_INTERVAL),
-            )
-            .is_none()
-            {
-                return Err("a watched view could not fill the in-flight budget".to_owned());
-            }
-        }
+        fill_budget(
+            |bytes| seed_inbound(&duo.right_runner.machine, duo.left.fingerprint(), bytes),
+            "an inbound charge",
+        )?;
         let listed = duo.list_folder(&folder_name()).await?;
         if !matches!(
             listed,
@@ -739,7 +736,7 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
                 .then_some(()))
         })
         .await?;
-        clear_live_views(duo.right_runner.machine.views());
+        clear_budget(&duo.right_runner.machine);
         duo.grant(Capability::WRITE)?;
         let acts = duo.acts()?;
         let refusals = acts
@@ -766,19 +763,10 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
         }
         duo.executions.run(b"ok".to_vec());
         duo.grant(Capability::WORK)?;
-        for _ in 0..views {
-            if seed_live_view(
-                duo.right_runner.machine.views(),
-                duo.left.fingerprint(),
-                Direction::Watched,
-                Some(&pair),
-                Want::new(fill, MIN_INTERVAL),
-            )
-            .is_none()
-            {
-                return Err("a watched view could not fill the in-flight budget".to_owned());
-            }
-        }
+        fill_budget(
+            |bytes| seed_inbound(&duo.right_runner.machine, duo.left.fingerprint(), bytes),
+            "an inbound charge",
+        )?;
         let limited = duo.list_folder(&folder_name()).await?;
         if !matches!(
             limited,
@@ -838,7 +826,7 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
         {
             return Err("a message was delivered while the receiver's budget was full".to_owned());
         }
-        clear_live_views(duo.right_runner.machine.views());
+        clear_budget(&duo.right_runner.machine);
         poll_until(&duo.sim, BUDGET, || {
             Ok(duo
                 .left_runner
@@ -865,19 +853,10 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
                 "an action admitted after the budget was released answered {answer:?}"
             ));
         }
-        for _ in 0..views {
-            if seed_live_view(
-                duo.left_runner.machine.views(),
-                duo.right.fingerprint(),
-                Direction::Watching,
-                None,
-                Want::new(fill, MIN_INTERVAL),
-            )
-            .is_none()
-            {
-                return Err("a viewer view could not fill the in-flight budget".to_owned());
-            }
-        }
+        fill_budget(
+            |bytes| seed_outbound(&duo.left_runner.machine, duo.right.fingerprint(), bytes),
+            "an outbound charge",
+        )?;
         let limited = duo.list_folder(&folder_name()).await?;
         if !matches!(
             limited,
@@ -937,7 +916,7 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
                 "an action refused by the local outbound budget left an unknown mark".to_owned(),
             );
         }
-        clear_live_views(duo.left_runner.machine.views());
+        clear_budget(&duo.left_runner.machine);
         let again = within(
             &duo.sim,
             BUDGET,

@@ -21,7 +21,6 @@ pub(crate) mod record;
 pub(crate) mod refusal;
 pub(crate) mod rights;
 pub(crate) mod runner;
-pub(crate) mod screen;
 pub(crate) mod streams;
 pub(crate) mod tools;
 pub(crate) mod transfer;
@@ -64,10 +63,6 @@ const _: () = {
     assert!(
         MIN_THROTTLE_WAIT.as_secs() <= messages::MESSAGE_WINDOW.as_secs(),
         "the shortest wait a message offer can name is longer than its window"
-    );
-    assert!(
-        MIN_THROTTLE_WAIT.as_secs() <= screen::SCREEN_START_WINDOW.as_secs(),
-        "the shortest wait a view start can name is longer than its window"
     );
     assert!(
         MIN_THROTTLE_WAIT.as_secs() <= tools::LISTING_WINDOW.as_secs(),
@@ -124,11 +119,6 @@ pub use rights::{Closed, DefaultAct, Floor, NoFloor, Restored, Rights, RightsErr
 pub use runner::{
     BeaconConfig, Machine, MachineConfig, MachineError, MachineState, PairedPeer, Peer, PeerState,
     Recovery, Route, TempDirError,
-};
-pub use screen::{
-    Available, Capture, Captured, Direction, Frames, MAX_FRAME_BYTES, MAX_INTERVAL, MAX_VIEWS,
-    MIN_INTERVAL, Running, Taken, View, ViewId, ViewOutcome, ViewRefusal, ViewState, Views, Want,
-    Watcher,
 };
 pub use streams::{MAX_LIVE_STREAMS, STREAM_BUDGET, Stream, StreamError, StreamHandler};
 pub use tools::{

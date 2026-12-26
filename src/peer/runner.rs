@@ -1,6 +1,6 @@
 //! The seam the product runs: one machine runner and one runner per paired peer. `Machine::run`
-//! owns the accept loop, the beacon registration and the thirty-second cadence; the screen layer
-//! keeps its own shared cadence for views. Dropping a runner's future ends it.
+//! owns the accept loop, the beacon registration and the thirty-second cadence. Dropping a
+//! runner's future ends it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -38,7 +38,6 @@ use crate::peer::record::{Limits, LimitsError, PeerRecord, RecordError, RecordSt
 use crate::peer::recovery::Recovery as Pacing;
 use crate::peer::refusal::Refusal;
 use crate::peer::rights::{Floor, Rights, RightsError, Supplies};
-use crate::peer::screen::{Capture, Frames, View, ViewRefusal, Views, Want, Watcher};
 use crate::peer::streams::{Stream, StreamError, StreamHandler, Streams};
 use crate::peer::tools::{Catalogue, Listing, ToolError, Tools};
 use crate::peer::transfer::{
@@ -92,9 +91,6 @@ pub struct MachineConfig {
     folders: Vec<(FolderName, Arc<dyn Folder>)>,
     fetch_sinks: Vec<(FolderName, Arc<dyn FolderSink>)>,
     streams: Option<Arc<dyn StreamHandler>>,
-    capture: Option<Arc<dyn Capture>>,
-    frames: Option<Arc<dyn Frames>>,
-    watcher: Option<Arc<dyn Watcher>>,
     listings: Option<Arc<dyn Listings>>,
     floor: Arc<dyn Floor>,
     declared: Vec<SocketAddr>,
@@ -133,9 +129,6 @@ impl MachineConfig {
             folders: Vec::new(),
             fetch_sinks: Vec::new(),
             streams: None,
-            capture: None,
-            frames: None,
-            watcher: None,
             listings: None,
             floor,
             declared: Vec::new(),
@@ -212,24 +205,6 @@ impl MachineConfig {
     #[must_use]
     pub fn listings(mut self, listings: Arc<dyn Listings>) -> Self {
         self.listings = Some(listings);
-        self
-    }
-
-    #[must_use]
-    pub fn capture(mut self, capture: Arc<dyn Capture>) -> Self {
-        self.capture = Some(capture);
-        self
-    }
-
-    #[must_use]
-    pub fn frames(mut self, frames: Arc<dyn Frames>) -> Self {
-        self.frames = Some(frames);
-        self
-    }
-
-    #[must_use]
-    pub fn watcher(mut self, watcher: Arc<dyn Watcher>) -> Self {
-        self.watcher = Some(watcher);
         self
     }
 
@@ -543,9 +518,9 @@ struct Inner {
     actions: Arc<Actions>,
     tools: Arc<Tools>,
     transfers: Arc<Transfers>,
-    views: Arc<Views>,
     folders: Arc<Folders>,
     streams: Arc<Streams>,
+    budget: Arc<Budget>,
     source: Option<Arc<dyn Source>>,
     connections: Arc<Connections>,
     presence: Option<Arc<Presence>>,
@@ -668,9 +643,9 @@ struct Layers {
     actions: Arc<Actions>,
     tools: Arc<Tools>,
     transfers: Arc<Transfers>,
-    views: Arc<Views>,
     folders: Arc<Folders>,
     streams: Arc<Streams>,
+    budget: Arc<Budget>,
     inbox: Arc<Inbox>,
 }
 
@@ -762,20 +737,6 @@ fn open_layers(
     // The transfer layer is built even on a machine with no sink: the layer is what refuses an
     // offer at the floor.
     inbox = inbox.with_transfers(Arc::clone(&transfers));
-    // The screen layer is built even on a machine that cannot capture: the layer is what a served
-    // view runs on.
-    let views = Arc::new(Views::open(
-        store.clone(),
-        audit.clone(),
-        Arc::clone(&config.floor),
-        Arc::clone(&config.moment),
-        config.capture.clone(),
-        config.frames.clone(),
-        config.watcher.clone(),
-        Arc::clone(&config.runtime),
-        Arc::clone(&budget),
-    ));
-    inbox = inbox.with_screens(Arc::clone(&views));
     let folders = Arc::new(Folders::open(
         store.clone(),
         audit.clone(),
@@ -803,9 +764,9 @@ fn open_layers(
         actions,
         tools,
         transfers,
-        views,
         folders,
         streams,
+        budget,
         inbox: Arc::new(inbox),
     })
 }
@@ -969,7 +930,6 @@ impl Machine {
             write: config.deliveries.is_some(),
             take_files: !config.folders.is_empty(),
             put_files: config.sink.is_some() || !config.folders.is_empty(),
-            see_screen: config.capture.is_some(),
             work: config.executor.is_some(),
         };
         let rights = Arc::new(Rights::new(
@@ -996,9 +956,9 @@ impl Machine {
             actions,
             tools,
             transfers,
-            views,
             folders,
             streams,
+            budget,
             inbox,
         } = open_layers(&config, &store, &audit, catalogue, supplies, &staging)?;
         sweep_failures.extend(messages.take_sweep_failures());
@@ -1048,7 +1008,6 @@ impl Machine {
             &actions.rights,
             &tools.rights,
             &transfers.rights,
-            &views.rights,
             &folders.rights,
             &streams.rights,
         ] {
@@ -1066,9 +1025,9 @@ impl Machine {
                 actions,
                 tools,
                 transfers,
-                views,
                 folders,
                 streams,
+                budget,
                 source: config.source,
                 connections,
                 presence,
@@ -1263,8 +1222,9 @@ impl Machine {
     }
 
     #[must_use]
-    pub fn views(&self) -> &Arc<Views> {
-        &self.inner.views
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn budget(&self) -> &Arc<Budget> {
+        &self.inner.budget
     }
 
     #[must_use]
@@ -1419,16 +1379,6 @@ impl Machine {
                 source,
             },
         )
-    }
-
-    /// The request goes on the pair's live connection and nowhere else: a pair with no connection
-    /// is `ViewRefusal::NotConnected` at once, because a live picture is not a queue and a late one
-    /// is worthless.
-    pub async fn view(&self, peer: &Fingerprint, want: Want) -> Result<View, ViewRefusal> {
-        self.inner
-            .views
-            .start(&self.inner.connections, peer, want)
-            .await
     }
 
     /// Open one bidirectional byte stream to `peer` under the capability the product names.

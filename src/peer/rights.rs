@@ -128,7 +128,7 @@ impl RecheckOutcome {
     }
 }
 
-/// One record re-read per peer and pair serves every live watch or view of that pair on a tick.
+/// One record re-read per peer and pair serves every live watch of that pair on a tick.
 #[derive(Default)]
 pub(crate) struct StandingCache {
     checked: Vec<((Fingerprint, Pair), RecheckOutcome)>,
@@ -189,7 +189,6 @@ pub(crate) struct Supplies {
     pub(crate) write: bool,
     pub(crate) take_files: bool,
     pub(crate) put_files: bool,
-    pub(crate) see_screen: bool,
     pub(crate) work: bool,
 }
 
@@ -200,7 +199,6 @@ impl Supplies {
         write: true,
         take_files: true,
         put_files: true,
-        see_screen: true,
         work: true,
     };
 
@@ -208,7 +206,6 @@ impl Supplies {
         write: false,
         take_files: false,
         put_files: false,
-        see_screen: false,
         work: false,
     };
 
@@ -218,7 +215,6 @@ impl Supplies {
             Capability::WRITE => self.write,
             Capability::TAKE_FILES => self.take_files,
             Capability::PUT_FILES => self.put_files,
-            Capability::SEE_SCREEN => self.see_screen,
             Capability::WORK => self.work,
         }
     }
@@ -432,16 +428,6 @@ impl Rights {
         self.admission(peer, Capability::PUT_FILES, floor, now, Asked::Act, folder)
     }
 
-    /// The capability is fixed here and never comes from the view's request.
-    pub(crate) fn may_show_screen(
-        &self,
-        peer: &Fingerprint,
-        floor: &dyn Floor,
-        now: Timestamp,
-    ) -> Result<Admission, RightsError> {
-        self.admission(peer, Capability::SEE_SCREEN, floor, now, Asked::Act, None)
-    }
-
     /// A byte stream is opened under the capability its product names; nothing else decides it.
     pub(crate) fn may_open_stream(
         &self,
@@ -465,7 +451,7 @@ impl Rights {
         self.admission(peer, Capability::TAKE_FILES, floor, now, Asked::Act, folder)
     }
 
-    /// A watch is live, so it re-reads the right that allows it as a view does.
+    /// A watch is live, so it re-reads the right that allows it.
     pub(crate) fn folder_standing(
         &self,
         peer: &Fingerprint,
@@ -475,9 +461,8 @@ impl Rights {
         RecheckOutcome::classify(self.recheck(peer, pair, Capability::TAKE_FILES, now))
     }
 
-    /// The screen layer asks this on its shared `TRUST_POLL` cadence, because a view is a live
-    /// picture of a person's screen and the right that allows it must stop it. The decision asks
-    /// it after the floor, so a change that landed meanwhile wins.
+    /// A live watch asks this on its shared `TRUST_POLL` cadence, because the right that allows it
+    /// must stop it. The decision asks it after the floor, so a change that landed meanwhile wins.
     pub(crate) fn recheck(
         &self,
         peer: &Fingerprint,
@@ -505,15 +490,6 @@ impl Rights {
             Standing::Withdrawn(at) => Recheck::Withdrawn { at },
             Standing::Ended(at) => Recheck::Ended { at },
         })
-    }
-
-    pub(crate) fn screen_standing(
-        &self,
-        peer: &Fingerprint,
-        pair: &Pair,
-        now: Timestamp,
-    ) -> RecheckOutcome {
-        RecheckOutcome::classify(self.recheck(peer, pair, Capability::SEE_SCREEN, now))
     }
 
     /// Only a pair nothing has named is `Admission::Unbound`.

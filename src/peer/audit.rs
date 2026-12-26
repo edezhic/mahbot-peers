@@ -4,8 +4,9 @@
 //! each part that gave way (8 + 8), the person's budget (4), the peer-driven budget (4), 14
 //! reserved zeros. Frames follow: `[len u32][body]`, each body
 //! `[tag][len u16][body]` — `0x01` the moment, `0x02` the act as `[code u8]` and fields. Tags
-//! `0x0d` and `0x0e` are retired. A create or compaction stages its temporary beside the log or in
-//! the configured temporary directory, and flushes both directories after the rename.
+//! `0x0d`, `0x0e`, `0x17` and `0x18` are retired. A create or compaction stages its temporary
+//! beside the log or in the configured temporary directory, and flushes both directories after
+//! the rename.
 
 use std::fmt;
 use std::fs::File;
@@ -13,7 +14,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use crate::identity::access::Insecurity;
 use crate::identity::{FINGERPRINT_LEN, Fingerprint};
@@ -113,7 +114,7 @@ const MAX_DETAIL_BYTES: usize = 1024;
 /// The cap plus room for the one entry a torn write can leave past it.
 const READ_LIMIT: u64 = MAX_FILE_BYTES + MAX_ENTRY_BYTES as u64 + 4;
 
-/// The act codes are a closed set; code 8 is retired and no act may take it again.
+/// The act codes are a closed set; codes 8, 13 and 14 are retired and no act may take them again.
 mod code {
     pub const GRANTED: u8 = 1;
     pub const REFUSED: u8 = 2;
@@ -126,8 +127,6 @@ mod code {
     pub const MESSAGES_DROPPED: u8 = 10;
     pub const ACTION_EXECUTED: u8 = 11;
     pub const TRANSFER_ALLOWED: u8 = 12;
-    pub const SCREEN_ALLOWED: u8 = 13;
-    pub const SCREEN_STOPPED: u8 = 14;
     pub const TOOL_EXECUTED: u8 = 15;
     pub const LISTING_REFUSED: u8 = 16;
     pub const VERSION_REFUSED: u8 = 17;
@@ -181,8 +180,6 @@ mod field_tag {
     pub const TRANSFER_NAME: u8 = 0x14;
     pub const TRANSFER_LENGTH: u8 = 0x15;
     pub const TRANSFER_DIGEST: u8 = 0x16;
-    pub const SCREEN_BYTES: u8 = 0x17;
-    pub const SCREEN_EVERY: u8 = 0x18;
     pub const TOOL_NAME: u8 = 0x19;
     pub const SPOKEN: u8 = 0x1a;
     pub const THEIRS: u8 = 0x1b;
@@ -290,22 +287,6 @@ pub enum Act {
         digest: [u8; 32],
         issuer: Issuer,
         expires_at: Option<Timestamp>,
-    },
-    /// Written before the first capture: a machine with the right and no screen leaves no
-    /// allowed entry.
-    ScreenAllowed {
-        pair: Pair,
-        capability: Capability,
-        bytes: u32,
-        every: Duration,
-        issuer: Issuer,
-        expires_at: Option<Timestamp>,
-    },
-    /// The one entry written after the act it describes: a person's ability to stop being
-    /// watched outranks the log.
-    ScreenStopped {
-        pair: Pair,
-        by: PersonName,
     },
     /// One row per dial however many addresses answered with another build; an arrival writes
     /// its own.
@@ -502,8 +483,7 @@ impl Act {
             | Self::Withdrawn { .. }
             | Self::TrustWithdrawn { .. }
             | Self::TrustRestored { .. }
-            | Self::AttemptLockCleared { .. }
-            | Self::ScreenStopped { .. } => Part::Person,
+            | Self::AttemptLockCleared { .. } => Part::Person,
             _ => Part::PeerDriven,
         }
     }
@@ -520,8 +500,6 @@ impl Act {
             | Self::ActionExecuted { pair, .. }
             | Self::ToolExecuted { pair, .. }
             | Self::TransferAllowed { pair, .. }
-            | Self::ScreenAllowed { pair, .. }
-            | Self::ScreenStopped { pair, .. }
             | Self::StreamOpened { pair, .. }
             | Self::FolderListed { pair, .. }
             | Self::FileRead { pair, .. }
@@ -1569,8 +1547,6 @@ struct Fields {
     transfer_name: Option<Vec<u8>>,
     transfer_length: Option<u64>,
     transfer_digest: Option<[u8; 32]>,
-    screen_bytes: Option<u32>,
-    screen_every: Option<u32>,
     tool_name: Option<Vec<u8>>,
     spoken: Option<u8>,
     theirs: Option<u8>,
@@ -1678,8 +1654,6 @@ impl Fields {
                             .map_err(|_| field_detail(tag, "is not a 32-byte digest"))?,
                     );
                 }
-                field_tag::SCREEN_BYTES => fields.screen_bytes = Some(read_u32(tag, body)?),
-                field_tag::SCREEN_EVERY => fields.screen_every = Some(read_u32(tag, body)?),
                 field_tag::TOOL_NAME => fields.tool_name = Some(body.to_vec()),
                 field_tag::SPOKEN => fields.spoken = Some(one_byte(tag, body)?),
                 field_tag::THEIRS => fields.theirs = Some(one_byte(tag, body)?),
@@ -1922,29 +1896,6 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
                 *expires_at,
             )?;
         }
-        Act::ScreenAllowed {
-            pair,
-            capability,
-            bytes: frame_bytes,
-            every,
-            issuer,
-            expires_at,
-        } => {
-            bytes.push(code::SCREEN_ALLOWED);
-            put_screen_allowed(
-                &mut bytes,
-                pair,
-                *capability,
-                (*frame_bytes, *every),
-                issuer,
-                *expires_at,
-            )?;
-        }
-        Act::ScreenStopped { pair, by } => {
-            bytes.push(code::SCREEN_STOPPED);
-            put_pair(&mut bytes, pair)?;
-            put_person(&mut bytes, by)?;
-        }
         Act::VersionRefused {
             peer,
             spoken,
@@ -2124,23 +2075,6 @@ fn put_folder_file(
     put_field(act, field_tag::FILE_NAME, name)?;
     put_field(act, field_tag::TRANSFER_LENGTH, &length.to_be_bytes())?;
     put_field(act, field_tag::TRANSFER_DIGEST, digest)
-}
-
-fn put_screen_allowed(
-    act: &mut Vec<u8>,
-    pair: &Pair,
-    capability: Capability,
-    applied: (u32, Duration),
-    issuer: &Issuer,
-    expires_at: Option<Timestamp>,
-) -> Result<(), String> {
-    let (bytes, every) = applied;
-    put_capability(act, pair, capability)?;
-    put_field(act, field_tag::SCREEN_BYTES, &bytes.to_be_bytes())?;
-    let every = u32::try_from(every.as_millis()).map_err(|_| "a view's pace is bounded")?;
-    put_field(act, field_tag::SCREEN_EVERY, &every.to_be_bytes())?;
-    put_issuer(act, issuer)?;
-    put_expiry(act, expires_at)
 }
 
 fn put_granted(
@@ -2451,18 +2385,6 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             digest: act_named(fields.transfer_digest, "digest")?,
             issuer: act_named(fields.issuer.clone(), "issuer")?,
             expires_at: fields.expiry,
-        }),
-        code::SCREEN_ALLOWED => Ok(Act::ScreenAllowed {
-            pair: fields.pair()?,
-            capability: fields.capability()?,
-            bytes: act_named(fields.screen_bytes, "size")?,
-            every: Duration::from_millis(u64::from(act_named(fields.screen_every, "pace")?)),
-            issuer: act_named(fields.issuer.clone(), "issuer")?,
-            expires_at: fields.expiry,
-        }),
-        code::SCREEN_STOPPED => Ok(Act::ScreenStopped {
-            pair: fields.pair()?,
-            by: fields.person()?,
         }),
         code::VERSION_REFUSED => Ok(Act::VersionRefused {
             peer: act_named(fields.peer, "machine")?,

@@ -476,20 +476,6 @@ pub const INVARIANTS: &[Invariant] = &[
         check: one_name_to_a_path,
     },
     Invariant {
-        id: "screen.capability_from_the_layer",
-        claim: "the screen layer names no `Capability` value of its own and asks no question of its own: its two decisions are `Rights::may_show_screen` and `Rights::screen_standing`, whose inputs are the transport's peer, the floor and the moment, so a view's request cannot select a capability or reach a grant",
-        scope: &["src/peer/screen.rs", "src/peer/screen/"],
-        control: r#"let capability = Capability::SEE_SCREEN;"#,
-        check: layer_names_no_capability,
-    },
-    Invariant {
-        id: "screen.keeps_nothing",
-        claim: "a view keeps nothing on disk: the screen layer opens no file and writes no frame anywhere, so a picture exists in memory from the capture to the viewer's sink and nowhere else",
-        scope: &["src/peer/screen.rs", "src/peer/screen/"],
-        control: "std::fs::write(path, bytes)?;",
-        check: no_persistent_state,
-    },
-    Invariant {
         id: "folder.capability_from_the_layer",
         claim: "the folder layer names no `Capability` value of its own and asks no question of its own: its decisions are the `Rights::may_take_files` and `Rights::may_put_file` methods for taking and putting files, whose inputs are the transport's peer, the floor, the moment and the addressed folder for the refusal row, so a file name, a folder name or an operation's body cannot select a capability or reach a grant",
         scope: &["src/peer/folder.rs", "src/peer/folder/"],
@@ -839,7 +825,7 @@ fn answers_the_person_question(name: &str) -> bool {
         || name.ends_with("Reason")
         || matches!(
             name,
-            "Insecurity" | "ActionAnswer" | "Listing" | "TransferLimit" | "ViewOutcome"
+            "Insecurity" | "ActionAnswer" | "Listing" | "TransferLimit"
         )
 }
 
