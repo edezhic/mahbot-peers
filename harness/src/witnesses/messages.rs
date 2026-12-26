@@ -11,11 +11,11 @@ use mahbot_peers::internals::peer::messages;
 use mahbot_peers::internals::peer::refusal_step;
 use mahbot_peers::internals::peer::{
     Act, Answer, Capability, Decision, DropReason, Dropped, Envelope, Floor, Gap, MAX_BODY_BYTES,
-    MAX_EXCHANGE_BYTES, MAX_OFFERS_PER_WINDOW, MAX_QUEUE, MAX_RECEIPTS, MESSAGE_RETENTION,
-    MESSAGE_WINDOW, Message, MessageError, MessageMalformed, NoFloor, Pair, Question, QueueState,
-    RECOVERY_DIALS, Refusal, RefusedReason, Speaker, TAKEN_RETENTION, Timestamp,
+    MAX_EXCHANGE_BYTES, MAX_OFFERS_PER_WINDOW, MAX_QUEUE, MESSAGE_WINDOW, Message, MessageError,
+    MessageMalformed, NoFloor, Pair, Question, QueueState, RECOVERY_DIALS, Refusal, RefusedReason,
+    Speaker, Timestamp,
 };
-use mahbot_peers::peer::{Folder, FolderName, MAX_TAKEN, MIN_THROTTLE_WAIT};
+use mahbot_peers::peer::{Folder, FolderName, MAX_TAKEN, MIN_THROTTLE_WAIT, TAKEN_RETENTION};
 use quinn::Connection;
 
 use crate::beacon::TestBeacon;
@@ -31,9 +31,8 @@ use crate::sim::{Sim, within};
 use super::connection::Managed;
 use super::rights::{label, paired_machines, person};
 use super::support::{
-    Ready, StrErr, audit_acts, binding, exchange_frame, field, holds_bytes, io_error, main_binding,
-    messaging_pair, offer_frame, pair, pair_both, ready, single_ending, spawn_keeper, wait_live,
-    world,
+    Ready, StrErr, audit_acts, exchange_frame, holds_bytes, io_error, main_binding, messaging_pair,
+    offer_frame, pair, pair_both, ready, single_ending, spawn_keeper, wait_live, world,
 };
 
 async fn dial_pair(
@@ -69,8 +68,6 @@ async fn offer_bytes(connection: &Connection, bytes: &[u8]) -> Result<Answer, St
 /// the rig's read into a failure of its own.
 const ANSWER_BYTES: usize = 256;
 
-const OFFER_BYTES: usize = MAX_BODY_BYTES + 256;
-
 /// A round is `MESSAGE_POLL` and the service's own sweep is `SWEEP_EVERY`, so a few seconds
 /// cannot be the sweep.
 const PROMPT: Duration = Duration::from_secs(5);
@@ -80,8 +77,6 @@ const LONG: Duration = Duration::from_secs(120);
 const MESSAGE_MAGIC: &[u8] = b"mahbot-peer-message";
 
 const QUEUE_MAGIC: &[u8] = b"mahbot-peer-messages";
-
-const ANSWER_MAGIC: &[u8] = b"mahbot-peer-answer";
 
 fn queue_head(next: u64, last: u64, records: u64) -> Vec<u8> {
     let mut bytes = QUEUE_MAGIC.to_vec();
@@ -126,13 +121,6 @@ fn queued_record(id: &[u8; 16], count: u64, at: Timestamp, body: &[u8]) -> Vec<u
     queued.extend_from_slice(&at.unix_seconds().to_be_bytes());
     queued.extend_from_slice(body);
     queue_record(0x01, &queued)
-}
-
-fn receipt_record(id: &[u8; 16], at: Timestamp) -> Vec<u8> {
-    let mut body = Vec::with_capacity(24);
-    body.extend_from_slice(id);
-    body.extend_from_slice(&at.unix_seconds().to_be_bytes());
-    queue_record(0x03, &body)
 }
 
 fn taken_record(id: &[u8; 16], count: u64, at: Timestamp) -> Vec<u8> {
@@ -316,13 +304,8 @@ pub(crate) fn a_full_queue_is_refused() -> Result<(), String> {
         let header = queue_head(1, 0, 0).len() as u64;
         let queued = queued_record(&[0u8; 16], 1, NOW, b"").len() as u64 + MAX_BODY_BYTES as u64;
         let taken = queue_record(0x02, &[0u8; 32]).len() as u64;
-        let receipt = receipt_record(&[0u8; 16], NOW).len() as u64;
         let cut = queue_record(0x05, &[0u8; 8]).len() as u64;
-        let full_of_largest = header
-            + MAX_QUEUE as u64 * queued
-            + MAX_TAKEN as u64 * taken
-            + MAX_RECEIPTS as u64 * receipt
-            + cut;
+        let full_of_largest = header + MAX_QUEUE as u64 * queued + MAX_TAKEN as u64 * taken + cut;
         if full_of_largest != MAX_MESSAGES_BYTES {
             return Err(format!(
                 "a full queue of largest bodies needs {full_of_largest} bytes, not the \
@@ -456,87 +439,109 @@ pub(crate) fn a_queue_that_cannot_grow_is_refused() -> Result<(), String> {
     })
 }
 
-pub(crate) fn an_untaken_message_is_dropped_after_retention_and_recorded() -> Result<(), String> {
+pub(crate) fn the_product_decides_a_queued_messages_lifetime() -> Result<(), String> {
     block_on(async {
         let (_sim, main, laptop, messaging) = messaging_pair()?;
-        let envelope = messages::send(
-            &messaging.messages,
-            &main.fingerprint(),
-            b"nobody was there to take this",
-        )
-        .str_err()?;
-        let state = messaging.messages.state(&main.fingerprint()).str_err()?;
+        let peer = main.fingerprint();
+        let first = messages::send(&messaging.messages, &peer, b"first").str_err()?;
+        let state = messaging.messages.state(&peer).str_err()?;
         if state != QueueState::WaitingForPair {
             return Err(format!(
                 "a pair with no binding and no claim reports `{state:?}`, not `WaitingForPair`"
             ));
         }
-        let at = NOW.plus(MESSAGE_RETENTION);
-        if messaging.messages.sweep().str_err()?.expired != 0 {
-            return Err("a message was expired before its retention".to_owned());
-        }
-        messaging.moment.shift(MESSAGE_RETENTION);
-        let sweep = messaging.messages.sweep().str_err()?;
-        if sweep.expired != 1 || sweep.withdrawn != 0 {
-            return Err(format!(
-                "the sweep dropped {} expired and {} withdrawn messages, not one and none",
-                sweep.expired, sweep.withdrawn
-            ));
-        }
-        if !messaging
-            .messages
-            .pending(&main.fingerprint())
-            .str_err()?
-            .is_empty()
+        messaging.moment.shift(Duration::from_secs(10));
+        let second = messages::send(&messaging.messages, &peer, b"second").str_err()?;
+        let waiting = messaging.messages.waiting(&peer).str_err()?;
+        if waiting.len() != 2
+            || waiting[0].envelope != first
+            || waiting[0].waited != Duration::from_secs(10)
+            || waiting[1].envelope != second
+            || waiting[1].waited != Duration::ZERO
         {
-            return Err("a message past its retention is still queued".to_owned());
-        }
-        let dropped = |entries: &[mahbot_peers::internals::peer::Entry]| {
-            entries
-                .iter()
-                .filter(|entry| {
-                    matches!(
-                        entry.act,
-                        Act::MessagesDropped {
-                            reason: DropReason::Expired,
-                            ..
-                        }
-                    )
-                })
-                .count()
-        };
-        let entries = laptop.audit()?.entries().str_err()?;
-        if dropped(&entries) != 1 {
             return Err(format!(
-                "the log holds {} recorded expiries, not one",
-                dropped(&entries)
+                "the waiting report is {waiting:?}, not ten seconds for the first and none for the second"
             ));
         }
-        let named = entries.iter().any(|entry| {
-            matches!(
-                &entry.act,
-                Act::MessagesDropped { peer, dropped, reason: DropReason::Expired }
-                    if *peer == main.fingerprint()
-                        && dropped.as_slice()
-                            == [Dropped {
-                                count: envelope.count(),
-                                id: *envelope.id().as_bytes(),
-                            }]
-            ) && entry.at == at
-        });
-        if !named {
+        let pruned = messaging
+            .messages
+            .prune(&peer, Duration::from_secs(5))
+            .str_err()?;
+        if pruned != 1 || messaging.messages.pending(&peer).str_err()? != vec![second] {
             return Err(format!(
-                "no expiry at {at} names count {} and its identifier",
-                envelope.count()
+                "pruning messages older than five seconds dropped {pruned}, not only the ten-second-old first"
             ));
         }
-        let again = messaging.messages.sweep().str_err()?;
-        if again.expired != 0 {
-            return Err("a second sweep expired a message the first one dropped".to_owned());
+        messaging
+            .messages
+            .drop_message(&peer, &second.id())
+            .str_err()?;
+        if !messaging.messages.pending(&peer).str_err()?.is_empty() {
+            return Err("dropping one queued message left it queued".to_owned());
         }
-        let entries = laptop.audit()?.entries().str_err()?;
-        if dropped(&entries) != 1 {
-            return Err("a second sweep recorded the same expiry again".to_owned());
+        messaging
+            .messages
+            .drop_message(&peer, &second.id())
+            .str_err()?;
+
+        let third = messages::send(&messaging.messages, &peer, b"third").str_err()?;
+        messaging.moment.shift(Duration::from_hours(100));
+        let fourth = messages::send(&messaging.messages, &peer, b"fourth").str_err()?;
+        let sweep = messaging.messages.sweep().str_err()?;
+        if sweep.withdrawn != 0
+            || messaging.messages.pending(&peer).str_err()? != vec![third, fourth]
+        {
+            return Err("the library dropped a queued message by age on its own".to_owned());
+        }
+        let pruned = messaging
+            .messages
+            .prune(&peer, Duration::from_hours(1))
+            .str_err()?;
+        if pruned != 1 || messaging.messages.pending(&peer).str_err()? != vec![fourth] {
+            return Err(format!(
+                "pruning messages older than an hour dropped {pruned}, not only the 100-hour-old third"
+            ));
+        }
+        messaging.moment.shift(Duration::from_secs(1));
+        let pruned = messaging.messages.prune(&peer, Duration::ZERO).str_err()?;
+        if pruned != 1 || !messaging.messages.pending(&peer).str_err()?.is_empty() {
+            return Err(
+                "pruning messages older than zero seconds did not drop the one-second-old fourth"
+                    .to_owned(),
+            );
+        }
+
+        let fifth = messages::send(&messaging.messages, &peer, b"fifth").str_err()?;
+        messages::send(&messaging.messages, &peer, b"sixth").str_err()?;
+        laptop
+            .rights()?
+            .withdraw_trust(&peer, person("owner")?)
+            .str_err()?;
+        messaging
+            .messages
+            .drop_message(&peer, &fifth.id())
+            .str_err()?;
+        messaging.moment.shift(Duration::from_secs(10));
+        let pruned = messaging
+            .messages
+            .prune(&peer, Duration::from_secs(5))
+            .str_err()?;
+        if pruned != 1
+            || !messaging.messages.pending(&peer).str_err()?.is_empty()
+            || messaging.messages.sweep().str_err()?.withdrawn != 0
+        {
+            return Err(format!(
+                "the product's own drop and prune on a withdrawn peer's queue dropped {pruned} and left the rest"
+            ));
+        }
+        let dropped = laptop.audit()?.entries().str_err()?;
+        if dropped
+            .iter()
+            .any(|entry| matches!(entry.act, Act::MessagesDropped { .. }))
+        {
+            return Err(
+                "a product's own drop was recorded as the library dropping a queue".to_owned(),
+            );
         }
         Ok(())
     })
@@ -556,10 +561,10 @@ pub(crate) fn a_withdrawn_trust_drops_the_queue_and_records_it() -> Result<(), S
             .withdraw_trust(&main.fingerprint(), person("owner")?)
             .str_err()?;
         let sweep = messaging.messages.sweep().str_err()?;
-        if sweep.withdrawn != 1 || sweep.expired != 0 {
+        if sweep.withdrawn != 1 {
             return Err(format!(
-                "the sweep dropped {} withdrawn and {} expired messages, not one and none",
-                sweep.withdrawn, sweep.expired
+                "the sweep dropped {} withdrawn messages, not one",
+                sweep.withdrawn
             ));
         }
         if !messaging
@@ -618,10 +623,10 @@ pub(crate) fn a_withdrawn_trust_drops_the_queue_and_records_it() -> Result<(), S
             .withdraw_trust(&main.fingerprint(), person("owner")?)
             .str_err()?;
         let sweep = messaging.messages.sweep().str_err()?;
-        if sweep.withdrawn != MAX_QUEUE || sweep.expired != 0 {
+        if sweep.withdrawn != MAX_QUEUE {
             return Err(format!(
-                "the sweep dropped {} withdrawn and {} expired messages, not {MAX_QUEUE} and none",
-                sweep.withdrawn, sweep.expired
+                "the sweep dropped {} withdrawn messages, not {MAX_QUEUE}",
+                sweep.withdrawn
             ));
         }
         if !messaging
@@ -1543,91 +1548,6 @@ async fn raw_connection(
     Ok((endpoint, connection))
 }
 
-async fn next_offer(connection: &Connection) -> Result<quinn::SendStream, String> {
-    let (send, mut recv) = connection.accept_bi().await.str_err()?;
-    recv.read_to_end(OFFER_BYTES).await.str_err()?;
-    Ok(send)
-}
-
-const ANSWER_TAKEN: u8 = 1;
-
-fn answer_bytes(status: u8) -> Vec<u8> {
-    let mut bytes = ANSWER_MAGIC.to_vec();
-    bytes.push(1);
-    bytes.extend_from_slice(&field(0x01, &[status]));
-    bytes
-}
-
-fn refused_after(seconds: u32) -> Vec<u8> {
-    let mut bytes = answer_bytes(2);
-    let [a, b, c, d] = seconds.to_be_bytes();
-    bytes.extend_from_slice(&field(0x03, &[3, a, b, c, d]));
-    bytes
-}
-
-struct HandDriven {
-    laptop: Machine,
-    managed: Managed,
-    messages: Messaging,
-    peer: Fingerprint,
-    envelope: Envelope,
-    connection: Connection,
-    offer: quinn::SendStream,
-}
-
-impl HandDriven {
-    async fn answer_raw(&mut self, bytes: &[u8]) -> Result<(), String> {
-        self.offer.write_all(bytes).await.str_err()?;
-        self.offer.finish().str_err()
-    }
-
-    async fn answer(&mut self, status: u8) -> Result<(), String> {
-        self.answer_raw(&answer_bytes(status)).await
-    }
-}
-
-async fn hand_driven_sender(
-    sim: &Sim,
-    beacon: &TestBeacon,
-    body: &[u8],
-) -> Result<(HandDriven, quinn::Endpoint), String> {
-    let (main, laptop) = paired_machines(sim)?;
-    laptop
-        .rights()?
-        .bind(
-            &main.fingerprint(),
-            binding("laptop-account", "laptop-instance", &label("admin")?)?,
-        )
-        .str_err()?;
-    let managed = Managed::start(sim, beacon, &laptop, &laptop.records())?;
-    let messages = Messaging::open(sim, &laptop, Arc::new(NoFloor))?;
-    messages.serve(&managed.connections, &main);
-    let peer = main.fingerprint();
-    let envelope = messages::send(&messages.messages, &peer, body).str_err()?;
-    let (endpoint, connection) = raw_peer(
-        sim,
-        &main,
-        laptop.fingerprint(),
-        laptop.addr(),
-        None,
-        Some(mahbot_peers::internals::peer::PROTOCOL_VERSION),
-    )
-    .await?;
-    let offer = within(sim, Duration::from_secs(120), next_offer(&connection)).await??;
-    Ok((
-        HandDriven {
-            laptop,
-            managed,
-            messages,
-            peer,
-            envelope,
-            connection,
-            offer,
-        },
-        endpoint,
-    ))
-}
-
 pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
@@ -1684,24 +1604,6 @@ pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
             return Err(format!(
                 "the caller was handed the message {} times, not once",
                 connected.main_messages.collected.len()
-            ));
-        }
-        let receipts = connected
-            .laptop_messages
-            .messages
-            .receipts(&connected.main.fingerprint())
-            .str_err()?;
-        if receipts.len() != 1 {
-            return Err(format!(
-                "a take that waited for another writer left {} receipts, not one",
-                receipts.len()
-            ));
-        }
-        let late = NOW.plus(Duration::from_secs(8));
-        if receipts[0].recorded_at() < late {
-            return Err(format!(
-                "the receipt is stamped {}, before the retry that could write it ({late})",
-                receipts[0].recorded_at()
             ));
         }
         let admin = label("admin")?;
@@ -2587,287 +2489,44 @@ async fn send_and_settle(
     Ok(envelope)
 }
 
-pub(crate) fn a_taken_message_leaves_a_receipt() -> Result<(), String> {
+/// A taken identifier is remembered for the taken identifiers' seven days and no longer, even
+/// when trust is withdrawn; past it the same message can be delivered again.
+pub(crate) fn a_taken_identifier_ages_out_after_the_week_even_when_withdrawn() -> Result<(), String>
+{
     block_on(async {
         let (sim, beacon) = world()?;
         let (connected, peer) = serving(&sim, &beacon).await?;
-        let log = connected.laptop.audit()?;
-        let before = log.entries().str_err()?.len();
-        let envelope =
-            messages::send(&connected.laptop_messages.messages, &peer, b"taken").str_err()?;
-        if !connected
-            .laptop_messages
-            .messages
-            .receipts(&peer)
-            .str_err()?
-            .is_empty()
-        {
-            return Err("a message that was never answered left a receipt".to_owned());
-        }
-        wait_for(
-            &sim,
-            &connected.main_messages.collected,
-            1,
-            Duration::from_secs(60),
-        )
-        .await?;
-        connected
-            .wait_laptop_empty(&sim, Duration::from_secs(60))
-            .await?;
-        let receipts = connected
-            .laptop_messages
-            .messages
-            .receipts(&peer)
-            .str_err()?;
-        let [receipt] = <[_; 1]>::try_from(receipts).map_err(|receipts: Vec<_>| {
-            format!("the take left {} receipts, not one", receipts.len())
-        })?;
-        if receipt.id() != envelope.id() {
-            return Err(
-                "the receipt names another identifier than the message was sent under".to_owned(),
-            );
-        }
-        if receipt.recorded_at() < NOW {
-            return Err(format!(
-                "the receipt's moment {} is before the message was composed",
-                receipt.recorded_at()
-            ));
-        }
-        let after = log.entries().str_err()?.len();
-        if after != before {
-            return Err(format!(
-                "the take added {} entries to the log, which is the queue's record and not the \
-                 log's",
-                after - before
-            ));
-        }
-        if connected.main_messages.collected.len() != 1 {
-            return Err("the receiver's caller was not handed the message exactly once".to_owned());
-        }
-        Ok(())
-    })
-}
-
-pub(crate) fn a_refused_or_dropped_message_leaves_no_receipt() -> Result<(), String> {
-    block_on(async {
-        let (sim, beacon) = world()?;
-        let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
-        let peer = connected.main.fingerprint();
+        let envelope = send_and_settle(&sim, &connected, &peer, b"taken", 1).await?;
+        let sender = connected.laptop.fingerprint();
         connected
             .main
             .rights()?
-            .withdraw(
-                &pair(&connected.laptop, &label("admin")?),
-                Capability::WRITE,
-                person("owner")?,
-            )
+            .withdraw_trust(&sender, person("owner")?)
             .str_err()?;
-        messages::send(
-            &connected.laptop_messages.messages,
-            &peer,
-            b"refused, not taken",
-        )
-        .str_err()?;
-        connected.serve_laptop();
-        connected.serve_main();
-        connected
-            .wait_laptop_empty(&sim, Duration::from_secs(120))
-            .await?;
-        if !connected
-            .laptop_messages
-            .messages
-            .receipts(&peer)
-            .str_err()?
-            .is_empty()
-        {
-            return Err("a message the far side refused left a receipt".to_owned());
-        }
-        let (mut sending, _endpoint) =
-            hand_driven_sender(&sim, &beacon, b"refused for now").await?;
-        sending.answer_raw(&refused_after(2)).await?;
-        let mut next = within(
-            &sim,
-            Duration::from_secs(120),
-            next_offer(&sending.connection),
-        )
-        .await??;
-        if sending
-            .messages
-            .messages
-            .pending(&sending.peer)
-            .str_err()?
-            .len()
-            != 1
-        {
-            return Err("a retryable refusal dropped the message instead of keeping it".to_owned());
-        }
-        if !sending
-            .messages
-            .messages
-            .receipts(&sending.peer)
-            .str_err()?
-            .is_empty()
-        {
-            return Err("a retryable refusal left a receipt".to_owned());
-        }
-        if audit_acts(&sending.laptop.audit()?)?
-            .iter()
-            .any(|act| matches!(act, Act::MessageRefused { .. }))
-        {
-            return Err("a retryable refusal wrote a MessageRefused row".to_owned());
-        }
-        next.write_all(&answer_bytes(ANSWER_TAKEN))
-            .await
-            .str_err()?;
-        next.finish().str_err()?;
-        let taken = sim
-            .clock()
-            .advance_until(Duration::from_secs(120), Duration::from_secs(1), || {
-                sending
-                    .messages
-                    .messages
-                    .receipts(&sending.peer)
-                    .is_ok_and(|receipts| !receipts.is_empty())
-            })
-            .await;
-        if !taken {
-            return Err("the retried message was not taken after the refusal wait".to_owned());
-        }
-        let (main, laptop) = paired_machines(&sim)?;
-        let idle = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
-        messages::send(&idle.messages, &main.fingerprint(), b"never answered").str_err()?;
-        idle.moment
-            .shift(MESSAGE_RETENTION + Duration::from_secs(1));
-        let sweep = idle.messages.sweep().str_err()?;
-        if sweep.expired != 1 {
-            return Err(format!(
-                "the sweep dropped {} expired messages, not the one that waited out its \
-                 retention",
-                sweep.expired
-            ));
-        }
-        if !idle
-            .messages
-            .receipts(&main.fingerprint())
-            .str_err()?
-            .is_empty()
-        {
-            return Err("a message dropped at the end of its life left a receipt".to_owned());
-        }
-        Ok(())
-    })
-}
-
-pub(crate) fn a_take_for_a_message_already_gone_leaves_no_receipt() -> Result<(), String> {
-    block_on(async {
-        let (sim, beacon) = world()?;
-        let (mut sending, _endpoint) =
-            hand_driven_sender(&sim, &beacon, b"gone before the answer").await?;
-        sending
-            .laptop
-            .storage()
-            .write_message(
-                &sending.peer,
-                &queue_head(sending.envelope.count() + 1, 0, 0),
-            )
-            .map_err(io_error)?;
-        sending.answer(ANSWER_TAKEN).await?;
-        let applied = sim
-            .clock()
-            .advance_until(Duration::from_secs(60), Duration::from_secs(1), || {
-                sending
-                    .managed
-                    .connections
-                    .traffic(&sending.peer)
-                    .is_some_and(|traffic| traffic.taken() == 1)
-            })
-            .await;
-        if !applied {
-            return Err("the take answer never reached the sender's round".to_owned());
-        }
-        if !sending
-            .messages
-            .messages
-            .receipts(&sending.peer)
-            .str_err()?
-            .is_empty()
-        {
-            return Err("a take for a message the queue no longer held left a receipt".to_owned());
-        }
-        Ok(())
-    })
-}
-
-pub(crate) fn a_receipt_survives_a_restart() -> Result<(), String> {
-    block_on(async {
-        let (sim, beacon) = world()?;
-        let (connected, peer) = serving(&sim, &beacon).await?;
-        send_and_settle(&sim, &connected, &peer, b"taken once", 1).await?;
-        let before = connected
-            .laptop_messages
-            .messages
-            .receipts(&peer)
-            .str_err()?;
-        if before.len() != 1 {
-            return Err(format!(
-                "the take left {} receipts, not the one the restart is about",
-                before.len()
-            ));
-        }
-        connected.laptop_messages.stop();
-        let restarted = Messaging::open(&sim, &connected.laptop, Arc::new(NoFloor))?;
-        let after = restarted.messages.receipts(&peer).str_err()?;
-        if after != before {
-            return Err(format!(
-                "a restarted layer read {after:?}, not the receipts the take left: {before:?}"
-            ));
-        }
-        Ok(())
-    })
-}
-
-/// A receipt is kept for the taken identifiers' seven days and no longer.
-pub(crate) fn a_receipt_ages_out_after_the_taken_week_even_when_withdrawn() -> Result<(), String> {
-    block_on(async {
-        let (sim, beacon) = world()?;
-        let (connected, peer) = serving(&sim, &beacon).await?;
-        send_and_settle(&sim, &connected, &peer, b"taken", 1).await?;
-        connected
-            .laptop
-            .rights()?
-            .withdraw_trust(&peer, person("owner")?)
-            .str_err()?;
-        connected.laptop_messages.moment.shift(
+        connected.main_messages.moment.shift(
             TAKEN_RETENTION
                 .checked_sub(Duration::from_hours(1))
                 .ok_or("the taken retention is shorter than an hour")?,
         );
-        connected.laptop_messages.messages.sweep().str_err()?;
-        let receipts = connected
-            .laptop_messages
-            .messages
-            .receipts(&peer)
-            .str_err()?;
-        if receipts.len() != 1 {
+        connected.main_messages.messages.sweep().str_err()?;
+        let taken = messages::taken(&connected.main_messages.messages, &sender).str_err()?;
+        if taken != [envelope.id()] {
             return Err(format!(
-                "a withdrawn peer's receipt an hour short of the week was {} entries, not one",
-                receipts.len()
+                "a withdrawn peer's taken identifier an hour short of the week was {taken:?}, not the one taken"
             ));
         }
         connected
-            .laptop_messages
+            .main_messages
             .moment
             .shift(Duration::from_hours(2));
-        connected.laptop_messages.messages.sweep().str_err()?;
-        if !connected
-            .laptop_messages
-            .messages
-            .receipts(&peer)
+        connected.main_messages.messages.sweep().str_err()?;
+        if !messages::taken(&connected.main_messages.messages, &sender)
             .str_err()?
             .is_empty()
         {
             return Err(
-                "a withdrawn peer's receipt outlived the taken identifiers' week".to_owned(),
+                "a withdrawn peer's taken identifier outlived the taken identifiers' week"
+                    .to_owned(),
             );
         }
         Ok(())
@@ -2916,26 +2575,6 @@ fn keeps_newest(
         }
         Ok(())
     })
-}
-
-pub(crate) fn a_receipt_list_keeps_the_newest_65536() -> Result<(), String> {
-    keeps_newest(
-        MAX_RECEIPTS,
-        "receipt",
-        |id, _| receipt_record(id, NOW),
-        |messaging, peer| {
-            messaging
-                .messages
-                .receipts(peer)
-                .map(|receipts| {
-                    receipts
-                        .into_iter()
-                        .map(|receipt| *receipt.id().as_bytes())
-                        .collect()
-                })
-                .str_err()
-        },
-    )
 }
 
 pub(crate) fn a_taken_list_keeps_the_newest_65536() -> Result<(), String> {
@@ -3000,15 +2639,6 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
         connected
             .wait_laptop_empty(&sim, Duration::from_secs(60))
             .await?;
-        if !connected
-            .laptop_messages
-            .messages
-            .receipts(&peer)
-            .str_err()?
-            .is_empty()
-        {
-            return Err("a product-refused message left a receipt".to_owned());
-        }
         let sender_acts = audit_acts(&connected.laptop.audit()?)?;
         if !sender_acts.iter().any(|act| {
             matches!(
@@ -3237,7 +2867,7 @@ pub(crate) fn the_queue_appends_and_cuts_a_torn_tail() -> Result<(), String> {
         if !after_take[header..].starts_with(&before_take[header..])
             || after_take.len() <= before_take.len()
         {
-            return Err("a take rewrote the queue instead of appending its receipt".to_owned());
+            return Err("a take rewrote the queue instead of appending its removal".to_owned());
         }
         #[cfg(unix)]
         {
@@ -3345,7 +2975,10 @@ pub(crate) fn the_queue_compacts_at_its_ceiling() -> Result<(), String> {
         let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
         messages::set_limits(&messaging.messages, ceiling, ceiling, u64::MAX);
         let first = messages::send(&messaging.messages, &peer, b"one").str_err()?;
-        messages::remove(&messaging.messages, &peer, &first.id()).str_err()?;
+        messaging
+            .messages
+            .drop_message(&peer, &first.id())
+            .str_err()?;
         let second = messages::send(&messaging.messages, &peer, b"two").str_err()?;
         let after = std::fs::read(&path).map_err(io_error)?;
         let at = QUEUE_MAGIC.len() + 1;
@@ -3383,7 +3016,10 @@ pub(crate) fn the_queue_compacts_at_its_ceiling() -> Result<(), String> {
         messages::set_limits(&messaging2.messages, ceiling, ceiling, u64::MAX);
         let first2 = messages::send(&messaging2.messages, &peer2, b"one").str_err()?;
         let second2 = messages::send(&messaging2.messages, &peer2, b"two").str_err()?;
-        messages::remove(&messaging2.messages, &peer2, &first2.id()).str_err()?;
+        messaging2
+            .messages
+            .drop_message(&peer2, &first2.id())
+            .str_err()?;
         let after2 = std::fs::read(&path2).map_err(io_error)?;
         let generation2 = u64::from_be_bytes(
             after2
@@ -3447,7 +3083,7 @@ pub(crate) fn a_full_queue_churns_without_rewriting_every_message() -> Result<()
                 .first()
                 .ok_or("the planted full queue holds no message")?
                 .id();
-            messages::remove(&messaging.messages, &peer, &id).str_err()?;
+            messaging.messages.drop_message(&peer, &id).str_err()?;
             messages::send(&messaging.messages, &peer, b"x").str_err()?;
         }
         let at = QUEUE_MAGIC.len() + 1;
@@ -3471,7 +3107,7 @@ pub(crate) fn a_full_queue_churns_without_rewriting_every_message() -> Result<()
             .first()
             .ok_or("the churned full queue holds no message")?
             .id();
-        messages::remove(&messaging.messages, &peer, &id).str_err()?;
+        messaging.messages.drop_message(&peer, &id).str_err()?;
         let after = std::fs::read(&path).map_err(io_error)?;
         let generation = u64::from_be_bytes(
             after
@@ -3507,7 +3143,10 @@ pub(crate) fn the_queue_compacts_its_tombstones() -> Result<(), String> {
             1,
         );
         let first = messages::send(&messaging.messages, &peer, b"one").str_err()?;
-        messages::remove(&messaging.messages, &peer, &first.id()).str_err()?;
+        messaging
+            .messages
+            .drop_message(&peer, &first.id())
+            .str_err()?;
         messages::send(&messaging.messages, &peer, b"two").str_err()?;
         let after = std::fs::read(&path).map_err(io_error)?;
         let at = QUEUE_MAGIC.len() + 1;
@@ -3536,7 +3175,10 @@ pub(crate) fn the_queue_compacts_its_tombstones() -> Result<(), String> {
             0,
         );
         let first2 = messages::send(&messaging2.messages, &peer2, b"one").str_err()?;
-        messages::remove(&messaging2.messages, &peer2, &first2.id()).str_err()?;
+        messaging2
+            .messages
+            .drop_message(&peer2, &first2.id())
+            .str_err()?;
         let after2 = std::fs::read(&path2).map_err(io_error)?;
         let generation2 = u64::from_be_bytes(
             after2

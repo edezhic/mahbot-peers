@@ -136,8 +136,7 @@ pub mod peer {
     };
     pub use crate::peer::inbox::{Inbox, InboxError};
     pub use crate::peer::messages::{
-        Answer, MAX_MESSAGES_BYTES, MAX_OFFERS_PER_WINDOW, MESSAGE_RETENTION, MESSAGE_WINDOW,
-        Message, TAKEN_RETENTION,
+        Answer, MAX_MESSAGES_BYTES, MAX_OFFERS_PER_WINDOW, MESSAGE_WINDOW, Message,
     };
     pub use crate::peer::presence::{
         MAX_PUSH_SENDERS, MAX_STRANGER_HELD, PUSH_FLOOR, Presence, READ_BURST, SENDER_PUSH_BURST,
@@ -523,14 +522,6 @@ pub mod peer {
             peer: &crate::identity::Fingerprint,
         ) -> Result<Option<crate::peer::messages::Message>, MessageError> {
             messages.head(peer)
-        }
-
-        pub fn remove(
-            messages: &Messages,
-            peer: &crate::identity::Fingerprint,
-            id: &crate::peer::messages::EnvelopeId,
-        ) -> Result<(), MessageError> {
-            messages.remove(peer, id)
         }
 
         pub fn decode_answer(bytes: &[u8]) -> Result<Answer, MessageError> {

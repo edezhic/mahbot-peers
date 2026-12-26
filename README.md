@@ -167,13 +167,26 @@ oldest at their cap and expired entries are trimmed whenever the memory is touch
 window admits 4,096 actions per peer per 60-second minute, in memory only, so a burst of an active
 agent's actions is not throttled while a flood is still answered `ActionAnswer::SlowDown`; every
 other service keeps its own window. A peer's message queue keeps at most 65,536 taken identifiers
-and 65,536 receipts for the seven-day taken retention, oldest dropped at the cap, in an append-only
-journal whose derived ceiling is what the queue holds (1024 queued messages of 4 MiB each plus
-framing, both memories and one cut record); the file has room above that ceiling for the dead
-records a full queue's churn produces before compaction, and is rewritten to its live entries once
-its churn room or its dead-record threshold is crossed. The journal's header records its record
-count, and a file beyond the full queue plus churn room, or past the derived record bound, is
-refused from its header and length without being decoded. Wire and format bounds (4 MiB message body,
+for the seven-day taken retention (`peer::TAKEN_RETENTION`), oldest dropped at the cap, in an
+append-only journal whose derived ceiling is what the queue holds (1024 queued messages of 4 MiB
+each plus framing, the taken identifiers and one cut record); the file has room above that ceiling
+for the dead records a full queue's churn produces before compaction, and is rewritten to its live
+entries once its churn room or its dead-record threshold is crossed. The journal's header records
+its record count, and a file beyond the full queue plus churn room, or past the derived record
+bound, is refused from its header and length without being decoded. The library never drops a
+queued message by age on its own: a queued message's lifetime is the product's.
+`Messages::drop_message` drops one queued message by its identifier (an identifier that is not
+queued succeeds and does nothing), `Messages::prune` drops a peer's queued messages that have waited
+longer than the product's relative age, and `Messages::waiting` reports how long each queued message
+has waited, a relative wait counted on this machine's clock from when it was queued. Neither product
+verb is gated by trust, so a withdrawn peer's queue can still be dropped or pruned, and an offer
+already in flight may still be taken by the far side. With no age-based drop the queue is bounded
+only by its count and size ceiling, so a product that never prunes eventually gets
+`MessageError::Full` for a full queue. Withdrawing trust still drops the peer's queue and records the
+drop. The taken-identifier memory is the library's backstop for at-least-once delivery:
+`peer::MAX_TAKEN` identifiers are remembered, oldest forgotten first, and `peer::TAKEN_RETENTION`
+ages them out; past it the same message can be delivered again. Wire and format bounds (4 MiB
+message body,
 4 MiB action body and result, 1 GiB file, folder path limits, a 256 KiB folder read, a
 16,384-entry / 8 MiB folder listing — the entry and byte ceilings are independent, so a
 folder with long paths can hit the byte ceiling first — retention times),
@@ -243,8 +256,8 @@ answer's statuses 3 and 7, the action answer's statuses 7 and 14 and its request
 and 0x04, the transfer wire's offer tags 0x01, 0x02 and 0x03, answer tags 0x01 through 0x05,
 statuses 1 through 14 and limit bytes 1 through 4, the folder wire's request op 8, answer status 1
 and its retired event frame (magic, tags, kinds, change kinds and end reasons), the audit's act
-codes 8, 12, 13, 14, 15, 16, 17 and 26 with field tags 0x14, 0x19, 0x1a and 0x1b, and the beacon's
-refusal code 1. A record carrying the
+codes 8, 12, 13, 14, 15, 16, 17 and 26 with field tags 0x14, 0x19, 0x1a and 0x1b and drop reason 1,
+the message queue's record tag 0x03, and the beacon's refusal code 1. A record carrying the
 retired right, or an audit log carrying a retired act or field, is damaged and mended by that file's
 existing rule.
 

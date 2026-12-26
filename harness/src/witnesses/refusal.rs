@@ -657,20 +657,12 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             ));
         }
     }
-    for (what, reason, want) in [
-        ("an expired message", DropReason::Expired, Retry::Never),
-        (
-            "a withdrawn trust",
-            DropReason::TrustWithdrawn,
-            Retry::Never,
-        ),
-    ] {
-        if reason.retry() != want {
-            return Err(format!(
-                "{what} answers retry {:?}, not {want:?}",
-                reason.retry()
-            ));
-        }
+    if DropReason::TrustWithdrawn.retry() != Retry::Never {
+        return Err(format!(
+            "a withdrawn trust answers retry {:?}, not {:?}",
+            DropReason::TrustWithdrawn.retry(),
+            Retry::Never
+        ));
     }
     for (what, reason, want) in [
         (

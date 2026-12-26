@@ -64,8 +64,8 @@ const _: () = {
     );
 };
 
-/// How often a service sweeps the durable state it serves: the message queue's retention and the
-/// action memory's compaction.
+/// How often a service sweeps the durable state it serves: the message queue's withdrawn drop and
+/// taken-identifier ageing and the action memory's compaction.
 pub(crate) const SWEEP_EVERY: Duration = Duration::from_secs(30);
 
 pub use crate::net::{TlsError, Transport, TransportError};
@@ -96,8 +96,8 @@ pub use held::{HeldRight, HeldStatus};
 pub use listings::Listings;
 pub use messages::{
     Acceptance, Deliveries, Delivery, Envelope, EnvelopeId, FramingFault, Gap, MAX_BODY_BYTES,
-    MAX_QUEUE, MAX_RECEIPTS, MAX_TAKEN, MessageError, MessageMalformed, Messages, QueueState,
-    Receipt, Sweep,
+    MAX_QUEUE, MAX_TAKEN, MessageError, MessageMalformed, Messages, QueueState, Sweep,
+    TAKEN_RETENTION, Waiting,
 };
 pub use moment::Moment;
 pub use pair::{

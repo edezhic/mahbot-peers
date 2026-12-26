@@ -5,8 +5,8 @@
 //! the highest count delivered and the record count (each eight bytes), then
 //! `[tag][len u32 big-endian][body]`
 //! records: `0x01` a queued message (`id` 16, count 8, composed 8, queued 8, then the body),
-//! `0x02` a taken identifier (`id`, count, moment), `0x03` a receipt (`id`, moment), `0x04` a
-//! removal (`id`) and `0x05` a cut (moment) dropping taken entries and receipts older than it.
+//! `0x02` a taken identifier (`id`, count, moment), `0x04` a removal (`id`) and `0x05` a cut
+//! (moment) dropping taken entries older than it. Tag `0x03` is retired and refused as unknown.
 //! Appending one record is one enqueue or take and updates the header's record count; the file is
 //! rewritten to its live entries only when a record would cross the file's churn bound or the
 //! dead-record threshold, and that rewrite bumps the generation so another reader tells a rewrite
@@ -27,16 +27,16 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 
 use crate::identity::{Fingerprint, PeerId};
 use crate::peer::messages::{
     CUT_RECORD_BYTES, Delivery, ENVELOPE_ID_BYTES, Envelope, EnvelopeId, FramingFault, Gap,
-    MAX_BODY_BYTES, MAX_MESSAGES_BYTES, MAX_QUEUE, MAX_QUEUE_FILE_BYTES, MAX_RECEIPTS, MAX_TAKEN,
-    MESSAGE_RETENTION, Message, MessageError, MessageMalformed, QUEUE_MAGIC, QUEUED_PREFIX_BYTES,
-    QUEUED_RECORD_BYTES, RECEIPT_RECORD_BYTES, RECORD_HEADER_BYTES, Receipt, TAKEN_RECORD_BYTES,
-    TAKEN_RETENTION,
+    MAX_BODY_BYTES, MAX_MESSAGES_BYTES, MAX_QUEUE, MAX_QUEUE_FILE_BYTES, MAX_TAKEN, Message,
+    MessageError, MessageMalformed, QUEUE_MAGIC, QUEUED_PREFIX_BYTES, QUEUED_RECORD_BYTES,
+    RECORD_HEADER_BYTES, TAKEN_RECORD_BYTES, TAKEN_RETENTION, Waiting,
 };
 use crate::peer::record::Timestamp;
 use crate::peer::store::{self, Fault};
@@ -73,18 +73,17 @@ const MAX_CACHED_QUEUES: usize = 64;
 
 /// The total live metadata entries kept decoded across cached peers, about four full queues'
 /// worth; an index in use is not evicted.
-const MAX_CACHED_ENTRIES: usize = 4 * (MAX_QUEUE + MAX_TAKEN + MAX_RECEIPTS);
+const MAX_CACHED_ENTRIES: usize = 4 * (MAX_QUEUE + MAX_TAKEN);
 
 /// Dead records past this count trigger compaction on the next write, so a restart scans a bounded
 /// tail instead of the whole journal; a removed multi-megabyte body is one dead record, not a
 /// tombstone tail.
 const TOMBSTONE_COMPACT_RECORDS: u64 = 65_536;
 
-/// The most records a journal may hold: a full live queue, taken identifiers and receipts, the
-/// compaction threshold's worth of dead records, one batch of removals, and a further full queue's
-/// worth of headroom for a write that lands as the threshold is crossed.
-const MAX_RECORDS: u64 =
-    3 * MAX_QUEUE as u64 + MAX_TAKEN as u64 + MAX_RECEIPTS as u64 + TOMBSTONE_COMPACT_RECORDS + 8;
+/// The most records a journal may hold: a full live queue, taken identifiers, the compaction
+/// threshold's worth of dead records, one batch of removals, and a further full queue's worth of
+/// headroom for a write that lands as the threshold is crossed.
+const MAX_RECORDS: u64 = 3 * MAX_QUEUE as u64 + MAX_TAKEN as u64 + TOMBSTONE_COMPACT_RECORDS + 8;
 
 /// A stale header can need a re-read for each append that landed while it was read; four tries
 /// cover a burst without letting a writer that never pauses spin the reader.
@@ -101,14 +100,11 @@ const RECORD_HEADER_LEN: usize = 1 + 4;
 mod tag {
     pub const ENQUEUED: u8 = 0x01;
     pub const TAKEN: u8 = 0x02;
-    pub const RECEIPT: u8 = 0x03;
     pub const REMOVED: u8 = 0x04;
     pub const CUT: u8 = 0x05;
 }
 
 const TAKEN_BODY_BYTES: usize = ENVELOPE_ID_BYTES + 2 * MOMENT_BYTES;
-
-const RECEIPT_BODY_BYTES: usize = ENVELOPE_ID_BYTES + MOMENT_BYTES;
 
 const REMOVED_BODY_BYTES: usize = ENVELOPE_ID_BYTES;
 
@@ -125,8 +121,6 @@ const _: () = {
     );
     assert!(TAKEN_RECORD_BYTES == RECORD_HEADER_BYTES + TAKEN_BODY_BYTES as u64);
     assert!(TAKEN_BODY_BYTES == ENVELOPE_ID_BYTES + 2 * MOMENT_BYTES);
-    assert!(RECEIPT_RECORD_BYTES == RECORD_HEADER_BYTES + RECEIPT_BODY_BYTES as u64);
-    assert!(RECEIPT_BODY_BYTES == ENVELOPE_ID_BYTES + MOMENT_BYTES);
     assert!(CUT_RECORD_BYTES == RECORD_HEADER_BYTES + CUT_BODY_BYTES as u64);
     assert!(MAX_QUEUE_FILE_BYTES >= MAX_MESSAGES_BYTES + MAX_QUEUE as u64 * QUEUED_RECORD_BYTES);
     assert!(MAX_RECORDS <= MAX_QUEUE_FILE_BYTES / CUT_RECORD_BYTES);
@@ -146,7 +140,6 @@ struct QueueFile {
     last_count: u64,
     queued: Vec<Queued>,
     taken: Entries,
-    receipts: Entries,
 }
 
 impl Default for QueueFile {
@@ -162,12 +155,11 @@ impl QueueFile {
             last_count,
             queued: Vec::new(),
             taken: Entries::default(),
-            receipts: Entries::default(),
         }
     }
 
     fn entries(&self) -> usize {
-        self.queued.len() + self.taken.len() + self.receipts.len()
+        self.queued.len() + self.taken.len()
     }
 }
 
@@ -176,7 +168,8 @@ struct Queued {
     id: EnvelopeId,
     count: u64,
     composed_at: Timestamp,
-    /// The moment it was queued: local, never sent, and what retention is measured from.
+    /// The moment it was queued: local, never sent, and what the product's waiting wait is
+    /// measured from.
     at: Timestamp,
     record_offset: u64,
     body_offset: u64,
@@ -198,12 +191,12 @@ struct Entry {
     id: EnvelopeId,
     /// The moment it was taken, which its retention is measured from.
     at: Timestamp,
-    /// The count a taken identifier carried; zero for a receipt.
+    /// The count a taken identifier carried.
     count: u64,
 }
 
-/// Taken identifiers or receipts, indexed by identifier, moment and insertion order so a trim,
-/// lookup or removal is logarithmic in the count cap rather than a scan of every entry.
+/// Taken identifiers, indexed by identifier, moment and insertion order so a trim, lookup or
+/// removal is logarithmic in the count cap rather than a scan of every entry.
 #[derive(Default)]
 struct Entries {
     by_id: HashMap<EnvelopeId, (u64, Entry)>,
@@ -526,15 +519,19 @@ impl MessageStore {
         })
     }
 
-    pub(crate) fn receipts(&self, peer: &PeerId) -> Result<Vec<Receipt>, MessageError> {
+    pub(crate) fn waiting(
+        &self,
+        peer: &PeerId,
+        now: Timestamp,
+    ) -> Result<Vec<Waiting>, MessageError> {
         self.with_cached(peer, |cached| {
             Ok(cached
                 .file
-                .receipts
+                .queued
                 .iter()
-                .map(|entry| Receipt {
-                    id: entry.id,
-                    at: entry.at,
+                .map(|queued| Waiting {
+                    envelope: queued.envelope(),
+                    waited: waited(queued.at, now),
                 })
                 .collect())
         })
@@ -556,26 +553,6 @@ impl MessageStore {
     }
 
     pub(crate) fn remove(&self, peer: &PeerId, id: &EnvelopeId) -> Result<(), MessageError> {
-        self.drop_message(peer, id, None)
-    }
-
-    pub(crate) fn take(
-        &self,
-        peer: &PeerId,
-        id: &EnvelopeId,
-        at: Timestamp,
-    ) -> Result<(), MessageError> {
-        self.drop_message(peer, id, Some(at))
-    }
-
-    /// Remove one message, writing `receipt` with it when one is given: one append (a receipt and
-    /// any cut it carries), so a crash between the two would lose one or invent the other.
-    fn drop_message(
-        &self,
-        peer: &PeerId,
-        id: &EnvelopeId,
-        receipt: Option<Timestamp>,
-    ) -> Result<(), MessageError> {
         if !self.files.present(peer).map_err(fault)? {
             self.forget_cached(peer);
             return Ok(());
@@ -591,26 +568,8 @@ impl MessageStore {
                 return Ok(());
             };
             cached.file.queued.remove(index);
-            let record = match receipt {
-                Some(at) => {
-                    let mut record = Vec::new();
-                    if !cached.file.receipts.contains(id) {
-                        cached.file.receipts.insert(Entry {
-                            id: *id,
-                            at,
-                            count: 0,
-                        });
-                        if cached.file.receipts.trim(at, MAX_RECEIPTS) {
-                            record.extend_from_slice(&cut_record(at));
-                        }
-                    }
-                    record.extend_from_slice(&receipt_record(*id, at));
-                    record
-                }
-                None => removed_record(*id),
-            };
             cached.publish_entries();
-            self.commit(peer, cached, &record)
+            self.commit(peer, cached, &removed_record(*id))
         })
     }
 
@@ -717,35 +676,44 @@ impl MessageStore {
         })
     }
 
-    /// Drop every queued message whose retention passed at `now`. The log's cross-process lock is
-    /// taken with no queue held; a log that will not take it must not keep bodies on disk.
-    pub(crate) fn drop_expired(
+    /// Drop every queued message for `peer` that has waited longer than `older_than` at `now`.
+    pub(crate) fn prune(
         &self,
         peer: &PeerId,
         now: Timestamp,
-        record: impl FnOnce(&[Envelope]),
+        older_than: Duration,
     ) -> Result<usize, MessageError> {
-        self.drop_where(
-            peer,
-            |queued| queued.at.plus(MESSAGE_RETENTION) > now,
-            record,
-        )
+        if !self.files.present(peer).map_err(fault)? {
+            self.forget_cached(peer);
+            return Ok(0);
+        }
+        let _held = self.lock(peer)?;
+        self.with_cached(peer, |cached| {
+            let mut removed = Vec::new();
+            cached.file.queued.retain(|queued| {
+                if waited(queued.at, now) > older_than {
+                    removed.push(queued.id);
+                    false
+                } else {
+                    true
+                }
+            });
+            if removed.is_empty() {
+                return Ok(0);
+            }
+            let records: Vec<u8> = removed.iter().flat_map(|id| removed_record(*id)).collect();
+            cached.publish_entries();
+            self.commit(peer, cached, &records)?;
+            Ok(removed.len())
+        })
     }
 
+    /// Drop every queued message for a withdrawn peer, recording them before the removal: the
+    /// removal re-reads the queue, so an entry may name a message that went in between, never a
+    /// silent drop.
     pub(crate) fn drop_queue(
         &self,
         peer: &PeerId,
-        record: impl FnOnce(&[Envelope]),
-    ) -> Result<usize, MessageError> {
-        self.drop_where(peer, |_| false, record)
-    }
-
-    /// Drop the queued messages `keep` rejects, recording them before the removal: the removal
-    /// re-reads the queue: an entry may name a message that went in between, never a silent drop.
-    fn drop_where(
-        &self,
-        peer: &PeerId,
-        keep: impl Fn(&Queued) -> bool,
         record: impl FnOnce(&[Envelope]),
     ) -> Result<usize, MessageError> {
         if !self.files.present(peer).map_err(fault)? {
@@ -757,13 +725,7 @@ impl MessageStore {
         let dropped: Vec<Envelope> = {
             let _held = self.lock(peer)?;
             self.with_cached(peer, |cached| {
-                Ok(cached
-                    .file
-                    .queued
-                    .iter()
-                    .filter(|queued| !keep(queued))
-                    .map(Queued::envelope)
-                    .collect())
+                Ok(cached.file.queued.iter().map(Queued::envelope).collect())
             })?
         };
         if dropped.is_empty() {
@@ -793,8 +755,8 @@ impl MessageStore {
         })
     }
 
-    /// Forget taken identifiers and receipts past retention and the oldest beyond their counts.
-    /// The high-water count is not lowered: past the retention the same message is delivered again.
+    /// Forget taken identifiers past retention and the oldest beyond their count. The high-water
+    /// count is not lowered: past the retention the same message is delivered again.
     pub(crate) fn expire(&self, peer: &PeerId, now: Timestamp) -> Result<(), MessageError> {
         if !self.files.present(peer).map_err(fault)? {
             self.forget_cached(peer);
@@ -802,10 +764,9 @@ impl MessageStore {
         }
         let _held = self.lock(peer)?;
         self.with_cached(peer, |cached| {
-            let before = (cached.file.taken.len(), cached.file.receipts.len());
+            let before = cached.file.taken.len();
             cached.file.taken.trim(now, MAX_TAKEN);
-            cached.file.receipts.trim(now, MAX_RECEIPTS);
-            if (cached.file.taken.len(), cached.file.receipts.len()) == before {
+            if cached.file.taken.len() == before {
                 return Ok(());
             }
             let record = cut_record(now);
@@ -1139,10 +1100,6 @@ impl MessageStore {
         reset_on_err(cached, result)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the rewrite writes the header, each record kind and the rename in one order"
-    )]
     fn rewrite_inner(
         &self,
         peer: &PeerId,
@@ -1222,12 +1179,6 @@ impl MessageStore {
         }
         for entry in cached.file.taken.iter() {
             let record = taken_record(entry.id, entry.count, entry.at);
-            temp.write_all(&record)
-                .map_err(|source| io_fault(&path, source))?;
-            total += record.len() as u64;
-        }
-        for entry in cached.file.receipts.iter() {
-            let record = receipt_record(entry.id, entry.at);
             temp.write_all(&record)
                 .map_err(|source| io_fault(&path, source))?;
             total += record.len() as u64;
@@ -1447,14 +1398,6 @@ fn taken_record(id: EnvelopeId, count: u64, at: Timestamp) -> Vec<u8> {
     bytes
 }
 
-fn receipt_record(id: EnvelopeId, at: Timestamp) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(RECORD_HEADER_LEN + RECEIPT_BODY_BYTES);
-    bytes.extend_from_slice(&record_header(tag::RECEIPT, RECEIPT_BODY_BYTES));
-    bytes.extend_from_slice(id.as_bytes());
-    bytes.extend_from_slice(&at.unix_seconds().to_be_bytes());
-    bytes
-}
-
 fn removed_record(id: EnvelopeId) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(RECORD_HEADER_LEN + REMOVED_BODY_BYTES);
     bytes.extend_from_slice(&record_header(tag::REMOVED, REMOVED_BODY_BYTES));
@@ -1469,8 +1412,8 @@ fn cut_record(at: Timestamp) -> Vec<u8> {
     bytes
 }
 
-/// The live queued entries while scanning, keyed by journal order and by identifier so a receipt
-/// or removal drops them without keeping every record the journal ever held.
+/// The live queued entries while scanning, keyed by journal order and by identifier so a removal
+/// drops them without keeping every record the journal ever held.
 #[derive(Default)]
 struct QueuedTrack {
     entries: BTreeMap<u64, Queued>,
@@ -1659,17 +1602,6 @@ fn scan_records(
                     state.taken.trim_cap(MAX_TAKEN);
                 }
             }
-            tag::RECEIPT => {
-                let body =
-                    fixed_body::<RECEIPT_BODY_BYTES>(&mut reader, path, tag::RECEIPT, length)?;
-                let id = envelope_id(&body[..ENVELOPE_ID_BYTES]);
-                let at = moment(&body[ENVELOPE_ID_BYTES..]);
-                queue.remove(id);
-                state.receipts.insert(Entry { id, at, count: 0 });
-                if state.receipts.len() >= MAX_RECEIPTS.saturating_mul(2) {
-                    state.receipts.trim_cap(MAX_RECEIPTS);
-                }
-            }
             tag::REMOVED => {
                 let body =
                     fixed_body::<REMOVED_BODY_BYTES>(&mut reader, path, tag::REMOVED, length)?;
@@ -1677,9 +1609,7 @@ fn scan_records(
             }
             tag::CUT => {
                 let body = fixed_body::<CUT_BODY_BYTES>(&mut reader, path, tag::CUT, length)?;
-                let at = moment(&body);
-                state.taken.cut(at);
-                state.receipts.cut(at);
+                state.taken.cut(moment(&body));
             }
             other => {
                 return Err(field_fault(path, other, "is not a record this build reads"));
@@ -1696,8 +1626,12 @@ fn scan_records(
     }
     queue.finish(&mut state.queued);
     state.taken.trim_cap(MAX_TAKEN);
-    state.receipts.trim_cap(MAX_RECEIPTS);
     Ok(pos)
+}
+
+/// How long a queued message has waited at `now`, counted from its queued moment.
+fn waited(at: Timestamp, now: Timestamp) -> Duration {
+    Duration::from_secs(now.unix_seconds().saturating_sub(at.unix_seconds()))
 }
 
 fn fault(fault: Fault) -> MessageError {

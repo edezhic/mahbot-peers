@@ -1,14 +1,15 @@
 //! A message one machine composes for another, and what happens to it on the way.
 //!
 //! One append-only journal per peer under `messages/`, named by the 64 lowercase hex of the peer's
-//! key, holding the queue, the taken identifiers and the receipts; `MESSAGE_RETENTION` drops a
-//! queued message and `TAKEN_RETENTION` ages identifiers and receipts. A message is delivered at
-//! least once: `Deliveries::deliver` runs before the identifier is recorded; only a remembered one
-//! suppresses, and a product's refusal drops it at the sender with a refusal row while a refusal a
-//! retry may pass keeps it queued. The right and
-//! the floor are settled before the budget; an offered body is then charged to the peer's shared
-//! in-flight budget before it is read, and a body the budget cannot hold is answered `Throttled`
-//! with the shortest retry wait.
+//! key, holding the queue and the taken identifiers. The library never drops a queued message by
+//! age on its own: the product decides a queued message's lifetime with [`Messages::drop_message`] and
+//! [`Messages::prune`], and [`Messages::waiting`] reports how long each has waited; `TAKEN_RETENTION`
+//! ages taken identifiers as the backstop that keeps at-least-once delivery bounded. A message is
+//! delivered at least once: `Deliveries::deliver` runs before the identifier is recorded; only a
+//! remembered one suppresses, and a product's refusal drops it at the sender with a refusal row
+//! while a refusal a retry may pass keeps it queued. The right and the floor are settled before the
+//! budget; an offered body is then charged to the peer's shared in-flight budget before it is
+//! read, and a body the budget cannot hold is answered `Throttled` with the shortest retry wait.
 
 mod store;
 mod wire;
@@ -58,9 +59,6 @@ pub const MAX_QUEUE: usize = 1024;
 /// How many taken identifiers one peer's memory keeps: the newest, oldest forgotten first.
 pub const MAX_TAKEN: usize = 65_536;
 
-/// How many receipts one peer's queue keeps: the newest, oldest forgotten first.
-pub const MAX_RECEIPTS: usize = MAX_TAKEN;
-
 /// One queue record's tag and four-byte length.
 pub(crate) const RECORD_HEADER_BYTES: u64 = 1 + 4;
 
@@ -74,9 +72,6 @@ pub(crate) const QUEUED_RECORD_BYTES: u64 =
 /// One taken identifier's record, framing included: header, identifier, count and moment.
 pub(crate) const TAKEN_RECORD_BYTES: u64 = RECORD_HEADER_BYTES + (ENVELOPE_ID_BYTES + 2 * 8) as u64;
 
-/// One receipt's record, framing included: header, identifier and moment.
-pub(crate) const RECEIPT_RECORD_BYTES: u64 = RECORD_HEADER_BYTES + (ENVELOPE_ID_BYTES + 8) as u64;
-
 /// One cut's record, framing included: header and moment.
 pub(crate) const CUT_RECORD_BYTES: u64 = RECORD_HEADER_BYTES + 8;
 
@@ -84,26 +79,22 @@ pub(crate) const CUT_RECORD_BYTES: u64 = RECORD_HEADER_BYTES + 8;
 const QUEUE_HEADER_BYTES: u64 = (QUEUE_MAGIC.len() + 1 + 4 * 8) as u64;
 
 /// The most bytes one peer's queue may hold live: a full queue of largest bodies plus every
-/// taken identifier and receipt, and one cut. The cap keeps a hostile file out of memory; a file
-/// may be larger by the churn room MAX_QUEUE_FILE_BYTES adds and is refused from its declared
-/// length before a byte is read.
+/// taken identifier, and one cut. The cap keeps a hostile file out of memory; a file may be larger
+/// by the churn room MAX_QUEUE_FILE_BYTES adds and is refused from its declared length before a
+/// byte is read.
 pub const MAX_MESSAGES_BYTES: u64 = QUEUE_HEADER_BYTES
     + MAX_QUEUE as u64 * QUEUED_RECORD_BYTES
     + MAX_TAKEN as u64 * TAKEN_RECORD_BYTES
-    + MAX_RECEIPTS as u64 * RECEIPT_RECORD_BYTES
     + CUT_RECORD_BYTES;
 
 /// The dead records a full queue can leave between compactions: one full queue of bodies plus the
-/// taken, receipt and cut records churn writes beside them.
-pub(crate) const MAX_CHURN_BYTES: u64 = MAX_QUEUE as u64
-    * (QUEUED_RECORD_BYTES + TAKEN_RECORD_BYTES + RECEIPT_RECORD_BYTES + CUT_RECORD_BYTES);
+/// taken and cut records churn writes beside them.
+pub(crate) const MAX_CHURN_BYTES: u64 =
+    MAX_QUEUE as u64 * (QUEUED_RECORD_BYTES + TAKEN_RECORD_BYTES + CUT_RECORD_BYTES);
 
 /// The most bytes one peer's queue file may have: what the queue holds plus room for the churn a
 /// full queue produces before it compacts.
 pub(crate) const MAX_QUEUE_FILE_BYTES: u64 = MAX_MESSAGES_BYTES + MAX_CHURN_BYTES;
-
-/// How long a queued message waits before it is dropped.
-pub const MESSAGE_RETENTION: Duration = Duration::from_hours(72);
 
 /// How long a taken identifier is remembered; past it the same message can be delivered again.
 pub const TAKEN_RETENTION: Duration = Duration::from_hours(7 * 24);
@@ -190,23 +181,12 @@ impl Envelope {
     }
 }
 
-/// One message this machine sent that the far side took: its identifier and the take's moment.
+/// One queued message and how long it has waited, counted on this machine's clock from when it was
+/// queued: a relative wait, not an instant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Receipt {
-    id: EnvelopeId,
-    at: Timestamp,
-}
-
-impl Receipt {
-    #[must_use]
-    pub const fn id(&self) -> EnvelopeId {
-        self.id
-    }
-
-    #[must_use]
-    pub const fn recorded_at(&self) -> Timestamp {
-        self.at
-    }
+pub struct Waiting {
+    pub envelope: Envelope,
+    pub waited: Duration,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -351,7 +331,7 @@ pub trait Deliveries: Send + Sync {
 pub enum QueueState {
     Empty,
     /// There is something queued, but no pair names it yet: neither this machine's binding nor the
-    /// far side's claim; waiting here for `MESSAGE_RETENTION` drops it, with the sender's entry.
+    /// far side's claim; it waits here until the product drops or prunes it.
     WaitingForPair,
     Untrusted,
     Throttled {
@@ -365,7 +345,6 @@ pub enum QueueState {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Sweep {
-    pub expired: usize,
     pub withdrawn: usize,
 }
 
@@ -507,11 +486,6 @@ impl Messages {
             .set_limits(live_ceiling, file_ceiling, tombstone_records);
     }
 
-    /// The receipts for `peer`: what this machine sent that the far side took, newest last.
-    pub fn receipts(&self, peer: &Fingerprint) -> Result<Vec<Receipt>, MessageError> {
-        self.store.receipts(peer)
-    }
-
     /// The identifiers this machine remembers taking from `peer`, oldest first.
     #[cfg_attr(not(feature = "internals"), allow(dead_code))]
     pub(crate) fn taken(&self, peer: &Fingerprint) -> Result<Vec<EnvelopeId>, MessageError> {
@@ -524,10 +498,27 @@ impl Messages {
         self.store.head(peer)
     }
 
-    /// Remove one queued message without a receipt, as a refused offer does.
-    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
-    pub(crate) fn remove(&self, peer: &Fingerprint, id: &EnvelopeId) -> Result<(), MessageError> {
+    /// Drop one queued message for `peer` by its identifier: it leaves the queue, and an offer
+    /// already in flight may still be taken by the far side. An identifier that is not queued
+    /// succeeds and does nothing. The product's own queue is not gated by trust.
+    pub fn drop_message(&self, peer: &Fingerprint, id: &EnvelopeId) -> Result<(), MessageError> {
         self.store.remove(peer, id)
+    }
+
+    /// Drop every queued message for `peer` that has waited longer than `older_than`, measured on
+    /// this machine's clock from when it was queued. The product's own queue is not gated by
+    /// trust. Returns how many messages were dropped.
+    pub fn prune(&self, peer: &Fingerprint, older_than: Duration) -> Result<usize, MessageError> {
+        let now = self.moment.now();
+        self.store.prune(peer, now, older_than)
+    }
+
+    /// Every queued message for `peer`, in queue order, with how long it has waited: the wait is
+    /// measured on this machine's clock from when it was queued, a relative wait and not an
+    /// instant.
+    pub fn waiting(&self, peer: &Fingerprint) -> Result<Vec<Waiting>, MessageError> {
+        let now = self.moment.now();
+        self.store.waiting(peer, now)
     }
 
     pub fn state(&self, peer: &Fingerprint) -> Result<QueueState, MessageError> {
@@ -554,17 +545,15 @@ impl Messages {
         self.store.depth(peer)
     }
 
-    /// Drop what expired and what belongs to a withdrawn peer. Every queue is visited; one that
-    /// cannot be swept does not stop the rest, and the first failure is returned.
+    /// Drop what belongs to a withdrawn peer and age out taken identifiers. Every queue is
+    /// visited; one that cannot be swept does not stop the rest, and the first failure is
+    /// returned.
     pub fn sweep(&self) -> Result<Sweep, MessageError> {
         let mut total = Sweep::default();
         let mut first = self.store.check_stores().err();
         for peer in self.store.peers()? {
             match self.sweep_peer(&peer) {
-                Ok(sweep) => {
-                    total.expired += sweep.expired;
-                    total.withdrawn += sweep.withdrawn;
-                }
+                Ok(sweep) => total.withdrawn += sweep.withdrawn,
                 // Another writer holds that queue this instant: the next sweep has it.
                 Err(MessageError::Busy { .. }) => {}
                 Err(error) => {
@@ -696,7 +685,8 @@ impl Messages {
         store::lock_in(&Self::dir_in(root), peer)
     }
 
-    /// Sweep one peer's queue: a withdrawn peer's messages are dropped, and receipts still age out.
+    /// Sweep one peer's queue: a withdrawn peer's messages are dropped, and taken identifiers age
+    /// out.
     fn sweep_peer(&self, peer: &Fingerprint) -> Result<Sweep, MessageError> {
         let now = self.moment.now();
         let withdrawn = self
@@ -706,11 +696,7 @@ impl Messages {
         let mut sweep = Sweep::default();
         if withdrawn {
             sweep.withdrawn = self.store.drop_queue(peer, |dropped| {
-                self.note(now, dropped_acts(peer, dropped, DropReason::TrustWithdrawn));
-            })?;
-        } else {
-            sweep.expired = self.store.drop_expired(peer, now, |expired| {
-                self.note(now, dropped_acts(peer, expired, DropReason::Expired));
+                self.note(now, dropped_acts(peer, dropped));
             })?;
         }
         self.store.expire(peer, now)?;
@@ -767,16 +753,13 @@ impl Messages {
             }
             None => return Ok(false),
         };
-        let left = if let Some(reason) = refusal {
+        if let Some(reason) = refusal {
             self.rights.audit().append(&Entry {
                 at: now,
                 act: refused_act(peer, id, count, reason),
             })?;
-            self.store.remove(peer, &id)
-        } else {
-            self.store.take(peer, &id, now)
-        };
-        match left {
+        }
+        match self.store.remove(peer, &id) {
             Ok(()) => Ok(true),
             Err(MessageError::Busy { .. }) => Ok(false),
             Err(error) => Err(error),
@@ -937,7 +920,7 @@ async fn reply(
 }
 
 /// The rows that record a queue's drop, for the store to append between two holdings of the queue.
-fn dropped_acts(peer: &Fingerprint, dropped: &[Envelope], reason: DropReason) -> Vec<Act> {
+fn dropped_acts(peer: &Fingerprint, dropped: &[Envelope]) -> Vec<Act> {
     let records: Vec<Dropped> = dropped
         .iter()
         .map(|envelope| Dropped {
@@ -945,7 +928,7 @@ fn dropped_acts(peer: &Fingerprint, dropped: &[Envelope], reason: DropReason) ->
             id: *envelope.id().as_bytes(),
         })
         .collect();
-    Act::messages_dropped(*peer, &records, reason)
+    Act::messages_dropped(*peer, &records, DropReason::TrustWithdrawn)
 }
 
 /// The act that records a message a receiver would not take.

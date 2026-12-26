@@ -1189,12 +1189,14 @@ const WITNESSES: &[Witness] = &[
         messages::the_queue_survives_the_senders_restart
     ),
     witness!(
-        "an_untaken_message_is_dropped_after_retention_and_recorded",
+        "the_product_decides_a_queued_messages_lifetime",
         [
-            "library.peer.messages.retention",
+            "library.peer.messages.product_drop",
+            "library.peer.messages.product_prune",
+            "library.peer.messages.waiting",
             "library.peer.messages.waiting_for_pair"
         ],
-        messages::an_untaken_message_is_dropped_after_retention_and_recorded
+        messages::the_product_decides_a_queued_messages_lifetime
     ),
     witness!(
         "a_withdrawn_trust_drops_the_queue_and_records_it",
@@ -1266,10 +1268,7 @@ const WITNESSES: &[Witness] = &[
     ),
     witness!(
         slow: "a_held_queue_does_not_stop_the_service",
-        [
-            "library.peer.messages.held_queue",
-            "library.peer.messages.receipt"
-        ],
+        ["library.peer.messages.held_queue"],
         messages::a_held_queue_does_not_stop_the_service
     ),
     witness!(
@@ -1291,34 +1290,9 @@ const WITNESSES: &[Witness] = &[
         messages::an_alternating_journal_keeps_only_live_messages
     ),
     witness!(
-        "a_taken_message_leaves_a_receipt",
-        ["library.peer.messages.receipt"],
-        messages::a_taken_message_leaves_a_receipt
-    ),
-    witness!(
-        "a_refused_or_dropped_message_leaves_no_receipt",
-        ["library.peer.messages.receipt"],
-        messages::a_refused_or_dropped_message_leaves_no_receipt
-    ),
-    witness!(
-        "a_take_for_a_message_already_gone_leaves_no_receipt",
-        ["library.peer.messages.receipt_gone_message"],
-        messages::a_take_for_a_message_already_gone_leaves_no_receipt
-    ),
-    witness!(
-        "a_receipt_survives_a_restart",
-        ["library.peer.messages.receipt_survives_restart"],
-        messages::a_receipt_survives_a_restart
-    ),
-    witness!(
-        "a_receipt_ages_out_after_the_taken_week_even_when_withdrawn",
-        ["library.peer.messages.receipt_bounded"],
-        messages::a_receipt_ages_out_after_the_taken_week_even_when_withdrawn
-    ),
-    witness!(
-        "a_receipt_list_keeps_the_newest_65536",
-        ["library.peer.messages.receipt_bounded"],
-        messages::a_receipt_list_keeps_the_newest_65536
+        "a_taken_identifier_ages_out_after_the_week_even_when_withdrawn",
+        ["library.peer.messages.taken_backstop"],
+        messages::a_taken_identifier_ages_out_after_the_week_even_when_withdrawn
     ),
     witness!(
         "an_action_runs_once_when_the_operation_is_offered_three_times",
@@ -1883,7 +1857,10 @@ const WITNESSES: &[Witness] = &[
     ),
     witness!(
         "a_taken_list_keeps_the_newest_65536",
-        ["library.peer.messages.journal"],
+        [
+            "library.peer.messages.journal",
+            "library.peer.messages.taken_backstop"
+        ],
         messages::a_taken_list_keeps_the_newest_65536
     ),
     witness!(

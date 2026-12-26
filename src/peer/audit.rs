@@ -360,11 +360,10 @@ impl RefusedReason {
     }
 }
 
-/// A closed set for the sender's own drops: expiry or withdrawn trust, never the receiver's answer.
+/// A closed set for the sender's own drops: withdrawn trust, never the receiver's answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DropReason {
-    Expired,
     TrustWithdrawn,
 }
 
@@ -374,11 +373,11 @@ impl DropReason {
     #[must_use]
     pub const fn retry(&self) -> Retry {
         match self {
-            Self::Expired | Self::TrustWithdrawn => Retry::Never,
+            Self::TrustWithdrawn => Retry::Never,
         }
     }
 
-    /// A withdrawn trust is a person's; the retention passing is a moment's.
+    /// A withdrawn trust is a person's.
     #[must_use]
     pub const fn person_can_help(&self) -> bool {
         matches!(self, Self::TrustWithdrawn)
@@ -1661,7 +1660,7 @@ fn read_dropped(tag: u8, body: &[u8]) -> Result<Vec<Dropped>, String> {
 
 fn read_drop_reason(tag: u8, body: &[u8]) -> Result<DropReason, String> {
     match one_byte(tag, body)? {
-        1 => Ok(DropReason::Expired),
+        // 1 was the expiry reason and is retired.
         2 => Ok(DropReason::TrustWithdrawn),
         other => Err(field_detail(tag, &format!("is {other}"))),
     }
@@ -2071,7 +2070,6 @@ const fn grant_kind_byte(kind: GrantKind) -> u8 {
 
 const fn drop_reason_byte(reason: DropReason) -> u8 {
     match reason {
-        DropReason::Expired => 1,
         DropReason::TrustWithdrawn => 2,
     }
 }
