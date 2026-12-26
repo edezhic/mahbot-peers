@@ -1,6 +1,5 @@
 //! The per-peer token window every peer service throttles with. Each service holds its own, so a
-//! flood of one service's requests cannot throttle the others; the transfer layer keeps two, the
-//! transfers a peer may start and the ones it may resume, because a resume is the same transfer.
+//! flood of one service's requests cannot throttle the others.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -56,15 +55,5 @@ impl Windows {
         }
         window.count += 1;
         None
-    }
-
-    /// Fill `peer`'s window to `count`, so a witness can reach a ceiling without spending it over
-    /// the wire.
-    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
-    pub(crate) fn fill(&self, peer: &PeerId, now: Timestamp, count: u32) {
-        self.0
-            .lock()
-            .expect("the windows are not poisoned")
-            .insert(*peer, Window { start: now, count });
     }
 }

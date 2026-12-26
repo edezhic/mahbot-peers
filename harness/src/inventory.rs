@@ -1222,11 +1222,6 @@ fn platform_capabilities() -> Vec<Capability> {
         "the case sets a unix mode on the record file: this host has no mode bits, and the access-list state it would need instead has its own entry (`library.peer.record.windows_dacl`)",
         PEER_RECORD_INSECURE_HOW,
     );
-    let sink_private = host_dependent(
-        "library.peer.transfer.sink_private",
-        "the case sets unix modes on the sink's directory and reads them back: this host has no mode bits, and the state it would need instead — a directory granting `Everyone` read — is one no case here builds, because this workspace has no Windows host and its access-list reader is only type-checked, by `windows-check`, for both Windows targets",
-        SINK_PRIVATE_HOW,
-    );
     let peer_record_insecure_dir = host_dependent(
         "library.peer.record.insecure_directory",
         "the case sets a unix mode on the records directory: this host has no mode bits, and the access-list state it would need instead has its own entry (`library.peer.record.windows_dacl`)",
@@ -1318,7 +1313,6 @@ fn platform_capabilities() -> Vec<Capability> {
         ),
         peer_record_insecure,
         peer_record_insecure_dir,
-        sink_private,
         audit_before_effect,
         audit_private,
         audit_private_on_write,
@@ -1388,8 +1382,6 @@ const BROKEN_QUEUE_HOW: &str = "In a scratch root, run the case `a_queue_that_ca
 
 const PEER_RECORD_INSECURE_HOW: &str = "In a scratch root, run the case `peer_record_refuses_other_readers` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it writes one record, `chmod 644` on that record file in the scratch root, and opens the store again, which refuses with `is not private`. `chmod 600` on the same file in the same scratch root makes the same store open and the pairing readable.";
 
-const SINK_PRIVATE_HOW: &str = "In a scratch root, run the case `the_sink_directory_is_private` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it opens a `Directory` over a path that does not exist and reads both the directory and `.unfinished` — each is 0700 — then receives one file and reads its mode, 0600. It makes another directory with `chmod 775` in the same scratch root and opens a `Directory` over it, which refuses with `SinkError::Insecure` naming that directory and leaves its mode at 0775, and one with `chmod 755`, which it opens; a symbolic link at a third path in the same scratch root is refused too. On Windows, grant `Everyone` write on the directory and open a `Directory` over it, which refuses with the same error class.";
-
 const PEER_RECORD_PRIVATE_DIR_HOW: &str = "In a scratch root, run the case `peer_record_creates_a_private_directory` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it opens the store on an empty root, which creates `peers/`, and reads the directory's mode — it is 0700.";
 
 const PEER_RECORD_INSECURE_DIR_HOW: &str = "In a scratch root, run the case `peer_record_refuses_other_writers` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it writes one record, `chmod 777` on the `peers/` directory in the scratch root, and opens the store again, which refuses with `is not private`. `chmod 700` on the same directory makes the same store open and the pairing readable.";
@@ -1412,7 +1404,7 @@ const UNREADABLE_RECORD_HOW: &str = "In a scratch root, run the case `an_unreada
 
 const RECORD_FAULT_WHY: &str = "the case produces the fault by putting an empty directory where the records directory belongs and closing it to every account, so a record read through it is refused by the operating system before a byte is seen. A unix host answers that as an I/O fault. Whether a Windows host does the same is unverified: this workspace has no Windows host, and the reader answers only a missing path as \"no record\", so a host that reports this path as one that does not resolve would see a refusal instead of the record fault. The directory that carries the fault is `peers/` itself, not a record's own path: a directory at a record's path is a different state — the reader refuses a non-regular file as insecure before it reads a byte, on every platform, and that is a decision rather than a record fault. The fault cannot be arranged on such a host without an access-list edit, and this suite builds none. The Windows reader and writer are type-checked for both Windows targets by `windows-check`, which any host builds";
 
-const LATE_DECISION_HOW: &str = "In a scratch root, run the case `a_decision_outlives_its_round` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines and runs both services; it queues one message on the receiving machine and makes that queue unreadable, so each of the receiving service's rounds ends on the message layer's `Io` and the service sleeps its poll; it moves the receiving machine's `peers` directory aside so a first transfer's stream task meets `RecordError::Gone` and files that fault of the moment; it puts the directory back and replaces the audit log with bytes that are not a log, so a second transfer's stream task meets `TransferError::Audit(AuditError::Malformed)`; and it moves no clock between the two faults, so the next round takes the decision the one cell holds and the peer runner's reading service ends with the transfer layer's refusal. A cell per round would have carried both faults into the round that started the reader, and the service would never end. Nothing in the scratch root is kept";
+const LATE_DECISION_HOW: &str = "In a scratch root, run the case `a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot_be_read_ends` (`cargo test -p mahbot-peers-harness -- --ignored` on a unix host runs it): it pairs two machines with a folder exposed; it makes the receiving machine's audit log read-only so a first folder request's stream task meets `AuditError::Io` and files that fault of the moment; it restores the mode and replaces the audit log with bytes that are not a log, so a second folder request's stream task meets the folder layer's `FolderError::Audit(AuditError::Malformed)`; and it moves no clock between the two faults, so the next round takes the decision the one cell holds and the receiving peer runner ends with the folder layer's refusal. A cell per round would have carried both faults into the round that started the reader, and the service would never end. Nothing in the scratch root is kept";
 
 const TRANSIENT_RECORD_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_defers_the_dial` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, replaces the `peers` directory of one machine's scratch root with an empty directory no account may enter, and dials — the answer is `Refusal::RecordUnusable` naming the record file, the keeper keeps running, each failed read spends a dial and waits the growing gap until the episode's sparse re-check, the pair is never stopped, and the directory is put back when the case ends. Nothing in the scratch root is kept.";
 
@@ -1589,7 +1581,7 @@ const CAPABILITIES: &[Capability] = &[
     Capability::unproducible(
         "library.beacon.stop_signal",
         "the suite starts no process and sends no signal, so the delivery of the signal and the exit status have no verdict here; nor can a drain that will not finish be staged — quinn drains even a frozen peer in milliseconds — so the branch that abandons it has no case on any host; the close and the bounded wait are `library.beacon.orderly_shutdown`",
-        "on two hosts, as in `library.peer.connect.real_network`: start a beacon from this repository, run the client on each with its own storage root, receive directory, send directory and declared address, the same `--assistant` label, and the beacon given with `--beacon` and `--pin`, pair them by the six symbols, then force the pair onto the carried route — block, on each host, everything a client sends from its peer port except to the beacon's port, and type `reconnect` on either client until the block reads `route via the beacon`. Stop the beacon with SIGTERM: each client's block shows the registration gone after one failed dial rather than a refresh interval later, and the carried pair loses its connection at once, while the beacon's own output shows `stopping: telling every connection the beacon is going away` and then `stopped`, and its exit status is zero, without the service manager having to kill it. Start it again with the same command: both registrations return and the pair is carried again with no person and no restart. A second SIGTERM sent straight after the first often lands while the drain is still running and ends the process at once with a non-zero status — the check shows that as well as the orderly stop — and one sent after the drain finds the process already gone",
+        "on two hosts, as in `library.peer.connect.real_network`: start a beacon from this repository, run the client on each with its own storage root and declared address, the same `--assistant` label, and the beacon given with `--beacon` and `--pin`, pair them by the six symbols, then force the pair onto the carried route — block, on each host, everything a client sends from its peer port except to the beacon's port, and type `reconnect` on either client until the block reads `route via the beacon`. Stop the beacon with SIGTERM: each client's block shows the registration gone after one failed dial rather than a refresh interval later, and the carried pair loses its connection at once, while the beacon's own output shows `stopping: telling every connection the beacon is going away` and then `stopped`, and its exit status is zero, without the service manager having to kill it. Start it again with the same command: both registrations return and the pair is carried again with no person and no restart. A second SIGTERM sent straight after the first often lands while the drain is still running and ends the process at once with a non-zero status — the check shows that as well as the orderly stop — and one sent after the drain finds the process already gone",
     ),
     Capability::witnessed("library.beacon.register_handle"),
     Capability::witnessed("library.beacon.introduction_authenticated"),
@@ -1862,7 +1854,7 @@ const CAPABILITIES: &[Capability] = &[
     Capability::unproducible(
         "library.peer.connect.real_network",
         "the suite opens no socket and starts no process, so no real path exists here; the simulated link proves the order the dials go in and what the connection manager does with a wire that drops, delays and reorders, not what a real router does, and the classes that do not connect are refused by construction rather than observed",
-        "on two hosts behind different home routers, start a beacon from this repository on one of them and run the client on each with its own `--root`, `--receive`, `--send`, `--assistant` (the same label on both machines) and `--listen` (that machine's own address and port), pointed at the beacon with `--beacon` and `--pin`; pair the two machines by comparing the six symbols, and read the block each client prints: the pair comes up with `route direct` where the punch works and `route via the beacon` where it cannot. To force the carried route, block, on each host, everything a client sends from its peer port except to the beacon's port — by port, not by host — and type `reconnect` on either client: the block settles on `route via the beacon`, with messages still delivered over it (it is reprinted only when it changes, so a `route none` or `dialling` line may or may not be seen on the way). Stop the beacon with SIGTERM and start it again: each registration returns and the pair is carried again with no person and no restart. Lift the block and type `reconnect` again: a carried connection is not converted into a direct one while it lives, so ending it is what lets the next dial punch through — where the punch works on this topology the block then reads `route direct`, and where it cannot the pair comes back carried, which is not a failure. The record learns an address from a completed direct handshake or a successful pairing's hint and none from a carried connection — a rule the library keeps and the block does not print — and nothing the beacon prints says which route a pair took: its output is its identity, its listening address, its memory and share, the count of connections it serves, and its stop",
+        "on two hosts behind different home routers, start a beacon from this repository on one of them and run the client on each with its own `--root`, `--assistant` (the same label on both machines) and `--listen` (that machine's own address and port), pointed at the beacon with `--beacon` and `--pin`; pair the two machines by comparing the six symbols, and read the block each client prints: the pair comes up with `route direct` where the punch works and `route via the beacon` where it cannot. To force the carried route, block, on each host, everything a client sends from its peer port except to the beacon's port — by port, not by host — and type `reconnect` on either client: the block settles on `route via the beacon`, with messages still delivered over it (it is reprinted only when it changes, so a `route none` or `dialling` line may or may not be seen on the way). Stop the beacon with SIGTERM and start it again: each registration returns and the pair is carried again with no person and no restart. Lift the block and type `reconnect` again: a carried connection is not converted into a direct one while it lives, so ending it is what lets the next dial punch through — where the punch works on this topology the block then reads `route direct`, and where it cannot the pair comes back carried, which is not a failure. The record learns an address from a completed direct handshake or a successful pairing's hint and none from a carried connection — a rule the library keeps and the block does not print — and nothing the beacon prints says which route a pair took: its output is its identity, its listening address, its memory and share, the count of connections it serves, and its stop",
     ),
     Capability::unproducible(
         "library.peer.record.crash_mid_publish",
@@ -1906,108 +1898,13 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.tls.own_identity_refused"),
     Capability::witnessed("library.tls.pinned_value"),
     Capability::witnessed("library.tls.hybrid_only"),
-    Capability::witnessed("library.peer.transfer.arrives"),
-    Capability::witnessed("library.peer.transfer.not_a_message"),
-    Capability::witnessed("library.peer.transfer.resume"),
-    Capability::witnessed("library.peer.transfer.wait_anchor"),
-    Capability::witnessed("library.peer.transfer.wait_ends"),
-    Capability::witnessed("library.peer.transfer.cadence_ends"),
-    Capability::witnessed("library.peer.transfer.record_unreadable"),
-    Capability::witnessed("library.peer.transfer.retry_not_running"),
-    Capability::witnessed("library.peer.transfer.digest_unanswerable"),
-    Capability::witnessed("library.peer.transfer.unbound"),
-    Capability::witnessed("library.peer.transfer.retry_gap"),
-    Capability::witnessed("library.peer.transfer.split_answer"),
-    Capability::witnessed("library.peer.transfer.partial_answer"),
-    Capability::witnessed("library.peer.transfer.repeated_offset"),
-    Capability::witnessed("library.peer.transfer.limit_not_pair"),
-    Capability::witnessed("library.peer.transfer.spent_wait"),
-    Capability::witnessed("library.peer.transfer.verdict_margin"),
-    Capability::witnessed("library.peer.transfer.stop_dial"),
-    Capability::witnessed("library.peer.transfer.stop_tail"),
-    Capability::witnessed("library.peer.transfer.store_failed"),
-    Capability::witnessed("library.peer.transfer.ended"),
-    Capability::witnessed("library.peer.transfer.ended_unfinished"),
-    Capability::witnessed("library.peer.transfer.publish_failed"),
-    Capability::witnessed("library.peer.transfer.replaced_tells_sink"),
-    Capability::witnessed("library.peer.transfer.size_bound"),
-    Capability::witnessed("library.peer.transfer.directory"),
-    Capability::witnessed("library.peer.transfer.bare_name"),
-    Capability::witnessed("library.peer.transfer.resume_rate"),
-    Capability::witnessed("library.peer.transfer.unfinished_bound"),
-    Capability::witnessed("library.peer.transfer.panicking_source"),
-    Capability::witnessed("library.peer.transfer.panicking_sink"),
-    Capability::witnessed("library.peer.transfer.crash_left"),
-    Capability::witnessed("library.peer.transfer.no_replace"),
-    Capability::witnessed("library.peer.transfer.already_published"),
-    Capability::witnessed("library.peer.transfer.published_memory"),
-    Capability::witnessed("library.peer.transfer.mismatch_discards"),
-    Capability::witnessed("library.peer.transfer.two_peers"),
-    Capability::witnessed("library.peer.transfer.publish_race"),
     Capability::witnessed("library.peer.floor.by_permission"),
-    Capability::witnessed("library.peer.transfer.restart"),
-    Capability::witnessed("library.peer.transfer.restart_keep"),
-    Capability::witnessed("library.peer.transfer.restart_remove"),
-    Capability::witnessed("library.peer.transfer.stall"),
-    Capability::witnessed("library.peer.transfer.no_pair"),
-    Capability::witnessed("library.peer.transfer.answered_pair"),
-    Capability::witnessed("library.peer.transfer.answered_then_silent"),
-    Capability::witnessed("library.peer.transfer.wait_attempt"),
-    Capability::witnessed("library.peer.transfer.stall_attempt"),
-    Capability::witnessed("library.peer.transfer.already_complete"),
-    Capability::witnessed("library.peer.transfer.conflict"),
-    Capability::witnessed("library.peer.transfer.running_name"),
-    Capability::witnessed("library.peer.transfer.digest_mismatch"),
-    Capability::witnessed("library.peer.transfer.offset_after_right"),
-    Capability::witnessed("library.peer.transfer.right_withdrawn"),
-    Capability::witnessed("library.peer.transfer.binding_recheck"),
-    Capability::witnessed("library.peer.transfer.trust_withdrawn"),
-    Capability::witnessed("library.peer.transfer.stopped"),
-    Capability::witnessed("library.peer.transfer.stop_final"),
-    Capability::witnessed("library.peer.transfer.stop_through_a_stalled_sink"),
-    Capability::witnessed("library.peer.transfer.dead_visible"),
-    Capability::witnessed("library.peer.transfer.local_refusals"),
-    Capability::witnessed("library.peer.transfer.malformed_offer"),
-    Capability::witnessed("library.peer.transfer.unknown_answer"),
-    Capability::witnessed("library.peer.transfer.no_sink"),
-    Capability::witnessed("library.peer.transfer.source_unreadable"),
-    Capability::witnessed("library.peer.transfer.backpressure"),
-    Capability::witnessed("library.peer.transfer.progress"),
-    Capability::witnessed("library.peer.transfer.state"),
-    Capability::witnessed("library.peer.transfer.not_an_action"),
-    Capability::witnessed("library.peer.transfer.round_trips"),
-    Capability::witnessed("library.peer.transfer.one_go"),
     Capability::witnessed("library.net.buffer_bound"),
     Capability::witnessed("library.net.streams_only"),
-    Capability::witnessed("library.peer.transfer.running_limit"),
-    Capability::witnessed("library.peer.transfer.start_limit"),
-    Capability::witnessed("library.peer.transfer.resume_not_counted"),
-    Capability::witnessed("library.peer.transfer.audit"),
-    Capability::witnessed("library.peer.transfer.not_recorded"),
-    Capability::witnessed("library.peer.transfer.carried"),
-    Capability::witnessed("library.peer.transfer.causes_dial"),
-    Capability::witnessed("library.peer.transfer.slow_sink"),
-    Capability::witnessed("library.peer.transfer.stopped_waiting"),
-    Capability::witnessed("library.peer.transfer.stop_visible"),
-    Capability::witnessed("library.peer.transfer.resume_without_progress"),
-    Capability::witnessed("library.peer.transfer.offset_past_the_end"),
-    Capability::witnessed("library.peer.transfer.throttle_bound"),
-    Capability::witnessed("library.peer.transfer.partial_without_digest"),
-    Capability::witnessed("library.peer.transfer.clean_end"),
-    Capability::unproducible(
-        "library.peer.transfer.ended_required",
-        "a compile failure is not a runtime case: the rig can only run what compiles, so the absence of a method is decided by the compiler and by the consumer-view gate, not by a witness",
-        "In a scratch root, make a crate whose manifest depends on the published `mahbot-peers` by path, and give it one source file that imports `Sink`, `Held`, `Stored`, `Digest` and `TransferName` from `mahbot_peers::peer` and declares `struct S` with an `impl Sink for S` that answers what the sink holds (`held(peer, name, length, toward)`), takes the bytes and names the digest it assembled, and has no `ended`. Running cargo check on that crate must fail with `E0046`, naming `ended` as the method the impl is missing. Adding `ended`, which records the outcome and answers `Settled::Done`, makes the same command pass, so the failure is about the missing method and nothing else.",
-    ),
-    Capability::unproducible(
-        "library.net.transfer_throughput",
-        "no host here can produce a real link: the rig has no bandwidth model. The harness delivers every datagram through an in-memory socket on a clock the test moves, so a transfer's rate is the number of scheduler turns the case gave it, and no case can say what a gigabit path or a 100 ms round trip does to it. What the rig can pin is the part that decides the rate — the windows `MAX_BUFFERED_BYTES` and `MAX_STREAM_BYTES` and the one chunk the sender holds — and that is `library.net.buffer_bound` and `library.peer.transfer.round_trips`",
-        "On two hosts with a 1 Gbit/s path between them, run the client on each with its own `--root`, `--receive` and `--send`, the same `--assistant` label, that machine's own address and port as `--listen`, and the beacon as `--beacon`/`--pin`; pair the two machines, and on the receiving one grant the file right (put-files) to the sender with `grant`, naming the sender's fingerprint. Put a 1 GiB file in the sender's `--send` directory and type `offer` with the receiving machine's fingerprint and the file's name. The client sets 4 MiB send and receive buffers on the socket before binding it, so the run measures the path and not the kernel's default. While bytes move, the block reprints a `transfer sending` line for the file every two seconds with the bytes moved so far and the file's total, and the sender prints one `transfer sending … finished` line carrying the byte count when the transfer ends; neither line has a timestamp, so time the run by hand — the rate is the bytes between two printed counts over the two seconds between them, or, when the first moving line already reports some bytes, the file's length minus that count over the interval from that line to the finished one. With the path shaped to a 100 ms round trip it must be at least 50 MB/s, and at 200 ms at least 25 MB/s. Shape it on Linux with `sudo tc qdisc add dev eth0 root netem delay 50ms`, naming the interface that carries the path in place of `eth0`, and on macOS with `sudo dnctl pipe 1 config delay 50` plus `sudo pfctl -e` and a `pfctl` rule that sends the peer port's traffic into pipe 1, written as a `dummynet out quick proto udp from any to` clause naming the other machine's address and peer port and ending in `pipe 1`, undone with `sudo pfctl -f /etc/pf.conf` and `sudo dnctl -q flush`. What the two runs must show is that the rate follows the path and the window, not the hashing",
-    ),
     Capability::unproducible(
         "library.peer.traverse.ipv6_candidate",
         "the rig models IPv4 only: the link hands out IPv4 addresses and nothing in it produces or routes an IPv6 one, so no case here can put an IPv6 candidate on the wire. The crate itself carries any family — the candidate payload and the peer record use the same family-tagged address codec the ceremony does — and the filter refuses IPv6 loopback, link-local and multicast and gates a unique-local address on a declared one in the same block.",
-        "On two hosts with global IPv6 addresses, run the client on each with its own `--root`, `--receive` and `--send`, the same `--assistant` label, and `--listen` given that machine's global IPv6 address and a port. The client binds exactly the address it declares, and whether that socket also carries IPv4 is the platform's — an IPv6 bind is IPv6-only on macOS and dual-stack by default on Linux — so nothing here rests on it. The beacon's IPv6 address is what both platforms reach: start the beacon on `[::]:4433`, which answers an IPv6 dial on either platform (a `0.0.0.0:4433` bind answers none), and give `--beacon` that address and port in brackets, with `--pin`. Pair them by the six symbols. Both blocks must then read `route direct` and a message must cross. On this pair the declared address, the beacon-observed address and the peer's candidates are all IPv6, so which of them completed the dial is not something the client reports — the library exposes no live connection address — but a pair that forms at all has carried the peer's IPv6 candidate on the wire and the punch has dialled it. A global address needs no declaration to be admitted: the filter's fallback takes it, while a unique-local candidate is the one gated on this machine having declared a unique-local address in the same block, which is the filter's own rule. A pair that reads `route via the beacon` instead means the candidate was refused or unreachable.",
+        "On two hosts with global IPv6 addresses, run the client on each with its own `--root`, the same `--assistant` label, and `--listen` given that machine's global IPv6 address and a port. The client binds exactly the address it declares, and whether that socket also carries IPv4 is the platform's — an IPv6 bind is IPv6-only on macOS and dual-stack by default on Linux — so nothing here rests on it. The beacon's IPv6 address is what both platforms reach: start the beacon on `[::]:4433`, which answers an IPv6 dial on either platform (a `0.0.0.0:4433` bind answers none), and give `--beacon` that address and port in brackets, with `--pin`. Pair them by the six symbols. Both blocks must then read `route direct` and a message must cross. On this pair the declared address, the beacon-observed address and the peer's candidates are all IPv6, so which of them completed the dial is not something the client reports — the library exposes no live connection address — but a pair that forms at all has carried the peer's IPv6 candidate on the wire and the punch has dialled it. A global address needs no declaration to be admitted: the filter's fallback takes it, while a unique-local candidate is the one gated on this machine having declared a unique-local address in the same block, which is the filter's own rule. A pair that reads `route via the beacon` instead means the candidate was refused or unreachable.",
     ),
     Capability::witnessed("library.peer.tunnel.never_when_direct"),
     Capability::witnessed("library.peer.tunnel.carries_everything"),
@@ -2020,7 +1917,6 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.tunnel.close_is_not_blamed"),
     Capability::witnessed("library.peer.tunnel.reasons"),
     Capability::witnessed("library.peer.tunnel.asks_apart"),
-    Capability::witnessed("library.peer.tunnel.stalled_transfer"),
     Capability::witnessed("library.peer.tunnel.withdrawal"),
     Capability::witnessed("library.peer.tunnel.state_names_the_beacon"),
     Capability::witnessed("library.peer.tunnel.beacon_gone"),
@@ -2054,7 +1950,6 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.seam.paths"),
     Capability::witnessed("library.peer.seam.persons_acts"),
     Capability::witnessed("library.peer.seam.action"),
-    Capability::witnessed("library.peer.seam.transfer"),
     Capability::witnessed("library.peer.seam.right_lapses"),
     Capability::witnessed("library.peer.seam.recovery"),
     Capability::witnessed("library.peer.seam.record_gone"),
@@ -2101,7 +1996,6 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.folder.panic_store_failure"),
     Capability::witnessed("library.peer.folder.failed_store_failure"),
     Capability::witnessed("library.peer.streams.product_refusal"),
-    Capability::witnessed("library.peer.transfer.product_refusal"),
 ];
 
 /// A record is for an operator, who can fill nothing in: `<root>` is a guess, and the guess can
@@ -2173,7 +2067,7 @@ pub fn seam_file_violations(seam_text: &str) -> Vec<Violation> {
 /// Every entry that records a procedure has it judged, so this is the count the tables compose
 /// on every host; a `with_procedure` dropped from a witnessed entry leaves that entry's case
 /// passing, and the floor is what notices.
-const PROCEDURE_FLOOR: usize = 44;
+const PROCEDURE_FLOOR: usize = 41;
 
 /// An entry with no witness and a witness with no entry are each a violation; an entry declared
 /// unproducible here cannot be witnessed on this host.

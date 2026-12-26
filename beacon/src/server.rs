@@ -44,7 +44,7 @@ pub const SHUTDOWN_BOUND: Duration = Duration::from_secs(5);
 const SHUTDOWN_REASON: &[u8] = b"the beacon is shutting down";
 
 /// Each direction of a pair is paced rather than allowed to take the beacon's one link: 4 MiB/s per
-/// direction carries the largest transfer the peer layer allows in about four minutes. The window
+/// direction carries the largest file the peer layer allows in about four minutes. The window
 /// below makes that pace reachable.
 pub const TUNNEL_RATE: u64 = 4 * 1024 * 1024;
 
@@ -57,12 +57,11 @@ const _: () = assert!(
 /// Four maximal files each direction, so a file that size is never refused for being large.
 pub const TUNNEL_QUOTA: u64 = 4 * 1024 * 1024 * 1024;
 
-const _: () = assert!(TUNNEL_QUOTA >= 4 * mahbot_peers::internals::peer::MAX_TRANSFER_BYTES);
+const _: () = assert!(TUNNEL_QUOTA >= 4 * mahbot_peers::internals::peer::MAX_FILE_BYTES);
 
 const TUNNEL_MAX_FILE_TIME: Duration = Duration::from_mins(10);
 const _: () = assert!(
-    mahbot_peers::internals::peer::MAX_TRANSFER_BYTES / TUNNEL_RATE
-        <= TUNNEL_MAX_FILE_TIME.as_secs()
+    mahbot_peers::internals::peer::MAX_FILE_BYTES / TUNNEL_RATE <= TUNNEL_MAX_FILE_TIME.as_secs()
 );
 
 /// The pacing is a token bucket capped at one second's burst, so an idle tunnel banks at most that
@@ -78,7 +77,7 @@ const TUNNEL_BURST: Duration = Duration::from_secs(1);
 pub const TUNNEL_HOLD: Duration = Duration::from_secs(300);
 
 const _: () = assert!(
-    TUNNEL_HOLD.as_secs() > mahbot_peers::internals::peer::TRANSFER_STALL.as_secs(),
+    TUNNEL_HOLD.as_secs() > mahbot_peers::internals::peer::FILE_STALL.as_secs(),
     "a tunnel's hold is not longer than the peer layer's stall bound"
 );
 

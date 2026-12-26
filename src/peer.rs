@@ -12,29 +12,28 @@ use std::time::Duration;
 pub(crate) mod access;
 pub(crate) mod actions;
 pub(crate) mod audit;
+pub(crate) mod binding;
+pub(crate) mod budget;
+pub(crate) mod connect;
+pub(crate) mod file;
 pub(crate) mod folder;
 pub(crate) mod held;
+pub(crate) mod inbox;
+pub(crate) mod listings;
 pub(crate) mod messages;
 pub(crate) mod moment;
 pub(crate) mod pair;
 pub mod paths;
+pub(crate) mod presence;
+pub(crate) mod rate;
 pub(crate) mod record;
+pub(crate) mod recovery;
 pub(crate) mod refusal;
 pub(crate) mod rights;
 pub(crate) mod runner;
-pub(crate) mod streams;
-pub(crate) mod transfer;
-
-pub(crate) mod binding;
-pub(crate) mod budget;
-pub(crate) mod connect;
-pub(crate) mod inbox;
-pub(crate) mod listings;
-pub(crate) mod presence;
-pub(crate) mod rate;
-pub(crate) mod recovery;
 pub(crate) mod store;
 pub(crate) mod stream;
+pub(crate) mod streams;
 pub(crate) mod sweep;
 pub(crate) mod tlv;
 pub(crate) mod traverse;
@@ -63,10 +62,6 @@ const _: () = {
         MIN_THROTTLE_WAIT.as_secs() <= messages::MESSAGE_WINDOW.as_secs(),
         "the shortest wait a message offer can name is longer than its window"
     );
-    assert!(
-        MIN_THROTTLE_WAIT.as_secs() <= transfer::TRANSFER_THROTTLE_CAP.as_secs(),
-        "the shortest wait a transfer can name is longer than its start window"
-    );
 };
 
 /// How often a service sweeps the durable state it serves: the message queue's retention and the
@@ -85,6 +80,10 @@ pub use actions::{
 };
 pub use audit::{
     Act, AuditError, AuditLog, DropReason, Dropped, Entry, GrantKind, RefusedReason, Removed,
+};
+pub use file::{
+    Digest, FILE_CHUNK, FILE_STALL, FILE_WAIT, FileOutcome, Held, MAX_FILE_BYTES, Read, Settled,
+    Stored,
 };
 pub use folder::{
     ChangeKind, FOLDER_BUDGET, Fetched, FileRead, Folder, FolderChange, FolderConfigError,
@@ -116,11 +115,5 @@ pub use runner::{
     Recovery, Route, TempDirError,
 };
 pub use streams::{MAX_LIVE_STREAMS, STREAM_BUDGET, Stream, StreamError, StreamHandler};
-pub use transfer::{
-    Digest, Directory, Held, Incoming, MAX_RUNNING_TRANSFERS, MAX_TRANSFER_BYTES,
-    MAX_UNFINISHED_BYTES, Read, Settled, Sink, SinkError, Source, Stored, Transfer, TransferError,
-    TransferFailure, TransferLimit, TransferName, TransferNameError, TransferOutcome,
-    TransferState, Transfers, Unfinished,
-};
 // The transport crate's own types, named here so a product does not add that crate to name them.
 pub use quinn::{AsyncUdpSocket, Runtime};

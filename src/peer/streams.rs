@@ -1175,7 +1175,7 @@ impl Drop for RecvHalf<'_> {
 }
 
 /// A send half taken out of its slot; dropping it puts the half back, so cancelling a write does
-/// not finish the peer's stream mid-transfer.
+/// not finish the peer's stream mid-write.
 struct SendHalf<'a> {
     inner: &'a StreamInner,
     send: Option<SendStream>,

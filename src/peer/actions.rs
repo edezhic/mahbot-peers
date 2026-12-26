@@ -87,19 +87,19 @@ pub const EXECUTION_BUDGET: Duration = Duration::from_mins(60);
 /// How long one four-mebibyte frame — the request or the answer — may take on a slow path: about
 /// thirty-four KiB/s, the same allowance the message wire gives one frame and the folder wire
 /// gives its eight-mebibyte listing.
-const ACTION_TRANSFER_BUDGET: Duration = Duration::from_secs(120);
+const ACTION_FRAME_BUDGET: Duration = Duration::from_secs(120);
 
 /// The receiver's prefix read, decision and the wire's transit: three times the stream prefix's
-/// ten-second read, so the receiver's own transfer allowances never meet the caller's deadline.
+/// ten-second read, so the receiver's own frame allowances never meet the caller's deadline.
 const ACTION_DISPATCH_BUDGET: Duration = Duration::from_secs(30);
 
-/// The one bound on one request: the record read, the dial, the request's and answer's transfer
-/// on the wire, the receiver's dispatch and decision, and the execution each get their own
+/// The one bound on one request: the record read, the dial, the request's and answer's time on
+/// the wire, the receiver's dispatch and decision, and the execution each get their own
 /// allowance, so a run that spends the whole execution budget still gets its answer back.
 pub const ACTION_BUDGET: Duration = Duration::from_secs(
     REQUEST_RECORD_READ.as_secs()
         + DIAL_BUDGET.as_secs()
-        + (2 * ACTION_TRANSFER_BUDGET.as_secs())
+        + (2 * ACTION_FRAME_BUDGET.as_secs())
         + ACTION_DISPATCH_BUDGET.as_secs()
         + EXECUTION_BUDGET.as_secs(),
 );
@@ -644,7 +644,7 @@ impl Actions {
                 .await;
             }
         };
-        let deadline = self.runtime.now() + ACTION_TRANSFER_BUDGET;
+        let deadline = self.runtime.now() + ACTION_FRAME_BUDGET;
         let head = match stream::read_frame_head(
             &*self.runtime,
             &mut recv,
@@ -958,14 +958,14 @@ async fn offer(
     Offered::Answer(answer, charge)
 }
 
-/// Write one answer back under the transfer's allowance, so a four-mebibyte result is not cut off
+/// Write one answer back under the frame's allowance, so a four-mebibyte result is not cut off
 /// on a slow path. Always answers `Ok(())`, so a caller can tail-return the call.
 async fn reply(
     runtime: &dyn Runtime,
     send: SendStream,
     answer: &ActionAnswer,
 ) -> Result<(), ActionError> {
-    stream::write_reply(runtime, send, &answer.encode(), ACTION_TRANSFER_BUDGET).await;
+    stream::write_reply(runtime, send, &answer.encode(), ACTION_FRAME_BUDGET).await;
     Ok(())
 }
 

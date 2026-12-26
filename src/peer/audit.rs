@@ -4,7 +4,7 @@
 //! (8), entries of each part that gave way (8 + 8), the person's budget (4), the peer-driven budget
 //! (4), 14 reserved zeros. Frames follow: `[len u32][body]`, each body
 //! `[tag][len u16][body]` — `0x01` the moment, `0x02` the act as `[code u8]` and fields. Tags
-//! `0x0d`, `0x0e`, `0x17`, `0x18`, `0x19`, `0x1a` and `0x1b` are retired. A create or compaction
+//! `0x0d`, `0x0e`, `0x14`, `0x17`, `0x18`, `0x19`, `0x1a` and `0x1b` are retired. A create or compaction
 //! stages its temporary beside the log or in the configured temporary directory, and flushes both
 //! directories after the rename.
 
@@ -83,13 +83,13 @@ const _: () = {
 };
 
 /// A log is read up to this and one torn entry past it; the next append brings it back under.
-pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Only another of the person's own acts may push one out, so a peer cannot take this room.
 pub const PERSON_BUDGET: u64 = 1024 * 1024;
 
 /// Everything the person's part does not: a record of the most recent activity.
-pub const PEER_BUDGET: u64 = MAX_FILE_BYTES - HEADER_BYTES - PERSON_BUDGET;
+pub const PEER_BUDGET: u64 = MAX_LOG_BYTES - HEADER_BYTES - PERSON_BUDGET;
 
 // Each part always holds one whole entry, so an entry of that part always has room.
 const _: () = {
@@ -102,7 +102,7 @@ const _: () = {
         "the peer-driven part must hold one whole entry"
     );
     assert!(
-        HEADER_BYTES + PERSON_BUDGET + PEER_BUDGET == MAX_FILE_BYTES,
+        HEADER_BYTES + PERSON_BUDGET + PEER_BUDGET == MAX_LOG_BYTES,
         "the header and both budgets are the file's cap"
     );
 };
@@ -111,10 +111,10 @@ const _: () = {
 const MAX_DETAIL_BYTES: usize = 1024;
 
 /// The cap plus room for the one entry a torn write can leave past it.
-const READ_LIMIT: u64 = MAX_FILE_BYTES + MAX_ENTRY_BYTES as u64 + 4;
+const READ_LIMIT: u64 = MAX_LOG_BYTES + MAX_ENTRY_BYTES as u64 + 4;
 
-/// The act codes are a closed set; codes 8, 13, 14, 15, 16 and 17 are retired and no act may take
-/// them again.
+/// The act codes are a closed set; codes 8, 12, 13, 14, 15, 16 and 17 are retired and no act may
+/// take them again.
 mod code {
     pub const GRANTED: u8 = 1;
     pub const REFUSED: u8 = 2;
@@ -126,7 +126,6 @@ mod code {
     pub const MESSAGE_REFUSED: u8 = 9;
     pub const MESSAGES_DROPPED: u8 = 10;
     pub const ACTION_EXECUTED: u8 = 11;
-    pub const TRANSFER_ALLOWED: u8 = 12;
     pub const STREAM_OPENED: u8 = 18;
     pub const FOLDER_LISTED: u8 = 19;
     pub const FILE_READ: u8 = 20;
@@ -174,9 +173,8 @@ mod field_tag {
     pub const DROPPED: u8 = 0x11;
     pub const DROP: u8 = 0x12;
     pub const ACTION_ID: u8 = 0x13;
-    pub const TRANSFER_NAME: u8 = 0x14;
-    pub const TRANSFER_LENGTH: u8 = 0x15;
-    pub const TRANSFER_DIGEST: u8 = 0x16;
+    pub const FILE_LENGTH: u8 = 0x15;
+    pub const FILE_DIGEST: u8 = 0x16;
     pub const FILE_NAME: u8 = 0x1c;
     pub const FILE_TO: u8 = 0x1d;
     pub const OFFSET: u8 = 0x1e;
@@ -252,16 +250,6 @@ pub enum Act {
         pair: Pair,
         capability: Capability,
         id: [u8; 16],
-        issuer: Issuer,
-        expires_at: Option<Timestamp>,
-    },
-    /// Written before the transfer starts, and never refused for want of room in the log.
-    TransferAllowed {
-        pair: Pair,
-        capability: Capability,
-        name: Vec<u8>,
-        length: u64,
-        digest: [u8; 32],
         issuer: Issuer,
         expires_at: Option<Timestamp>,
     },
@@ -467,7 +455,6 @@ impl Act {
             | Self::Ended { pair, .. }
             | Self::Withdrawn { pair, .. }
             | Self::ActionExecuted { pair, .. }
-            | Self::TransferAllowed { pair, .. }
             | Self::StreamOpened { pair, .. }
             | Self::FolderListed { pair, .. }
             | Self::FileRead { pair, .. }
@@ -584,7 +571,7 @@ impl Header {
             person_budget,
             peer_budget,
         };
-        if header.cap() > MAX_FILE_BYTES {
+        if header.cap() > MAX_LOG_BYTES {
             return Err(malformed(
                 "the header and both budgets are past the log's cap",
             ));
@@ -1488,9 +1475,8 @@ struct Fields {
     count: Option<u64>,
     dropped: Option<Vec<Dropped>>,
     drop: Option<DropReason>,
-    transfer_name: Option<Vec<u8>>,
-    transfer_length: Option<u64>,
-    transfer_digest: Option<[u8; 32]>,
+    file_length: Option<u64>,
+    file_digest: Option<[u8; 32]>,
     file_name: Option<Vec<u8>>,
     file_to: Option<Vec<u8>>,
     offset: Option<u64>,
@@ -1585,12 +1571,11 @@ impl Fields {
                 field_tag::DROP => {
                     fields.drop = Some(read_drop_reason(tag, body)?);
                 }
-                field_tag::TRANSFER_NAME => fields.transfer_name = Some(body.to_vec()),
-                field_tag::TRANSFER_LENGTH => {
-                    fields.transfer_length = Some(tlv::u64_of(tag, body).map_err(field_error)?);
+                field_tag::FILE_LENGTH => {
+                    fields.file_length = Some(tlv::u64_of(tag, body).map_err(field_error)?);
                 }
-                field_tag::TRANSFER_DIGEST => {
-                    fields.transfer_digest = Some(
+                field_tag::FILE_DIGEST => {
+                    fields.file_digest = Some(
                         body.try_into()
                             .map_err(|_| field_detail(tag, "is not a 32-byte digest"))?,
                     );
@@ -1788,25 +1773,6 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
             bytes.push(code::ACTION_EXECUTED);
             put_action_executed(&mut bytes, pair, *capability, id, issuer, *expires_at)?;
         }
-        Act::TransferAllowed {
-            pair,
-            capability,
-            name,
-            length,
-            digest,
-            issuer,
-            expires_at,
-        } => {
-            bytes.push(code::TRANSFER_ALLOWED);
-            put_transfer_allowed(
-                &mut bytes,
-                pair,
-                *capability,
-                (name, *length, digest),
-                issuer,
-                *expires_at,
-            )?;
-        }
         Act::StreamOpened {
             pair,
             capability,
@@ -1846,11 +1812,7 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
             put_folder_name(&mut bytes, folder)?;
             put_field(&mut bytes, field_tag::FILE_NAME, name)?;
             put_field(&mut bytes, field_tag::OFFSET, &offset.to_be_bytes())?;
-            put_field(
-                &mut bytes,
-                field_tag::TRANSFER_LENGTH,
-                &length.to_be_bytes(),
-            )?;
+            put_field(&mut bytes, field_tag::FILE_LENGTH, &length.to_be_bytes())?;
         }
         Act::FileFetched {
             pair,
@@ -1974,8 +1936,8 @@ fn put_folder_file(
     digest: &[u8; 32],
 ) -> Result<(), String> {
     put_field(act, field_tag::FILE_NAME, name)?;
-    put_field(act, field_tag::TRANSFER_LENGTH, &length.to_be_bytes())?;
-    put_field(act, field_tag::TRANSFER_DIGEST, digest)
+    put_field(act, field_tag::FILE_LENGTH, &length.to_be_bytes())?;
+    put_field(act, field_tag::FILE_DIGEST, digest)
 }
 
 fn put_granted(
@@ -2001,23 +1963,6 @@ fn put_action_executed(
 ) -> Result<(), String> {
     put_capability(act, pair, capability)?;
     put_field(act, field_tag::ACTION_ID, id)?;
-    put_issuer(act, issuer)?;
-    put_expiry(act, expires_at)
-}
-
-fn put_transfer_allowed(
-    act: &mut Vec<u8>,
-    pair: &Pair,
-    capability: Capability,
-    transfer: (&[u8], u64, &[u8; 32]),
-    issuer: &Issuer,
-    expires_at: Option<Timestamp>,
-) -> Result<(), String> {
-    let (name, length, digest) = transfer;
-    put_capability(act, pair, capability)?;
-    put_field(act, field_tag::TRANSFER_NAME, name)?;
-    put_field(act, field_tag::TRANSFER_LENGTH, &length.to_be_bytes())?;
-    put_field(act, field_tag::TRANSFER_DIGEST, digest)?;
     put_issuer(act, issuer)?;
     put_expiry(act, expires_at)
 }
@@ -2261,15 +2206,6 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             issuer: act_named(fields.issuer.clone(), "issuer")?,
             expires_at: fields.expiry,
         }),
-        code::TRANSFER_ALLOWED => Ok(Act::TransferAllowed {
-            pair: fields.pair()?,
-            capability: fields.capability()?,
-            name: act_named(fields.transfer_name.clone(), "name")?,
-            length: act_named(fields.transfer_length, "length")?,
-            digest: act_named(fields.transfer_digest, "digest")?,
-            issuer: act_named(fields.issuer.clone(), "issuer")?,
-            expires_at: fields.expiry,
-        }),
         code::STREAM_OPENED => Ok(Act::StreamOpened {
             pair: fields.pair()?,
             capability: fields.capability()?,
@@ -2290,7 +2226,7 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             folder: act_named(fields.folder.clone(), "folder")?,
             name: act_named(fields.file_name.clone(), "file name")?,
             offset: act_named(fields.offset, "offset")?,
-            length: act_named(fields.transfer_length, "length")?,
+            length: act_named(fields.file_length, "length")?,
             issuer: act_named(fields.issuer.clone(), "issuer")?,
             expires_at: fields.expiry,
         }),
@@ -2299,8 +2235,8 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             capability: fields.capability()?,
             folder: act_named(fields.folder.clone(), "folder")?,
             name: act_named(fields.file_name.clone(), "file name")?,
-            length: act_named(fields.transfer_length, "length")?,
-            digest: act_named(fields.transfer_digest, "digest")?,
+            length: act_named(fields.file_length, "length")?,
+            digest: act_named(fields.file_digest, "digest")?,
             issuer: act_named(fields.issuer.clone(), "issuer")?,
             expires_at: fields.expiry,
         }),
@@ -2309,8 +2245,8 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             capability: fields.capability()?,
             folder: act_named(fields.folder.clone(), "folder")?,
             name: act_named(fields.file_name.clone(), "file name")?,
-            length: act_named(fields.transfer_length, "length")?,
-            digest: act_named(fields.transfer_digest, "digest")?,
+            length: act_named(fields.file_length, "length")?,
+            digest: act_named(fields.file_digest, "digest")?,
             issuer: act_named(fields.issuer.clone(), "issuer")?,
             expires_at: fields.expiry,
         }),
@@ -2319,8 +2255,8 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             capability: fields.capability()?,
             folder: act_named(fields.folder.clone(), "folder")?,
             name: act_named(fields.file_name.clone(), "file name")?,
-            length: act_named(fields.transfer_length, "length")?,
-            digest: act_named(fields.transfer_digest, "digest")?,
+            length: act_named(fields.file_length, "length")?,
+            digest: act_named(fields.file_digest, "digest")?,
             issuer: act_named(fields.issuer.clone(), "issuer")?,
             expires_at: fields.expiry,
         }),
@@ -2425,7 +2361,7 @@ pub enum AuditError {
         bytes: u64,
         cap: u64,
     },
-    /// The log file is longer than the read cap (`MAX_FILE_BYTES + MAX_ENTRY_BYTES + 4`).
+    /// The log file is longer than the read cap (`MAX_LOG_BYTES + MAX_ENTRY_BYTES + 4`).
     LogTooLarge {
         path: PathBuf,
         bytes: u64,

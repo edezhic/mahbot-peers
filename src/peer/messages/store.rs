@@ -1285,7 +1285,7 @@ impl MessageStore {
     }
 }
 
-/// One in-flight place, given back when dropped, so a panicking sink claims nothing for ever.
+/// One in-flight place, given back when dropped, so a panicking callback claims nothing for ever.
 struct Claimed<'a> {
     store: &'a MessageStore,
     key: (PeerId, EnvelopeId),

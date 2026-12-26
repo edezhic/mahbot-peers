@@ -6,8 +6,7 @@
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{
     Acceptance, Act, Capability, Deliveries, Delivery, Entry, Label, Outcome, PairedPeer,
-    PeerState, Recovery, Refusal, Registration, Right, Rights, Route, Standing, TransferName,
-    TransferState,
+    PeerState, Recovery, Refusal, Registration, Right, Rights, Route, Standing,
 };
 
 const CAPABILITIES: &str = "write, take-files, work, put-files";
@@ -17,7 +16,6 @@ pub enum Command {
     Pair(Fingerprint),
     Wait,
     Send(Fingerprint, String),
-    Offer(Fingerprint, TransferName),
     Grant(Fingerprint, Capability),
     Withdraw(Fingerprint, Capability),
     Clear(Fingerprint),
@@ -47,10 +45,6 @@ pub fn parse(line: &str) -> Result<Option<Command>, String> {
                 return Err("`send` needs the text to send after the fingerprint".to_owned());
             }
             Command::Send(read_fingerprint(verb, peer)?, text.to_owned())
-        }
-        "offer" => {
-            let (peer, rest) = split_fingerprint(verb, rest)?;
-            Command::Offer(peer, name(verb, rest)?)
         }
         "grant" => {
             let (peer, rest) = split_fingerprint(verb, rest)?;
@@ -89,14 +83,13 @@ help                                  show this list
 pair <FINGERPRINT>                    start a pairing with that machine
 wait                                  answer a pairing another machine starts, for five minutes
 send <FINGERPRINT> <TEXT>             queue a text message
-offer <FINGERPRINT> <NAME>            offer the file NAME from the send directory
 grant <FINGERPRINT> <CAPABILITY>      grant a capability to that machine
 withdraw <FINGERPRINT> <CAPABILITY>   withdraw a capability from that machine
 clear <FINGERPRINT>                   clear the pairing attempt lock and its failures
 reconnect                             report a network change: end every live connection and dial again
-peers                                 print every peer, every right and every transfer still held
+peers                                 print every peer and every right still held
 quit                                  leave
-capabilities: {CAPABILITIES}
+capabilities this client can grant: write
 "
     );
 }
@@ -155,14 +148,6 @@ fn capability(verb: &str, rest: &str) -> Result<Capability, String> {
             "`{other}` is not a capability: one of {CAPABILITIES}"
         )),
     }
-}
-
-fn name(verb: &str, rest: &str) -> Result<TransferName, String> {
-    let (word, rest) = take_word(rest)
-        .ok_or_else(|| format!("`{verb}` needs the name of a file in the send directory"))?;
-    nothing_more(verb, rest)?;
-    TransferName::new(word)
-        .map_err(|error| format!("`{word}` cannot be a transfer's name: {error}"))
 }
 
 /// Every character that could break or reorder the line, or reach the terminal as a control
@@ -308,29 +293,6 @@ pub fn peer_line(peer: &PairedPeer, state: Option<&PeerState>) -> String {
             |state| capabilities(&state.live_rights)
         ),
     )
-}
-
-/// The only state the status block reprints, because every other one is reported once.
-#[must_use]
-pub fn moving(state: &TransferState) -> bool {
-    matches!(state, TransferState::Running { .. })
-}
-
-#[must_use]
-pub fn transfer(direction: &str, name: &TransferName, state: &TransferState) -> String {
-    let words = match state {
-        TransferState::Waiting => "waiting to go".to_owned(),
-        TransferState::Running { moved, of } => format!("{moved} of {of} bytes"),
-        TransferState::Finished { bytes } => format!("finished, {bytes} bytes"),
-        TransferState::Failed { failure } => format!("failed: {failure}"),
-        TransferState::Throttled { retry_after } => {
-            format!("throttled for {}s", retry_after.as_secs())
-        }
-        TransferState::AlreadyRunning => "already running on the other machine".to_owned(),
-        TransferState::Stopped => "stopped".to_owned(),
-        _ => "in a state this client does not know".to_owned(),
-    };
-    format!("transfer {direction} {name}  {words}")
 }
 
 #[must_use]

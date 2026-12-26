@@ -23,7 +23,6 @@ use crate::peer::messages::{MessageError, Messages, Offering};
 use crate::peer::stream;
 use crate::peer::streams::{self, StreamError, Streams};
 use crate::peer::sweep::Due;
-use crate::peer::transfer::{self, TransferError, Transfers};
 
 const INBOX_POLL: Duration = Duration::from_secs(1);
 
@@ -36,7 +35,6 @@ const RECEIVER_IDLE: Duration = Duration::from_secs(10);
 pub struct Inbox {
     messages: Arc<Messages>,
     actions: Arc<Actions>,
-    transfers: Option<Arc<Transfers>>,
     folders: Option<Arc<Folders>>,
     streams: Option<Arc<Streams>>,
     runtime: Arc<dyn Runtime>,
@@ -63,17 +61,10 @@ impl Inbox {
         Self {
             messages,
             actions,
-            transfers: None,
             folders: None,
             streams: None,
             runtime,
         }
-    }
-
-    #[must_use]
-    pub fn with_transfers(mut self, transfers: Arc<Transfers>) -> Self {
-        self.transfers = Some(transfers);
-        self
     }
 
     #[must_use]
@@ -213,14 +204,6 @@ impl Inbox {
                 .receive(peer, send, recv, prefix)
                 .await
                 .map_err(|error| InboxError::Actions(Box::new(error)))
-        } else if prefix.starts_with(transfer::OFFER_MAGIC) {
-            match &self.transfers {
-                Some(transfers) => transfers
-                    .receive(peer, send, recv, prefix)
-                    .await
-                    .map_err(|error| InboxError::Transfers(Box::new(error))),
-                None => Ok(()),
-            }
         } else if prefix.starts_with(folder::REQUEST_MAGIC) {
             match &self.folders {
                 Some(folders) => folders
@@ -381,7 +364,6 @@ fn deferrable(error: &InboxError) -> bool {
     match error {
         InboxError::Messages(error) => error.deferrable(),
         InboxError::Actions(error) => error.deferrable(),
-        InboxError::Transfers(error) => error.deferrable(),
         InboxError::Folders(error) => error.deferrable(),
         InboxError::Streams(error) => error.deferrable(),
         InboxError::WrongPeer { .. } => false,
@@ -395,7 +377,6 @@ fn deferrable(error: &InboxError) -> bool {
 pub enum InboxError {
     Messages(Box<MessageError>),
     Actions(Box<ActionError>),
-    Transfers(Box<TransferError>),
     Folders(Box<FolderError>),
     Streams(Box<StreamError>),
     WrongPeer {
@@ -410,7 +391,6 @@ impl fmt::Display for InboxError {
         match self {
             Self::Messages(error) => error.fmt(f),
             Self::Actions(error) => error.fmt(f),
-            Self::Transfers(error) => error.fmt(f),
             Self::Folders(error) => error.fmt(f),
             Self::Streams(error) => error.fmt(f),
             Self::WrongPeer {
@@ -435,7 +415,6 @@ impl std::error::Error for InboxError {
         match self {
             Self::Messages(error) => Some(&**error),
             Self::Actions(error) => Some(&**error),
-            Self::Transfers(error) => Some(&**error),
             Self::Folders(error) => Some(&**error),
             Self::Streams(error) => Some(&**error),
             Self::WrongPeer { .. } => None,

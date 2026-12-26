@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 use quinn::{Connection, RecvStream, Runtime, SendStream, VarInt};
 
 use crate::beacon::timeout;
-use crate::peer::transfer::{Digest, Read, Settled, Stored};
+use crate::peer::file::{Digest, Read, Settled, Stored};
 
-/// The longest magic is `mahbot-peer-transfer-answer`; a whole prefix tells a message from
-/// an action, a transfer, a folder, a byte-stream request or the rights push.
+/// The longest magic is `mahbot-peer-folder-request`; a whole prefix tells a message from
+/// an action, a folder request, a byte-stream request or the rights push.
 pub(crate) const PREFIX_BYTES: usize = 32;
 
 /// One that writes a byte and stalls spends this bound; the layer that owns the frame spends its
@@ -170,22 +170,23 @@ pub(crate) fn caught_option<T>(call: impl FnOnce() -> T) -> Option<T> {
     panic::catch_unwind(AssertUnwindSafe(call)).ok()
 }
 
-/// Store one chunk through a product's sink or folder, with a panic answered as a store failure.
+/// Store one chunk through a product's folder or fetch sink, with a panic answered as a store
+/// failure.
 pub(crate) fn stored_of(call: impl FnOnce() -> Stored) -> Stored {
     panic::catch_unwind(AssertUnwindSafe(call)).unwrap_or(Stored::Failed)
 }
 
-/// Commit through a product's sink or folder, with a panic answered as no digest.
+/// Commit through a product's folder or fetch sink, with a panic answered as no digest.
 pub(crate) fn assembled_of(call: impl FnOnce() -> Option<Digest>) -> Option<Digest> {
     panic::catch_unwind(AssertUnwindSafe(call)).ok().flatten()
 }
 
-/// Read from a product's source or folder, with a panic answered as failed.
+/// Read from a product's folder or fetch source, with a panic answered as failed.
 pub(crate) fn read_of(call: impl FnOnce() -> Read) -> Read {
     panic::catch_unwind(AssertUnwindSafe(call)).unwrap_or(Read::Failed)
 }
 
-/// Settle a product's sink or folder, with a panic answered as failed.
+/// Settle a product's folder or fetch sink, with a panic answered as failed.
 pub(crate) fn settled_of(call: impl FnOnce() -> Settled) -> Settled {
     panic::catch_unwind(AssertUnwindSafe(call)).unwrap_or(Settled::Failed)
 }

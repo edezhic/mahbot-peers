@@ -1,6 +1,5 @@
 //! The named folders one machine exposes to a peer, and the files in them: one bidirectional
-//! stream per operation, told from a message, an action, a transfer or a byte stream by the
-//! frame's magic.
+//! stream per operation, told from a message, an action or a byte stream by the frame's magic.
 //! The receiver decides every operation on its own machine, in one order: authenticate, the
 //! library's supply check (a capability with no supply is refused before the right is read),
 //! right, the floor, then the product's folder supply, which may refuse the request. A refusal
@@ -46,6 +45,10 @@ use crate::peer::access::{Pair, Right, breaks_a_line};
 use crate::peer::audit::{Act, AuditError, AuditLog, Entry};
 use crate::peer::budget::{BUDGET_RETRY, Budget, Charge, Direction};
 use crate::peer::connect::{Connections, REACH_BUDGET, ReachFault, TRUST_POLL, Traffic};
+use crate::peer::file::{
+    Digest, FILE_CHUNK, FILE_POLL, FILE_STALL, FILE_WAIT, FileOutcome, Held, MAX_FILE_BYTES, Read,
+    Settled, Stored,
+};
 use crate::peer::listings::{Listings, refuses};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp};
@@ -54,9 +57,6 @@ use crate::peer::rights::{
     Admission, Floor, Recheck, RecheckOutcome, Rights, RightsError, StandingCache, Supplies,
 };
 use crate::peer::stream;
-use crate::peer::transfer::{
-    self, Digest, Held, MAX_TRANSFER_BYTES, Read, Settled, Stored, TRANSFER_CHUNK, TransferOutcome,
-};
 use crate::peer::wake::{Signal, cadence};
 use crate::peer::window::Windows;
 use crate::retry::Retry;
@@ -168,14 +168,6 @@ const _: () = assert!(
     "the listing budget is a slower allowance than one message frame"
 );
 const _: () = assert!(MAX_WATCH_QUEUE > 0 && MAX_WATCHES > 0);
-
-/// A bound on no progress: while a product's source or folder answers [`Read::NotNow`] or
-/// [`Stored::NotNow`], while a stream write stalls, and while a write or fetch waits on the
-/// peer's bytes.
-pub(crate) const FOLDER_STALL: Duration = transfer::TRANSFER_STALL;
-
-/// Paces every wait measured in looks.
-pub(crate) const FOLDER_POLL: Duration = transfer::TRANSFER_POLL;
 
 /// The reset code this layer uses for a stream, a request or an answer.
 pub(crate) const FOLDER_STOP_CODE: u32 = 1;
@@ -522,8 +514,8 @@ pub trait Folder: Send + Sync {
     /// resuming a partial of the same digest.
     fn held(&self, name: &FolderPath, length: u64, replace: bool) -> Held;
 
-    /// Same chunk, [`Stored::NotNow`] and [`Stored::Refused`] semantics as
-    /// [`crate::peer::Sink::write`].
+    /// One chunk at a time; [`Stored::NotNow`] asks the library to wait and [`Stored::Refused`] is
+    /// a product refusal.
     fn write(
         &self,
         name: &FolderPath,
@@ -537,8 +529,9 @@ pub trait Folder: Send + Sync {
     /// store failed. The library compares it with the digest the sender named.
     fn assembled(&self, name: &FolderPath, replace: bool) -> Option<Digest>;
 
-    /// Called once on every terminal path; same contract as [`crate::peer::Sink::ended`].
-    fn ended(&self, name: &FolderPath, outcome: TransferOutcome) -> Settled;
+    /// Called once on every terminal path with the file's outcome; `Settled::Failed` after a
+    /// `FileOutcome::Matched` is a failed move.
+    fn ended(&self, name: &FolderPath, outcome: FileOutcome) -> Settled;
 
     fn remove(&self, name: &FolderPath) -> FolderDone;
 
@@ -552,8 +545,8 @@ pub trait FolderSource: Send + Sync {
     fn read(&self, name: &FolderPath, offset: u64, into: &mut [u8]) -> Read;
 }
 
-/// Where fetched bytes land on the requester; mirrors [`crate::peer::Sink`] with a [`FolderPath`].
-/// Every call is untrusted product code and a panic is a store failure.
+/// Where fetched bytes land on the requester; every call is untrusted product code and a panic is a
+/// store failure.
 pub trait FolderSink: Send + Sync {
     fn held(&self, peer: &Fingerprint, name: &FolderPath, length: u64) -> Held;
 
@@ -568,7 +561,7 @@ pub trait FolderSink: Send + Sync {
 
     fn assembled(&self, peer: &Fingerprint, name: &FolderPath) -> Option<Digest>;
 
-    fn ended(&self, peer: &Fingerprint, name: &FolderPath, outcome: TransferOutcome) -> Settled;
+    fn ended(&self, peer: &Fingerprint, name: &FolderPath, outcome: FileOutcome) -> Settled;
 }
 
 #[non_exhaustive]
@@ -1689,10 +1682,10 @@ impl Folders {
         digest: Digest,
         replace: bool,
     ) -> Result<(), FolderError> {
-        if length > MAX_TRANSFER_BYTES {
+        if length > MAX_FILE_BYTES {
             return Err(FolderError::TooLarge {
                 bytes: Some(length),
-                limit: MAX_TRANSFER_BYTES,
+                limit: MAX_FILE_BYTES,
             });
         }
         let (traffic, deadline) = self
@@ -1707,10 +1700,7 @@ impl Folders {
             digest,
             replace,
         };
-        let Some(_charge) = self
-            .budget
-            .charge(peer, Direction::Outbound, TRANSFER_CHUNK)
-        else {
+        let Some(_charge) = self.budget.charge(peer, Direction::Outbound, FILE_CHUNK) else {
             return Err(budget_wait());
         };
         let (mut send, mut recv) = self.send_request(&traffic, &request, deadline).await?;
@@ -1729,7 +1719,7 @@ impl Folders {
                     wire::Answer::Missing => FolderError::NotFound,
                     wire::Answer::TooLarge => FolderError::TooLarge {
                         bytes: None,
-                        limit: MAX_TRANSFER_BYTES,
+                        limit: MAX_FILE_BYTES,
                     },
                     other => answer_error(&other),
                 };
@@ -1745,12 +1735,7 @@ impl Folders {
         {
             WriteEnd::Done => {}
             WriteEnd::Stopped => {
-                return read_write_verdict(
-                    runtime,
-                    &mut recv,
-                    runtime.now() + transfer::TRANSFER_WAIT,
-                )
-                .await;
+                return read_write_verdict(runtime, &mut recv, runtime.now() + FILE_WAIT).await;
             }
             WriteEnd::Failed(error) => {
                 stream::abandon(send, recv, FOLDER_STOP_CODE);
@@ -1763,7 +1748,7 @@ impl Folders {
             }
         }
         let _ = send.finish();
-        read_write_verdict(runtime, &mut recv, runtime.now() + transfer::TRANSFER_WAIT).await
+        read_write_verdict(runtime, &mut recv, runtime.now() + FILE_WAIT).await
     }
 
     async fn send_bytes(
@@ -1776,12 +1761,12 @@ impl Folders {
     ) -> WriteEnd {
         let runtime = &*self.runtime;
         let mut offset = from;
-        let mut buffer = vec![0u8; TRANSFER_CHUNK];
+        let mut buffer = vec![0u8; FILE_CHUNK];
         let mut last = runtime.now();
         while offset < length {
             let room = usize::try_from(length - offset)
-                .unwrap_or(TRANSFER_CHUNK)
-                .min(TRANSFER_CHUNK);
+                .unwrap_or(FILE_CHUNK)
+                .min(FILE_CHUNK);
             match stream::read_of(|| source.read(name, offset, &mut buffer[..room])) {
                 Read::Bytes(count) if count > 0 && count <= room => {
                     match write_stream(runtime, send, &buffer[..count], &mut last).await {
@@ -1794,10 +1779,10 @@ impl Folders {
                 }
                 Read::Refused => return WriteEnd::Failed(FolderError::RefusedByProduct),
                 Read::NotNow => {
-                    if runtime.now().saturating_duration_since(last) >= FOLDER_STALL {
+                    if runtime.now().saturating_duration_since(last) >= FILE_STALL {
                         return WriteEnd::Failed(FolderError::StoreFailed);
                     }
-                    sleep(runtime, FOLDER_POLL).await;
+                    sleep(runtime, FILE_POLL).await;
                 }
                 Read::Bytes(_) | Read::Ended | Read::Missing | Read::Failed => {
                     return WriteEnd::Failed(FolderError::StoreFailed);
@@ -1904,10 +1889,7 @@ impl Folders {
             folder: folder.clone(),
             name: name.clone(),
         };
-        let Some(_charge) = self
-            .budget
-            .charge(peer, Direction::Outbound, TRANSFER_CHUNK)
-        else {
+        let Some(_charge) = self.budget.charge(peer, Direction::Outbound, FILE_CHUNK) else {
             return Err(budget_wait());
         };
         let (mut send, mut recv) = self.send_request(&traffic, &request, deadline).await?;
@@ -1925,7 +1907,7 @@ impl Folders {
                     wire::Answer::Missing => FolderError::NotFound,
                     wire::Answer::TooLarge => FolderError::TooLarge {
                         bytes: None,
-                        limit: MAX_TRANSFER_BYTES,
+                        limit: MAX_FILE_BYTES,
                     },
                     wire::Answer::TooManyEntries => FolderError::TooManyEntries {
                         limit: MAX_FOLDER_ENTRIES,
@@ -1935,14 +1917,14 @@ impl Folders {
                 return stream::abandoned(send, recv, FOLDER_STOP_CODE, error);
             }
         };
-        if length > MAX_TRANSFER_BYTES {
+        if length > MAX_FILE_BYTES {
             return stream::abandoned(
                 send,
                 recv,
                 FOLDER_STOP_CODE,
                 FolderError::TooLarge {
                     bytes: Some(length),
-                    limit: MAX_TRANSFER_BYTES,
+                    limit: MAX_FILE_BYTES,
                 },
             );
         }
@@ -1962,7 +1944,7 @@ impl Folders {
                     return stream::abandoned(send, recv, FOLDER_STOP_CODE, FolderError::Stale);
                 }
                 OnStale::Restart => {
-                    let _ = settle_sink(sink, peer, name, TransferOutcome::Unfinished);
+                    let _ = settle_sink(sink, peer, name, FileOutcome::Unfinished);
                     0
                 }
             }
@@ -1976,12 +1958,12 @@ impl Folders {
         }
         let _ = send.finish();
         let mut pos = offset;
-        let mut buffer = vec![0u8; TRANSFER_CHUNK];
+        let mut buffer = vec![0u8; FILE_CHUNK];
         let mut last = runtime.now();
         let mut wrote = false;
         let settle_unfinished = |wrote: bool| {
             if wrote {
-                let _ = settle_sink(sink, peer, name, TransferOutcome::Unfinished);
+                let _ = settle_sink(sink, peer, name, FileOutcome::Unfinished);
             }
         };
         // An empty file enters the loop once to store its zero-byte body.
@@ -1990,9 +1972,9 @@ impl Folders {
                 0
             } else {
                 let room = usize::try_from(length - pos)
-                    .unwrap_or(TRANSFER_CHUNK)
-                    .min(TRANSFER_CHUNK);
-                let read = timeout(runtime, FOLDER_STALL, recv.read(&mut buffer[..room])).await;
+                    .unwrap_or(FILE_CHUNK)
+                    .min(FILE_CHUNK);
+                let read = timeout(runtime, FILE_STALL, recv.read(&mut buffer[..room])).await;
                 match read {
                     Some(Ok(Some(count))) if count > 0 => count,
                     other => {
@@ -2033,12 +2015,12 @@ impl Folders {
                         return Err(FolderError::StoreFailed);
                     }
                     Stored::NotNow => {
-                        if runtime.now().saturating_duration_since(last) >= FOLDER_STALL {
+                        if runtime.now().saturating_duration_since(last) >= FILE_STALL {
                             settle_unfinished(wrote);
                             let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
                             return Err(FolderError::StoreFailed);
                         }
-                        sleep(runtime, FOLDER_POLL).await;
+                        sleep(runtime, FILE_POLL).await;
                     }
                 }
             }
@@ -2048,7 +2030,7 @@ impl Folders {
         }
         match stream::assembled_of(|| sink.assembled(peer, name)) {
             Some(found) if found == digest => {
-                if settle_sink(sink, peer, name, TransferOutcome::Matched) == Settled::Failed {
+                if settle_sink(sink, peer, name, FileOutcome::Matched) == Settled::Failed {
                     return Err(FolderError::StoreFailed);
                 }
                 Ok(Fetched {
@@ -2057,11 +2039,11 @@ impl Folders {
                 })
             }
             Some(_) => {
-                let _ = settle_sink(sink, peer, name, TransferOutcome::Mismatched);
+                let _ = settle_sink(sink, peer, name, FileOutcome::Mismatched);
                 Err(FolderError::DigestMismatch)
             }
             None => {
-                let _ = settle_sink(sink, peer, name, TransferOutcome::Unfinished);
+                let _ = settle_sink(sink, peer, name, FileOutcome::Unfinished);
                 Err(FolderError::StoreFailed)
             }
         }
@@ -2448,7 +2430,7 @@ impl Folders {
         let mut missing = false;
         let mut last = self.runtime.now();
         while filled < want_usize {
-            let room = (want_usize - filled).min(TRANSFER_CHUNK);
+            let room = (want_usize - filled).min(FILE_CHUNK);
             let at = offset.saturating_add(u64::try_from(filled).unwrap_or(0));
             match stream::read_of(|| folder.read(&name, at, &mut bytes[filled..filled + room])) {
                 Read::Bytes(count) if count > 0 && count <= room => {
@@ -2464,10 +2446,10 @@ impl Folders {
                     break;
                 }
                 Read::NotNow => {
-                    if self.runtime.now().saturating_duration_since(last) >= FOLDER_STALL {
+                    if self.runtime.now().saturating_duration_since(last) >= FILE_STALL {
                         return self.answer(send, &wire::Answer::StoreFailed).await;
                     }
-                    sleep(&*self.runtime, FOLDER_POLL).await;
+                    sleep(&*self.runtime, FILE_POLL).await;
                 }
                 Read::Refused => {
                     return self
@@ -2535,7 +2517,7 @@ impl Folders {
         else {
             return Ok(());
         };
-        if length > MAX_TRANSFER_BYTES {
+        if length > MAX_FILE_BYTES {
             return self.answer(send, &wire::Answer::TooLarge).await;
         }
         let Some(held) = stream::caught_option(|| folder.held(&name, length, replace)) else {
@@ -2555,7 +2537,7 @@ impl Folders {
         let Some(_charge) = self.budget.charge(
             &peer,
             Direction::Inbound,
-            if length > 0 { TRANSFER_CHUNK } else { 0 },
+            if length > 0 { FILE_CHUNK } else { 0 },
         ) else {
             return self.budget_limit(send).await;
         };
@@ -2591,7 +2573,7 @@ impl Folders {
         let mut last = self.runtime.now();
         let mut offset = have;
         let mut buffer = if length > 0 {
-            vec![0u8; TRANSFER_CHUNK]
+            vec![0u8; FILE_CHUNK]
         } else {
             Vec::new()
         };
@@ -2602,14 +2584,14 @@ impl Folders {
                 0
             } else {
                 let room = usize::try_from(length - offset)
-                    .unwrap_or(TRANSFER_CHUNK)
-                    .min(TRANSFER_CHUNK);
+                    .unwrap_or(FILE_CHUNK)
+                    .min(FILE_CHUNK);
                 let read =
-                    timeout(&*self.runtime, FOLDER_STALL, recv.read(&mut buffer[..room])).await;
+                    timeout(&*self.runtime, FILE_STALL, recv.read(&mut buffer[..room])).await;
                 match read {
                     Some(Ok(Some(count))) if count > 0 => count,
                     Some(Ok(None | Some(_)) | Err(_)) | None => {
-                        let _ = settle_folder(folder, &name, TransferOutcome::Unfinished);
+                        let _ = settle_folder(folder, &name, FileOutcome::Unfinished);
                         return Ok(());
                     }
                 }
@@ -2620,20 +2602,20 @@ impl Folders {
                 }) {
                     Stored::Accepted => break,
                     Stored::NotNow => {
-                        if self.runtime.now().saturating_duration_since(last) >= FOLDER_STALL {
-                            let _ = settle_folder(folder, &name, TransferOutcome::Unfinished);
+                        if self.runtime.now().saturating_duration_since(last) >= FILE_STALL {
+                            let _ = settle_folder(folder, &name, FileOutcome::Unfinished);
                             return self.answer(send, &wire::Answer::StoreFailed).await;
                         }
-                        sleep(&*self.runtime, FOLDER_POLL).await;
+                        sleep(&*self.runtime, FILE_POLL).await;
                     }
                     Stored::Refused => {
-                        let _ = settle_folder(folder, &name, TransferOutcome::Unfinished);
+                        let _ = settle_folder(folder, &name, FileOutcome::Unfinished);
                         return self
                             .refuse_product(&pair, &right, Some(&folder_name), now, send)
                             .await;
                     }
                     Stored::Failed => {
-                        let _ = settle_folder(folder, &name, TransferOutcome::Unfinished);
+                        let _ = settle_folder(folder, &name, FileOutcome::Unfinished);
                         return self.answer(send, &wire::Answer::StoreFailed).await;
                     }
                 }
@@ -2648,9 +2630,9 @@ impl Folders {
             None => wire::Answer::StoreFailed,
         };
         let outcome = match &verdict {
-            wire::Answer::Complete => TransferOutcome::Matched,
-            wire::Answer::DigestMismatch => TransferOutcome::Mismatched,
-            _ => TransferOutcome::Unfinished,
+            wire::Answer::Complete => FileOutcome::Matched,
+            wire::Answer::DigestMismatch => FileOutcome::Mismatched,
+            _ => FileOutcome::Unfinished,
         };
         let settled = settle_folder(folder, &name, outcome);
         let verdict = if matches!(&verdict, wire::Answer::Complete) && settled == Settled::Failed {
@@ -2809,13 +2791,10 @@ impl Folders {
             return self.answer(send, &wire::Answer::Missing).await;
         };
         listing_charge.resize(entry_held(&entry));
-        if entry.size > MAX_TRANSFER_BYTES {
+        if entry.size > MAX_FILE_BYTES {
             return self.answer(send, &wire::Answer::TooLarge).await;
         }
-        let Some(_chunk_charge) = self
-            .budget
-            .charge(&peer, Direction::Inbound, TRANSFER_CHUNK)
-        else {
+        let Some(_chunk_charge) = self.budget.charge(&peer, Direction::Inbound, FILE_CHUNK) else {
             return self.budget_limit(send).await;
         };
         let act = Act::FileFetched {
@@ -2857,12 +2836,12 @@ impl Folders {
             return self.answer(send, &wire::Answer::Malformed).await;
         }
         let mut pos = offset;
-        let mut buffer = vec![0u8; TRANSFER_CHUNK];
+        let mut buffer = vec![0u8; FILE_CHUNK];
         let mut last = self.runtime.now();
         while pos < entry.size {
             let room = usize::try_from(entry.size - pos)
-                .unwrap_or(TRANSFER_CHUNK)
-                .min(TRANSFER_CHUNK);
+                .unwrap_or(FILE_CHUNK)
+                .min(FILE_CHUNK);
             match stream::read_of(|| folder.read(&name, pos, &mut buffer[..room])) {
                 Read::Bytes(count) if count > 0 && count <= room => {
                     match write_stream(&*self.runtime, &mut send, &buffer[..count], &mut last).await
@@ -2874,11 +2853,11 @@ impl Folders {
                     last = self.runtime.now();
                 }
                 Read::NotNow => {
-                    if self.runtime.now().saturating_duration_since(last) >= FOLDER_STALL {
+                    if self.runtime.now().saturating_duration_since(last) >= FILE_STALL {
                         let _ = send.reset(VarInt::from_u32(FOLDER_FAILED_CODE));
                         return Ok(());
                     }
-                    sleep(&*self.runtime, FOLDER_POLL).await;
+                    sleep(&*self.runtime, FILE_POLL).await;
                 }
                 Read::Refused => {
                     if let Err(error) = self.rights.audit_product_refusal(
@@ -3108,10 +3087,10 @@ async fn write_stream(
 ) -> WriteEnd {
     let mut written = 0;
     while written < bytes.len() {
-        if runtime.now().saturating_duration_since(*last) >= FOLDER_STALL {
+        if runtime.now().saturating_duration_since(*last) >= FILE_STALL {
             return WriteEnd::Failed(FolderError::Lost);
         }
-        match timeout(runtime, FOLDER_POLL, send.write(&bytes[written..])).await {
+        match timeout(runtime, FILE_POLL, send.write(&bytes[written..])).await {
             Some(Ok(count)) if count > 0 => {
                 written += count;
                 *last = runtime.now();
@@ -3129,13 +3108,13 @@ fn settle_sink(
     sink: &dyn FolderSink,
     peer: &Fingerprint,
     name: &FolderPath,
-    outcome: TransferOutcome,
+    outcome: FileOutcome,
 ) -> Settled {
     stream::settled_of(|| sink.ended(peer, name, outcome))
 }
 
 /// Settle a folder's outcome under `stream::settled_of`'s panic-catching contract.
-fn settle_folder(folder: &dyn Folder, name: &FolderPath, outcome: TransferOutcome) -> Settled {
+fn settle_folder(folder: &dyn Folder, name: &FolderPath, outcome: FileOutcome) -> Settled {
     stream::settled_of(|| folder.ended(name, outcome))
 }
 

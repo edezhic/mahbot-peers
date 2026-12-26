@@ -14,28 +14,26 @@ use std::time::Duration;
 use mahbot_peers::peer::{
     Account, Act, ActionAnswer, ActionId, Binding, Capability, Envelope, Instance, Issuer, Label,
     MessageError, Opening, Outcome, Pair, Peer, PersonName, Recovery, Refusal, RefusedReason,
-    Registration, Retry, RightsError, Standing, Step, Transfer, TransferFailure, TransferName,
-    TransferOutcome, TransferState, TunnelReason,
+    Registration, Retry, RightsError, Standing, Step, TunnelReason,
 };
 #[cfg(unix)]
 use mahbot_peers::peer::{Confirmation, Person};
 
 use crate::actions::Executions;
 use crate::beacon::TestBeacon;
-use crate::clock::{block_on, block_on_slow};
+use crate::clock::block_on;
 use crate::link::{FaultPlan, Rates};
 use crate::machine::Machine;
 use crate::messages::{Collected, NOW};
 use crate::pairing::{self, LEFT_ASSISTANT, RIGHT_ASSISTANT, binding};
 use crate::runner::{Runner, SEAM_BUDGET, Supplies};
 use crate::sim::{Sim, poll_until, within};
-use crate::transfers::{Generated, Store};
 
 use super::peer::Shown;
 #[cfg(unix)]
 use super::support::PAIR_RECORD_PAUSE;
 use super::support::io_error;
-use super::support::{StrErr, TRANSFER_WAIT, moment_now, registered_at, right_standing, world};
+use super::support::{StrErr, moment_now, registered_at, right_standing, world};
 
 struct SeamPair {
     sim: Sim,
@@ -50,21 +48,7 @@ struct SeamPair {
 
 impl SeamPair {
     async fn start() -> Result<Self, String> {
-        Self::start_with(None, None).await
-    }
-
-    async fn start_with(
-        source: Option<Arc<dyn mahbot_peers::peer::Source>>,
-        sink: Option<Arc<dyn mahbot_peers::peer::Sink>>,
-    ) -> Result<Self, String> {
-        let this = Self::registered_with(
-            Supplies {
-                source,
-                ..Supplies::default()
-            },
-            sink,
-        )
-        .await?;
+        let this = Self::registered().await?;
         this.ceremony().await?;
         this.left_runner.run_peer(&this.right)?;
         this.right_runner.run_peer(&this.left)?;
@@ -91,45 +75,36 @@ impl SeamPair {
     }
 
     async fn registered() -> Result<Self, String> {
-        Self::registered_with(Supplies::default(), None).await
+        Self::registered_with(Supplies::default()).await
     }
 
     async fn registered_bound_sinkless() -> Result<Self, String> {
-        Self::registered_with(
-            Supplies {
-                deliveries: None,
-                ..Supplies::default()
-            },
-            None,
-        )
+        Self::registered_with(Supplies {
+            deliveries: None,
+            ..Supplies::default()
+        })
         .await
     }
 
-    async fn registered_with(
-        left: Supplies,
-        sink: Option<Arc<dyn mahbot_peers::peer::Sink>>,
-    ) -> Result<Self, String> {
+    async fn registered_with(left: Supplies) -> Result<Self, String> {
         Self::assemble(
             Some(binding(LEFT_ASSISTANT)?),
             left,
             Some(binding(RIGHT_ASSISTANT)?),
-            sink,
         )
         .await
     }
 
     async fn registered_unbound(left: Supplies) -> Result<Self, String> {
-        Self::assemble(None, left, Some(binding(RIGHT_ASSISTANT)?), None).await
+        Self::assemble(None, left, Some(binding(RIGHT_ASSISTANT)?)).await
     }
     async fn assemble(
         left_binding: Option<Binding>,
         left: Supplies,
         right_binding: Option<Binding>,
-        right_sink: Option<Arc<dyn mahbot_peers::peer::Sink>>,
     ) -> Result<Self, String> {
         let deliveries = Collected::new();
         let right = Supplies {
-            sink: right_sink,
             deliveries: Some(Arc::clone(&deliveries) as Arc<dyn mahbot_peers::peer::Deliveries>),
             ..Supplies::default()
         };
@@ -1708,177 +1683,6 @@ pub(crate) fn a_machine_without_an_executor_refuses_work_at_grant_and_at_use() -
         Ok(())
     })
 }
-
-async fn settled(sim: &Sim, transfer: &Transfer) -> Result<TransferState, String> {
-    poll_until(sim, SEAM_BUDGET, || {
-        let state = transfer.state();
-        Ok(state.is_over().then_some(state))
-    })
-    .await
-}
-
-pub(crate) fn a_file_moves_through_the_seam() -> Result<(), String> {
-    block_on(async {
-        let source = Generated::new("seam-file", 4096);
-        let sink = Store::holding();
-        let pair = SeamPair::start_with(Some(source.clone()), Some(sink.clone())).await?;
-        pair.connected().await?;
-        pair.grant_receiving(Capability::PUT_FILES, person_name("egor")?, None)?;
-        let name = TransferName::new("seam-file").str_err()?;
-        let offering = source.offering();
-        let transfer = pair
-            .left_runner
-            .machine
-            .offer(
-                &pair.right.fingerprint(),
-                name.clone(),
-                offering.length,
-                offering.digest,
-            )
-            .str_err()?;
-        if settled(&pair.sim, &transfer).await? != (TransferState::Finished { bytes: 4096 }) {
-            return Err("the transfer did not finish".to_owned());
-        }
-        if sink.bytes(&pair.left.fingerprint(), &name).len() != 4096 {
-            return Err("the receiver does not hold the whole file".to_owned());
-        }
-        // A receiver configured without a sink still answers an offer through the transfer layer:
-        // the floor refusal, not the message layer's unreadable answer.
-        let refused_source = Generated::new("seam-file-refused", 4096);
-        let pair = SeamPair::start_with(Some(refused_source.clone()), None).await?;
-        pair.connected().await?;
-        let name = TransferName::new("seam-file-refused").str_err()?;
-        let offering = refused_source.offering();
-        let transfer = pair
-            .left_runner
-            .machine
-            .offer(
-                &pair.right.fingerprint(),
-                name,
-                offering.length,
-                offering.digest,
-            )
-            .str_err()?;
-        let state = settled(&pair.sim, &transfer).await?;
-        if !matches!(
-            state,
-            TransferState::Failed {
-                failure: TransferFailure::Refused {
-                    step: Step::Floor,
-                    ..
-                }
-            }
-        ) {
-            return Err(format!(
-                "the sinkless receiver answered `{state:?}`, not a refusal at the floor"
-            ));
-        }
-        let refusals = pair
-            .right
-            .audit()?
-            .entries()
-            .str_err()?
-            .into_iter()
-            .filter(|entry| {
-                matches!(
-                    entry.act,
-                    Act::Refused {
-                        capability: Capability::PUT_FILES,
-                        ..
-                    }
-                )
-            })
-            .count();
-        if refusals != 1 {
-            return Err(format!(
-                "the sinkless receiver logged {refusals} refusals of one offer, not one"
-            ));
-        }
-        Ok(())
-    })
-}
-
-/// A transfer whose pair never comes back is ended by the machine's own cadence: no stall bound
-/// touches a connection gone rather than stuck.
-pub(crate) fn a_waiting_transfer_is_ended_by_the_machines_own_cycle() -> Result<(), String> {
-    block_on_slow(async {
-        let source = Generated::new("cadence-file", 4 * 64 * 1024);
-        source.stall_every(1);
-        let sink = Store::hashing();
-        let pair = SeamPair::start_with(Some(source.clone()), Some(sink.clone())).await?;
-        pair.connected().await?;
-        pair.grant_receiving(Capability::PUT_FILES, person_name("egor")?, None)?;
-        let name = TransferName::new("cadence-file").str_err()?;
-        let offering = source.offering();
-        let transfer = pair
-            .left_runner
-            .machine
-            .offer(
-                &pair.right.fingerprint(),
-                name.clone(),
-                offering.length,
-                offering.digest,
-            )
-            .str_err()?;
-        within(&pair.sim, SEAM_BUDGET, async {
-            loop {
-                match transfer.state() {
-                    TransferState::Running { moved, .. } if moved > 0 => {
-                        return Ok::<(), String>(());
-                    }
-                    TransferState::Failed { failure } => {
-                        return Err(format!(
-                            "the transfer failed before the pair went away: {failure:?}"
-                        ));
-                    }
-                    _ => tokio::task::yield_now().await,
-                }
-            }
-        })
-        .await??;
-        let quiet = pair.sim.clock().elapsed();
-        pair.right_runner.machine.network_changed();
-        pair.sim.link().silence(pair.right.addr());
-        pair.sim.link().silence(pair.left.addr());
-        let budget = TRANSFER_WAIT + Duration::from_secs(120);
-        let ended = pair
-            .sim
-            .clock()
-            .advance_until(budget, Duration::from_secs(5), || {
-                sink.outcome_count(&pair.left.fingerprint(), &name) == 1
-            })
-            .await;
-        if !ended {
-            return Err(format!(
-                "the machine's own cadence did not end the transfer within {budget:?} of virtual \
-                 time: the sink was told {} time(s)",
-                sink.outcome_count(&pair.left.fingerprint(), &name)
-            ));
-        }
-        let outcome = sink.outcome(&pair.left.fingerprint(), &name);
-        if outcome != Some(TransferOutcome::Unfinished) {
-            return Err(format!(
-                "the sink was told `{outcome:?}` of a transfer whose pair never came back, not \
-                 `unfinished`"
-            ));
-        }
-        let took = pair.sim.clock().elapsed() - quiet;
-        if took < TRANSFER_WAIT {
-            return Err(format!(
-                "the sink was told after {took:?} of virtual time, inside the {TRANSFER_WAIT:?} a \
-                 transfer waits for its pair: something other than the wait bound ended it"
-            ));
-        }
-        if sink.outcome_count(&pair.left.fingerprint(), &name) != 1 {
-            return Err(format!(
-                "the sink was told how the transfer ended {} times, not once",
-                sink.outcome_count(&pair.left.fingerprint(), &name)
-            ));
-        }
-        Ok(())
-    })
-}
-
 pub(crate) fn a_right_lapses_on_time() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::start().await?;

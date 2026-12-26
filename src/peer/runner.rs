@@ -22,6 +22,7 @@ use crate::peer::actions::{ActionAnswer, ActionError, ActionId, Actions, Executo
 use crate::peer::audit::{AuditError, AuditLog};
 use crate::peer::budget::Budget;
 use crate::peer::connect::{Connections, MACHINE_GONE_CAUSE, OwnedConnection, RecordFault};
+use crate::peer::file::Digest;
 use crate::peer::folder::{
     Fetched, FileRead, Folder, FolderChange, FolderConfigError, FolderEntry, FolderError,
     FolderName, FolderPath, FolderSink, FolderSource, FolderWatch, Folders, MAX_FETCH_DESTINATIONS,
@@ -39,9 +40,6 @@ use crate::peer::recovery::Recovery as Pacing;
 use crate::peer::refusal::Refusal;
 use crate::peer::rights::{Floor, Rights, RightsError, Supplies};
 use crate::peer::streams::{Stream, StreamError, StreamHandler, Streams};
-use crate::peer::transfer::{
-    Digest, Offering, Sink, Source, Transfer, TransferError, TransferName, Transfers,
-};
 use crate::peer::wake::Gate;
 use crate::private::Staging;
 use crate::retry::{Retry, io_retry};
@@ -84,8 +82,6 @@ pub struct MachineConfig {
     moment: Arc<dyn Moment>,
     deliveries: Option<Arc<dyn Deliveries>>,
     executor: Option<Arc<dyn Executor>>,
-    source: Option<Arc<dyn Source>>,
-    sink: Option<Arc<dyn Sink>>,
     folders: Vec<(FolderName, Arc<dyn Folder>)>,
     fetch_sinks: Vec<(FolderName, Arc<dyn FolderSink>)>,
     streams: Option<Arc<dyn StreamHandler>>,
@@ -121,8 +117,6 @@ impl MachineConfig {
             moment,
             deliveries: None,
             executor: None,
-            source: None,
-            sink: None,
             folders: Vec::new(),
             fetch_sinks: Vec::new(),
             streams: None,
@@ -153,17 +147,6 @@ impl MachineConfig {
         self
     }
 
-    #[must_use]
-    pub fn source(mut self, source: Arc<dyn Source>) -> Self {
-        self.source = Some(source);
-        self
-    }
-
-    #[must_use]
-    pub fn sink(mut self, sink: Arc<dyn Sink>) -> Self {
-        self.sink = Some(sink);
-        self
-    }
     /// A folder this machine exposes to peers under `name`; names are unique per machine and at
     /// most [`MAX_FOLDERS`](crate::peer::MAX_FOLDERS) are accepted, and without any folder every
     /// folder operation is refused as unsupplied.
@@ -497,11 +480,9 @@ struct Inner {
     supplies: Supplies,
     messages: Arc<Messages>,
     actions: Arc<Actions>,
-    transfers: Arc<Transfers>,
     folders: Arc<Folders>,
     streams: Arc<Streams>,
     budget: Arc<Budget>,
-    source: Option<Arc<dyn Source>>,
     connections: Arc<Connections>,
     presence: Option<Arc<Presence>>,
     binding: Option<Binding>,
@@ -621,7 +602,6 @@ fn sweep_trouble(failures: Vec<crate::private::SweepFailure>) -> Option<Refusal>
 struct Layers {
     messages: Arc<Messages>,
     actions: Arc<Actions>,
-    transfers: Arc<Transfers>,
     folders: Arc<Folders>,
     streams: Arc<Streams>,
     budget: Arc<Budget>,
@@ -685,23 +665,11 @@ fn open_layers(
         Arc::clone(&budget),
         staging,
     )?);
-    let transfers = Arc::new(Transfers::open(
-        store.clone(),
-        audit.clone(),
-        Arc::clone(&config.floor),
-        Arc::clone(&config.moment),
-        config.sink.clone(),
-        Arc::clone(&config.runtime),
-        Arc::clone(&budget),
-    ));
     let mut inbox = Inbox::new(
         Arc::clone(&messages),
         Arc::clone(&actions),
         Arc::clone(&config.runtime),
     );
-    // The transfer layer is built even on a machine with no sink: the layer is what refuses an
-    // offer at the floor.
-    inbox = inbox.with_transfers(Arc::clone(&transfers));
     let folders = Arc::new(Folders::open(
         store.clone(),
         audit.clone(),
@@ -727,7 +695,6 @@ fn open_layers(
     Ok(Layers {
         messages,
         actions,
-        transfers,
         folders,
         streams,
         budget,
@@ -892,7 +859,7 @@ impl Machine {
         let supplies = Supplies {
             write: config.deliveries.is_some(),
             take_files: !config.folders.is_empty(),
-            put_files: config.sink.is_some() || !config.folders.is_empty(),
+            put_files: !config.folders.is_empty(),
             work: config.executor.is_some(),
         };
         let rights = Arc::new(Rights::new(
@@ -916,7 +883,6 @@ impl Machine {
         let Layers {
             messages,
             actions,
-            transfers,
             folders,
             streams,
             budget,
@@ -967,7 +933,6 @@ impl Machine {
         for layer in [
             &messages.rights,
             &actions.rights,
-            &transfers.rights,
             &folders.rights,
             &streams.rights,
         ] {
@@ -983,11 +948,9 @@ impl Machine {
                 supplies,
                 messages,
                 actions,
-                transfers,
                 folders,
                 streams,
                 budget,
-                source: config.source,
                 connections,
                 presence,
                 binding: config.binding.map(|binding| binding.stamped(now)),
@@ -1131,7 +1094,6 @@ impl Machine {
             let rights = Arc::clone(&inner.rights);
             let messages = Arc::clone(&inner.messages);
             let actions = Arc::clone(&inner.actions);
-            let transfers = Arc::clone(&inner.transfers);
             let trouble = Arc::clone(&inner.trouble);
             drop(inner);
             let accept = connections.serve(endpoint);
@@ -1148,9 +1110,6 @@ impl Machine {
                     if let Err(error) = messages.sweep() {
                         failed.get_or_insert_with(|| Refusal::from(error));
                     }
-                    // A transfer whose pair never came back would otherwise wait for ever, with its
-                    // sink's unfinished bytes and its name held.
-                    transfers.sweep();
                     let (peers, reports) = file_damage(&store, &audit);
                     for peer in &peers {
                         if let Err(error) = actions.sweep(peer) {
@@ -1173,11 +1132,6 @@ impl Machine {
     #[must_use]
     pub fn actions(&self) -> &Arc<Actions> {
         &self.inner.actions
-    }
-
-    #[must_use]
-    pub fn transfers(&self) -> &Arc<Transfers> {
-        &self.inner.transfers
     }
 
     #[must_use]
@@ -1281,30 +1235,6 @@ impl Machine {
                 body,
             )
             .await
-    }
-
-    /// The name is a `TransferName`, so a file whose name holds a path separator, a drive
-    /// designator, a NUL or any other control character, or that is exactly `.` or `..`, cannot be
-    /// offered. A transfer's name is never a path, whatever sink the receiving machine uses.
-    pub fn offer(
-        &self,
-        peer: &Fingerprint,
-        name: TransferName,
-        length: u64,
-        digest: Digest,
-    ) -> Result<Transfer, TransferError> {
-        let source = self.inner.source.clone().ok_or(TransferError::NoSource)?;
-        self.inner.transfers.send(
-            &self.inner.connections,
-            &self.inner.endpoint,
-            peer,
-            Offering {
-                name,
-                length,
-                digest,
-                source,
-            },
-        )
     }
 
     /// Open one bidirectional byte stream to `peer` under the capability the product names.

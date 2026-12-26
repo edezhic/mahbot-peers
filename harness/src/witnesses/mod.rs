@@ -39,7 +39,6 @@ mod rights;
 mod seam;
 mod seam_rig;
 mod support;
-mod transfers;
 mod transport;
 mod tunnel;
 
@@ -111,16 +110,6 @@ pub const UNIX_WITNESSES: &[Witness] = &[
         peer::peer_record_refuses_a_symlinked_directory
     ),
     witness!(
-        "the_sink_directory_is_private",
-        ["library.peer.transfer.sink_private"],
-        transfers::the_sink_directory_is_private
-    ),
-    witness!(
-        "a_decision_outlives_its_round",
-        ["library.peer.inbox.decision_outlives_its_round"],
-        transfers::a_decision_outlives_its_round
-    ),
-    witness!(
         "the_audit_is_private_to_the_account",
         ["library.peer.audit.private"],
         rights::the_audit_is_private_to_the_account
@@ -142,7 +131,10 @@ pub const UNIX_WITNESSES: &[Witness] = &[
     ),
     witness!(
         slow: "a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot_be_read_ends",
-        ["library.peer.messages.service_reports_a_broken_queue"],
+        [
+            "library.peer.messages.service_reports_a_broken_queue",
+            "library.peer.inbox.decision_outlives_its_round"
+        ],
         messages::a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot_be_read_ends
     ),
     witness!(
@@ -329,19 +321,9 @@ const WITNESSES: &[Witness] = &[
         seam::an_action_runs_through_the_seam
     ),
     witness!(
-        "a_file_moves_through_the_seam",
-        ["library.peer.seam.transfer"],
-        seam::a_file_moves_through_the_seam
-    ),
-    witness!(
         "a_right_lapses_on_time",
         ["library.peer.seam.right_lapses"],
         seam::a_right_lapses_on_time
-    ),
-    witness!(
-        slow: "a_waiting_transfer_is_ended_by_the_machines_own_cycle",
-        ["library.peer.transfer.cadence_ends"],
-        seam::a_waiting_transfer_is_ended_by_the_machines_own_cycle
     ),
     witness!(
         slow: "a_pair_comes_back_by_itself",
@@ -938,7 +920,10 @@ const WITNESSES: &[Witness] = &[
     ),
     witness!(
         "the_hosts_floor_refuses_a_granted_right_and_the_grant_stays",
-        ["library.peer.rights.floor"],
+        [
+            "library.peer.rights.floor",
+            "library.peer.floor.by_permission"
+        ],
         rights::the_hosts_floor_refuses_a_granted_right_and_the_grant_stays
     ),
     witness!(
@@ -1553,459 +1538,6 @@ const WITNESSES: &[Witness] = &[
         seam::a_machine_without_an_executor_refuses_work_at_grant_and_at_use
     ),
     witness!(
-        "a_file_arrives_byte_exact",
-        ["library.peer.transfer.arrives"],
-        transfers::a_file_arrives_byte_exact
-    ),
-    witness!(
-        "a_transfer_is_not_a_message",
-        ["library.peer.transfer.not_a_message"],
-        transfers::a_transfer_is_not_a_message
-    ),
-    witness!(
-        slow: "a_transfer_resumes_after_a_reconnect",
-        ["library.peer.transfer.resume"],
-        transfers::a_transfer_resumes_after_a_reconnect
-    ),
-    witness!(
-        slow: "a_transfer_that_ran_past_the_wait_bound_still_resumes",
-        ["library.peer.transfer.wait_anchor"],
-        transfers::a_transfer_that_ran_past_the_wait_bound_still_resumes
-    ),
-    witness!(
-        slow: "a_waiting_transfer_that_never_resumes_ends",
-        ["library.peer.transfer.wait_ends"],
-        transfers::a_waiting_transfer_that_never_resumes_ends
-    ),
-    witness!(
-        "a_record_that_cannot_be_read_ends_the_transfer",
-        ["library.peer.transfer.record_unreadable"],
-        transfers::a_record_that_cannot_be_read_ends_the_transfer
-    ),
-    witness!(
-        slow: "a_retry_never_reports_its_own_transfer_as_running",
-        ["library.peer.transfer.retry_not_running"],
-        transfers::a_retry_never_reports_its_own_transfer_as_running
-    ),
-    witness!(
-        "a_sink_that_cannot_answer_the_digest_is_a_store_failure",
-        ["library.peer.transfer.digest_unanswerable"],
-        transfers::a_sink_that_cannot_answer_the_digest_is_a_store_failure
-    ),
-    witness!(
-        "an_offer_to_an_unbound_pair_is_answered_nothing",
-        ["library.peer.transfer.unbound"],
-        transfers::an_offer_to_an_unbound_pair_is_answered_nothing
-    ),
-    witness!(
-        "a_sink_that_refuses_is_its_own_answer",
-        ["library.peer.transfer.store_failed"],
-        transfers::a_sink_that_refuses_is_its_own_answer
-    ),
-    witness!(
-        "a_directory_sink_receives_the_file",
-        ["library.peer.transfer.directory"],
-        transfers::a_directory_sink_receives_the_file
-    ),
-    witness!(
-        "a_panicking_source_or_sink_ends_the_transfer",
-        [
-            "library.peer.transfer.panicking_source",
-            "library.peer.transfer.panicking_sink"
-        ],
-        transfers::a_panicking_source_or_sink_ends_the_transfer
-    ),
-    witness!(
-        "the_unfinished_place_is_bounded",
-        ["library.peer.transfer.unfinished_bound"],
-        transfers::the_unfinished_place_is_bounded
-    ),
-    witness!(
-        "a_resume_is_rate_limited",
-        ["library.peer.transfer.resume_rate"],
-        transfers::a_resume_is_rate_limited
-    ),
-    witness!(
-        "a_name_that_is_not_a_bare_name_is_refused",
-        ["library.peer.transfer.bare_name"],
-        transfers::a_name_that_is_not_a_bare_name_is_refused
-    ),
-    witness!(
-        "a_full_unfinished_file_is_published_by_the_next_offer",
-        ["library.peer.transfer.crash_left"],
-        transfers::a_full_unfinished_file_is_published_by_the_next_offer
-    ),
-    witness!(
-        "an_existing_name_is_never_replaced",
-        ["library.peer.transfer.no_replace"],
-        transfers::an_existing_name_is_never_replaced
-    ),
-    witness!(
-        "a_repeat_of_a_published_file_is_already_complete",
-        ["library.peer.transfer.already_published"],
-        transfers::a_repeat_of_a_published_file_is_already_complete
-    ),
-    witness!(
-        slow: "a_published_name_the_sink_forgot_is_refused_at_the_end",
-        ["library.peer.transfer.published_memory"],
-        transfers::a_published_name_the_sink_forgot_is_refused_at_the_end
-    ),
-    witness!(
-        "a_mismatched_digest_discards_the_file",
-        ["library.peer.transfer.mismatch_discards"],
-        transfers::a_mismatched_digest_discards_the_file
-    ),
-    witness!(
-        "two_peers_offering_one_name_do_not_overwrite",
-        ["library.peer.transfer.two_peers"],
-        transfers::two_peers_offering_one_name_do_not_overwrite
-    ),
-    witness!(
-        "a_name_that_appears_during_a_transfer_is_not_replaced",
-        ["library.peer.transfer.publish_race"],
-        transfers::a_name_that_appears_during_a_transfer_is_not_replaced
-    ),
-    witness!(
-        "an_oversized_offer_is_refused_before_a_byte",
-        ["library.peer.transfer.size_bound"],
-        transfers::an_oversized_offer_is_refused_before_a_byte
-    ),
-    witness!(
-        "the_hosts_floor_can_allow_messages_and_refuse_files",
-        ["library.peer.floor.by_permission"],
-        transfers::the_hosts_floor_can_allow_messages_and_refuse_files
-    ),
-    witness!(
-        slow: "a_restart_forgets_the_transfer_and_the_product_offers_again",
-        ["library.peer.transfer.restart"],
-        transfers::a_restart_forgets_the_transfer_and_the_product_offers_again
-    ),
-    witness!(
-        "a_kept_unfinished_file_resumes_after_a_restart",
-        ["library.peer.transfer.restart_keep"],
-        transfers::a_kept_unfinished_file_resumes_after_a_restart
-    ),
-    witness!(
-        "a_restart_removes_what_it_left",
-        ["library.peer.transfer.restart_remove"],
-        transfers::a_restart_removes_what_it_left
-    ),
-    witness!(
-        "a_stalled_transfer_is_abandoned",
-        ["library.peer.transfer.stall"],
-        transfers::a_stalled_transfer_is_abandoned
-    ),
-    witness!(
-        slow: "a_transfer_without_a_pair_ends",
-        ["library.peer.transfer.no_pair"],
-        transfers::a_transfer_without_a_pair_ends
-    ),
-    witness!(
-        "an_already_complete_transfer_is_not_sent_again",
-        ["library.peer.transfer.already_complete"],
-        transfers::an_already_complete_transfer_is_not_sent_again
-    ),
-    witness!(
-        "a_name_held_with_different_content_is_a_conflict",
-        ["library.peer.transfer.conflict"],
-        transfers::a_name_held_with_different_content_is_a_conflict
-    ),
-    witness!(
-        "a_second_offer_of_a_running_name_is_answered_running",
-        ["library.peer.transfer.running_name"],
-        transfers::a_second_offer_of_a_running_name_is_answered_running
-    ),
-    witness!(
-        "a_digest_mismatch_is_never_complete",
-        ["library.peer.transfer.digest_mismatch"],
-        transfers::a_digest_mismatch_is_never_complete
-    ),
-    witness!(
-        "a_finished_transfer_tells_the_sink_matched",
-        ["library.peer.transfer.ended"],
-        transfers::a_finished_transfer_tells_the_sink_matched
-    ),
-    witness!(
-        "an_unfinished_transfer_tells_the_sink_unfinished",
-        ["library.peer.transfer.ended_unfinished"],
-        transfers::an_unfinished_transfer_tells_the_sink_unfinished
-    ),
-    witness!(
-        "a_failed_publish_is_a_failed_transfer",
-        ["library.peer.transfer.publish_failed"],
-        transfers::a_failed_publish_is_a_failed_transfer
-    ),
-    witness!(
-        "a_waiting_transfer_replaced_by_another_offer_tells_the_sink",
-        ["library.peer.transfer.replaced_tells_sink"],
-        transfers::a_waiting_transfer_replaced_by_another_offer_tells_the_sink
-    ),
-    witness!(
-        "the_receiver_states_its_offset_only_after_the_right",
-        ["library.peer.transfer.offset_after_right"],
-        transfers::the_receiver_states_its_offset_only_after_the_right
-    ),
-    witness!(
-        "a_withdrawn_right_does_not_stop_a_running_transfer",
-        ["library.peer.transfer.right_withdrawn"],
-        transfers::a_withdrawn_right_does_not_stop_a_running_transfer
-    ),
-    witness!(
-        slow: "a_moved_machine_refuses_the_resume",
-        ["library.peer.transfer.binding_recheck"],
-        transfers::a_moved_machine_refuses_the_resume
-    ),
-    witness!(
-        "a_withdrawn_trust_ends_the_transfer",
-        ["library.peer.transfer.trust_withdrawn"],
-        transfers::a_withdrawn_trust_ends_the_transfer
-    ),
-    witness!(
-        "a_product_stops_its_own_transfer",
-        ["library.peer.transfer.stopped"],
-        transfers::a_product_stops_its_own_transfer
-    ),
-    witness!(
-        "a_stop_during_a_stalled_write_is_stopped",
-        ["library.peer.transfer.stop_final"],
-        transfers::a_stop_during_a_stalled_write_is_stopped
-    ),
-    witness!(
-        "a_receiver_learns_the_senders_stop_while_its_sink_says_not_now",
-        ["library.peer.transfer.stop_through_a_stalled_sink"],
-        transfers::a_receiver_learns_the_senders_stop_while_its_sink_says_not_now
-    ),
-    witness!(
-        "a_dead_receiving_transfer_stays_visible_as_failed",
-        ["library.peer.transfer.dead_visible"],
-        transfers::a_dead_receiving_transfer_stays_visible_as_failed
-    ),
-    witness!(
-        "a_zero_length_file_and_an_empty_name_are_refused_locally",
-        ["library.peer.transfer.local_refusals"],
-        transfers::a_zero_length_file_and_an_empty_name_are_refused_locally
-    ),
-    witness!(
-        "a_malformed_offer_is_answered_malformed",
-        ["library.peer.transfer.malformed_offer"],
-        transfers::a_malformed_offer_is_answered_malformed
-    ),
-    witness!(
-        "an_unknown_answer_status_is_not_understood",
-        ["library.peer.transfer.unknown_answer"],
-        transfers::an_unknown_answer_status_is_not_understood
-    ),
-    witness!(
-        "a_peer_with_no_sink_is_refused_at_the_floor",
-        ["library.peer.transfer.no_sink"],
-        transfers::a_peer_with_no_sink_is_refused_at_the_floor
-    ),
-    witness!(
-        "a_source_that_ends_early_is_its_own_answer",
-        ["library.peer.transfer.source_unreadable"],
-        transfers::a_source_that_ends_early_is_its_own_answer
-    ),
-    witness!(
-        "a_slow_sink_slows_the_sender",
-        ["library.peer.transfer.backpressure"],
-        transfers::a_slow_sink_slows_the_sender
-    ),
-    witness!(
-        "a_transfer_that_makes_progress_is_never_abandoned",
-        ["library.peer.transfer.progress"],
-        transfers::a_transfer_that_makes_progress_is_never_abandoned
-    ),
-    witness!(
-        "the_transfer_state_is_visible",
-        ["library.peer.transfer.state"],
-        transfers::the_transfer_state_is_visible
-    ),
-    witness!(
-        "a_transfer_frame_is_not_an_action",
-        ["library.peer.transfer.not_an_action"],
-        transfers::a_transfer_frame_is_not_an_action
-    ),
-    witness!(
-        slow: "a_hundred_mebibytes_arrive_within_thirty_round_trips",
-        ["library.peer.transfer.round_trips"],
-        transfers::a_hundred_mebibytes_arrive_within_thirty_round_trips
-    ),
-    witness!(
-        slow: "a_file_beyond_every_window_arrives_in_one_transfer",
-        ["library.peer.transfer.one_go"],
-        transfers::a_file_beyond_every_window_arrives_in_one_transfer
-    ),
-    witness!(
-        slow: "the_transport_bounds_what_a_peer_can_buffer",
-        ["library.net.buffer_bound"],
-        transfers::the_transport_bounds_what_a_peer_can_buffer
-    ),
-    witness!(
-        "the_peer_connection_advertises_only_what_it_serves",
-        ["library.net.streams_only"],
-        transfers::the_peer_connection_advertises_only_what_it_serves
-    ),
-    witness!(
-        "a_transfer_beyond_the_running_limit_is_refused",
-        ["library.peer.transfer.running_limit"],
-        transfers::a_transfer_beyond_the_running_limit_is_refused
-    ),
-    witness!(
-        "the_start_limit_is_checked_before_the_decision",
-        ["library.peer.transfer.start_limit"],
-        transfers::the_start_limit_is_checked_before_the_decision
-    ),
-    witness!(
-        slow: "a_resume_does_not_count_against_the_start_limit",
-        ["library.peer.transfer.resume_not_counted"],
-        transfers::a_resume_does_not_count_against_the_start_limit
-    ),
-    witness!(
-        "an_allowed_transfer_is_recorded_before_it_starts",
-        ["library.peer.transfer.audit"],
-        transfers::an_allowed_transfer_is_recorded_before_it_starts
-    ),
-    witness!(
-        "a_transfer_that_cannot_be_recorded_is_not_run",
-        ["library.peer.transfer.not_recorded"],
-        transfers::a_transfer_that_cannot_be_recorded_is_not_run
-    ),
-    witness!(
-        slow: "a_transfer_counts_as_carried_only_once_it_moved",
-        ["library.peer.transfer.carried"],
-        transfers::a_transfer_counts_as_carried_only_once_it_moved
-    ),
-    witness!(
-        "a_transfer_causes_a_dial",
-        ["library.peer.transfer.causes_dial"],
-        transfers::a_transfer_causes_a_dial
-    ),
-    witness!(
-        slow: "a_slow_sink_never_makes_the_sender_abandon_the_file",
-        ["library.peer.transfer.slow_sink"],
-        transfers::a_slow_sink_never_makes_the_sender_abandon_the_file
-    ),
-    witness!(
-        "a_stopped_waiting_transfer_stays_stopped",
-        ["library.peer.transfer.stopped_waiting"],
-        transfers::a_stopped_waiting_transfer_stays_stopped
-    ),
-    witness!(
-        slow: "a_stop_is_visible_from_the_stop",
-        ["library.peer.transfer.stop_visible"],
-        transfers::a_stop_is_visible_from_the_stop
-    ),
-    witness!(
-        "a_peer_that_answers_resume_and_resets_is_abandoned",
-        ["library.peer.transfer.resume_without_progress"],
-        transfers::a_peer_that_answers_resume_and_resets_is_abandoned
-    ),
-    witness!(
-        "a_resume_past_the_end_is_not_understood",
-        ["library.peer.transfer.offset_past_the_end"],
-        transfers::a_resume_past_the_end_is_not_understood
-    ),
-    witness!(
-        "a_throttle_from_the_wire_is_bounded",
-        ["library.peer.transfer.throttle_bound"],
-        transfers::a_throttle_from_the_wire_is_bounded
-    ),
-    witness!(
-        "a_partial_name_with_no_digest_is_a_conflict",
-        ["library.peer.transfer.partial_without_digest"],
-        transfers::a_partial_name_with_no_digest_is_a_conflict
-    ),
-    witness!(
-        "a_peer_that_keeps_throttling_ends_the_transfer",
-        ["library.peer.transfer.throttle_bound"],
-        transfers::a_peer_that_keeps_throttling_ends_the_transfer
-    ),
-    witness!(
-        "a_clean_stream_end_at_a_slow_sink_is_a_store_failure",
-        ["library.peer.transfer.clean_end"],
-        transfers::a_clean_stream_end_at_a_slow_sink_is_a_store_failure
-    ),
-    witness!(
-        slow: "a_pair_that_never_binds_ends_as_the_pair",
-        ["library.peer.transfer.unbound"],
-        transfers::a_pair_that_never_binds_ends_as_the_pair
-    ),
-    witness!(
-        "a_stop_during_the_tail_is_stopped",
-        ["library.peer.transfer.stop_tail"],
-        transfers::a_stop_during_the_tail_is_stopped
-    ),
-    witness!(
-        "a_truncated_answer_is_a_lost_attempt",
-        ["library.peer.transfer.partial_answer"],
-        transfers::a_truncated_answer_is_a_lost_attempt
-    ),
-    witness!(
-        "an_answer_cut_by_a_poll_is_continued",
-        ["library.peer.transfer.split_answer"],
-        transfers::an_answer_cut_by_a_poll_is_continued
-    ),
-    witness!(
-        "a_verdict_past_the_receivers_stall_bound_is_heard",
-        ["library.peer.transfer.verdict_margin"],
-        transfers::a_verdict_past_the_receivers_stall_bound_is_heard
-    ),
-    witness!(
-        "a_stop_during_a_dial_is_stopped",
-        ["library.peer.transfer.stop_dial"],
-        transfers::a_stop_during_a_dial_is_stopped
-    ),
-    witness!(
-        slow: "a_peer_that_repeats_one_offset_is_abandoned",
-        ["library.peer.transfer.repeated_offset"],
-        transfers::a_peer_that_repeats_one_offset_is_abandoned
-    ),
-    witness!(
-        "a_bound_pair_with_no_room_is_the_limit_it_met",
-        ["library.peer.transfer.limit_not_pair"],
-        transfers::a_bound_pair_with_no_room_is_the_limit_it_met
-    ),
-    witness!(
-        slow: "a_pair_that_comes_back_and_moves_nothing_spends_the_wait",
-        ["library.peer.transfer.spent_wait"],
-        transfers::a_pair_that_comes_back_and_moves_nothing_spends_the_wait
-    ),
-    witness!(
-        "an_offer_answered_with_nothing_new_is_abandoned",
-        ["library.peer.transfer.stall_attempt"],
-        transfers::an_offer_answered_with_nothing_new_is_abandoned
-    ),
-    witness!(
-        "a_hanging_offer_spends_the_wait_bound",
-        ["library.peer.transfer.wait_attempt"],
-        transfers::a_hanging_offer_spends_the_wait_bound
-    ),
-    witness!(
-        "a_silent_pair_is_asked_again_at_a_doubling_gap",
-        ["library.peer.transfer.retry_gap"],
-        transfers::a_silent_pair_is_asked_again_at_a_doubling_gap
-    ),
-    witness!(
-        "a_pair_that_answered_is_not_a_pair_that_was_not_there",
-        ["library.peer.transfer.answered_pair"],
-        transfers::a_pair_that_answered_is_not_a_pair_that_was_not_there
-    ),
-    witness!(
-        "a_pair_that_answered_and_then_went_silent_ends_as_the_pair",
-        ["library.peer.transfer.answered_then_silent"],
-        transfers::a_pair_that_answered_and_then_went_silent_ends_as_the_pair
-    ),
-    witness!(
-        slow: "a_store_that_spends_its_whole_bound_is_heard",
-        ["library.peer.transfer.verdict_margin"],
-        transfers::a_store_that_spends_its_whole_bound_is_heard
-    ),
-    witness!(
-        slow: "a_write_the_stream_accepts_is_not_progress",
-        ["library.peer.transfer.progress"],
-        transfers::a_write_the_stream_accepts_is_not_progress
-    ),
-    witness!(
         "never_when_direct",
         ["library.peer.tunnel.never_when_direct"],
         tunnel::never_when_direct
@@ -2064,11 +1596,6 @@ const WITNESSES: &[Witness] = &[
         "asks_apart",
         ["library.peer.tunnel.asks_apart"],
         tunnel::asks_apart
-    ),
-    witness!(
-        "a_stalled_transfer_over_the_tunnel_is_abandoned",
-        ["library.peer.tunnel.stalled_transfer"],
-        transfers::a_stalled_transfer_over_the_tunnel_is_abandoned
     ),
     witness!(
         "a_withdrawal_is_not_bypassed",
@@ -2206,9 +1733,9 @@ const WITNESSES: &[Witness] = &[
         folders::folder_write_verifies_the_digest
     ),
     witness!(
-        "folder_write_without_streams_or_sink_is_served",
+        "folder_write_without_streams_is_served",
         ["library.peer.folder.supplies"],
-        folders::folder_write_without_streams_or_sink_is_served
+        folders::folder_write_without_streams_is_served
     ),
     witness!(
         "fetch_without_a_sink_refuses",
@@ -2314,8 +1841,12 @@ const WITNESSES: &[Witness] = &[
         connection::a_replayed_coordination_does_not_hurry_an_exhausted_episode
     ),
     witness!(
-        "the_pending_queue_is_bounded",
-        ["library.peer.connect.pending_bounds"],
+        slow: "the_pending_queue_is_bounded",
+        [
+            "library.peer.connect.pending_bounds",
+            "library.net.buffer_bound",
+            "library.net.streams_only"
+        ],
         transport::the_pending_queue_is_bounded
     ),
     witness!(
@@ -2410,10 +1941,5 @@ const WITNESSES: &[Witness] = &[
         "a_failing_folder_is_a_store_failure",
         ["library.peer.folder.failed_store_failure"],
         folders::a_failing_folder_is_a_store_failure
-    ),
-    witness!(
-        "a_product_refuses_a_transfer_offer",
-        ["library.peer.transfer.product_refusal"],
-        transfers::a_product_refuses_a_transfer_offer
     ),
 ];

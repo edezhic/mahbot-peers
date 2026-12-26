@@ -396,9 +396,8 @@ impl Rights {
     }
 
     /// Never the default, so a pair that holds only the default learns nothing about what this
-    /// machine holds. Asked once, when a transfer or folder write is authorised: a right withdrawn
-    /// while it runs ends the next one, not this one. The folder is named only by the folder layer,
-    /// so a refusal row carries it; a transfer names none.
+    /// machine holds. Asked once, when a folder write is authorised: a right withdrawn while it
+    /// runs ends the next one, not this one. The folder is named so a refusal row carries it.
     pub(crate) fn may_put_file(
         &self,
         peer: &Fingerprint,
@@ -1060,8 +1059,8 @@ impl Rights {
         )
     }
 
-    /// Record this machine's own product refusing an outgoing put (a transfer source or a folder
-    /// write source) under the pair's putting capability.
+    /// Record this machine's own product refusing an outgoing put (a folder write source) under
+    /// the pair's putting capability.
     pub(crate) fn audit_local_put_refusal(
         &self,
         peer: &Fingerprint,

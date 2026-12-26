@@ -11,8 +11,8 @@ use mahbot_peers::peer::{
     ActionAnswer, ActionError, ActionMalformed, AuditError, Capability, DropReason, FactError,
     FolderError, FramingFault, Label, LabelError, MAX_FOLDER_ENTRIES, MAX_LIVE_STREAMS,
     MessageError, MessageMalformed, Pair, PairError, RecordError, RecordMalformed, Refusal,
-    RefusedReason, Retry, RightsError, SinkError, Step, StreamError, TempDirError, Timestamp,
-    TransferError, TransferFailure, TransferLimit, TransferNameError, TransportError, TunnelReason,
+    RefusedReason, Retry, RightsError, Step, StreamError, TempDirError, Timestamp, TransportError,
+    TunnelReason,
 };
 
 use super::support::StrErr;
@@ -205,21 +205,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
         ActionError::retry,
     )?;
     agrees(
-        "TransferError",
-        vec![
-            TransferError::Refused(refused()),
-            TransferError::Limit { peer },
-            TransferError::Empty,
-            TransferError::TooLarge,
-            TransferError::NoSource,
-            TransferError::Record(record()),
-            TransferError::Audit(audit()),
-            TransferError::Rights(rights()),
-        ],
-        TransferError::person_can_help,
-        TransferError::retry,
-    )?;
-    agrees(
         "FolderError",
         vec![
             FolderError::Refused(refused()),
@@ -368,22 +353,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             unjudged().person_can_help(),
         ),
         (
-            "a destination whose access could not be judged",
-            SinkError::Insecure {
-                path: path(),
-                reason: unjudged(),
-            }
-            .person_can_help(),
-        ),
-        (
-            "a transfer name the host passed that reads as a path",
-            TransferNameError::NotOneComponent.person_can_help(),
-        ),
-        (
-            "a transfer name the host passed that no person can be shown",
-            TransferNameError::Label(LabelError::Empty).person_can_help(),
-        ),
-        (
             "a label the host passed that no person can be shown",
             LabelError::Empty.person_can_help(),
         ),
@@ -404,10 +373,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
         (
             "a product-refused stream",
             StreamError::RefusedByProduct.person_can_help(),
-        ),
-        (
-            "a product-refused transfer",
-            TransferFailure::RefusedByProduct.person_can_help(),
         ),
     ] {
         if answer {
@@ -536,91 +501,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
         Some(true),
     )?;
     answers(
-        "a transfer store failure",
-        TransferFailure::StoreFailed,
-        TransferFailure::retry,
-        TransferFailure::person_can_help,
-        Retry::Never,
-        Some(true),
-    )?;
-    for (what, failure, want_retry, want_person) in [
-        (
-            "an offer the receiver did not understand",
-            TransferFailure::NotUnderstood,
-            Retry::Never,
-            false,
-        ),
-        (
-            "a malformed transfer offer",
-            TransferFailure::Malformed,
-            Retry::Never,
-            false,
-        ),
-        (
-            "a product-refused transfer",
-            TransferFailure::RefusedByProduct,
-            Retry::Never,
-            false,
-        ),
-        (
-            "a conflicting transfer name",
-            TransferFailure::Conflict,
-            Retry::Never,
-            true,
-        ),
-        (
-            "a transfer larger than the cap",
-            TransferFailure::TooLarge,
-            Retry::Never,
-            true,
-        ),
-        (
-            "a transfer whose digest does not match",
-            TransferFailure::DigestMismatch,
-            Retry::Never,
-            false,
-        ),
-        (
-            "a transfer stopped by the receiver's person",
-            TransferFailure::StoppedByReceiver,
-            Retry::Never,
-            true,
-        ),
-        (
-            "a transfer that stopped moving bytes",
-            TransferFailure::NoProgress,
-            Retry::Later,
-            false,
-        ),
-        (
-            "a transfer whose pair never answered",
-            TransferFailure::NoPair,
-            Retry::Now,
-            false,
-        ),
-        (
-            "a transfer whose source could not be read",
-            TransferFailure::SourceUnreadable,
-            Retry::Now,
-            true,
-        ),
-        (
-            "a transfer whose trust was withdrawn",
-            TransferFailure::TrustWithdrawn,
-            Retry::Never,
-            true,
-        ),
-    ] {
-        answers(
-            what,
-            failure,
-            TransferFailure::retry,
-            TransferFailure::person_can_help,
-            want_retry,
-            Some(want_person),
-        )?;
-    }
-    answers(
         "a folder digest mismatch",
         FolderError::DigestMismatch,
         FolderError::retry,
@@ -667,54 +547,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
     )?;
     if !(ActionError::Unprepared { peer }).retry().possible() {
         return Err("an unprepared action is answered as not retryable".to_owned());
-    }
-    answers(
-        "too many transfers",
-        TransferError::Limit { peer },
-        TransferError::retry,
-        TransferError::person_can_help,
-        Retry::Later,
-        Some(false),
-    )?;
-    answers(
-        "a transfer start limit",
-        TransferFailure::Limit {
-            which: TransferLimit::Starts,
-            retry_after: Some(Duration::from_secs(2)),
-        },
-        TransferFailure::retry,
-        TransferFailure::person_can_help,
-        Retry::After(Duration::from_secs(2)),
-        Some(false),
-    )?;
-    answers(
-        "a full unfinished place",
-        TransferFailure::Limit {
-            which: TransferLimit::Unfinished,
-            retry_after: None,
-        },
-        TransferFailure::retry,
-        TransferFailure::person_can_help,
-        Retry::Never,
-        Some(true),
-    )?;
-    if TransferLimit::Unfinished.retry() != Retry::Never {
-        return Err(format!(
-            "a full unfinished place answers retry {:?}, not never",
-            TransferLimit::Unfinished.retry()
-        ));
-    }
-    for (what, which) in [
-        ("running transfers", TransferLimit::Transfers),
-        ("transfer starts", TransferLimit::Starts),
-        ("transfer resumes", TransferLimit::Resumes),
-    ] {
-        if which.retry() != Retry::Later {
-            return Err(format!(
-                "the {what} limit answers retry {:?}, not later",
-                which.retry()
-            ));
-        }
     }
     for (what, answer, want_retry, want_person) in [
         (
@@ -763,17 +595,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
         }
     }
     answers(
-        "a transfer refused at the right",
-        TransferFailure::Refused {
-            step: Step::Right,
-            retry: Retry::Now,
-        },
-        TransferFailure::retry,
-        TransferFailure::person_can_help,
-        Retry::Now,
-        None,
-    )?;
-    answers(
         "a full action memory",
         ActionAnswer::MemoryFull,
         |answer| answer.retry().unwrap_or(Retry::Never),
@@ -788,16 +609,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
         },
         |answer| answer.retry().unwrap_or(Retry::Never),
         |answer| answer.person_can_help().unwrap_or(false),
-        Retry::After(Duration::from_secs(2)),
-        Some(true),
-    )?;
-    answers(
-        "an unrecorded transfer",
-        TransferFailure::NotRecorded {
-            retry: Retry::After(Duration::from_secs(2)),
-        },
-        TransferFailure::retry,
-        TransferFailure::person_can_help,
         Retry::After(Duration::from_secs(2)),
         Some(true),
     )?;
@@ -962,17 +773,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             Some(true),
         )?;
         answers(
-            "a sink write the OS refused",
-            SinkError::Io {
-                path: path(),
-                source: io_of(),
-            },
-            SinkError::retry,
-            SinkError::person_can_help,
-            Retry::Never,
-            Some(true),
-        )?;
-        answers(
             "a key file write the OS refused",
             KeyFileError::Io {
                 path: path(),
@@ -1040,16 +840,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             Retry::Now,
             Some(false),
         )?;
-    }
-    // The two names the host can pass print one sentence: the same fact, a different broken rule.
-    let as_path = TransferNameError::NotOneComponent.to_string();
-    let as_label = TransferNameError::Label(LabelError::Empty).to_string();
-    const NAME: &str = "a transfer's name cannot be used: ";
-    if !as_path.starts_with(NAME) || !as_label.starts_with(NAME) {
-        return Err(format!(
-            "a name the host passed prints `{as_path}` or `{as_label}`, not one sentence for the \
-             fact"
-        ));
     }
     // A rule the platform would not let look is a moment, not a fault nobody can change.
     if !matches!(

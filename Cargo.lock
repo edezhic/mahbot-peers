@@ -293,7 +293,6 @@ dependencies = [
 name = "mahbot-peers-client"
 version = "0.1.0"
 dependencies = [
- "aws-lc-rs",
  "mahbot-peers",
  "quinn",
  "rustls",

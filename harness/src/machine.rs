@@ -181,22 +181,6 @@ impl Machine {
         )
     }
 
-    pub fn transfers(
-        &self,
-        floor: Arc<dyn Floor>,
-        moment: Arc<dyn mahbot_peers::peer::Moment>,
-        sink: Option<Arc<dyn mahbot_peers::peer::Sink>>,
-    ) -> Result<mahbot_peers::peer::Transfers, String> {
-        Ok(mahbot_peers::internals::peer::transfer::open(
-            self.records.clone(),
-            self.audit()?,
-            floor,
-            moment,
-            sink,
-            self.clock.runtime(),
-        ))
-    }
-
     /// The endpoint's admission is not the trust decision: the manager still decides from the
     /// record.
     pub fn trust(&self, peer: &Machine) {

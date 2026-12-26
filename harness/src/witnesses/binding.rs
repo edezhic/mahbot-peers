@@ -23,7 +23,7 @@ use super::support::{
     StrErr, answer_exchange, answer_exchange_bytes, answer_placeholder, io_error, spawn_keeper,
     unreadable_exchange, world,
 };
-use super::transfers::raw_side;
+use crate::raw::raw_side;
 
 const FACT_MAGIC: &[u8] = b"mahbot-peer-binding";
 

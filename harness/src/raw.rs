@@ -1,20 +1,24 @@
 //! A raw client and a rogue server: the rig's way to speak bytes the typed messages would not
 //! produce, and to play a compromised beacon that holds the real key and passes the pin, yet cannot
-//! make a forged introduction pass because the recipient checks the sender's signature.
+//! make a forged introduction pass because the recipient checks the sender's signature. It also
+//! opens a raw peer connection with no layer under it, for the transport's own bounds.
 
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use mahbot_peers::identity::Identity;
 use mahbot_peers::internals::beacon::{
     Frame, MAX_FRAME_BYTES, Request, Response, SERVER_NAME, client_config,
 };
+use mahbot_peers::internals::net::SERVER_NAME as PEER_SERVER_NAME;
 use quinn::{Connection, Endpoint};
 
 use crate::beacon::TestBeacon;
 use crate::machine::Machine;
-use crate::sim::Sim;
+use crate::sim::{Sim, poll_until, within};
 
 pub struct RawClient {
     connection: Connection,
@@ -269,4 +273,99 @@ impl Drop for RogueBeacon {
         self.endpoint.close(0u32.into(), b"rogue dropped");
         self.task.abort();
     }
+}
+
+/// The raw peer connection budget.
+pub(crate) const BUDGET: Duration = Duration::from_secs(120);
+
+/// How long a stream whose credit is used up is given before the case calls it blocked.
+pub(crate) const BLOCKED: Duration = Duration::from_millis(200);
+
+/// A transport with no layer under it; `body` runs for every accepted connection.
+pub(crate) fn raw_side<F, Fut>(
+    machine: &Machine,
+    body: F,
+) -> Result<tokio::task::JoinHandle<()>, String>
+where
+    F: Fn(quinn::Connection) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let endpoint = machine.endpoint().map_err(|error| error.to_string())?;
+    Ok(tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let Ok(connecting) = incoming.accept() else {
+                continue;
+            };
+            let Ok(connection) = connecting.await else {
+                continue;
+            };
+            tokio::spawn(body(connection));
+        }
+    }))
+}
+
+pub(crate) type Handoff = Arc<Mutex<Option<quinn::Connection>>>;
+
+pub(crate) fn accept_raw(
+    machine: &Machine,
+) -> Result<(tokio::task::JoinHandle<()>, Handoff), String> {
+    let endpoint = machine.endpoint().map_err(|error| error.to_string())?;
+    let first: Handoff = Arc::new(Mutex::new(None));
+    let handoff = Arc::clone(&first);
+    let task = tokio::spawn(async move {
+        // Held for the case's lifetime: a connection dropped here would be closed.
+        let mut held = Vec::new();
+        while let Some(incoming) = endpoint.accept().await {
+            if let Ok(connecting) = incoming.accept()
+                && let Ok(connection) = connecting.await
+            {
+                let mut slot = handoff.lock().expect("the raw handoff is not poisoned");
+                if slot.is_none() {
+                    *slot = Some(connection.clone());
+                }
+                drop(slot);
+                held.push(connection);
+            }
+        }
+    });
+    Ok((task, first))
+}
+
+pub(crate) async fn accepted(sim: &Sim, handoff: &Handoff) -> Result<quinn::Connection, String> {
+    poll_until(sim, BUDGET, || {
+        Ok(handoff
+            .lock()
+            .expect("the raw handoff is not poisoned")
+            .clone())
+    })
+    .await
+}
+
+pub(crate) async fn raw_connection(
+    sim: &Sim,
+    client: &Machine,
+    server: &Machine,
+) -> Result<quinn::Connection, String> {
+    let endpoint = client.endpoint().map_err(|error| error.to_string())?;
+    let connecting = endpoint
+        .connect(server.addr(), PEER_SERVER_NAME)
+        .map_err(|error| error.to_string())?;
+    within(sim, BUDGET, connecting)
+        .await?
+        .map_err(|error| error.to_string())
+}
+
+/// A stream with no credit for one more chunk parks the write.
+pub(crate) async fn fill(sim: &Sim, send: &mut quinn::SendStream, chunk: &[u8]) -> u64 {
+    let mut accepted = 0u64;
+    let _ = within(sim, BLOCKED, async {
+        loop {
+            if send.write_all(chunk).await.is_err() {
+                return;
+            }
+            accepted += u64::try_from(chunk.len()).expect("a chunk is far below a u64");
+        }
+    })
+    .await;
+    accepted
 }

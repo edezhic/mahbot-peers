@@ -217,9 +217,6 @@ pub const PRESENCE_FILE: &str = "src/peer/presence.rs";
 
 pub const UNIX_ACCESS_FILE: &str = "src/identity/access/unix.rs";
 
-pub const TRANSFER_MODULE: &str = "src/peer/transfer.rs";
-pub const TRANSFER_SINK_FILE: &str = "src/peer/transfer/sink.rs";
-
 pub const ACCEPTOR_FILES: &[&str] = &[BINDING_FILE, INBOX_FILE];
 
 /// A source file that some invariants do not cover, and why. The exemption is per invariant, not
@@ -248,7 +245,7 @@ pub const EXEMPT: &[Exemption] = &[
             "workspace.no_real_sockets",
             "workspace.single_source_of_time",
         ],
-        reason: "the client's process entry point: the operator's tool, which binds the UDP socket it declares, reads the storage root, the receive and send directories and the assistant label from the command line, owns the wall clock and the display's pacing, and fetches the published document over HTTPS — the one HTTP connection the client makes, issued from this file through the HTTP client. It is not the library and not a product: every other invariant scans it, so it keeps no process-global state and spawns no process, and it reaches the key only through `Machine::open`, which mints `identity.key` when the root has none — so it is not a second mint site.",
+        reason: "the client's process entry point: the operator's tool, which binds the UDP socket it declares, reads the storage root, the listening address, the beacon and the assistant label from the command line, owns the wall clock and the display's pacing, and fetches the published document over HTTPS — the one HTTP connection the client makes, issued from this file through the HTTP client. It is not the library and not a product: every other invariant scans it, so it keeps no process-global state and spawns no process, and it reaches the key only through `Machine::open`, which mints `identity.key` when the root has none — so it is not a second mint site.",
     },
     Exemption {
         path: BINDING_FILE,
@@ -310,7 +307,7 @@ pub const MINT_RANDOM: &str = "SystemRandom::new()";
 pub const INVARIANTS: &[Invariant] = &[
     Invariant {
         id: "workspace.no_ambient_configuration",
-        claim: "no source performs a runtime environment lookup — a variable, an argument, the working, home or temporary directory, or the executable's own path — apart from the two exempt process entry points, `beacon-server/src/main.rs` and `client/src/main.rs`, which read their command line, and two library exceptions: the shipped file sink resolves the directory it was given with `fs::canonicalize` when it is opened, and `Machine::open` resolves the storage root and the configured temporary directory once when it opens the machine, each of which reads the working directory for a relative path; what is resolved is the pathname, so retargeting a link or renaming the resolved directory needs a restart",
+        claim: "no source performs a runtime environment lookup — a variable, an argument, the working, home or temporary directory, or the executable's own path — apart from the two exempt process entry points, `beacon-server/src/main.rs` and `client/src/main.rs`, which read their command line, and two library exceptions: `Machine::open` resolves the storage root and the configured temporary directory once when it opens the machine, and the access rule resolves the storage root when judging it, each reading the working directory for a relative path; what is resolved is the pathname, so retargeting a link or renaming the resolved directory needs a restart",
         scope: &[],
         control: r#"let root = std::env::var("MAHBOT_ROOT").unwrap();"#,
         check: no_ambient_configuration,
@@ -448,27 +445,6 @@ pub const INVARIANTS: &[Invariant] = &[
         check: layer_names_no_capability,
     },
     Invariant {
-        id: "transfers.name_decides_nothing",
-        claim: "the transfer layer names no `Capability` value of its own and asks no question of its own: its one decision is `Rights::may_put_file`, whose inputs are the transport's peer, the floor, the moment and no folder, so a transfer's name cannot select a permission or reach a grant; the module that owns the name reads no meaning into it — it is never split, trimmed, matched by prefix or suffix, parsed or case-folded, because the crate compares two names for equality — while the shipped sink is the one place that reads a name's characters for anything else: to prove it is one path component before it becomes a path",
-        scope: &["src/peer/transfer.rs", "src/peer/transfer/"],
-        control: r#"let capability = Capability::WORK;"#,
-        check: name_decides_nothing,
-    },
-    Invariant {
-        id: "transfers.name_is_not_a_path",
-        claim: "the module that carries a transfer's name never turns it into a filesystem path and never writes a file: it compares two names for equality and hands the bytes to a sink — the shipped `Directory` or the product's own — which is the only thing that decides where they land",
-        scope: &["src/peer/transfer.rs"],
-        control: r#"let path = std::path::Path::new(name.as_str());"#,
-        check: name_is_not_a_path,
-    },
-    Invariant {
-        id: "transfers.one_name_to_a_path",
-        claim: "of the files under the transfer layer's directory, only the shipped sink turns a transfer's name into a path: it builds a final path in one place, that place takes the value its bare-name rule returns, and the value is built nowhere else, so no name reaches the directory unproved; every other file compares two names for equality and is path-free",
-        scope: &["src/peer/transfer/"],
-        control: r#"let path = std::path::Path::new(name.as_str());"#,
-        check: one_name_to_a_path,
-    },
-    Invariant {
         id: "folder.capability_from_the_layer",
         claim: "the folder layer names no `Capability` value of its own and asks no question of its own: its decisions are the `Rights::may_take_files` and `Rights::may_put_file` methods for taking and putting files, whose inputs are the transport's peer, the floor, the moment and the addressed folder for the refusal row, so a file name, a folder name or an operation's body cannot select a capability or reach a grant",
         scope: &["src/peer/folder.rs", "src/peer/folder/"],
@@ -484,7 +460,7 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "folder.name_is_not_a_path",
-        claim: "the folder layer never turns a folder name into a filesystem path and never touches a file: the product's folder supply is the only thing that decides where bytes land, and the library proves only that the name is a relative sequence of ordinary components",
+        claim: "the folder layer never turns a folder name or a file name into a filesystem path and never touches a file: the product's folder supply is the only thing that decides where bytes land, and the library proves only that a folder name is a label and a file name is a relative sequence of ordinary components",
         scope: &["src/peer/folder.rs", "src/peer/folder/"],
         control: r#"let path = std::path::Path::new(name.as_str());"#,
         check: folder_name_is_not_a_path,
@@ -803,7 +779,7 @@ fn answers_the_person_question(name: &str) -> bool {
         || name.ends_with("Failure")
         || name.ends_with("Malformed")
         || name.ends_with("Reason")
-        || matches!(name, "Insecurity" | "ActionAnswer" | "TransferLimit")
+        || matches!(name, "Insecurity" | "ActionAnswer")
 }
 
 /// The answer that states whether a person's act changes the refusal but not whether a retry may
@@ -1097,46 +1073,15 @@ const NAME_DECIDES: &[&str] = &[
     "decide(",
 ];
 
-/// A name is a key: two names are compared for equality and nothing else. A split, trimmed,
-/// prefix-matched, parsed or case-folded name could select a path, a permission or a transfer.
-const NAME_IS_OPAQUE: &[&str] = &[
-    "split",
-    "trim",
-    "starts_with",
-    "ends_with",
-    "strip_prefix",
-    "strip_suffix",
-    "parse(",
-    "to_lowercase",
-    "to_uppercase",
-    "contains(",
-    "find(",
-];
-
-fn name_decides_nothing(source: &Source) -> Vec<Finding> {
-    let mut tokens = NAME_DECIDES.to_vec();
-    if source.path == TRANSFER_MODULE {
-        tokens.extend_from_slice(NAME_IS_OPAQUE);
-    }
-    forbidden(source, &tokens)
-}
-
-/// The module that owns the transfer's decisions never turns a name into a path and never touches
-/// a file: a sink is the only thing that decides where bytes land.
-fn name_is_not_a_path(source: &Source) -> Vec<Finding> {
-    not_a_path(source, true)
-}
-
 /// The folder layer names components and never builds a path: the product's folder is the one
 /// place that joins a name to its directory.
 fn folder_name_is_not_a_path(source: &Source) -> Vec<Finding> {
-    not_a_path(source, false)
+    not_a_path(source)
 }
 
-fn not_a_path(source: &Source, names_path: bool) -> Vec<Finding> {
+fn not_a_path(source: &Source) -> Vec<Finding> {
     const TOKENS: &[&str] = &[
         "std::path",
-        "Path",
         "std::fs",
         "fs::",
         "File::",
@@ -1147,51 +1092,7 @@ fn not_a_path(source: &Source, names_path: bool) -> Vec<Finding> {
         ".join(",
         "canonicalize",
     ];
-    if names_path {
-        return forbidden(source, TOKENS);
-    }
-    let tokens: Vec<&str> = TOKENS
-        .iter()
-        .copied()
-        .filter(|token| *token != "Path")
-        .collect();
-    forbidden(source, &tokens)
-}
-
-/// The shipped sink must prove a name is one path component before it builds one: it builds a
-/// final path in one place, and that place takes the proof the rule returns.
-fn one_name_to_a_path(source: &Source) -> Vec<Finding> {
-    if source.path != TRANSFER_SINK_FILE {
-        return name_is_not_a_path(source);
-    }
-    let mut joins = 0;
-    let mut proofs = 0;
-    let mut takes_proof = false;
-    for (_, text) in code_lines(&source.text) {
-        joins += text.matches("self.dir.join(").count();
-        proofs += text.matches("Bare(").count();
-        takes_proof |= text.contains("fn path_of(") && text.contains("name: Bare");
-    }
-    let mut findings = Vec::new();
-    if joins != 1 {
-        findings.push(source.finding(
-            1,
-            format!("builds a final path in {joins} places, not the one"),
-        ));
-    }
-    if !takes_proof {
-        findings.push(source.finding(
-            1,
-            "its path builder does not take the value the bare-name rule returns",
-        ));
-    }
-    if proofs != 1 {
-        findings.push(source.finding(
-            1,
-            format!("builds that value in {proofs} places, not the rule's one"),
-        ));
-    }
-    findings
+    forbidden(source, TOKENS)
 }
 
 /// No file under the peer layer accepts a stream of the pair's connection: a service that

@@ -1,7 +1,7 @@
 //! The client an operator runs on two machines to exercise the library against a real beacon: it
-//! pairs, sends messages, offers files, grants and withdraws rights, and shows which route a pair
-//! takes. It is not a product: it hosts no assistant and runs no actions. The
-//! storage root and the receive and send directories are the operator's to create.
+//! pairs, sends messages, grants and withdraws rights, and shows which route a pair takes. It is
+//! not a product: it hosts no assistant and runs no actions. The storage root is the operator's to
+//! create.
 
 #![warn(clippy::pedantic)]
 #![allow(
@@ -15,7 +15,6 @@ compile_error!("the client is a manual-test tool for macOS and Linux; Windows is
 
 mod console;
 mod document;
-mod source;
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
@@ -27,10 +26,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{
-    Account, AuditError, BeaconConfig, Binding, Capability, Confirmation, Directory, Incoming,
-    Instance, Label, Machine, MachineConfig, MachineState, Moment, NoFloor, Opening, Outcome, Pair,
-    PairError, PairedPeer, Peer, PeerState, Person, PersonName, Recovery, Refusal, Source,
-    Timestamp, Transfer, TransferName, Unfinished,
+    Account, AuditError, BeaconConfig, Binding, Capability, Confirmation, Instance, Label, Machine,
+    MachineConfig, MachineState, Moment, NoFloor, Opening, Outcome, Pair, PairError, PairedPeer,
+    Peer, PeerState, Person, PersonName, Recovery, Refusal, Timestamp,
 };
 use quinn::{Runtime, TokioRuntime};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -51,7 +49,7 @@ const DOCUMENT_TIMEOUT: Duration = Duration::from_secs(20);
 const SOCKET_BUFFER: usize = 4 * 1024 * 1024;
 
 const USAGE: &str = "\
-usage: mahbot-peers-client --root DIR --receive DIR --send DIR --assistant LABEL --listen ADDR:PORT
+usage: mahbot-peers-client --root DIR --assistant LABEL --listen ADDR:PORT
                            [--beacon ADDR:PORT --pin FINGERPRINT]
 ";
 
@@ -81,12 +79,6 @@ fn main() -> ExitCode {
         Ok(address) => address,
         Err(error) => return fail(format!("the bound address could not be read: {error}")),
     };
-    // `Unfinished::Keep` leaves an unfinished file in `.unfinished`, so an offer of the same file
-    // resumes; one of different content discards the stale partial and starts from zero.
-    let sink = match Directory::open(&invocation.receive, Unfinished::Keep) {
-        Ok(sink) => sink,
-        Err(error) => return fail(error),
-    };
     let (beacon, origin) = match resolve(&invocation) {
         Ok(resolved) => resolved,
         Err(error) => return fail(error),
@@ -95,7 +87,7 @@ fn main() -> ExitCode {
         Ok(runtime) => runtime,
         Err(error) => return fail(format!("the runtime could not be built: {error}")),
     };
-    match runtime.block_on(run(invocation, beacon, origin, socket, sink)) {
+    match runtime.block_on(run(invocation, beacon, origin, socket)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(error),
     }
@@ -117,8 +109,6 @@ enum Arguments {
 
 struct Invocation {
     root: PathBuf,
-    receive: PathBuf,
-    send: PathBuf,
     assistant: Label,
     listen: SocketAddr,
     beacon: Option<BeaconConfig>,
@@ -126,8 +116,6 @@ struct Invocation {
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Arguments, String> {
     let mut root = None;
-    let mut receive = None;
-    let mut send = None;
     let mut assistant = None;
     let mut listen = None;
     let mut beacon = None;
@@ -138,14 +126,6 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Arguments, Strin
             "--root" => {
                 let text = value(&mut args, "--root")?;
                 set(&mut root, PathBuf::from(text), "--root")?;
-            }
-            "--receive" => {
-                let text = value(&mut args, "--receive")?;
-                set(&mut receive, PathBuf::from(text), "--receive")?;
-            }
-            "--send" => {
-                let text = value(&mut args, "--send")?;
-                set(&mut send, PathBuf::from(text), "--send")?;
             }
             "--assistant" => {
                 let text = value(&mut args, "--assistant")?;
@@ -187,8 +167,6 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Arguments, Strin
         }
     }
     let root = root.ok_or_else(|| "--root is missing".to_owned())?;
-    let receive = receive.ok_or_else(|| "--receive is missing".to_owned())?;
-    let send = send.ok_or_else(|| "--send is missing".to_owned())?;
     let assistant = assistant.ok_or_else(|| "--assistant is missing".to_owned())?;
     let listen = listen.ok_or_else(|| "--listen is missing".to_owned())?;
     let beacon = match (beacon, pin) {
@@ -198,8 +176,6 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Arguments, Strin
     };
     Ok(Arguments::Run(Invocation {
         root,
-        receive,
-        send,
         assistant,
         listen,
         beacon,
@@ -220,9 +196,7 @@ fn set<T>(slot: &mut Option<T>, value: T, name: &str) -> Result<(), String> {
 }
 
 fn check_directories(invocation: &Invocation) -> Result<(), String> {
-    check_directory("storage root", &invocation.root)?;
-    check_directory("receive directory", &invocation.receive)?;
-    check_directory("send directory", &invocation.send)
+    check_directory("storage root", &invocation.root)
 }
 
 fn check_directory(role: &str, dir: &Path) -> Result<(), String> {
@@ -402,13 +376,11 @@ async fn run(
     beacon: BeaconConfig,
     origin: &'static str,
     socket: UdpSocket,
-    sink: Directory,
 ) -> Result<(), String> {
     let runtime = Arc::new(TokioRuntime) as Arc<dyn Runtime>;
     let socket = runtime
         .wrap_udp_socket(socket)
         .map_err(|error| format!("the socket could not be handed to the runtime: {error}"))?;
-    let files = Arc::new(source::Files::new(&invocation.send));
     let person = PersonName::new("operator")
         .map_err(|error| format!("the operator's name is not a label: {error}"))?;
     let binding = Binding::new(
@@ -425,8 +397,6 @@ async fn run(
     )
     .beacon(beacon)
     .deliveries(Arc::new(console::Printer))
-    .source(Arc::clone(&files) as Arc<dyn Source>)
-    .sink(Arc::new(sink))
     .binding(binding)
     .declared(vec![invocation.listen]);
     let machine = Machine::open(config).map_err(|error| error.to_string())?;
@@ -441,28 +411,20 @@ async fn run(
         "listening on {} and declaring it to peers",
         invocation.listen
     );
-    println!(
-        "storage root {}, receiving into {}, offering from {}",
-        invocation.root.display(),
-        invocation.receive.display(),
-        invocation.send.display()
-    );
+    println!("storage root {}", invocation.root.display());
     println!("the pair's assistant label is \"{}\"", invocation.assistant);
     println!("type `help` for the commands");
 
     let running = tokio::spawn(machine.clone().run());
-    let sending = Arc::new(Mutex::new(Vec::new()));
     // The first block is printed before the tick task starts, so a piped operator still sees it.
-    let printed = status_once(&machine, &sending);
+    let printed = status_once(&machine);
     print!("{printed}");
-    let display = tokio::spawn(tick(Arc::clone(&machine), Arc::clone(&sending), printed));
+    let display = tokio::spawn(tick(Arc::clone(&machine), printed));
     let mut operator = Operator::new();
     let outcome = {
         let mut client = Client {
             machine: &machine,
             operator: &mut operator,
-            sending: &sending,
-            files: &files,
             person,
         };
         loop {
@@ -521,8 +483,6 @@ impl Shown {
 struct Client<'a> {
     machine: &'a Machine,
     operator: &'a mut Operator,
-    sending: &'a Mutex<Vec<Transfer>>,
-    files: &'a Arc<source::Files>,
     person: PersonName,
 }
 
@@ -533,7 +493,6 @@ impl Client<'_> {
             console::Command::Pair(peer) => self.pair(peer).await,
             console::Command::Wait => self.wait().await,
             console::Command::Send(peer, text) => self.send(peer, &text),
-            console::Command::Offer(peer, name) => self.offer(peer, name).await,
             console::Command::Grant(peer, capability) => self.grant(peer, capability),
             console::Command::Withdraw(peer, capability) => self.withdraw(peer, capability),
             console::Command::Clear(peer) => self.clear(peer),
@@ -585,34 +544,6 @@ impl Client<'_> {
         }
     }
 
-    async fn offer(&self, peer: Fingerprint, name: TransferName) {
-        // Hashing reads the whole file: it runs on a blocking thread, so the display keeps ticking.
-        let files = Arc::clone(self.files);
-        let hashing = name.clone();
-        let measured = tokio::task::spawn_blocking(move || files.measure(&hashing)).await;
-        let (length, digest) = match measured {
-            Ok(Ok(measured)) => measured,
-            Ok(Err(error)) => {
-                println!("{error}");
-                return;
-            }
-            Err(error) => {
-                println!("hashing the file stopped: {error}");
-                return;
-            }
-        };
-        match self.machine.offer(&peer, name, length, digest) {
-            Ok(transfer) => {
-                println!(
-                    "offering {} ({length} bytes) to {peer}",
-                    transfer.name().as_str()
-                );
-                started(self.sending).push(transfer);
-            }
-            Err(error) => say(&error),
-        }
-    }
-
     fn grant(&self, peer: Fingerprint, capability: Capability) {
         let Some(pair) = self.pair_of(peer) else {
             return;
@@ -659,7 +590,6 @@ impl Client<'_> {
     }
 
     fn peers(&self) {
-        finish_transfers(self.sending);
         let state = self.machine.state();
         let shown = shown_peers(self.machine, &state);
         let mut text = String::new();
@@ -670,18 +600,6 @@ impl Client<'_> {
                 each.refusal(),
                 self.machine.rights(),
             ));
-        }
-        for transfer in started(self.sending).iter() {
-            text.push_str(&console::transfer(
-                "sending",
-                transfer.name(),
-                &transfer.state(),
-            ));
-            text.push('\n');
-        }
-        for each in incoming(self.machine, &shown) {
-            text.push_str(&console::transfer("receiving", &each.name, &each.state));
-            text.push('\n');
         }
         print!("{text}");
     }
@@ -715,7 +633,7 @@ fn report_pair(outcome: Result<Outcome, PairError>) {
     }
 }
 
-async fn tick(machine: Arc<Machine>, sending: Arc<Mutex<Vec<Transfer>>>, mut printed: String) {
+async fn tick(machine: Arc<Machine>, mut printed: String) {
     let mut ticks = tokio::time::interval(TICK);
     let running: Arc<Mutex<BTreeSet<Fingerprint>>> = Arc::new(Mutex::new(BTreeSet::new()));
     let mut rows: Option<u64> = None;
@@ -723,11 +641,10 @@ async fn tick(machine: Arc<Machine>, sending: Arc<Mutex<Vec<Transfer>>>, mut pri
     loop {
         ticks.tick().await;
         round = round.wrapping_add(1);
-        finish_transfers(&sending);
         let state = machine.state();
         let shown = shown_peers(&machine, &state);
         start_loops(&shown, &running);
-        let block = status_block(&machine, &state, &shown, &sending);
+        let block = status_block(&state, &shown);
         if block != printed {
             print!("{block}");
             printed = block;
@@ -738,10 +655,10 @@ async fn tick(machine: Arc<Machine>, sending: Arc<Mutex<Vec<Transfer>>>, mut pri
     }
 }
 
-fn status_once(machine: &Machine, sending: &Mutex<Vec<Transfer>>) -> String {
+fn status_once(machine: &Machine) -> String {
     let state = machine.state();
     let shown = shown_peers(machine, &state);
-    status_block(machine, &state, &shown, sending)
+    status_block(&state, &shown)
 }
 
 fn shown_peers(machine: &Machine, state: &MachineState) -> Vec<Shown> {
@@ -789,35 +706,7 @@ fn start_loops(shown: &[Shown], running: &Arc<Mutex<BTreeSet<Fingerprint>>>) {
     }
 }
 
-fn started(list: &Mutex<Vec<Transfer>>) -> MutexGuard<'_, Vec<Transfer>> {
-    list.lock().expect("the sending list is not poisoned")
-}
-
-fn finish_transfers(sending: &Mutex<Vec<Transfer>>) {
-    let mut sending = started(sending);
-    sending.retain(|transfer| {
-        let state = transfer.state();
-        if !state.is_over() {
-            return true;
-        }
-        println!("{}", console::transfer("sending", transfer.name(), &state));
-        false
-    });
-}
-
-fn incoming(machine: &Machine, shown: &[Shown]) -> Vec<Incoming> {
-    shown
-        .iter()
-        .flat_map(|each| machine.transfers().incoming(&each.peer.peer))
-        .collect()
-}
-
-fn status_block(
-    machine: &Machine,
-    state: &MachineState,
-    shown: &[Shown],
-    sending: &Mutex<Vec<Transfer>>,
-) -> String {
+fn status_block(state: &MachineState, shown: &[Shown]) -> String {
     let mut lines = Vec::new();
     if let Some(registration) = &state.registration {
         lines.push(console::beacon_line(registration));
@@ -827,17 +716,6 @@ fn status_block(
         lines.push(console::peer_line(&each.peer, each.state()));
         if let Some(refusal) = each.refusal() {
             lines.push(console::trouble_line(Some(each.peer.peer), refusal));
-        }
-    }
-    for transfer in started(sending).iter() {
-        let state = transfer.state();
-        if console::moving(&state) {
-            lines.push(console::transfer("sending", transfer.name(), &state));
-        }
-    }
-    for each in incoming(machine, shown) {
-        if console::moving(&each.state) {
-            lines.push(console::transfer("receiving", &each.name, &each.state));
         }
     }
     for trouble in state.trouble.iter().chain(state.unread.iter()) {

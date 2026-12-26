@@ -17,9 +17,9 @@ use mahbot_peers::internals::peer::{
 };
 use mahbot_peers::internals::tls::PeerPolicy;
 use mahbot_peers::peer::{
-    ActionAnswer, ActionId, Capability, Folder, FolderName, Label, MAX_IN_FLIGHT_BYTES,
-    MIN_THROTTLE_WAIT, Pair, PersonName, Recovery as StateRecovery, Refusal, StreamHandler,
-    TransferName, TransferState, TunnelReason,
+    ActionAnswer, ActionId, Capability, Folder, FolderError, FolderName, FolderPath, Label,
+    MAX_IN_FLIGHT_BYTES, MIN_THROTTLE_WAIT, Pair, PersonName, Recovery as StateRecovery, Refusal,
+    StreamHandler, TunnelReason,
 };
 use quinn::Connection;
 
@@ -27,7 +27,7 @@ use mahbot_beacon::server::TUNNEL_HOLD;
 
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
-use crate::folders::MemoryFolder;
+use crate::folders::{BytesSource, MemoryFolder, digest_of, generated};
 use crate::link::FaultPlan;
 use crate::machine::Machine;
 use crate::messages::{Collected, NOW};
@@ -35,7 +35,6 @@ use crate::pairing::{self, LEFT_ASSISTANT, RIGHT_ASSISTANT};
 use crate::runner::{SEAM_BUDGET, Supplies};
 use crate::sim::{Sim, poll_until, within};
 use crate::streams::Accepted;
-use crate::transfers::{Generated, Store};
 
 use crate::raw::{Rogue, RogueBeacon};
 
@@ -1594,22 +1593,15 @@ pub(crate) fn a_floor_holds_over_the_tunnel() -> Result<(), String> {
 pub(crate) fn carries_everything() -> Result<(), String> {
     block_on(async {
         let scaffold = pairing::scaffold()?;
-        let source = Generated::new("tunnel-file", 2 * 1024 * 1024);
-        let sink = Store::hashing();
         let streams = Arc::new(Accepted::new());
         let deliveries = Collected::new();
-        let left = Supplies {
-            source: Some(source.clone()),
-            ..Supplies::default()
-        };
+        let right_folder = MemoryFolder::new();
+        let folder = FolderName::new("shared").str_err()?;
+        let left = Supplies::default();
         let right = Supplies {
             deliveries: Some(deliveries.clone()),
-            sink: Some(sink.clone()),
             streams: Some(Arc::clone(&streams) as Arc<dyn StreamHandler>),
-            folders: vec![(
-                FolderName::new("shared").str_err()?,
-                MemoryFolder::new() as Arc<dyn Folder>,
-            )],
+            folders: vec![(folder.clone(), Arc::clone(&right_folder) as Arc<dyn Folder>)],
             ..Supplies::default()
         };
         let (left_runner, right_runner) = pairing::runners(
@@ -1680,28 +1672,32 @@ pub(crate) fn carries_everything() -> Result<(), String> {
             ActionAnswer::Ran { result } if result == b"done" => {}
             other => return Err(format!("the action answered {other:?}")),
         }
-        let offering = source.offering();
-        let name = TransferName::new("tunnel-file").str_err()?;
-        let transfer = left_runner
-            .machine
-            .offer(
+        let file_bytes = 2 * 1024 * 1024;
+        let bytes = generated(file_bytes);
+        let file_name = FolderPath::new("tunnel-file").str_err()?;
+        within(
+            &scaffold.sim,
+            SEAM_BUDGET,
+            left_runner.machine.write_file(
                 &scaffold.right.fingerprint(),
-                name.clone(),
-                offering.length,
-                offering.digest,
-            )
-            .str_err()?;
-        poll_until(&scaffold.sim, SEAM_BUDGET, || match transfer.state() {
-            TransferState::Finished { .. } => Ok(Some(())),
-            TransferState::Failed { failure } => Err(format!("the transfer failed: {failure:?}")),
-            _ => Ok(None),
-        })
-        .await?;
-        if !sink.finished(&scaffold.left.fingerprint(), &name) {
-            return Err("the sink does not hold the whole file".to_owned());
-        }
-        if sink.held_bytes(&scaffold.left.fingerprint(), &name) != 2 * 1024 * 1024 {
-            return Err("the sink holds the wrong number of bytes".to_owned());
+                &folder,
+                file_name,
+                BytesSource::new(bytes.clone()),
+                file_bytes,
+                digest_of(&bytes),
+            ),
+        )
+        .await?
+        .str_err()?;
+        match right_folder.get("tunnel-file") {
+            Some(stored) if stored == bytes => {}
+            Some(stored) => {
+                return Err(format!(
+                    "the folder holds {} bytes of content the source never made",
+                    stored.len()
+                ));
+            }
+            None => return Err("the folder does not hold the written file".to_owned()),
         }
         let names = within(
             &scaffold.sim,
@@ -1757,83 +1753,67 @@ pub(crate) fn carries_everything() -> Result<(), String> {
                 return Err("an inbound charge could not fill the in-flight budget".to_owned());
             }
         }
-        let budget_name = TransferName::new("tunnel-budget").str_err()?;
-        let throttled = left_runner
-            .machine
-            .offer(
-                &scaffold.right.fingerprint(),
-                budget_name.clone(),
-                offering.length,
-                offering.digest,
-            )
-            .str_err()?;
-        poll_until(&scaffold.sim, SEAM_BUDGET, || match throttled.state() {
-            TransferState::Throttled { retry_after } => {
-                if retry_after < MIN_THROTTLE_WAIT {
-                    Err(format!("a transfer budget wait was {retry_after:?}"))
-                } else {
-                    Ok(Some(()))
-                }
-            }
-            TransferState::Failed { failure } => {
-                Err(format!("a transfer past the budget failed: {failure:?}"))
-            }
-            _ => Ok(None),
-        })
+        let limited = within(
+            &scaffold.sim,
+            SEAM_BUDGET,
+            left_runner
+                .machine
+                .list_folder(&scaffold.right.fingerprint(), &folder),
+        )
         .await?;
-        clear_budget(&right_runner.machine);
-        poll_until(&scaffold.sim, SEAM_BUDGET, || match throttled.state() {
-            TransferState::Finished { .. } => Ok(Some(())),
-            TransferState::Failed { failure } => Err(format!(
-                "a transfer released from the budget failed: {failure:?}"
-            )),
-            _ => Ok(None),
-        })
-        .await?;
-        if !sink.finished(&scaffold.left.fingerprint(), &budget_name) {
-            return Err("the sink does not hold the released transfer".to_owned());
+        if !matches!(
+            limited,
+            Err(FolderError::Limit {
+                retry_after: Some(wait)
+            }) if wait >= MIN_THROTTLE_WAIT
+        ) {
+            return Err(format!(
+                "a folder request past the in-flight budget answered {limited:?}"
+            ));
         }
+        clear_budget(&right_runner.machine);
+        within(
+            &scaffold.sim,
+            SEAM_BUDGET,
+            left_runner
+                .machine
+                .list_folder(&scaffold.right.fingerprint(), &folder),
+        )
+        .await?
+        .str_err()?;
         for _ in 0..8 {
             if !seed_outbound(&left_runner.machine, scaffold.right.fingerprint(), big) {
                 return Err("an outbound charge could not fill the in-flight budget".to_owned());
             }
         }
-        let sender_name = TransferName::new("tunnel-sender-budget").str_err()?;
-        let paused = left_runner
-            .machine
-            .offer(
-                &scaffold.right.fingerprint(),
-                sender_name.clone(),
-                offering.length,
-                offering.digest,
-            )
-            .str_err()?;
-        poll_until(&scaffold.sim, SEAM_BUDGET, || match paused.state() {
-            TransferState::Throttled { retry_after } => {
-                if retry_after < MIN_THROTTLE_WAIT {
-                    Err(format!("a sender budget wait was {retry_after:?}"))
-                } else {
-                    Ok(Some(()))
-                }
-            }
-            TransferState::Failed { failure } => Err(format!(
-                "a transfer past the sender budget failed: {failure:?}"
-            )),
-            _ => Ok(None),
-        })
+        let limited = within(
+            &scaffold.sim,
+            SEAM_BUDGET,
+            left_runner
+                .machine
+                .list_folder(&scaffold.right.fingerprint(), &folder),
+        )
         .await?;
-        clear_budget(&left_runner.machine);
-        poll_until(&scaffold.sim, SEAM_BUDGET, || match paused.state() {
-            TransferState::Finished { .. } => Ok(Some(())),
-            TransferState::Failed { failure } => Err(format!(
-                "a transfer released from the sender budget failed: {failure:?}"
-            )),
-            _ => Ok(None),
-        })
-        .await?;
-        if !sink.finished(&scaffold.left.fingerprint(), &sender_name) {
-            return Err("the sink does not hold the sender-released transfer".to_owned());
+        if !matches!(
+            limited,
+            Err(FolderError::Limit {
+                retry_after: Some(wait)
+            }) if wait >= MIN_THROTTLE_WAIT
+        ) {
+            return Err(format!(
+                "a folder answer past the in-flight budget answered {limited:?}"
+            ));
         }
+        clear_budget(&left_runner.machine);
+        within(
+            &scaffold.sim,
+            SEAM_BUDGET,
+            left_runner
+                .machine
+                .list_folder(&scaffold.right.fingerprint(), &folder),
+        )
+        .await?
+        .str_err()?;
         Ok(())
     })
 }

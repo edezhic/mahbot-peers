@@ -513,8 +513,8 @@ impl Recovery {
         self.pace(now, false);
     }
 
-    /// The count is kept, because a peer that keeps dropping a connection while the queue or the
-    /// transfer waits must not escape the bound by having it re-armed every time.
+    /// The count is kept, because a peer that keeps dropping a connection while the queue or a
+    /// folder operation waits must not escape the bound by having it re-armed every time.
     pub(crate) fn hurry_exhausted(&mut self, now: Instant) {
         self.pace(now, true);
     }

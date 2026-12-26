@@ -9,13 +9,11 @@ use std::sync::{Arc, Mutex};
 use aws_lc_rs::digest::{Context, SHA256};
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{
-    Digest, Folder, FolderDone, FolderEntry, FolderName, FolderPath, FolderRequest, FolderSink,
-    FolderSource, Held, Listings, Read, Settled, Stored, TransferOutcome,
+    Digest, FileOutcome, Folder, FolderDone, FolderEntry, FolderName, FolderPath, FolderRequest,
+    FolderSink, FolderSource, Held, Listings, Read, Settled, Stored,
 };
 
-const STEP: u64 = 64 * 1024;
-
-/// A function of the absolute offset alone, so a resumed transfer reads the same bytes.
+/// A function of the absolute offset alone, so a resumed read reads the same bytes.
 const fn byte_at(offset: u64) -> u8 {
     (offset.wrapping_mul(31).wrapping_add(7) & 0xff) as u8
 }
@@ -43,17 +41,6 @@ pub(crate) fn digest_of_context(context: Context) -> Digest {
 
 pub fn generated(length: u64) -> Vec<u8> {
     generated_at(0, length)
-}
-
-pub(crate) fn digest_generated(length: u64) -> Digest {
-    let mut context = Context::new(&SHA256);
-    let mut offset = 0u64;
-    while offset < length {
-        let step = STEP.min(length - offset);
-        context.update(&generated_at(offset, step));
-        offset += step;
-    }
-    digest_of_context(context)
 }
 
 pub(crate) fn generated_at(offset: u64, len: u64) -> Vec<u8> {
@@ -347,8 +334,8 @@ impl Folder for MemoryFolder {
         Some(digest)
     }
 
-    fn ended(&self, name: &FolderPath, outcome: TransferOutcome) -> Settled {
-        if outcome != TransferOutcome::Matched {
+    fn ended(&self, name: &FolderPath, outcome: FileOutcome) -> Settled {
+        if outcome != FileOutcome::Matched {
             self.partials().remove(name.as_str());
         }
         Settled::Done
@@ -409,7 +396,7 @@ pub struct MemorySink {
     files: Mutex<BTreeMap<String, Vec<u8>>>,
     partials: Mutex<BTreeMap<String, Partial>>,
     pub writes: AtomicUsize,
-    pub ended: Mutex<Vec<(String, TransferOutcome)>>,
+    pub ended: Mutex<Vec<(String, FileOutcome)>>,
     pub wrong_digest: AtomicUsize,
     refusing: AtomicBool,
 }
@@ -450,7 +437,7 @@ impl MemorySink {
         self.files().get(name).cloned()
     }
 
-    pub fn outcomes(&self, name: &str) -> Vec<TransferOutcome> {
+    pub fn outcomes(&self, name: &str) -> Vec<FileOutcome> {
         self.ended
             .lock()
             .expect("the fixture sink is not poisoned")
@@ -502,12 +489,12 @@ impl FolderSink for MemorySink {
         Some(digest)
     }
 
-    fn ended(&self, _peer: &Fingerprint, name: &FolderPath, outcome: TransferOutcome) -> Settled {
+    fn ended(&self, _peer: &Fingerprint, name: &FolderPath, outcome: FileOutcome) -> Settled {
         self.ended
             .lock()
             .expect("the fixture sink is not poisoned")
             .push((name.as_str().to_owned(), outcome));
-        if outcome != TransferOutcome::Matched {
+        if outcome != FileOutcome::Matched {
             self.partials().remove(name.as_str());
         }
         Settled::Done

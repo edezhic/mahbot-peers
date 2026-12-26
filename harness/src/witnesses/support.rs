@@ -10,7 +10,6 @@ use mahbot_peers::internals::beacon::{
     Handle, Introduction, Session, Tunnel, handle_of, handles_for,
 };
 use mahbot_peers::internals::identity::PeerId;
-pub(crate) use mahbot_peers::internals::peer::TRANSFER_WAIT;
 #[cfg(unix)]
 pub(crate) use mahbot_peers::internals::peer::pair::PAIR_RECORD_PAUSE;
 use mahbot_peers::internals::peer::presence::open as open_presence;

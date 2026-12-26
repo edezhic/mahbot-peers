@@ -93,8 +93,7 @@ impl Insecurity {
 
     /// Write the file-error form `"{path} {fault}: {fact}"`, then the repair command when the rule
     /// has one. The command names the path: one with "it" in place of a path is not runnable.
-    /// `RootRefusal` prefixes its own words to this form; `SinkError` keeps its own remedy tail
-    /// because its format omits [`Self::fault`].
+    /// `RootRefusal` prefixes its own words to this form.
     pub(crate) fn write_finding(&self, f: &mut fmt::Formatter<'_>, path: &Path) -> fmt::Result {
         write!(f, "{} {}: {self}", path.display(), self.fault())?;
         match self.remedy(path) {

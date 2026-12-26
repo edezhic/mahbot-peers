@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use mahbot_peers::identity::PeerId;
 use mahbot_peers::internals::peer::audit::{
-    MAX_ENTRY_BYTES, MAX_FILE_BYTES, PEER_BUDGET, PERSON_BUDGET,
+    MAX_ENTRY_BYTES, MAX_LOG_BYTES, PEER_BUDGET, PERSON_BUDGET,
 };
 use mahbot_peers::internals::peer::refusal_step;
 use mahbot_peers::internals::peer::rights;
@@ -15,11 +15,17 @@ use mahbot_peers::internals::peer::{
     PersonName, Question, RecordError, RecordMalformed, Refusal, Rights, RightsError, Speaker,
     Standing, Step, Timestamp,
 };
-use mahbot_peers::peer::{DefaultAct, Restored};
+use mahbot_peers::peer::{
+    DefaultAct, Floor, Folder, FolderError, FolderName, FolderPath, Restored,
+};
 
 use crate::clock::block_on;
+use crate::folders::{BytesSource, MemoryFolder, digest_of};
 use crate::machine::Machine;
-use crate::sim::{Sim, poll_until};
+use crate::messages::Collected;
+use crate::pairing;
+use crate::runner::Supplies;
+use crate::sim::{Sim, poll_until, within};
 
 use super::peer::NOW;
 use super::support::{
@@ -731,6 +737,84 @@ pub(crate) fn the_hosts_floor_refuses_a_granted_right_and_the_grant_stays() -> R
             return Err(format!(
                 "a capability with no right refused as {no_right}, not for want of a right"
             ));
+        }
+        // The floor is asked which permission is at stake: it allows messages and refuses files.
+        let scaffold = pairing::scaffold()?;
+        let folder = MemoryFolder::new();
+        let deliveries = Collected::new();
+        let words = "this machine takes no files";
+        let floor: Arc<dyn Floor> = Arc::new(|_: &Pair, capability: Capability| {
+            (capability == Capability::PUT_FILES).then(|| words.to_owned())
+        });
+        let right_supplies = Supplies {
+            floor,
+            deliveries: Some(Arc::clone(&deliveries) as Arc<dyn mahbot_peers::peer::Deliveries>),
+            folders: vec![(
+                FolderName::new("shared").str_err()?,
+                Arc::clone(&folder) as Arc<dyn Folder>,
+            )],
+            ..Supplies::default()
+        };
+        let (left_runner, right_runner) =
+            pairing::paired(&scaffold, Supplies::default(), right_supplies).await?;
+        let right_pair = Pair::new(
+            scaffold.left.fingerprint(),
+            &Label::new(pairing::RIGHT_ASSISTANT).str_err()?,
+        );
+        right_runner
+            .machine
+            .rights()
+            .grant(&right_pair, Capability::PUT_FILES, person("egor")?, None)
+            .str_err()?;
+        left_runner
+            .machine
+            .send(&scaffold.right.fingerprint(), b"a word the floor allows")
+            .str_err()?;
+        poll_until(&scaffold.sim, Duration::from_secs(60), || {
+            Ok((!deliveries.deliveries().is_empty()).then_some(()))
+        })
+        .await?;
+        let folder_name = FolderName::new("shared").str_err()?;
+        let file_name = FolderPath::new("a-file").str_err()?;
+        let refused_write = within(
+            &scaffold.sim,
+            Duration::from_secs(60),
+            left_runner.machine.write_file(
+                &scaffold.right.fingerprint(),
+                &folder_name,
+                file_name,
+                BytesSource::new(b"x".to_vec()),
+                1,
+                digest_of(b"x"),
+            ),
+        )
+        .await?;
+        if !matches!(
+            refused_write,
+            Err(FolderError::RefusedByPeer {
+                step: Step::Floor,
+                ..
+            })
+        ) {
+            return Err(format!(
+                "a folder write the floor refuses answered {refused_write:?}"
+            ));
+        }
+        let entries = right_runner.machine.audit().entries().str_err()?;
+        if !entries.iter().any(|entry| {
+            matches!(
+                &entry.act,
+                Act::Refused {
+                    capability,
+                    refusal,
+                    ..
+                } if *capability == Capability::PUT_FILES && refusal_step(refusal) == Step::Floor
+            )
+        }) {
+            return Err(
+                "the floor's refusal of a folder write was not recorded naming the permission and the step"
+                    .to_owned(),
+            );
         }
         Ok(())
     })
@@ -2411,21 +2495,21 @@ pub(crate) fn a_torn_tail_past_the_cap_is_cut_before_the_cap_is_judged() -> Resu
                 None,
             )
             .str_err()?;
-        fill_log(&machine, MAX_FILE_BYTES)?;
+        fill_log(&machine, MAX_LOG_BYTES)?;
         let storage = machine.storage();
         let before = storage.read_audit().map_err(io_error)?.len() as u64;
-        if before > MAX_FILE_BYTES {
+        if before > MAX_LOG_BYTES {
             return Err("the fill took the log past its cap".to_owned());
         }
         // A write that stopped inside its body: a length word naming one byte more than the room
         // that was left.
-        let room = MAX_FILE_BYTES - before;
+        let room = MAX_LOG_BYTES - before;
         let claim = u32::try_from(room + 1).unwrap_or(u32::MAX);
         let mut torn = storage.read_audit().map_err(io_error)?;
         torn.extend_from_slice(&claim.to_be_bytes());
         torn.extend(std::iter::repeat_n(0u8, usize::try_from(room).unwrap_or(0)));
         storage.write_audit(&torn).map_err(io_error)?;
-        if (storage.read_audit().map_err(io_error)?.len() as u64) <= MAX_FILE_BYTES {
+        if (storage.read_audit().map_err(io_error)?.len() as u64) <= MAX_LOG_BYTES {
             return Err("the torn write did not take the log past its cap".to_owned());
         }
         let log = machine.audit()?;
@@ -2434,7 +2518,7 @@ pub(crate) fn a_torn_tail_past_the_cap_is_cut_before_the_cap_is_judged() -> Resu
             return Err("the repaired log holds no entry".to_owned());
         }
         let after = storage.read_audit().map_err(io_error)?.len() as u64;
-        if after > MAX_FILE_BYTES {
+        if after > MAX_LOG_BYTES {
             return Err(format!("the repaired log still holds {after} bytes"));
         }
         Ok(())

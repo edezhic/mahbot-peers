@@ -12,7 +12,10 @@ use mahbot_peers::internals::identity::PublicKey;
 use mahbot_peers::internals::net::{self, DEFAULT_IDLE_TIMEOUT, Transport, TransportError};
 use mahbot_peers::internals::peer::{ACCEPT_IN_FLIGHT, KEEPER_SETTLE};
 use mahbot_peers::internals::tls::{ALPN, PeerPolicy};
+use mahbot_peers::peer::FILE_CHUNK;
 use quinn::AsyncUdpSocket;
+
+use crate::raw::{BLOCKED, BUDGET, accept_raw, accepted, fill, raw_connection};
 
 use super::support::{StrErr, io_error, round_trip};
 
@@ -427,8 +430,84 @@ pub(crate) fn the_pending_queue_is_bounded() -> Result<(), String> {
                 net::MAX_PENDING_INCOMING
             ));
         }
+        buffer_bound(&sim).await?;
+        streams_only(&sim).await?;
         Ok(())
     })
+}
+
+/// How far past its own window a stream may accept before the transport has not bounded it.
+const STREAM_SLACK: u64 = 256 * 1024;
+
+/// The same for the connection window, which every stream on one connection draws on.
+const CONNECTION_SLACK: u64 = 1024 * 1024;
+
+/// The transport bounds what a peer can buffer to the windows it advertises.
+async fn buffer_bound(sim: &Sim) -> Result<(), String> {
+    let (client, server) = sim.trusting_pair().map_err(io_error)?;
+    let (accepting, _first) = accept_raw(&server)?;
+    let connection = raw_connection(sim, &client, &server).await?;
+    let mut streams = Vec::new();
+    // One more stream than the connection window holds, so the last one cannot take a byte until
+    // the others drain; filling 8192 streams would measure the same bound far slower.
+    let fill_streams = (net::MAX_BUFFERED_BYTES / net::MAX_STREAM_BYTES) + 1;
+    for _ in 0..fill_streams {
+        let opened = within(sim, BUDGET, connection.open_bi()).await?.str_err()?;
+        streams.push(opened);
+    }
+    let chunk = vec![0x5a; FILE_CHUNK];
+    let mut most = 0u64;
+    let mut total = 0u64;
+    for (mut send, _recv) in streams {
+        let accepted = fill(sim, &mut send, &chunk).await;
+        most = most.max(accepted);
+        total = total.saturating_add(accepted);
+    }
+    let stream_bound =
+        u64::try_from(net::MAX_STREAM_BYTES).expect("eight mebibytes fit a u64") + STREAM_SLACK;
+    if most > stream_bound {
+        return Err(format!(
+            "one stream took {most} bytes, more than the {} its window advertises and the \
+             {STREAM_SLACK} of slack the case allows",
+            net::MAX_STREAM_BYTES
+        ));
+    }
+    let connection_bound = u64::try_from(net::MAX_BUFFERED_BYTES)
+        .expect("the connection window fits a u64")
+        + CONNECTION_SLACK;
+    if total > connection_bound {
+        return Err(format!(
+            "the streams took {total} bytes together, more than the {} the connection's window \
+             advertises and the {CONNECTION_SLACK} of slack the case allows",
+            net::MAX_BUFFERED_BYTES
+        ));
+    }
+    if most == 0 {
+        return Err("no stream took a byte: the case measured nothing".to_owned());
+    }
+    accepting.abort();
+    Ok(())
+}
+
+/// The pair's connection advertises only what it serves: no datagrams and no unidirectional stream.
+async fn streams_only(sim: &Sim) -> Result<(), String> {
+    let (client, server) = sim.trusting_pair().map_err(io_error)?;
+    let (accepting, handoff) = accept_raw(&server)?;
+    let connection = raw_connection(sim, &client, &server).await?;
+    if let Some(size) = connection.max_datagram_size() {
+        return Err(format!(
+            "the pair's connection advertises a {size}-byte datagram it never reads"
+        ));
+    }
+    if within(sim, BLOCKED, connection.open_uni()).await.is_ok() {
+        return Err(
+            "the pair's connection opened a unidirectional stream it never reads".to_owned(),
+        );
+    }
+    let live = accepted(sim, &handoff).await?;
+    within(sim, BUDGET, round_trip(&connection, &live)).await??;
+    accepting.abort();
+    Ok(())
 }
 
 /// Neither configuration offers resumption and the server sends no tickets: a resumed session

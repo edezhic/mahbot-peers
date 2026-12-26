@@ -13,7 +13,7 @@ use mahbot_peers::peer::Transport;
 use mahbot_peers::peer::{
     BeaconConfig, Binding, Deliveries, Executor, Floor, Folder, FolderName, FolderSink, Limits,
     Listings, Machine as Seam, MachineConfig, MachineState, Moment, NoFloor, Peer, PeerState,
-    Refusal, Runtime, Sink, Source, StreamHandler,
+    Refusal, Runtime, StreamHandler,
 };
 use quinn::AsyncUdpSocket;
 
@@ -155,8 +155,6 @@ impl Runner {
         let Supplies {
             floor,
             deliveries,
-            source,
-            sink,
             folders,
             fetch_sinks,
             streams,
@@ -180,12 +178,6 @@ impl Runner {
         }
         if let Some(deliveries) = deliveries {
             config = config.deliveries(deliveries);
-        }
-        if let Some(source) = source {
-            config = config.source(source);
-        }
-        if let Some(sink) = sink {
-            config = config.sink(sink);
         }
         for (name, folder) in folders {
             config = config.folder(name, folder);
@@ -377,8 +369,6 @@ impl Drop for Runner {
 pub struct Supplies {
     pub floor: Arc<dyn Floor>,
     pub deliveries: Option<Arc<dyn Deliveries>>,
-    pub source: Option<Arc<dyn Source>>,
-    pub sink: Option<Arc<dyn Sink>>,
     pub folders: Vec<(FolderName, Arc<dyn Folder>)>,
     pub fetch_sinks: Vec<(FolderName, Arc<dyn FolderSink>)>,
     pub streams: Option<Arc<dyn StreamHandler>>,
@@ -390,8 +380,6 @@ impl Default for Supplies {
         Self {
             floor: Arc::new(mahbot_peers::peer::NoFloor),
             deliveries: Some(Collected::new()),
-            source: None,
-            sink: None,
             folders: Vec::new(),
             fetch_sinks: Vec::new(),
             streams: None,

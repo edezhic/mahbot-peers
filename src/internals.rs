@@ -149,13 +149,6 @@ pub mod peer {
         Recovery, StopCause,
     };
     pub use crate::peer::rights::decision::{Decision, Question, Speaker};
-    pub use crate::peer::transfer::{
-        MAX_PUBLISHED_NAMES, MAX_TRANSFER_RESUMES, Offering, TRANSFER_CHUNK, TRANSFER_STALL,
-        TRANSFER_START_WINDOW, TRANSFER_THROTTLE_CAP, TRANSFER_WAIT, UNFINISHED_DIR,
-    };
-    pub const SILENT_OFFERS: u32 = crate::peer::transfer::SILENT_OFFERS;
-    pub const TRANSFER_ANSWER_BUDGET: std::time::Duration =
-        crate::peer::transfer::TRANSFER_ANSWER_BUDGET;
     pub use crate::peer::*;
 
     /// `.record` files whose name is not a peer id, as the store's listing reports them.
@@ -399,7 +392,7 @@ pub mod peer {
     }
 
     pub mod audit {
-        pub use crate::peer::audit::{MAX_FILE_BYTES, PEER_BUDGET, PERSON_BUDGET, Removed};
+        pub use crate::peer::audit::{MAX_LOG_BYTES, PEER_BUDGET, PERSON_BUDGET, Removed};
 
         pub const HEADER_LEN: usize = crate::peer::audit::HEADER_LEN;
 
@@ -606,90 +599,6 @@ pub mod peer {
         #[must_use]
         pub const fn audit(rights: &Rights) -> &AuditLog {
             rights.audit()
-        }
-    }
-
-    pub mod transfer {
-        use std::sync::Arc;
-
-        use quinn::Runtime;
-
-        use crate::peer::audit::AuditLog;
-        use crate::peer::moment::Moment;
-        use crate::peer::record::RecordStore;
-        use crate::peer::rights::Floor;
-        use crate::peer::transfer::{Sink, Transfers};
-
-        #[must_use]
-        pub fn open(
-            records: RecordStore,
-            audit: AuditLog,
-            floor: Arc<dyn Floor>,
-            moment: Arc<dyn Moment>,
-            sink: Option<Arc<dyn Sink>>,
-            runtime: Arc<dyn Runtime>,
-        ) -> Transfers {
-            Transfers::open(
-                records,
-                audit,
-                floor,
-                moment,
-                sink,
-                runtime,
-                Arc::new(crate::peer::budget::Budget::new()),
-            )
-        }
-
-        pub fn send(
-            transfers: &Arc<Transfers>,
-            connections: &Arc<crate::peer::connect::Connections>,
-            endpoint: &quinn::Endpoint,
-            peer: &crate::identity::Fingerprint,
-            offering: crate::peer::transfer::Offering,
-        ) -> Result<crate::peer::transfer::Transfer, crate::peer::transfer::TransferError> {
-            transfers.send(connections, endpoint, peer, offering)
-        }
-
-        #[expect(
-            clippy::too_many_arguments,
-            reason = "one argument per fact a seeded transfer holds"
-        )]
-        pub fn seed_running(
-            transfers: &Arc<Transfers>,
-            peer: crate::identity::Fingerprint,
-            name: crate::peer::transfer::TransferName,
-            pair: &crate::peer::access::Pair,
-            right: &crate::peer::access::Right,
-            length: u64,
-            digest: crate::peer::transfer::Digest,
-            now: crate::peer::record::Timestamp,
-        ) {
-            transfers.seed_running(peer, name, pair.clone(), right.clone(), length, digest, now);
-        }
-
-        pub fn seed_starts(
-            transfers: &Arc<Transfers>,
-            peer: &crate::identity::Fingerprint,
-            now: crate::peer::record::Timestamp,
-        ) {
-            transfers.seed_starts(peer, now);
-        }
-
-        pub fn seed_resumes(
-            transfers: &Arc<Transfers>,
-            peer: &crate::identity::Fingerprint,
-            now: crate::peer::record::Timestamp,
-            used: u32,
-        ) {
-            transfers.seed_resumes(peer, now, used);
-        }
-
-        pub fn seed_outgoing(
-            transfers: &Arc<Transfers>,
-            peer: crate::identity::Fingerprint,
-            names: Vec<crate::peer::transfer::TransferName>,
-        ) {
-            transfers.seed_outgoing(peer, names);
         }
     }
 

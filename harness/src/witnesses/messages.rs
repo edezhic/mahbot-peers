@@ -15,14 +15,17 @@ use mahbot_peers::internals::peer::{
     MESSAGE_WINDOW, Message, MessageError, MessageMalformed, NoFloor, Pair, Question, QueueState,
     RECOVERY_DIALS, Refusal, RefusedReason, Speaker, TAKEN_RETENTION, Timestamp,
 };
-use mahbot_peers::peer::{MAX_TAKEN, MIN_THROTTLE_WAIT};
+use mahbot_peers::peer::{Folder, FolderName, MAX_TAKEN, MIN_THROTTLE_WAIT};
 use quinn::Connection;
 
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::connect::TrustSet;
+use crate::folders::MemoryFolder;
 use crate::machine::Machine;
 use crate::messages::{Messaging, NOW, wait_for, wait_for_refused, wait_throttled};
+use crate::pairing;
+use crate::runner::Supplies;
 use crate::sim::{Sim, within};
 
 use super::connection::Managed;
@@ -1853,6 +1856,87 @@ pub(crate) fn a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot
             return Err(format!(
                 "the service's ending does not name {record}: `{text}`"
             ));
+        }
+        // A folder stream task's decision outlives its round: a deferred record fault from an
+        // earlier round does not end the service, while a damaged audit log's folder decision does.
+        let scaffold = pairing::scaffold()?;
+        let folder = FolderName::new("shared").str_err()?;
+        let right_supplies = Supplies {
+            folders: vec![(folder.clone(), MemoryFolder::new() as Arc<dyn Folder>)],
+            ..Supplies::default()
+        };
+        let (left_runner, right_runner) =
+            pairing::paired(&scaffold, Supplies::default(), right_supplies).await?;
+        let right_pair = pair(&scaffold.left, &label(pairing::RIGHT_ASSISTANT)?);
+        right_runner
+            .machine
+            .rights()
+            .grant(&right_pair, Capability::TAKE_FILES, person("egor")?, None)
+            .str_err()?;
+        scaffold
+            .right
+            .storage()
+            .set_audit_mode(0o400)
+            .map_err(io_error)?;
+        let _first = within(
+            &scaffold.sim,
+            Duration::from_secs(60),
+            left_runner
+                .machine
+                .list_folder(&scaffold.right.fingerprint(), &folder),
+        )
+        .await
+        .map_err(|error| format!("first folder request: {error}"))?;
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        if right_runner.any_ended() {
+            return Err(
+                "an audit log the operating system will not write ended the receiving service \
+                 instead of being retried"
+                    .to_owned(),
+            );
+        }
+        scaffold
+            .right
+            .storage()
+            .set_audit_mode(0o600)
+            .map_err(io_error)?;
+        scaffold
+            .right
+            .storage()
+            .write_audit(b"not an audit")
+            .map_err(io_error)?;
+        let second = within(
+            &scaffold.sim,
+            Duration::from_secs(60),
+            left_runner
+                .machine
+                .list_folder(&scaffold.right.fingerprint(), &folder),
+        )
+        .await
+        .map_err(|error| format!("second folder request: {error}"))?;
+        if !matches!(
+            &second,
+            Err(mahbot_peers::peer::FolderError::Unauthorised { .. })
+        ) {
+            return Err(format!("second folder request answered {second:?}"));
+        }
+        let ending = within(
+            &scaffold.sim,
+            Duration::from_secs(60),
+            right_runner.wait_end(),
+        )
+        .await
+        .map_err(|error| format!("waiting for the runner: {error}"))?;
+        let Some(refusal) = ending else {
+            return Err(
+                "the receiving service did not end on the folder layer's audit decision".to_owned(),
+            );
+        };
+        let text = refusal.to_string();
+        if !text.contains("audit") {
+            return Err(format!("the refusal does not name the audit log: `{text}`"));
         }
         Ok(())
     })

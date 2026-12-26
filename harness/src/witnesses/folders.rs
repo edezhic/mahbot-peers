@@ -13,14 +13,15 @@ use mahbot_peers::internals::peer::streams::{
     clear_live_streams, seed_inbound_stream, seed_outbound_stream,
 };
 use mahbot_peers::peer::{
-    Act, ActionAnswer, ActionId, Capability, ChangeKind, Digest, Fetched, FileRead, Folder,
-    FolderChange, FolderConfigError, FolderEntry, FolderError, FolderName, FolderNameError,
+    Act, ActionAnswer, ActionId, Capability, ChangeKind, Digest, Fetched, FileOutcome, FileRead,
+    Folder, FolderChange, FolderConfigError, FolderEntry, FolderError, FolderName, FolderNameError,
     FolderPath, FolderPathError, FolderRequest, FolderSink, FolderSource, FolderWatch, Limits,
-    Listings, MAX_FETCH_DESTINATIONS, MAX_FILE_READ_BYTES, MAX_FOLDER_COMPONENT_BYTES,
-    MAX_FOLDER_ENTRIES, MAX_FOLDER_LISTING_BYTES, MAX_FOLDER_NAME_BYTES, MAX_FOLDER_PATH_BYTES,
-    MAX_FOLDERS, MAX_IN_FLIGHT_BYTES, MAX_LIVE_STREAMS, MAX_TRANSFER_BYTES, MAX_WATCH_QUEUE,
-    MAX_WATCHES, MIN_THROTTLE_WAIT, MachineError, OnStale, Pair, PersonName, Read, Recovery,
-    Refusal, Retry, Step, Stream, StreamError, StreamHandler, TransferOutcome, Transport,
+    Listings, MAX_FETCH_DESTINATIONS, MAX_FILE_BYTES, MAX_FILE_READ_BYTES,
+    MAX_FOLDER_COMPONENT_BYTES, MAX_FOLDER_ENTRIES, MAX_FOLDER_LISTING_BYTES,
+    MAX_FOLDER_NAME_BYTES, MAX_FOLDER_PATH_BYTES, MAX_FOLDERS, MAX_IN_FLIGHT_BYTES,
+    MAX_LIVE_STREAMS, MAX_WATCH_QUEUE, MAX_WATCHES, MIN_THROTTLE_WAIT, MachineError, OnStale, Pair,
+    PersonName, Read, Recovery, Refusal, Retry, Step, Stream, StreamError, StreamHandler,
+    Transport,
 };
 
 use crate::actions::Executions;
@@ -1112,7 +1113,7 @@ pub(crate) fn folder_bounds_hold() -> Result<(), String> {
         duo.grant(Capability::PUT_FILES)?;
         duo.grant(Capability::TAKE_FILES)?;
         let name = path("huge.bin")?;
-        let too_big = MAX_TRANSFER_BYTES + 1;
+        let too_big = MAX_FILE_BYTES + 1;
         let written = duo
             .write_file(
                 &folder_name(),
@@ -1324,8 +1325,7 @@ pub(crate) fn fetch_stale_partial_refuses_or_restarts() -> Result<(), String> {
             return Err("a restarted fetch did not land the file".to_owned());
         }
         let outcomes = duo.left_sink.outcomes("big.bin");
-        if !outcomes.contains(&TransferOutcome::Unfinished)
-            || !outcomes.contains(&TransferOutcome::Matched)
+        if !outcomes.contains(&FileOutcome::Unfinished) || !outcomes.contains(&FileOutcome::Matched)
         {
             return Err(format!("the restart's sink outcomes were {outcomes:?}"));
         }
@@ -1350,7 +1350,7 @@ pub(crate) fn fetch_verifies_the_digest() -> Result<(), String> {
         if !duo
             .left_sink
             .outcomes("bad.bin")
-            .contains(&TransferOutcome::Mismatched)
+            .contains(&FileOutcome::Mismatched)
         {
             return Err("the sink was not told the digest mismatched".to_owned());
         }
@@ -1608,7 +1608,7 @@ pub(crate) fn stream_without_supply_is_unsupplied() -> Result<(), String> {
     })
 }
 
-pub(crate) fn folder_write_without_streams_or_sink_is_served() -> Result<(), String> {
+pub(crate) fn folder_write_without_streams_is_served() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, false).await?;
         duo.grant(Capability::PUT_FILES)?;

@@ -1043,7 +1043,7 @@ impl Connections {
         });
     }
 
-    /// Something wants `peer` up now — a message waiting, a transfer starting — so a waiting or
+    /// Something wants `peer` up now — a message waiting, a folder operation starting — so a waiting or
     /// exhausted episode's next dial is pulled forward, but never closer than the floor; it dials
     /// nothing itself, and a record fault keeps its own backoff.
     pub(crate) fn hurry(&self, peer: &PeerId) {

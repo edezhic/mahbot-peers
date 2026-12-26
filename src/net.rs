@@ -44,11 +44,11 @@ pub fn refusal(error: &quinn::ConnectionError) -> Option<Refusal> {
 /// so one stalled stream holds at most an eighth of it and cannot starve the rest.
 pub const MAX_BUFFERED_BYTES: usize = 64 * 1024 * 1024;
 
-/// The per-stream credit a transfer draws on: eight mebibytes is one round trip at 50 MB/s.
+/// The per-stream credit a folder operation draws on: eight mebibytes is one round trip at 50 MB/s.
 pub const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
 
-/// Enough for every service ceiling at once: 1024 transfers and 1024 watches together with room
-/// for raw streams, folder operations, messages, actions and listings.
+/// Enough for every service ceiling at once: 1024 live byte streams and 1024 watches together with
+/// room for folder operations, messages, actions and listings.
 pub const MAX_STREAMS: u32 = 8192;
 
 const _: () = assert!(
@@ -61,8 +61,8 @@ const _: () = assert!(
 );
 const _: () = assert!(
     MAX_STREAMS as usize
-        >= crate::peer::transfer::MAX_RUNNING_TRANSFERS + crate::peer::folder::MAX_WATCHES,
-    "the stream limit must admit the transfer and watch ceilings together"
+        >= crate::peer::streams::MAX_LIVE_STREAMS + crate::peer::folder::MAX_WATCHES,
+    "the stream limit must admit the live-stream and watch ceilings together"
 );
 
 /// The most unauthenticated connection attempts the endpoint queues at once; past it quinn drops a

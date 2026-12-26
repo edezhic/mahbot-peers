@@ -18,5 +18,4 @@ mod root;
 pub mod runner;
 pub mod sim;
 pub mod streams;
-pub mod transfers;
 pub mod witnesses;

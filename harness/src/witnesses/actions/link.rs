@@ -1062,7 +1062,7 @@ async fn large_action(sim: &Sim, ready: &Ready, route: &str, slow: bool) -> Resu
     ready.serve_main();
     let ran = if slow {
         // Four seconds each way keeps the first bytes inside the shared prefix budget and makes
-        // the four-mebibyte transfer outlast the shared request budget.
+        // the four-mebibyte exchange outlast the shared request budget.
         sim.link()
             .set_plan(FaultPlan::Latency(Duration::from_secs(4)));
         let started = sim.clock().elapsed();
