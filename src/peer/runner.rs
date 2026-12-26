@@ -24,9 +24,8 @@ use crate::peer::budget::Budget;
 use crate::peer::connect::{Connections, MACHINE_GONE_CAUSE, OwnedConnection, RecordFault};
 use crate::peer::file::Digest;
 use crate::peer::folder::{
-    Fetched, FileRead, Folder, FolderChange, FolderConfigError, FolderEntry, FolderError,
-    FolderName, FolderPath, FolderSink, FolderSource, FolderWatch, Folders, MAX_FETCH_DESTINATIONS,
-    MAX_FOLDERS, OnStale,
+    Fetched, FileRead, Folder, FolderConfigError, FolderEntry, FolderError, FolderName, FolderPath,
+    FolderSink, FolderSource, Folders, MAX_FETCH_DESTINATIONS, MAX_FOLDERS, OnStale,
 };
 use crate::peer::held::HeldRight;
 use crate::peer::inbox::Inbox;
@@ -1142,12 +1141,6 @@ impl Machine {
 
     #[must_use]
     #[cfg_attr(not(feature = "internals"), allow(dead_code))]
-    pub(crate) fn folders(&self) -> &Arc<Folders> {
-        &self.inner.folders
-    }
-
-    #[must_use]
-    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
     pub(crate) fn streams(&self) -> &Arc<Streams> {
         &self.inner.streams
     }
@@ -1410,29 +1403,6 @@ impl Machine {
                 on_stale,
             )
             .await
-    }
-
-    /// Watch `peer`'s folder named `folder` while the connection lives; changes are delivered by
-    /// the handle.
-    pub async fn watch_folder(
-        &self,
-        peer: &Fingerprint,
-        folder: &FolderName,
-    ) -> Result<FolderWatch, FolderError> {
-        self.inner
-            .folders
-            .watch(&self.inner.connections, &self.inner.endpoint, peer, folder)
-            .await
-    }
-
-    /// Report a change to this machine's exposed folder named `folder`; every open watch of that
-    /// folder is told. An unknown folder is [`FolderError::UnknownFolder`].
-    pub fn folder_changed(
-        &self,
-        folder: &FolderName,
-        change: &FolderChange,
-    ) -> Result<(), FolderError> {
-        self.inner.folders.announce(folder, change)
     }
 }
 

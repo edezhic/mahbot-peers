@@ -602,24 +602,6 @@ pub mod peer {
         }
     }
 
-    pub mod folder {
-        use crate::identity::PeerId;
-        use crate::peer::access::Pair;
-        use crate::peer::folder::FolderName;
-        use crate::peer::runner::Machine;
-
-        /// Fill one live watch without a stream; the ceiling witness uses it to reach the bound.
-        #[must_use]
-        pub fn seed_live_watch(
-            machine: &Machine,
-            peer: PeerId,
-            folder: FolderName,
-            pair: Pair,
-        ) -> bool {
-            machine.folders().seed_live_watch(peer, folder, pair)
-        }
-    }
-
     pub mod streams {
         use crate::identity::PeerId;
         use crate::peer::runner::Machine;

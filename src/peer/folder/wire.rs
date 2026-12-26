@@ -1,17 +1,14 @@
-//! Request `mahbot-peer-folder-request`, answer `mahbot-peer-folder-answer`, event
-//! `mahbot-peer-folder-event`.
+//! Request `mahbot-peer-folder-request`, answer `mahbot-peer-folder-answer`.
 //! Layout: magic, one form byte, body length u32 big-endian, then `[tag][len u16][body]` fields.
 //! Request tags `0x01` op, `0x02` name, `0x03` to, `0x04` offset, `0x05` length, `0x06` digest,
-//! `0x07` want, `0x08` folder; ops are a closed set from `1` list to `10` list-folders.
+//! `0x07` want, `0x08` folder; ops are a closed set from `1` list to `10` list-folders, with `8`
+//! retired.
 //! Answer tags `0x01` status, `0x02` step, `0x03` retry seconds, `0x04` one listing entry
 //! (`0x01` name, `0x02` size, `0x03` digest), `0x05` raw bytes, `0x06` eof, `0x07` offset,
 //! `0x08` length, `0x09` digest, `0x0a` one folder name, `0x0b` retry (a refusal carries both
 //! `0x02` step and `0x0b` retry, and an unauthorised answer carries `0x0b`); statuses are a
-//! closed set from `1` allowed to `20` refused-by-product.
-//! Event tags `0x01` kind (`1` change, `2` end), `0x02` name, `0x03` change (`1` changed,
-//! `2` removed, `3` renamed), `0x04` to, `0x05` reason, `0x06` moment in whole seconds, `0x07`
-//! retry (an unauthorised end carries it).
-//! A tag, op, status or reason this build does not write is refused, never guessed.
+//! closed set from `2` refused to `20` refused-by-product, with `1` retired.
+//! A tag, op or status this build does not write is refused, never guessed.
 //! A read's bytes, a listing's entries and a folder-name list repeat their field: one
 //! `[tag][len u16]` field cannot hold a read's bound, so the reader joins repeated byte fields
 //! and collects repeated entry and folder-name fields.
@@ -20,15 +17,14 @@ use std::time::Duration;
 
 use crate::peer::MIN_THROTTLE_WAIT;
 use crate::peer::file::Digest;
-use crate::peer::record::Timestamp;
 use crate::peer::refusal::Step;
 use crate::peer::stream::FRAME_HEADER_BYTES;
 use crate::peer::tlv;
 use crate::retry::Retry;
 
 use super::{
-    ChangeKind, FOLDER_THROTTLE_CAP, FolderChange, FolderEntry, FolderName, FolderPath,
-    MAX_FILE_READ_BYTES, MAX_FOLDER_ENTRIES, MAX_FOLDER_LISTING_BYTES, MAX_FOLDERS,
+    FOLDER_THROTTLE_CAP, FolderEntry, FolderName, FolderPath, MAX_FILE_READ_BYTES,
+    MAX_FOLDER_ENTRIES, MAX_FOLDER_LISTING_BYTES, MAX_FOLDERS,
 };
 
 /// What the inbox tells a folder request from a message, an action, a listing or a byte stream.
@@ -36,12 +32,8 @@ pub(crate) const REQUEST_MAGIC: &[u8] = b"mahbot-peer-folder-request";
 
 pub(super) const ANSWER_MAGIC: &[u8] = b"mahbot-peer-folder-answer";
 
-pub(super) const EVENT_MAGIC: &[u8] = b"mahbot-peer-folder-event";
-
 // A request's magic must fit whole in the `stream::PREFIX_BYTES` prefix the inbox reads.
 const _: () = assert!(REQUEST_MAGIC.len() < crate::peer::stream::PREFIX_BYTES);
-
-pub(super) const EVENT_HEADER_BYTES: usize = EVENT_MAGIC.len() + FRAME_HEADER_BYTES;
 
 /// The most bytes one request frame may have: two bounded paths and every small field.
 pub(super) const REQUEST_CAP: usize = 4096;
@@ -69,9 +61,6 @@ pub(super) const FOLDERS_ANSWER_CAP: usize = ANSWER_MAGIC.len()
     + tlv::HEADER_BYTES
     + 1;
 
-/// The most bytes one event frame may have: a rename names two paths at their bound.
-pub(super) const EVENT_CAP: usize = 4096;
-
 // A field's length is a `u16`, and a path travels as one field.
 const _: () = assert!(super::MAX_FOLDER_PATH_BYTES <= u16::MAX as usize);
 // A request holds every field at its largest: a folder name, two paths, two eight-byte numbers,
@@ -88,11 +77,6 @@ const _: () = assert!(
         + 32
         + 4
         <= REQUEST_CAP
-);
-// An event holds at most a rename's two paths and every small field.
-const _: () = assert!(
-    EVENT_HEADER_BYTES + 6 * tlv::HEADER_BYTES + 2 + 2 * super::MAX_FOLDER_PATH_BYTES + 8
-        <= EVENT_CAP
 );
 // A full listing answer is its magic, header, status field and the listing's own bytes.
 const _: () = assert!(
@@ -140,7 +124,6 @@ mod op {
     pub const DELETE: u8 = 5;
     pub const RENAME: u8 = 6;
     pub const FETCH: u8 = 7;
-    pub const WATCH: u8 = 8;
     pub const FETCH_START: u8 = 9;
     pub const LIST_FOLDERS: u8 = 10;
 }
@@ -161,7 +144,6 @@ mod answer_tag {
 
 /// Closed set: a status this build does not write is refused, never guessed.
 mod status {
-    pub const ALLOWED: u8 = 1;
     pub const REFUSED: u8 = 2;
     pub const LISTING: u8 = 3;
     pub const READ: u8 = 4;
@@ -181,37 +163,6 @@ mod status {
     pub const FOLDERS: u8 = 18;
     pub const UNKNOWN_FOLDER: u8 = 19;
     pub const PRODUCT_REFUSED: u8 = 20;
-}
-
-mod event_tag {
-    pub const KIND: u8 = 0x01;
-    pub const NAME: u8 = 0x02;
-    pub const CHANGE: u8 = 0x03;
-    pub const TO: u8 = 0x04;
-    pub const REASON: u8 = 0x05;
-    pub const AT: u8 = 0x06;
-    pub const RETRY: u8 = 0x07;
-}
-
-mod event_kind {
-    pub const CHANGE: u8 = 1;
-    pub const END: u8 = 2;
-}
-
-mod change {
-    pub const CHANGED: u8 = 1;
-    pub const REMOVED: u8 = 2;
-    pub const RENAMED: u8 = 3;
-}
-
-/// Closed set: an end reason this build does not write is refused, never guessed.
-mod reason {
-    pub const RIGHT_WITHDRAWN: u8 = 1;
-    pub const RIGHT_ENDED: u8 = 2;
-    pub const REBOUND: u8 = 3;
-    pub const PAIR_GONE: u8 = 4;
-    pub const TOO_MANY: u8 = 5;
-    pub const UNAUTHORISED: u8 = 6;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -246,9 +197,6 @@ pub(super) enum Request {
         folder: FolderName,
         name: FolderPath,
     },
-    Watch {
-        folder: FolderName,
-    },
     FetchStart {
         offset: u64,
     },
@@ -256,7 +204,6 @@ pub(super) enum Request {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Answer {
-    Allowed,
     Refused { step: Step, retry: Retry },
     RefusedByProduct,
     Read { bytes: Vec<u8>, eof: bool },
@@ -281,22 +228,6 @@ pub(super) enum Reply {
     Answer(Answer),
     Listing(Vec<FolderEntry>),
     Folders(Vec<FolderName>),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Event {
-    Change(FolderChange),
-    End(EndReason),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum EndReason {
-    RightWithdrawn { at: Timestamp },
-    RightEnded { at: Timestamp },
-    Rebound,
-    PairGone,
-    TooMany,
-    Unauthorised { retry: Retry },
 }
 
 pub(super) fn encode_request(request: &Request) -> Vec<u8> {
@@ -348,10 +279,6 @@ pub(super) fn encode_request(request: &Request) -> Vec<u8> {
             tlv::put_short(&mut body, request_tag::OP, &[op::FETCH]);
             tlv::put_short(&mut body, request_tag::FOLDER, folder.as_bytes());
             tlv::put_short(&mut body, request_tag::NAME, name.as_bytes());
-        }
-        Request::Watch { folder } => {
-            tlv::put_short(&mut body, request_tag::OP, &[op::WATCH]);
-            tlv::put_short(&mut body, request_tag::FOLDER, folder.as_bytes());
         }
         Request::FetchStart { offset } => {
             tlv::put_short(&mut body, request_tag::OP, &[op::FETCH_START]);
@@ -474,10 +401,6 @@ pub(super) fn decode_request(bytes: &[u8]) -> Option<Request> {
                 name: name?,
             })
         }
-        op::WATCH => {
-            only(present, field_bit::FOLDER)?;
-            Some(Request::Watch { folder: folder? })
-        }
         op::FETCH_START => {
             only(present, field_bit::OFFSET)?;
             Some(Request::FetchStart { offset: offset? })
@@ -494,7 +417,6 @@ fn only(present: u16, allowed: u16) -> Option<()> {
 pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
     let mut body = Vec::new();
     let status = match answer {
-        Answer::Allowed => status::ALLOWED,
         Answer::Refused { step, retry } => {
             tlv::put_short(&mut body, answer_tag::STEP, &[step.as_byte()]);
             tlv::put_short(&mut body, answer_tag::RETRY, &retry.wire_bytes());
@@ -657,7 +579,6 @@ pub(super) fn decode_reply(bytes: &[u8]) -> Option<Reply> {
             }
             Reply::Folders(folders)
         }
-        status::ALLOWED => Reply::Answer(Answer::Allowed),
         status::REFUSED => Reply::Answer(Answer::Refused {
             step: step?,
             retry: retry?,
@@ -714,121 +635,4 @@ fn decode_entry(bytes: &[u8]) -> Option<FolderEntry> {
         size: size?,
         digest: digest?,
     })
-}
-
-pub(super) fn encode_event(event: &Event) -> Vec<u8> {
-    let mut body = Vec::new();
-    match event {
-        Event::Change(change) => {
-            tlv::put_short(&mut body, event_tag::KIND, &[event_kind::CHANGE]);
-            tlv::put_short(&mut body, event_tag::NAME, change.name.as_bytes());
-            match &change.kind {
-                ChangeKind::Changed => {
-                    tlv::put_short(&mut body, event_tag::CHANGE, &[change::CHANGED]);
-                }
-                ChangeKind::Removed => {
-                    tlv::put_short(&mut body, event_tag::CHANGE, &[change::REMOVED]);
-                }
-                ChangeKind::Renamed { to } => {
-                    tlv::put_short(&mut body, event_tag::CHANGE, &[change::RENAMED]);
-                    tlv::put_short(&mut body, event_tag::TO, to.as_bytes());
-                }
-            }
-        }
-        Event::End(ending) => {
-            tlv::put_short(&mut body, event_tag::KIND, &[event_kind::END]);
-            let (code, at, retry) = match ending {
-                EndReason::RightWithdrawn { at } => (reason::RIGHT_WITHDRAWN, Some(*at), None),
-                EndReason::RightEnded { at } => (reason::RIGHT_ENDED, Some(*at), None),
-                EndReason::Rebound => (reason::REBOUND, None, None),
-                EndReason::PairGone => (reason::PAIR_GONE, None, None),
-                EndReason::TooMany => (reason::TOO_MANY, None, None),
-                EndReason::Unauthorised { retry } => (reason::UNAUTHORISED, None, Some(*retry)),
-            };
-            tlv::put_short(&mut body, event_tag::REASON, &[code]);
-            if let Some(at) = at {
-                tlv::put_short(&mut body, event_tag::AT, &at.unix_seconds().to_be_bytes());
-            }
-            if let Some(retry) = retry {
-                tlv::put_short(&mut body, event_tag::RETRY, &retry.wire_bytes());
-            }
-        }
-    }
-    tlv::framed(EVENT_MAGIC, &body)
-}
-
-pub(super) fn decode_event(bytes: &[u8]) -> Option<Event> {
-    let body = tlv::open_fields(bytes, EVENT_MAGIC).ok()?;
-    let mut kind = None;
-    let mut name = None;
-    let mut change = None;
-    let mut to = None;
-    let mut reason = None;
-    let mut at = None;
-    let mut retry = None;
-    let mut seen = tlv::Seen::default();
-    for field in tlv::Fields::new(body) {
-        let (tag, body) = field.ok()?;
-        seen.once(tag)?;
-        match tag {
-            event_tag::KIND => kind = Some(tlv::one_byte(body)?),
-            event_tag::NAME => {
-                name = Some(FolderPath::new(std::str::from_utf8(body).ok()?).ok()?);
-            }
-            event_tag::CHANGE => change = Some(tlv::one_byte(body)?),
-            event_tag::TO => {
-                to = Some(FolderPath::new(std::str::from_utf8(body).ok()?).ok()?);
-            }
-            event_tag::REASON => reason = Some(tlv::one_byte(body)?),
-            event_tag::AT => {
-                at = Some(Timestamp::from_unix_seconds(tlv::u64_of(tag, body).ok()?));
-            }
-            event_tag::RETRY => retry = Some(Retry::from_wire(body)?),
-            _ => return None,
-        }
-    }
-    match kind? {
-        event_kind::CHANGE => {
-            if reason.is_some() || at.is_some() || retry.is_some() {
-                return None;
-            }
-            let name = name?;
-            let kind = match change? {
-                change::CHANGED => {
-                    if to.is_some() {
-                        return None;
-                    }
-                    ChangeKind::Changed
-                }
-                change::REMOVED => {
-                    if to.is_some() {
-                        return None;
-                    }
-                    ChangeKind::Removed
-                }
-                change::RENAMED => ChangeKind::Renamed { to: to? },
-                _ => return None,
-            };
-            Some(Event::Change(FolderChange { name, kind }))
-        }
-        event_kind::END => {
-            if name.is_some() || change.is_some() || to.is_some() {
-                return None;
-            }
-            let ending = match reason? {
-                reason::RIGHT_WITHDRAWN => EndReason::RightWithdrawn { at: at? },
-                reason::RIGHT_ENDED => EndReason::RightEnded { at: at? },
-                reason::REBOUND => EndReason::Rebound,
-                reason::PAIR_GONE => EndReason::PairGone,
-                reason::TOO_MANY => EndReason::TooMany,
-                reason::UNAUTHORISED => EndReason::Unauthorised { retry: retry? },
-                _ => return None,
-            };
-            if retry.is_some() && !matches!(ending, EndReason::Unauthorised { .. }) {
-                return None;
-            }
-            Some(Event::End(ending))
-        }
-        _ => None,
-    }
 }

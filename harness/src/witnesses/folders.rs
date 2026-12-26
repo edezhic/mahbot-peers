@@ -1,26 +1,23 @@
-//! Folder, fetch, watch and byte-stream cases through the seam.
+//! Folder, fetch and byte-stream cases through the seam.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use mahbot_peers::internals::beacon::sleep;
-use mahbot_peers::internals::identity::PeerId;
 use mahbot_peers::internals::net::MAX_STREAM_BYTES;
 use mahbot_peers::internals::peer::budget::{clear as clear_budget, seed_inbound, seed_outbound};
-use mahbot_peers::internals::peer::folder::seed_live_watch;
 use mahbot_peers::internals::peer::streams::{
     clear_live_streams, seed_inbound_stream, seed_outbound_stream,
 };
 use mahbot_peers::peer::{
-    Act, ActionAnswer, ActionId, Capability, ChangeKind, Digest, Fetched, FileOutcome, FileRead,
-    Folder, FolderChange, FolderConfigError, FolderEntry, FolderError, FolderName, FolderNameError,
-    FolderPath, FolderPathError, FolderRequest, FolderSink, FolderSource, FolderWatch, Limits,
-    Listings, MAX_FETCH_DESTINATIONS, MAX_FILE_BYTES, MAX_FILE_READ_BYTES,
-    MAX_FOLDER_COMPONENT_BYTES, MAX_FOLDER_ENTRIES, MAX_FOLDER_LISTING_BYTES,
-    MAX_FOLDER_NAME_BYTES, MAX_FOLDER_PATH_BYTES, MAX_FOLDERS, MAX_IN_FLIGHT_BYTES,
-    MAX_LIVE_STREAMS, MAX_WATCH_QUEUE, MAX_WATCHES, MIN_THROTTLE_WAIT, MachineError, OnStale, Pair,
-    PersonName, Read, Recovery, Refusal, Retry, Step, Stream, StreamError, StreamHandler,
+    Act, ActionAnswer, ActionId, Capability, Digest, Fetched, FileOutcome, FileRead, Folder,
+    FolderConfigError, FolderEntry, FolderError, FolderName, FolderNameError, FolderPath,
+    FolderPathError, FolderRequest, FolderSink, FolderSource, Limits, Listings,
+    MAX_FETCH_DESTINATIONS, MAX_FILE_BYTES, MAX_FILE_READ_BYTES, MAX_FOLDER_COMPONENT_BYTES,
+    MAX_FOLDER_ENTRIES, MAX_FOLDER_LISTING_BYTES, MAX_FOLDER_NAME_BYTES, MAX_FOLDER_PATH_BYTES,
+    MAX_FOLDERS, MAX_IN_FLIGHT_BYTES, MAX_LIVE_STREAMS, MIN_THROTTLE_WAIT, MachineError, OnStale,
+    Pair, PersonName, Read, Recovery, Refusal, Retry, Step, Stream, StreamError, StreamHandler,
     Transport,
 };
 
@@ -339,19 +336,6 @@ impl Duo {
             self.left_runner
                 .machine
                 .fetch(&peer, folder, name, destination, on_stale),
-        )
-        .await
-    }
-
-    async fn watch_folder(
-        &self,
-        folder: &FolderName,
-    ) -> Result<Result<FolderWatch, FolderError>, String> {
-        let peer = self.right.fingerprint();
-        within(
-            &self.sim,
-            BUDGET,
-            self.left_runner.machine.watch_folder(&peer, folder),
         )
         .await
     }
@@ -710,16 +694,6 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
         ) {
             return Err(format!("a fetch with no right answered {fetched:?}"));
         }
-        let watched = duo.watch_folder(&folder_name()).await?;
-        if !matches!(
-            watched,
-            Err(FolderError::RefusedByPeer {
-                step: Step::Right,
-                ..
-            })
-        ) {
-            return Err(format!("a watch with no right answered {watched:?}"));
-        }
         // A full budget does not turn a right refusal into a slow-down.
         duo.withdraw(Capability::WRITE)?;
         duo.left_runner
@@ -744,7 +718,7 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
             .iter()
             .filter(|act| matches!(act, Act::Refused { .. }))
             .count();
-        if refusals < 4 {
+        if refusals < 3 {
             return Err(format!("only {refusals} refusals were audited"));
         }
         duo.grant(Capability::TAKE_FILES)?;
@@ -1358,73 +1332,6 @@ pub(crate) fn fetch_verifies_the_digest() -> Result<(), String> {
     })
 }
 
-pub(crate) fn watch_delivers_changes_and_ends() -> Result<(), String> {
-    block_on(async {
-        let duo = Duo::start(true, true).await?;
-        duo.grant(Capability::TAKE_FILES)?;
-        duo.grant(Capability::PUT_FILES)?;
-        let watch = duo.watch_folder(&folder_name()).await?.str_err()?;
-        let name = path("a.txt")?;
-        duo.right_runner
-            .machine
-            .folder_changed(
-                &folder_name(),
-                &FolderChange {
-                    name: name.clone(),
-                    kind: ChangeKind::Changed,
-                },
-            )
-            .str_err()?;
-        let first = within(&duo.sim, BUDGET, async { watch.next().await })
-            .await?
-            .str_err()?;
-        if first.name != name || first.kind != ChangeKind::Changed {
-            return Err(format!("the watch answered {first:?}"));
-        }
-        let pushed = b"watched";
-        let watched_name = path("b.txt")?;
-        duo.write_file(
-            &folder_name(),
-            watched_name,
-            BytesSource::new(pushed.to_vec()),
-            pushed.len() as u64,
-            digest_of(pushed),
-        )
-        .await?
-        .str_err()?;
-        let second = within(&duo.sim, BUDGET, async { watch.next().await })
-            .await?
-            .str_err()?;
-        if second.name.as_str() != "b.txt" || second.kind != ChangeKind::Changed {
-            return Err(format!("the watch missed the push: {second:?}"));
-        }
-        watch.stop();
-        let ended = within(&duo.sim, BUDGET, async { watch.next().await }).await?;
-        if !matches!(ended, Err(FolderError::Ended | FolderError::Lost)) {
-            return Err(format!("a stopped watch answered {ended:?}"));
-        }
-        let watch = duo.watch_folder(&folder_name()).await?.str_err()?;
-        duo.withdraw(Capability::TAKE_FILES)?;
-        let ended = within(&duo.sim, BUDGET, async { watch.next().await }).await?;
-        if !matches!(ended, Err(FolderError::RightWithdrawn { .. })) {
-            return Err(format!("a withdrawn watch answered {ended:?}"));
-        }
-        let acts = duo.acts()?;
-        if !acts.iter().any(|act| {
-            matches!(
-                act,
-                Act::FolderWatched {
-                    folder,
-                    ..
-                } if folder == &folder_name()
-            )
-        }) {
-            return Err("the watch left no audit row naming the folder".to_owned());
-        }
-        Ok(())
-    })
-}
-
 pub(crate) fn stream_moves_bytes_both_ways() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, true).await?;
@@ -1731,11 +1638,10 @@ pub(crate) fn stream_backpressures_without_loss() -> Result<(), String> {
     })
 }
 
-pub(crate) fn stream_and_watch_end_with_the_connection() -> Result<(), String> {
+pub(crate) fn stream_ends_with_the_connection() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, true).await?;
         let (opened, accepted) = granted_stream_pair(&duo).await?;
-        let watch = duo.watch_folder(&folder_name()).await?.str_err()?;
         within(&duo.sim, BUDGET, async {
             opened.write_all(b"x").await.str_err()?;
             let mut byte = [0u8; 1];
@@ -1774,13 +1680,6 @@ pub(crate) fn stream_and_watch_end_with_the_connection() -> Result<(), String> {
         .await?;
         if !matches!(read, Err(StreamError::Lost | StreamError::Stopped)) {
             return Err(format!("a lost connection's stream answered {read:?}"));
-        }
-        let event = within(&duo.sim, Duration::from_secs(10), async {
-            watch.next().await
-        })
-        .await?;
-        if !matches!(event, Err(FolderError::Lost | FolderError::Ended)) {
-            return Err(format!("a lost connection's watch answered {event:?}"));
         }
         let connected = || -> Result<bool, String> {
             let left = duo
@@ -2067,10 +1966,6 @@ pub(crate) fn unknown_folder_refuses_and_is_audited() -> Result<(), String> {
                 "renaming in an unknown folder answered {renamed:?}"
             ));
         }
-        let watched = duo.watch_folder(&missing).await?;
-        if !matches!(&watched, Err(FolderError::UnknownFolder)) {
-            return Err(format!("watching an unknown folder answered {watched:?}"));
-        }
         let acts = duo.acts()?;
         let unknown_rows = acts
             .iter()
@@ -2085,9 +1980,9 @@ pub(crate) fn unknown_folder_refuses_and_is_audited() -> Result<(), String> {
                 )
             })
             .count();
-        if unknown_rows != 8 {
+        if unknown_rows != 7 {
             return Err(format!(
-                "eight unknown-folder operations left {unknown_rows} audit rows"
+                "seven unknown-folder operations left {unknown_rows} audit rows"
             ));
         }
         Ok(())
@@ -2131,138 +2026,6 @@ pub(crate) fn fetch_unknown_destination_refuses_locally() -> Result<(), String> 
             .await?;
         if !matches!(&fetched, Err(FolderError::NoFetchSink)) {
             return Err(format!("a fetch with no destinations answered {fetched:?}"));
-        }
-        Ok(())
-    })
-}
-
-pub(crate) fn folder_watches_are_scoped_and_replace() -> Result<(), String> {
-    block_on(async {
-        let shared = folder_name();
-        let other = named("other");
-        let duo = Duo::start_with_folders(
-            vec![
-                (shared.clone(), MemoryFolder::new()),
-                (other.clone(), MemoryFolder::new()),
-            ],
-            Vec::new(),
-        )
-        .await?;
-        duo.grant(Capability::TAKE_FILES)?;
-        let unknown = named("missing");
-        let change = FolderChange {
-            name: path("a.txt")?,
-            kind: ChangeKind::Changed,
-        };
-        let refused = duo.right_runner.machine.folder_changed(&unknown, &change);
-        if !matches!(&refused, Err(FolderError::UnknownFolder)) {
-            return Err(format!("announcing an unknown folder answered {refused:?}"));
-        }
-        if refused
-            .as_ref()
-            .err()
-            .is_some_and(FolderError::person_can_help)
-        {
-            return Err("an unknown folder announce said a person can help".to_owned());
-        }
-        let watch_a = duo.watch_folder(&shared).await?.str_err()?;
-        if watch_a.folder() != &shared {
-            return Err(format!("the shared watch names {}", watch_a.folder()));
-        }
-        let watch_b = duo.watch_folder(&other).await?.str_err()?;
-        if watch_b.folder() != &other {
-            return Err(format!("the other watch names {}", watch_b.folder()));
-        }
-        let a_change = FolderChange {
-            name: path("a.txt")?,
-            kind: ChangeKind::Changed,
-        };
-        let b_change = FolderChange {
-            name: path("b.txt")?,
-            kind: ChangeKind::Removed,
-        };
-        duo.right_runner
-            .machine
-            .folder_changed(&shared, &a_change)
-            .str_err()?;
-        let got_a = within(&duo.sim, BUDGET, async { watch_a.next().await })
-            .await?
-            .str_err()?;
-        if got_a != a_change {
-            return Err(format!("the shared watch answered {got_a:?}"));
-        }
-        duo.right_runner
-            .machine
-            .folder_changed(&other, &b_change)
-            .str_err()?;
-        let got_b = within(&duo.sim, BUDGET, async { watch_b.next().await })
-            .await?
-            .str_err()?;
-        if got_b != b_change {
-            return Err(format!("the other watch answered {got_b:?}"));
-        }
-        let replacement = duo.watch_folder(&shared).await?.str_err()?;
-        let ended = within(&duo.sim, BUDGET, async { watch_a.next().await }).await?;
-        if !matches!(ended, Err(FolderError::Ended | FolderError::Lost)) {
-            return Err(format!("a replaced watch answered {ended:?}"));
-        }
-        let after = FolderChange {
-            name: path("c.txt")?,
-            kind: ChangeKind::Changed,
-        };
-        duo.right_runner
-            .machine
-            .folder_changed(&shared, &after)
-            .str_err()?;
-        let got = within(&duo.sim, BUDGET, async { replacement.next().await })
-            .await?
-            .str_err()?;
-        if got != after {
-            return Err(format!("the replacement watch answered {got:?}"));
-        }
-        let b_after = FolderChange {
-            name: path("d.txt")?,
-            kind: ChangeKind::Changed,
-        };
-        duo.right_runner
-            .machine
-            .folder_changed(&other, &b_after)
-            .str_err()?;
-        let got_b = within(&duo.sim, BUDGET, async { watch_b.next().await })
-            .await?
-            .str_err()?;
-        if got_b != b_after {
-            return Err(format!("the independent watch answered {got_b:?}"));
-        }
-        let overflow = FolderChange {
-            name: path("overflow.txt")?,
-            kind: ChangeKind::Changed,
-        };
-        for _ in 0..=MAX_WATCH_QUEUE {
-            duo.right_runner
-                .machine
-                .folder_changed(&shared, &overflow)
-                .str_err()?;
-        }
-        let lagged = within(&duo.sim, BUDGET, async { replacement.next().await }).await?;
-        if !matches!(lagged, Err(FolderError::Lagged)) {
-            return Err(format!("an overflowing watch answered {lagged:?}"));
-        }
-        let b_after_overflow = FolderChange {
-            name: path("e.txt")?,
-            kind: ChangeKind::Changed,
-        };
-        duo.right_runner
-            .machine
-            .folder_changed(&other, &b_after_overflow)
-            .str_err()?;
-        let got_b = within(&duo.sim, BUDGET, async { watch_b.next().await })
-            .await?
-            .str_err()?;
-        if got_b != b_after_overflow {
-            return Err(format!(
-                "the other watch after an overflow answered {got_b:?}"
-            ));
         }
         Ok(())
     })
@@ -2381,49 +2144,6 @@ pub(crate) fn folder_config_refuses_duplicate_names_and_excess() -> Result<(), S
                     "a folder name error said a person can help: {error}"
                 ));
             }
-        }
-        Ok(())
-    })
-}
-
-pub(crate) fn the_watch_ceiling_is_machine_wide() -> Result<(), String> {
-    block_on(async {
-        let duo = Duo::start(true, true).await?;
-        duo.grant(Capability::TAKE_FILES)?;
-        let pair = duo.pair_right()?;
-        let left = duo.left.fingerprint();
-        let other = PeerId::from_hex(&"1".repeat(64)).ok_or("a peer id is 64 hex digits")?;
-        for index in 0..MAX_WATCHES {
-            let peer = if index % 2 == 0 { left } else { other };
-            let folder = named(&format!("seeded-{index}"));
-            if !seed_live_watch(&duo.right_runner.machine, peer, folder, pair.clone()) {
-                return Err(format!(
-                    "seeding watch {} of {MAX_WATCHES} was refused",
-                    index + 1
-                ));
-            }
-        }
-        let refused = duo.watch_folder(&folder_name()).await?;
-        let error = match refused {
-            Err(error @ FolderError::Limit { retry_after: None }) => error,
-            other => {
-                return Err(format!(
-                    "a watch past the machine-wide ceiling answered {other:?}, not a full-table limit"
-                ));
-            }
-        };
-        if error.retry() != Retry::Never || !error.person_can_help() {
-            return Err(
-                "a full watch table did not answer permanent and person-helpable".to_owned(),
-            );
-        }
-        if duo.acts()?.iter().any(|act| {
-            matches!(
-                act,
-                Act::FolderWatched { folder: name, .. } if name == &folder_name()
-            )
-        }) {
-            return Err("a refused watch still wrote a FolderWatched audit row".to_owned());
         }
         Ok(())
     })
@@ -2571,13 +2291,6 @@ pub(crate) fn a_product_refuses_folder_requests_and_streams() -> Result<(), Stri
         let rename = duo.rename_file(&folder_name(), &name, &renamed).await?;
         if !matches!(rename, Err(FolderError::RefusedByProduct)) {
             return Err(format!("a refused rename answered {rename:?}"));
-        }
-        duo.right_folder.accept();
-
-        duo.right_folder.refuse(left, FolderRequest::Watch);
-        let watch = duo.watch_folder(&folder_name()).await?;
-        if !matches!(watch, Err(FolderError::RefusedByProduct)) {
-            return Err(format!("a refused watch answered {watch:?}"));
         }
         duo.right_folder.accept();
         if effect_rows(&duo.acts()?) != before_pre {

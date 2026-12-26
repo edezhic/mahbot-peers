@@ -241,13 +241,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             FolderError::SinkFull,
             FolderError::Malformed,
             FolderError::Lost,
-            FolderError::Ended,
-            FolderError::Busy,
-            FolderError::RightWithdrawn { at: NOW },
-            FolderError::RightEnded { at: NOW },
-            FolderError::Rebound,
-            FolderError::PairGone,
-            FolderError::Lagged,
             FolderError::Limit {
                 retry_after: Some(Duration::from_secs(1)),
             },

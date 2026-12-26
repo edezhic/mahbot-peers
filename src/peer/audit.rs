@@ -113,8 +113,8 @@ const MAX_DETAIL_BYTES: usize = 1024;
 /// The cap plus room for the one entry a torn write can leave past it.
 const READ_LIMIT: u64 = MAX_LOG_BYTES + MAX_ENTRY_BYTES as u64 + 4;
 
-/// The act codes are a closed set; codes 8, 12, 13, 14, 15, 16 and 17 are retired and no act may
-/// take them again.
+/// The act codes are a closed set; codes 8, 12, 13, 14, 15, 16, 17 and 26 are retired and no act
+/// may take them again.
 mod code {
     pub const GRANTED: u8 = 1;
     pub const REFUSED: u8 = 2;
@@ -134,7 +134,6 @@ mod code {
     pub const FILE_REPLACED: u8 = 23;
     pub const FILE_DELETED: u8 = 24;
     pub const FILE_RENAMED: u8 = 25;
-    pub const FOLDER_WATCHED: u8 = 26;
 }
 
 /// A closed set of reason bytes. No live decision writes `RECORD_UNUSABLE`; the encoder arm keeps
@@ -326,13 +325,6 @@ pub enum Act {
         issuer: Issuer,
         expires_at: Option<Timestamp>,
     },
-    FolderWatched {
-        pair: Pair,
-        capability: Capability,
-        folder: FolderName,
-        issuer: Issuer,
-        expires_at: Option<Timestamp>,
-    },
 }
 
 /// Why a message left the sender's queue: the receiver's answer or its own reading of the body.
@@ -462,8 +454,7 @@ impl Act {
             | Self::FileWritten { pair, .. }
             | Self::FileReplaced { pair, .. }
             | Self::FileDeleted { pair, .. }
-            | Self::FileRenamed { pair, .. }
-            | Self::FolderWatched { pair, .. } => *pair.peer(),
+            | Self::FileRenamed { pair, .. } => *pair.peer(),
             Self::TrustWithdrawn { peer, .. }
             | Self::TrustRestored { peer, .. }
             | Self::AttemptLockCleared { peer, .. }
@@ -1887,17 +1878,6 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
             put_field(&mut bytes, field_tag::FILE_NAME, name)?;
             put_field(&mut bytes, field_tag::FILE_TO, to)?;
         }
-        Act::FolderWatched {
-            pair,
-            capability,
-            folder,
-            issuer,
-            expires_at,
-        } => {
-            bytes.push(code::FOLDER_WATCHED);
-            put_allowed(&mut bytes, pair, *capability, issuer, *expires_at)?;
-            put_folder_name(&mut bytes, folder)?;
-        }
     }
     Ok(bytes)
 }
@@ -2274,13 +2254,6 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             folder: act_named(fields.folder.clone(), "folder")?,
             name: act_named(fields.file_name.clone(), "file name")?,
             to: act_named(fields.file_to.clone(), "file target")?,
-            issuer: act_named(fields.issuer.clone(), "issuer")?,
-            expires_at: fields.expiry,
-        }),
-        code::FOLDER_WATCHED => Ok(Act::FolderWatched {
-            pair: fields.pair()?,
-            capability: fields.capability()?,
-            folder: act_named(fields.folder.clone(), "folder")?,
             issuer: act_named(fields.issuer.clone(), "issuer")?,
             expires_at: fields.expiry,
         }),

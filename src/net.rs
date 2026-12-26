@@ -47,8 +47,8 @@ pub const MAX_BUFFERED_BYTES: usize = 64 * 1024 * 1024;
 /// The per-stream credit a folder operation draws on: eight mebibytes is one round trip at 50 MB/s.
 pub const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
 
-/// Enough for every service ceiling at once: 1024 live byte streams and 1024 watches together with
-/// room for folder operations, messages, actions and listings.
+/// Enough for every service ceiling at once: 1024 live byte streams together with room for folder
+/// operations, messages, actions and listings.
 pub const MAX_STREAMS: u32 = 8192;
 
 const _: () = assert!(
@@ -60,9 +60,8 @@ const _: () = assert!(
     "a flow-control window must fit the transport's integer range"
 );
 const _: () = assert!(
-    MAX_STREAMS as usize
-        >= crate::peer::streams::MAX_LIVE_STREAMS + crate::peer::folder::MAX_WATCHES,
-    "the stream limit must admit the live-stream and watch ceilings together"
+    MAX_STREAMS as usize >= crate::peer::streams::MAX_LIVE_STREAMS,
+    "the stream limit must admit the live-stream ceiling"
 );
 
 /// The most unauthenticated connection attempts the endpoint queues at once; past it quinn drops a

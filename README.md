@@ -65,8 +65,8 @@ the beacon and its server through the non-default `internals` feature, which a c
 never enable.
 
 The verbs are `Machine::{send, request, stream, list_folders,
-list_folder, read_file, write_file, replace_file, delete_file, rename_file, fetch, watch_folder,
-folder_changed, audit, claim, identity, state, network_changed}` and, on `machine.rights()`, the
+list_folder, read_file, write_file, replace_file, delete_file, rename_file, fetch, audit, claim,
+identity, state, network_changed}` and, on `machine.rights()`, the
 person's acts
 `grant`, `withdraw`, `withdraw_trust`, `restore_trust`, `clear_attempt_lock` and `bind`.
 `machine.pair(opening, person)`
@@ -102,8 +102,7 @@ folder operation names the folder it addresses; `list_folders` returns names onl
 "take files from me" right as a listing, counts against the shared folder-operation start window,
 and is audited as a folder listing with no folder name. An unknown folder name is refused as
 `FolderError::UnknownFolder` after the right and the floor, with a refusal row naming the folder; an
-unknown fetch destination is refused locally before the peer is reached. Watches are one per peer
-and folder, up to 1024 machine-wide, and a change announced for one folder reaches only its watchers.
+unknown fetch destination is refused locally before the peer is reached.
 A folder write, replace or fetch uses the shared file-move primitives (`Digest`, `Read`, `Held`,
 `Stored`, `Settled`, `FileOutcome`, `MAX_FILE_BYTES`, `FILE_CHUNK`, `FILE_STALL` and `FILE_WAIT`),
 keeps the one-gibibyte ceiling and the receiver's digest check, and a plain write never overwrites.
@@ -112,7 +111,7 @@ after its answer frame, keeps nothing, is bounded by QUIC's flow control and run
 streams per peer per direction. Both sides count live streams per peer per direction: the receiving
 side refuses above the ceiling and the opening side refuses locally, each with
 `StreamError::TooManyStreams`; a stream is live until its last handle drops, it is stopped or its
-connection is lost. The stream and the watch end when their right is withdrawn. A peer exposing
+connection is lost. The stream ends when its right is withdrawn. A peer exposing
 neither a folder nor a byte-stream handler has no file-byte path.
 
 ## What the product must obey
@@ -155,9 +154,8 @@ area, are the product's to clean.
 The library's 1024 ceilings are safety backstops, not product policy: they bound what a product
 that sets no limits can make the machine do, and the product's real limits are its refusals. Per
 peer and per direction the backstops are 1024 concurrent raw byte streams, 1024 queued messages,
-and 1024 starts a minute for streams and messages; a peer may hold one watch per folder, with 1024
-watches machine-wide and 1024 queued changes per watch; folder-operation starts stay 32,768 a
-minute. The connection admits 8192 concurrent streams over a 64 MiB connection window with an 8 MiB
+and 1024 starts a minute for streams and messages; folder-operation starts stay 32,768 a minute.
+The connection admits 8192 concurrent streams over a 64 MiB connection window with an 8 MiB
 stream window. `.limits` is not a ceiling surface: it sets the record failure and attempt limits
 only. The action layer keeps its own ceilings: one peer's at-most-once
 memory holds at most 65,536 executed identifiers and 65,536 unknown marks, in memory and on disk,
@@ -190,7 +188,7 @@ fixed backstop, not a `Limits` field and not a protocol field. The right and the
 floor are settled before the budget; bytes are then charged before the allocation, an outgoing
 answer or chunk reserves its worst-case room before its request leaves, and a charge is released
 when the operation completes, fails or is cancelled; a running action keeps its charge until its
-execution ends, even if the connection is lost; durable queues, action memories and watches have
+execution ends, even if the connection is lost; durable queues and action memories have
 their own ceilings and are not charged. Each direction also admits at most 1024 operations in
 flight at once, so the ceiling bounds concurrent work whatever its size. Exceeding the ceiling is
 the slow-down answer the service already carries with the shortest retry wait — `Answer::Throttled`
@@ -243,8 +241,10 @@ would take it past that ceiling is refused as too large and leaves the file as i
 retired with removed meanings stay retired and are never reused: capability byte 4, the screen
 answer's statuses 3 and 7, the action answer's statuses 7 and 14 and its request field tags 0x02
 and 0x04, the transfer wire's offer tags 0x01, 0x02 and 0x03, answer tags 0x01 through 0x05,
-statuses 1 through 14 and limit bytes 1 through 4, the audit's act codes 8, 12, 13, 14, 15, 16 and
-17 with field tags 0x14, 0x19, 0x1a and 0x1b, and the beacon's refusal code 1. A record carrying the
+statuses 1 through 14 and limit bytes 1 through 4, the folder wire's request op 8, answer status 1
+and its retired event frame (magic, tags, kinds, change kinds and end reasons), the audit's act
+codes 8, 12, 13, 14, 15, 16, 17 and 26 with field tags 0x14, 0x19, 0x1a and 0x1b, and the beacon's
+refusal code 1. A record carrying the
 retired right, or an audit log carrying a retired act or field, is damaged and mended by that file's
 existing rule.
 
@@ -391,8 +391,8 @@ named).
 An accepted operation's effect row (`FileWritten`, `FileReplaced`, `FileDeleted`, `FileRenamed`,
 `FileFetched`) is written before the product is asked to do the effect — before the product call for
 delete and rename, before the first bytes for write, replace and fetch. If that append fails the
-request is refused with nothing done, so an effect is never unlogged and a watcher is never skipped
-after an effect. A product refusal before the effect leaves only `Refusal::Product`; a refusal
+request is refused with nothing done, so an effect is never unlogged. A product refusal before the
+effect leaves only `Refusal::Product`; a refusal
 mid-operation after the effect row leaves that row and adds `Refusal::Product`, because the row
 records the operation the library admitted and handed to the product and the refusal row records
 that the product then refused it. A local supply refusal — the requester's own fetch sink, or a
@@ -404,7 +404,7 @@ The supplies decide: `Deliveries::deliver` answers `Acceptance::{Taken, NotNow, 
 record `Act::MessageRefused { reason: RefusedReason::Product }` in its own log so the sender's
 product can learn of it; `Listings::refuses_folders` refuses the folder-name listing per peer;
 `Folder::refuses(peer, folder, FolderRequest)` refuses
-a folder listing, read, write, replace, delete, rename or watch per peer and folder, and a folder's
+a folder listing, read, write, replace, delete or rename per peer and folder, and a folder's
 `Read::Refused` or `FolderDone::Refused` and a folder's or fetch sink's `Stored::Refused` carry the
 same class when decided during the operation; `StreamHandler::refuses(peer, capability)` refuses an
 incoming byte stream before it is allowed. Fetch is covered too: the source folder may refuse the

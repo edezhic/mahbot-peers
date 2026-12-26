@@ -207,7 +207,7 @@ impl Inbox {
         } else if prefix.starts_with(folder::REQUEST_MAGIC) {
             match &self.folders {
                 Some(folders) => folders
-                    .receive(peer, traffic, send, recv, prefix)
+                    .receive(peer, send, recv, prefix)
                     .await
                     .map_err(|error| InboxError::Folders(Box::new(error))),
                 None => Ok(()),

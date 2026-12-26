@@ -7,17 +7,15 @@
 //! concerns (except `list_names_op`, which names none) and is written before the product is
 //! asked to do the effect — before the product call for delete and rename, before the first
 //! bytes for write, replace and fetch. `read_op` and `list_op` append their row after the
-//! product call, `list_names_op` and `watch_op` have no product effect call, and `read_op`'s
-//! mid-operation refusal adds only a refusal row because no effect row exists yet. Any other
-//! product refusal mid-operation leaves the effect row it admitted and adds a refusal row.
-//! Listing, reading, fetching and watching are "take files from me"; writing, replacing, deleting
-//! and renaming are "put files on me"; listing folder names is a "take files" listing of the
-//! machine. A watch is one live stream per (peer, folder) that ends when the right is withdrawn or
-//! ended, the pair is rebound or gone, or the queue falls behind; it keeps no state on disk.
-//! The library knows nothing about sync policy: it moves the bytes a product's folder answers for,
-//! sorts a listing by name and bounds it, and never decides what a change means. The product's
-//! folder is the security boundary — the library proves only that a file name is a relative
-//! sequence of ordinary components and that a folder name is a short printable ASCII label.
+//! product call, `list_names_op` has no product effect call, and `read_op`'s mid-operation refusal
+//! adds only a refusal row because no effect row exists yet. Any other product refusal
+//! mid-operation leaves the effect row it admitted and adds a refusal row. Listing, reading and
+//! fetching are "take files from me"; writing, replacing, deleting and renaming are "put files on
+//! me"; listing folder names is a "take files" listing of the machine. The library knows nothing
+//! about sync policy: it moves the bytes a product's folder answers for and sorts a listing by
+//! name and bounds it. The product's folder is the security boundary — the library proves only
+//! that a file name is a relative sequence of ordinary components and that a folder name is a
+//! short printable ASCII label.
 //! A listing, a read and a chunk buffer are charged to the peer's shared in-flight budget after
 //! the right and the floor are settled; a listing is charged for its entries and the answer frame
 //! they are encoded into together. An operation the budget cannot admit is answered `SlowDown`
@@ -30,10 +28,9 @@ mod wire;
 
 pub(crate) use wire::REQUEST_MAGIC;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use quinn::{Endpoint, ReadError, RecvStream, Runtime, SendStream, VarInt, WriteError};
@@ -44,7 +41,7 @@ use crate::peer::MIN_THROTTLE_WAIT;
 use crate::peer::access::{Pair, Right, breaks_a_line};
 use crate::peer::audit::{Act, AuditError, AuditLog, Entry};
 use crate::peer::budget::{BUDGET_RETRY, Budget, Charge, Direction};
-use crate::peer::connect::{Connections, REACH_BUDGET, ReachFault, TRUST_POLL, Traffic};
+use crate::peer::connect::{Connections, REACH_BUDGET, ReachFault, Traffic};
 use crate::peer::file::{
     Digest, FILE_CHUNK, FILE_POLL, FILE_STALL, FILE_WAIT, FileOutcome, Held, MAX_FILE_BYTES, Read,
     Settled, Stored,
@@ -53,11 +50,8 @@ use crate::peer::listings::{Listings, refuses};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp};
 use crate::peer::refusal::{Refusal, Step};
-use crate::peer::rights::{
-    Admission, Floor, Recheck, RecheckOutcome, Rights, RightsError, StandingCache, Supplies,
-};
+use crate::peer::rights::{Admission, Floor, Rights, RightsError, Supplies};
 use crate::peer::stream;
-use crate::peer::wake::{Signal, cadence};
 use crate::peer::window::Windows;
 use crate::retry::Retry;
 
@@ -103,12 +97,6 @@ const FOLDERS_ANSWER_HELD_BYTES: usize = wire::FOLDERS_ANSWER_CAP
 /// The most bytes one read may ask for.
 pub const MAX_FILE_READ_BYTES: usize = 256 * 1024;
 
-/// The most changes one watch queues before it ends as [`FolderError::Lagged`].
-pub const MAX_WATCH_QUEUE: usize = 1024;
-
-/// The most watches one machine serves at once, across peers and folders.
-pub const MAX_WATCHES: usize = 1024;
-
 /// How many folder operations one peer may start in one [`FOLDER_START_WINDOW`]. One walk of a
 /// full listing (`MAX_FOLDER_ENTRIES`) with one read per entry fits inside it.
 pub(crate) const MAX_FOLDER_STARTS: u32 = 32_768;
@@ -120,7 +108,7 @@ pub(crate) const FOLDER_START_WINDOW: Duration = Duration::from_secs(60);
 /// own limit, so a throttle is clamped to this.
 pub(crate) const FOLDER_THROTTLE_CAP: Duration = FOLDER_START_WINDOW;
 
-/// Bounds one small answer or event frame write and the wait for a fetch's `FetchStart` request.
+/// Bounds one small answer frame write and the wait for a fetch's `FetchStart` request.
 pub(crate) const FOLDER_ANSWER_BUDGET: Duration = Duration::from_secs(30);
 
 /// The slow-path allowance for writing one listing answer: about thirty-four KiB/s, the same
@@ -167,7 +155,6 @@ const _: () = assert!(
         <= crate::peer::messages::MAX_MESSAGE_BYTES as u64 * FOLDER_LISTING_BUDGET.as_secs(),
     "the listing budget is a slower allowance than one message frame"
 );
-const _: () = assert!(MAX_WATCH_QUEUE > 0 && MAX_WATCHES > 0);
 
 /// The reset code this layer uses for a stream, a request or an answer.
 pub(crate) const FOLDER_STOP_CODE: u32 = 1;
@@ -440,20 +427,6 @@ pub struct FolderEntry {
     pub digest: Digest,
 }
 
-#[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ChangeKind {
-    Changed,
-    Removed,
-    Renamed { to: FolderPath },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FolderChange {
-    pub name: FolderPath,
-    pub kind: ChangeKind,
-}
-
 /// The folder request a product's refusal decision is asked about.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -464,7 +437,6 @@ pub enum FolderRequest {
     Replace,
     Delete,
     Rename,
-    Watch,
 }
 
 #[non_exhaustive]
@@ -619,19 +591,8 @@ pub enum FolderError {
     SinkFull,
     Malformed,
     Lost,
-    Ended,
-    Busy,
-    RightWithdrawn {
-        at: Timestamp,
-    },
-    RightEnded {
-        at: Timestamp,
-    },
-    Rebound,
-    PairGone,
-    Lagged,
-    /// The peer's folder or watch table is full, or its window is turning; `retry_after` names a
-    /// wait when one exists.
+    /// The peer's folder table is full, or its window is turning; `retry_after` names a wait when
+    /// one exists.
     Limit {
         retry_after: Option<Duration>,
     },
@@ -662,7 +623,7 @@ impl FolderError {
             Self::Audit(error) => error.retry(),
             Self::Rights(error) => error.retry(),
             Self::RefusedByPeer { retry, .. } | Self::Unauthorised { retry } => *retry,
-            Self::NotReached | Self::Lost | Self::Busy => Retry::Now,
+            Self::NotReached | Self::Lost => Retry::Now,
             Self::Limit { retry_after } => retry_after.map_or(Retry::Never, Retry::After),
             Self::RefusedByProduct
             | Self::NoFetchSink
@@ -678,13 +639,7 @@ impl FolderError {
             | Self::Stale
             | Self::SinkTaken
             | Self::SinkFull
-            | Self::Malformed
-            | Self::Ended
-            | Self::RightWithdrawn { .. }
-            | Self::RightEnded { .. }
-            | Self::Rebound
-            | Self::PairGone
-            | Self::Lagged => Retry::Never,
+            | Self::Malformed => Retry::Never,
         }
     }
 
@@ -697,11 +652,7 @@ impl FolderError {
             Self::Audit(error) => error.person_can_help(),
             Self::Rights(error) => error.person_can_help(),
             Self::RefusedByPeer { step, .. } => step.person_can_help(),
-            Self::RightWithdrawn { .. }
-            | Self::RightEnded { .. }
-            | Self::Rebound
-            | Self::PairGone
-            | Self::NotFound
+            Self::NotFound
             | Self::Conflict
             | Self::TooLarge { .. }
             | Self::TooManyEntries { .. }
@@ -709,7 +660,6 @@ impl FolderError {
             | Self::Stale
             | Self::SinkTaken
             | Self::SinkFull
-            | Self::Ended
             | Self::Unauthorised { .. } => true,
             Self::Limit { retry_after } => retry_after.is_none(),
             Self::NotReached
@@ -720,8 +670,6 @@ impl FolderError {
             | Self::DigestMismatch
             | Self::Malformed
             | Self::Lost
-            | Self::Busy
-            | Self::Lagged
             | Self::RefusedByProduct => false,
         }
     }
@@ -770,24 +718,9 @@ impl fmt::Display for FolderError {
             ),
             Self::Malformed => f.write_str("the peer's answer was not one this build reads"),
             Self::Lost => f.write_str("the operation was lost before it finished"),
-            Self::Ended => f.write_str("the watch ended"),
-            Self::Busy => f.write_str("the watch already has a read in flight"),
-            Self::RightWithdrawn { at } => write!(
-                f,
-                "the right was withdrawn at unix second {}",
-                at.unix_seconds()
-            ),
-            Self::RightEnded { at } => {
-                write!(f, "the right ended at unix second {}", at.unix_seconds())
-            }
-            Self::Rebound => f.write_str("the pair was rebound to another assistant"),
-            Self::PairGone => f.write_str("the pair is gone"),
-            Self::Lagged => f.write_str("the watch fell behind and lost changes"),
             Self::Limit { retry_after } => match retry_after {
                 Some(after) => write!(f, "this operation is limited; retry after {after:?}"),
-                None => f.write_str(
-                    "the peer's folder or watch table is full; a person there clears it",
-                ),
+                None => f.write_str("the peer's folder table is full; a person there clears it"),
             },
             Self::Unauthorised { .. } => {
                 f.write_str("the operation was not authorised or could not be recorded")
@@ -801,241 +734,6 @@ impl std::error::Error for FolderError {}
 impl From<RecordError> for FolderError {
     fn from(error: RecordError) -> Self {
         Self::Record(error)
-    }
-}
-
-/// One live watch of a peer's folder. Dropping the last handle stops the watch.
-#[derive(Clone)]
-pub struct FolderWatch {
-    inner: Arc<WatchInner>,
-}
-
-impl fmt::Debug for FolderWatch {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FolderWatch")
-            .field("peer", &self.inner.peer)
-            .field("folder", &self.inner.folder)
-            .field("stopped", &self.inner.stopped.load(Ordering::SeqCst))
-            .finish_non_exhaustive()
-    }
-}
-
-impl FolderWatch {
-    #[must_use]
-    pub fn peer(&self) -> &Fingerprint {
-        &self.inner.peer
-    }
-
-    #[must_use]
-    pub fn folder(&self) -> &FolderName {
-        &self.inner.folder
-    }
-
-    /// Read the next change frame; an end event is the typed error that ended the watch, a clean
-    /// end or local stop is [`FolderError::Ended`], a concurrent call is [`FolderError::Busy`],
-    /// and a broken stream is [`FolderError::Lost`].
-    pub async fn next(&self) -> Result<FolderChange, FolderError> {
-        if self.inner.stopped.load(Ordering::SeqCst) {
-            return Err(FolderError::Ended);
-        }
-        let Some(borrowed) = self.inner.take() else {
-            return Err(FolderError::Busy);
-        };
-        let result = self.inner.read_event(borrowed).await;
-        if result.is_err() {
-            self.inner.stop();
-        }
-        result
-    }
-
-    /// Finish this watch; idempotent. Dropping the last handle does the same.
-    pub fn stop(&self) {
-        self.inner.stop();
-    }
-}
-
-struct WatchStream {
-    recv: Option<RecvStream>,
-    partial: Vec<u8>,
-}
-
-struct WatchInner {
-    peer: Fingerprint,
-    folder: FolderName,
-    send: Mutex<Option<SendStream>>,
-    stream: Mutex<WatchStream>,
-    stopped: AtomicBool,
-    signal: Signal,
-}
-
-impl WatchInner {
-    fn new(peer: Fingerprint, folder: FolderName, send: SendStream, recv: RecvStream) -> Self {
-        Self {
-            peer,
-            folder,
-            send: Mutex::new(Some(send)),
-            stream: Mutex::new(WatchStream {
-                recv: Some(recv),
-                partial: Vec::new(),
-            }),
-            stopped: AtomicBool::new(false),
-            signal: Signal::default(),
-        }
-    }
-
-    fn stop(&self) {
-        if self.stopped.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        self.signal.raise();
-        let send = self
-            .send
-            .lock()
-            .expect("a watch's stream is not poisoned")
-            .take();
-        if let Some(mut send) = send {
-            let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
-        }
-    }
-
-    fn take(&self) -> Option<Borrowed<'_>> {
-        let mut stream = self
-            .stream
-            .lock()
-            .expect("a watch's stream is not poisoned");
-        let recv = stream.recv.take()?;
-        let partial = std::mem::take(&mut stream.partial);
-        drop(stream);
-        Some(Borrowed {
-            inner: self,
-            recv: Some(recv),
-            partial,
-        })
-    }
-
-    async fn reach(&self, borrowed: &mut Borrowed<'_>, want: usize) -> Result<(), FolderError> {
-        if borrowed.partial.len() >= want {
-            return Ok(());
-        }
-        match read_slice(
-            &mut borrowed.recv,
-            &mut borrowed.partial,
-            want,
-            &self.signal,
-        )
-        .await
-        {
-            Slice::Got => Ok(()),
-            Slice::Ended => Err(FolderError::Ended),
-            Slice::Lost => Err(FolderError::Lost),
-        }
-    }
-
-    async fn read_event(&self, mut borrowed: Borrowed<'_>) -> Result<FolderChange, FolderError> {
-        if self.stopped.load(Ordering::SeqCst) {
-            return Err(FolderError::Ended);
-        }
-        let magic = wire::EVENT_MAGIC;
-        self.reach(&mut borrowed, magic.len()).await?;
-        if !stream::is_open_magic(magic, &borrowed.partial) {
-            return Err(FolderError::Lost);
-        }
-        let header = wire::EVENT_HEADER_BYTES;
-        self.reach(&mut borrowed, header).await?;
-        let Some(body) = stream::body_length(&borrowed.partial, header) else {
-            return Err(FolderError::Malformed);
-        };
-        if body > wire::EVENT_CAP {
-            return Err(FolderError::Malformed);
-        }
-        let total = header + body;
-        self.reach(&mut borrowed, total).await?;
-        let frame = std::mem::take(&mut borrowed.partial);
-        let Some(event) = wire::decode_event(&frame) else {
-            return Err(FolderError::Malformed);
-        };
-        match event {
-            wire::Event::Change(change) => Ok(change),
-            wire::Event::End(reason) => Err(map_end(reason)),
-        }
-    }
-}
-
-impl Drop for WatchInner {
-    fn drop(&mut self) {
-        self.stopped.store(true, Ordering::SeqCst);
-        let send = self.send.get_mut().ok().and_then(Option::take);
-        if let Some(mut send) = send {
-            let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
-        }
-    }
-}
-
-struct Borrowed<'a> {
-    inner: &'a WatchInner,
-    recv: Option<RecvStream>,
-    partial: Vec<u8>,
-}
-
-impl Drop for Borrowed<'_> {
-    fn drop(&mut self) {
-        if let Some(recv) = self.recv.take()
-            && let Ok(mut stream) = self.inner.stream.lock()
-        {
-            stream.recv = Some(recv);
-            stream.partial = std::mem::take(&mut self.partial);
-        }
-    }
-}
-
-enum Slice {
-    Got,
-    Ended,
-    Lost,
-}
-
-async fn read_slice(
-    recv: &mut Option<RecvStream>,
-    bytes: &mut Vec<u8>,
-    want: usize,
-    signal: &Signal,
-) -> Slice {
-    let Some(stream) = recv.as_mut() else {
-        return Slice::Lost;
-    };
-    let mut buffer = [0u8; 4096];
-    while bytes.len() < want {
-        let room = (want - bytes.len()).min(buffer.len());
-        let outcome = stream::either(
-            async {
-                match stream.read(&mut buffer[..room]).await {
-                    Ok(Some(count)) if count > 0 => Ok(count),
-                    Ok(_) => Err(Slice::Ended),
-                    Err(_) => Err(Slice::Lost),
-                }
-            },
-            async {
-                signal.wait().await;
-                Err(Slice::Ended)
-            },
-        )
-        .await;
-        match outcome {
-            Ok(count) => bytes.extend_from_slice(&buffer[..count]),
-            Err(slice) => return slice,
-        }
-    }
-    Slice::Got
-}
-
-fn map_end(reason: wire::EndReason) -> FolderError {
-    match reason {
-        wire::EndReason::RightWithdrawn { at } => FolderError::RightWithdrawn { at },
-        wire::EndReason::RightEnded { at } => FolderError::RightEnded { at },
-        wire::EndReason::Rebound => FolderError::Rebound,
-        wire::EndReason::PairGone => FolderError::PairGone,
-        wire::EndReason::TooMany => FolderError::Lagged,
-        wire::EndReason::Unauthorised { retry } => FolderError::Unauthorised { retry },
     }
 }
 
@@ -1074,137 +772,8 @@ fn listing_answer_error(answer: &wire::Answer, limit: Option<usize>) -> FolderEr
     }
 }
 
-struct WatchState {
-    pair: Pair,
-    queue: Mutex<VecDeque<FolderChange>>,
-    overflowed: AtomicBool,
-    stopping: AtomicBool,
-    ending: Mutex<Option<wire::EndReason>>,
-    signal: Signal,
-}
-
-impl WatchState {
-    fn new(pair: Pair) -> Self {
-        Self {
-            pair,
-            queue: Mutex::new(VecDeque::new()),
-            overflowed: AtomicBool::new(false),
-            stopping: AtomicBool::new(false),
-            ending: Mutex::new(None),
-            signal: Signal::default(),
-        }
-    }
-
-    fn stop(&self) {
-        self.stopping.store(true, Ordering::SeqCst);
-        self.signal.raise();
-    }
-
-    fn end(&self, reason: wire::EndReason) {
-        let mut ending = self
-            .ending
-            .lock()
-            .expect("a watch's ending is not poisoned");
-        ending.get_or_insert(reason);
-        drop(ending);
-        self.signal.raise();
-    }
-
-    fn ending(&self) -> Option<wire::EndReason> {
-        *self
-            .ending
-            .lock()
-            .expect("a watch's ending is not poisoned")
-    }
-}
-
-/// The live watches and the places reserved for watches whose audit row is not yet written. A
-/// place is reserved after admission and before the audit row, so a watch that is answered Allowed
-/// is guaranteed a place and only a refused reservation writes no audit row.
-#[derive(Default)]
-struct WatchTable {
-    live: BTreeMap<FolderName, BTreeMap<PeerId, Arc<WatchState>>>,
-    pending: BTreeMap<(PeerId, FolderName), usize>,
-    driving: bool,
-}
-
-impl WatchTable {
-    fn live_contains(&self, key: &(PeerId, FolderName)) -> bool {
-        self.live
-            .get(&key.1)
-            .is_some_and(|peers| peers.contains_key(&key.0))
-    }
-
-    fn used(&self) -> usize {
-        self.live.values().map(BTreeMap::len).sum::<usize>()
-            + self
-                .pending
-                .keys()
-                .filter(|pending| !self.live_contains(pending))
-                .count()
-    }
-
-    fn reserve(&mut self, key: (PeerId, FolderName)) -> bool {
-        if !self.pending.contains_key(&key)
-            && !self.live_contains(&key)
-            && self.used() >= MAX_WATCHES
-        {
-            return false;
-        }
-        *self.pending.entry(key).or_insert(0) += 1;
-        true
-    }
-
-    fn release(&mut self, key: &(PeerId, FolderName)) {
-        let Some(count) = self.pending.get_mut(key) else {
-            return;
-        };
-        *count -= 1;
-        if *count == 0 {
-            self.pending.remove(key);
-        }
-    }
-
-    fn commit(&mut self, key: (PeerId, FolderName), state: Arc<WatchState>) {
-        self.release(&key);
-        let (peer, folder) = key;
-        if let Some(previous) = self.live.entry(folder).or_default().insert(peer, state) {
-            previous.stop();
-        }
-    }
-
-    fn forget(&mut self, key: &(PeerId, FolderName), state: &Arc<WatchState>) {
-        let Some(peers) = self.live.get_mut(&key.1) else {
-            return;
-        };
-        if peers
-            .get(&key.0)
-            .is_some_and(|current| Arc::ptr_eq(current, state))
-        {
-            peers.remove(&key.0);
-        }
-        if peers.is_empty() {
-            self.live.remove(&key.1);
-        }
-    }
-
-    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
-    fn seed(&mut self, key: (PeerId, FolderName), state: Arc<WatchState>) -> bool {
-        let (peer, folder) = key;
-        if self.used() >= MAX_WATCHES {
-            return false;
-        }
-        let peers = self.live.entry(folder).or_default();
-        if peers.contains_key(&peer) {
-            return false;
-        }
-        peers.insert(peer, state);
-        true
-    }
-}
-
 /// The folder layer of one machine: the folders it exposes, where fetched files land, the rights
-/// that gate every operation, the watches currently open and the window a peer answers in.
+/// that gate every operation and the window a peer answers in.
 #[expect(
     clippy::struct_field_names,
     reason = "`folders` is the exposed folders map and `fetch_sinks` its named destinations"
@@ -1218,7 +787,6 @@ pub(crate) struct Folders {
     listings: Option<Arc<dyn Listings>>,
     runtime: Arc<dyn Runtime>,
     windows: Windows,
-    watches: Mutex<WatchTable>,
     /// The bytes this peer holds in flight across every service, shared with the other layers.
     budget: Arc<Budget>,
 }
@@ -1267,133 +835,8 @@ impl Folders {
             listings,
             runtime,
             windows: Windows::new(),
-            watches: Mutex::new(WatchTable::default()),
             budget,
         }
-    }
-
-    /// The one lock over the live watches and their reservations.
-    fn watches(&self) -> MutexGuard<'_, WatchTable> {
-        self.watches
-            .lock()
-            .expect("the folder watches are not poisoned")
-    }
-
-    /// Fill one live watch without a stream; the ceiling witness uses it to reach the bound.
-    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
-    pub(crate) fn seed_live_watch(&self, peer: PeerId, folder: FolderName, pair: Pair) -> bool {
-        let mut table = self.watches();
-        table.seed((peer, folder), Arc::new(WatchState::new(pair)))
-    }
-
-    /// Push `change` to every open watch of `folder`; a queue at its bound is marked overflowed
-    /// and ends as [`FolderError::Lagged`]. An unknown folder is [`FolderError::UnknownFolder`].
-    pub(crate) fn announce(
-        &self,
-        folder: &FolderName,
-        change: &FolderChange,
-    ) -> Result<(), FolderError> {
-        if !self.folders.contains_key(folder) {
-            return Err(FolderError::UnknownFolder);
-        }
-        self.notify(folder, change);
-        Ok(())
-    }
-
-    /// Push `change` to every open watch of a folder this machine exposes.
-    fn notify(&self, folder: &FolderName, change: &FolderChange) {
-        let watches = self.watches();
-        let Some(peers) = watches.live.get(folder) else {
-            return;
-        };
-        for state in peers.values() {
-            let mut queue = state.queue.lock().expect("a watch's queue is not poisoned");
-            if queue.len() >= MAX_WATCH_QUEUE {
-                state.overflowed.store(true, Ordering::SeqCst);
-            } else {
-                queue.push_back(change.clone());
-            }
-            drop(queue);
-            state.signal.raise();
-        }
-    }
-
-    /// Push one change of `name` in a folder this machine exposes.
-    fn notify_change(&self, folder: &FolderName, name: FolderPath, kind: ChangeKind) {
-        self.notify(folder, &FolderChange { name, kind });
-    }
-
-    /// Start the one shared watch cadence if it is not already running.
-    fn ensure_driver(self: &Arc<Self>) {
-        let spawn = {
-            let mut table = self.watches();
-            if table.driving || table.live.is_empty() {
-                false
-            } else {
-                table.driving = true;
-                true
-            }
-        };
-        if spawn {
-            let this = Arc::clone(self);
-            self.runtime
-                .spawn(Box::pin(async move { this.drive_watches().await }));
-        }
-    }
-
-    /// One cadence for every watch: re-read each live watch's right once per peer and pair and end
-    /// the watches whose right no longer holds. No watch pays a periodic wakeup of its own.
-    async fn drive_watches(self: Arc<Self>) {
-        cadence(
-            &*self.runtime,
-            TRUST_POLL,
-            || {
-                let mut table = self.watches();
-                if table.live.is_empty() {
-                    table.driving = false;
-                    return None;
-                }
-                Some(
-                    table
-                        .live
-                        .values()
-                        .flat_map(|peers| {
-                            peers.iter().map(|(peer, state)| (*peer, Arc::clone(state)))
-                        })
-                        .collect(),
-                )
-            },
-            |watches| {
-                let now = self.moment.now();
-                let mut checked = StandingCache::default();
-                for (peer, state) in watches {
-                    if state.stopping.load(Ordering::SeqCst) {
-                        continue;
-                    }
-                    match checked.standing(&peer, &state.pair, || {
-                        self.rights.folder_standing(&peer, &state.pair, now)
-                    }) {
-                        RecheckOutcome::Standing(Recheck::Holds) | RecheckOutcome::Deferred => {}
-                        RecheckOutcome::Standing(Recheck::Withdrawn { at }) => {
-                            state.end(wire::EndReason::RightWithdrawn { at });
-                        }
-                        RecheckOutcome::Standing(Recheck::Ended { at }) => {
-                            state.end(wire::EndReason::RightEnded { at });
-                        }
-                        RecheckOutcome::Standing(Recheck::Rebound) => {
-                            state.end(wire::EndReason::Rebound);
-                        }
-                        RecheckOutcome::Standing(Recheck::Gone) => {
-                            state.end(wire::EndReason::PairGone);
-                        }
-                        RecheckOutcome::Unauthorised(retry) => {
-                            state.end(wire::EndReason::Unauthorised { retry });
-                        }
-                    }
-                }
-            },
-        )
-        .await;
     }
 
     /// Write one answer back, finishing the stream only when the write succeeds.
@@ -2049,53 +1492,10 @@ impl Folders {
         }
     }
 
-    /// Watch `peer`'s folder; the returned handle reads changes until it is stopped or ended.
-    pub(crate) async fn watch(
-        &self,
-        connections: &Arc<Connections>,
-        endpoint: &Endpoint,
-        peer: &Fingerprint,
-        folder: &FolderName,
-    ) -> Result<FolderWatch, FolderError> {
-        let (traffic, deadline) = self
-            .reach(connections, endpoint, peer, FOLDER_SMALL_EXCHANGE_BUDGET)
-            .await?;
-        let _round = traffic.round();
-        let request = wire::Request::Watch {
-            folder: folder.clone(),
-        };
-        let (send, mut recv) = self.send_request(&traffic, &request, deadline).await?;
-        let answer = match read_answer(&*self.runtime, &mut recv, deadline).await {
-            Ok(answer) => answer,
-            Err(error) => return stream::abandoned(send, recv, FOLDER_STOP_CODE, error),
-        };
-        match answer {
-            wire::Answer::Allowed => {
-                traffic.took();
-                Ok(FolderWatch {
-                    inner: Arc::new(WatchInner::new(*peer, folder.clone(), send, recv)),
-                })
-            }
-            other => {
-                // A watch's answer set has no StoreFailed; it is malformed for a watch.
-                stream::abandoned(
-                    send,
-                    recv,
-                    FOLDER_STOP_CODE,
-                    match other {
-                        wire::Answer::StoreFailed => FolderError::Malformed,
-                        other => answer_error(&other),
-                    },
-                )
-            }
-        }
-    }
-
     /// Serve one folder request from the inbox: rate-limit, read the frame, decide and answer.
     pub(crate) async fn receive(
         self: &Arc<Self>,
         peer: PeerId,
-        traffic: Traffic,
         send: SendStream,
         mut recv: RecvStream,
         prefix: Vec<u8>,
@@ -2148,9 +1548,6 @@ impl Folders {
             }
             wire::Request::Fetch { folder, name } => {
                 self.fetch_op(peer, now, folder, name, send, recv).await
-            }
-            wire::Request::Watch { folder } => {
-                self.watch_op(peer, traffic, now, folder, send, recv).await
             }
             wire::Request::FetchStart { .. } => self.answer(send, &wire::Answer::Malformed).await,
         }
@@ -2640,9 +2037,6 @@ impl Folders {
         } else {
             verdict
         };
-        if matches!(&verdict, wire::Answer::Complete) {
-            self.notify_change(&folder_name, name, ChangeKind::Changed);
-        }
         self.answer(send, &verdict).await
     }
 
@@ -2684,10 +2078,7 @@ impl Folders {
                     .refuse_product(&pair, &right, Some(&folder_name), now, send)
                     .await;
             }
-            FolderDone::Done => {
-                self.notify_change(&folder_name, name, ChangeKind::Removed);
-                wire::Answer::Complete
-            }
+            FolderDone::Done => wire::Answer::Complete,
             FolderDone::Missing => wire::Answer::Missing,
             FolderDone::Conflict => wire::Answer::Conflict,
             FolderDone::Failed => wire::Answer::StoreFailed,
@@ -2740,10 +2131,7 @@ impl Folders {
                     .refuse_product(&pair, &right, Some(&folder_name), now, send)
                     .await;
             }
-            FolderDone::Done => {
-                self.notify_change(&folder_name, from, ChangeKind::Renamed { to });
-                wire::Answer::Complete
-            }
+            FolderDone::Done => wire::Answer::Complete,
             FolderDone::Missing => wire::Answer::Missing,
             FolderDone::Conflict => wire::Answer::Conflict,
             FolderDone::Failed => wire::Answer::StoreFailed,
@@ -2879,110 +2267,6 @@ impl Folders {
             }
         }
         let _ = send.finish();
-        Ok(())
-    }
-
-    async fn watch_op(
-        self: &Arc<Self>,
-        peer: PeerId,
-        traffic: Traffic,
-        now: Timestamp,
-        folder: FolderName,
-        send: SendStream,
-        mut recv: RecvStream,
-    ) -> Result<(), FolderError> {
-        let Some((pair, right, _, send)) = self
-            .admit_take(&peer, &folder, FolderRequest::Watch, now, send)
-            .await?
-        else {
-            return Ok(());
-        };
-        let key = (peer, folder.clone());
-        let state = Arc::new(WatchState::new(pair.clone()));
-        let reserved = {
-            let mut watches = self.watches();
-            watches.reserve(key.clone())
-        };
-        if !reserved {
-            return self
-                .answer(send, &wire::Answer::Limit { retry_after: None })
-                .await;
-        }
-        let act = Act::FolderWatched {
-            pair: pair.clone(),
-            capability: right.capability(),
-            folder: folder.clone(),
-            issuer: right.issuer().clone(),
-            expires_at: right.expires_at(),
-        };
-        let mut send = match self.audit_row(now, act, send).await {
-            Ok(send) => send,
-            Err(error) => {
-                self.watches().release(&key);
-                return Err(error);
-            }
-        };
-        let allowed = wire::encode_answer(&wire::Answer::Allowed);
-        if !stream::write_whole(&*self.runtime, &mut send, &allowed, FOLDER_ANSWER_BUDGET).await {
-            self.watches().release(&key);
-            return Ok(());
-        }
-        // One watch per (peer, folder): a new one replaces the watch already open for it, which
-        // ends on its next round, so a product that stopped and immediately re-watched is not
-        // refused.
-        {
-            let mut watches = self.watches();
-            watches.commit(key.clone(), Arc::clone(&state));
-        }
-        self.ensure_driver();
-        traffic.took();
-        let _round = traffic.round();
-        let mut ending: Option<wire::EndReason> = None;
-        loop {
-            if state.stopping.load(Ordering::SeqCst) {
-                break;
-            }
-            if state.overflowed.load(Ordering::SeqCst) {
-                ending = Some(wire::EndReason::TooMany);
-                break;
-            }
-            if let Some(reason) = state.ending() {
-                ending = Some(reason);
-                break;
-            }
-            let changes: Vec<FolderChange> = {
-                let mut queue = state.queue.lock().expect("a watch's queue is not poisoned");
-                queue.drain(..).collect()
-            };
-            for change in changes {
-                let event = wire::encode_event(&wire::Event::Change(change));
-                if !stream::write_whole(&*self.runtime, &mut send, &event, FOLDER_ANSWER_BUDGET)
-                    .await
-                {
-                    self.watches().forget(&key, &state);
-                    return Ok(());
-                }
-            }
-            let mut probe = [0u8; 1];
-            let closed = stream::either(
-                async { !matches!(recv.read(&mut probe).await, Ok(Some(_))) },
-                async {
-                    state.signal.wait().await;
-                    false
-                },
-            )
-            .await;
-            if closed {
-                break;
-            }
-        }
-        if let Some(reason) = ending {
-            let event = wire::encode_event(&wire::Event::End(reason));
-            let _ =
-                stream::write_whole(&*self.runtime, &mut send, &event, FOLDER_ANSWER_BUDGET).await;
-        }
-        let _ = send.finish();
-        self.watches().forget(&key, &state);
         Ok(())
     }
 }

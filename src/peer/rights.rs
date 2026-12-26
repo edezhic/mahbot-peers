@@ -102,50 +102,6 @@ pub(crate) enum Recheck {
     Gone,
 }
 
-/// A re-read that failed still separates a condition the next read may clear from one it will not.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RecheckOutcome {
-    Standing(Recheck),
-    Deferred,
-    Unauthorised(Retry),
-}
-
-impl RecheckOutcome {
-    fn classify(result: Result<Recheck, RightsError>) -> Self {
-        match result {
-            Ok(recheck) => Self::Standing(recheck),
-            Err(error) if error.deferrable() => Self::Deferred,
-            Err(error) => Self::Unauthorised(error.retry()),
-        }
-    }
-}
-
-/// One record re-read per peer and pair serves every live watch of that pair on a tick.
-#[derive(Default)]
-pub(crate) struct StandingCache {
-    checked: Vec<((Fingerprint, Pair), RecheckOutcome)>,
-}
-
-impl StandingCache {
-    pub(crate) fn standing(
-        &mut self,
-        peer: &Fingerprint,
-        pair: &Pair,
-        check: impl FnOnce() -> RecheckOutcome,
-    ) -> RecheckOutcome {
-        if let Some((_, outcome)) = self
-            .checked
-            .iter()
-            .find(|((checked_peer, checked_pair), _)| checked_peer == peer && checked_pair == pair)
-        {
-            return *outcome;
-        }
-        let outcome = check();
-        self.checked.push(((*peer, pair.clone()), outcome));
-        outcome
-    }
-}
-
 /// The product supplies it; it can only refuse what a right already gives, and a refusal is
 /// not a withdrawal.
 pub trait Floor: Send + Sync {
@@ -419,7 +375,7 @@ impl Rights {
         self.admission(peer, capability, floor, now, None)
     }
 
-    /// Listing, reading, fetching and watching a peer's folder are all "take files from me". The
+    /// Listing, reading and fetching a peer's folder are all "take files from me". The
     /// folder is named so a refusal row carries it; a folder-name listing names none.
     pub(crate) fn may_take_files(
         &self,
@@ -431,17 +387,7 @@ impl Rights {
         self.admission(peer, Capability::TAKE_FILES, floor, now, folder)
     }
 
-    /// A watch is live, so it re-reads the right that allows it.
-    pub(crate) fn folder_standing(
-        &self,
-        peer: &Fingerprint,
-        pair: &Pair,
-        now: Timestamp,
-    ) -> RecheckOutcome {
-        RecheckOutcome::classify(self.recheck(peer, pair, Capability::TAKE_FILES, now))
-    }
-
-    /// A live watch asks this on its shared `TRUST_POLL` cadence, because the right that allows it
+    /// A live byte stream asks this on its `TRUST_POLL` cadence, because the right that allows it
     /// must stop it. The decision asks it after the floor, so a change that landed meanwhile wins.
     pub(crate) fn recheck(
         &self,

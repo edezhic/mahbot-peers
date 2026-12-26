@@ -4,11 +4,6 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Poll, Waker};
-use std::time::Duration;
-
-use quinn::Runtime;
-
-use crate::beacon::sleep;
 
 /// `raise` sets the flag before it wakes and `wait` consumes it, so a raise that lands before the
 /// waiter registers is not lost; it carries one waiter.
@@ -120,21 +115,5 @@ impl Waiter {
         if let Some(waker) = self.waker.lock().expect("the waker is not poisoned").take() {
             waker.wake();
         }
-    }
-}
-
-/// Run `step` once per `interval` while `collect` has work; `collect` answers `None` to stop.
-pub(crate) async fn cadence<T>(
-    runtime: &dyn Runtime,
-    interval: Duration,
-    mut collect: impl FnMut() -> Option<Vec<T>>,
-    mut step: impl FnMut(Vec<T>),
-) {
-    loop {
-        sleep(runtime, interval).await;
-        let Some(items) = collect() else {
-            return;
-        };
-        step(items);
     }
 }

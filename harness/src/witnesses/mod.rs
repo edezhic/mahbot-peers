@@ -1705,11 +1705,6 @@ const WITNESSES: &[Witness] = &[
         folders::fetch_verifies_the_digest
     ),
     witness!(
-        "watch_delivers_changes_and_ends",
-        ["library.peer.folder.watch"],
-        folders::watch_delivers_changes_and_ends
-    ),
-    witness!(
         "stream_moves_bytes_both_ways",
         ["library.peer.streams.moves_bytes"],
         folders::stream_moves_bytes_both_ways
@@ -1748,12 +1743,9 @@ const WITNESSES: &[Witness] = &[
         folders::stream_backpressures_without_loss
     ),
     witness!(
-        "stream_and_watch_end_with_the_connection",
-        [
-            "library.peer.streams.connection_lost",
-            "library.peer.folder.watch_connection"
-        ],
-        folders::stream_and_watch_end_with_the_connection
+        "stream_ends_with_the_connection",
+        ["library.peer.streams.connection_lost"],
+        folders::stream_ends_with_the_connection
     ),
     witness!(
         "multiple_named_folders_are_listed_and_independent",
@@ -1774,16 +1766,6 @@ const WITNESSES: &[Witness] = &[
         "fetch_unknown_destination_refuses_locally",
         ["library.peer.fetch.destination"],
         folders::fetch_unknown_destination_refuses_locally
-    ),
-    witness!(
-        "folder_watches_are_scoped_and_replace",
-        ["library.peer.folder.watch_isolation"],
-        folders::folder_watches_are_scoped_and_replace
-    ),
-    witness!(
-        "the_watch_ceiling_is_machine_wide",
-        ["library.peer.folder.watch_ceiling"],
-        folders::the_watch_ceiling_is_machine_wide
     ),
     witness!(
         "folder_config_refuses_duplicate_names_and_excess",

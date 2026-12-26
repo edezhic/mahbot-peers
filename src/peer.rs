@@ -86,12 +86,11 @@ pub use file::{
     Stored,
 };
 pub use folder::{
-    ChangeKind, FOLDER_BUDGET, Fetched, FileRead, Folder, FolderChange, FolderConfigError,
-    FolderDone, FolderEntry, FolderError, FolderName, FolderNameError, FolderPath, FolderPathError,
-    FolderRequest, FolderSink, FolderSource, FolderWatch, MAX_FETCH_DESTINATIONS,
-    MAX_FILE_READ_BYTES, MAX_FOLDER_COMPONENT_BYTES, MAX_FOLDER_DEPTH, MAX_FOLDER_ENTRIES,
-    MAX_FOLDER_LISTING_BYTES, MAX_FOLDER_NAME_BYTES, MAX_FOLDER_PATH_BYTES, MAX_FOLDERS,
-    MAX_WATCH_QUEUE, MAX_WATCHES, OnStale,
+    FOLDER_BUDGET, Fetched, FileRead, Folder, FolderConfigError, FolderDone, FolderEntry,
+    FolderError, FolderName, FolderNameError, FolderPath, FolderPathError, FolderRequest,
+    FolderSink, FolderSource, MAX_FETCH_DESTINATIONS, MAX_FILE_READ_BYTES,
+    MAX_FOLDER_COMPONENT_BYTES, MAX_FOLDER_DEPTH, MAX_FOLDER_ENTRIES, MAX_FOLDER_LISTING_BYTES,
+    MAX_FOLDER_NAME_BYTES, MAX_FOLDER_PATH_BYTES, MAX_FOLDERS, OnStale,
 };
 pub use held::{HeldRight, HeldStatus};
 pub use listings::Listings;
