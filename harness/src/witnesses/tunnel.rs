@@ -17,9 +17,9 @@ use mahbot_peers::internals::peer::{
 };
 use mahbot_peers::internals::tls::PeerPolicy;
 use mahbot_peers::peer::{
-    ActionAnswer, ActionId, Capability, Catalogue, Direction, Label, Listing, MAX_IN_FLIGHT_BYTES,
-    MIN_INTERVAL, MIN_THROTTLE_WAIT, Pair, PersonName, Recovery as StateRecovery, Refusal, Tool,
-    TransferName, TransferState, TunnelReason, Want,
+    ActionAnswer, ActionId, Capability, Catalogue, Direction, Label, Listing, MAX_FRAME_BYTES,
+    MAX_IN_FLIGHT_BYTES, MIN_INTERVAL, MIN_THROTTLE_WAIT, Pair, PersonName,
+    Recovery as StateRecovery, Refusal, Tool, TransferName, TransferState, TunnelReason, Want,
 };
 use quinn::Connection;
 
@@ -1764,8 +1764,9 @@ pub(crate) fn carries_everything() -> Result<(), String> {
                 .then_some(()))
         })
         .await?;
-        let big = MAX_IN_FLIGHT_BYTES / 4;
-        for _ in 0..4 {
+        let big = MAX_FRAME_BYTES;
+        let views = MAX_IN_FLIGHT_BYTES / big;
+        for _ in 0..views {
             if seed_live_view(
                 right_runner.machine.views(),
                 scaffold.left.fingerprint(),
@@ -1814,7 +1815,7 @@ pub(crate) fn carries_everything() -> Result<(), String> {
         if !sink.finished(&scaffold.left.fingerprint(), &budget_name) {
             return Err("the sink does not hold the released transfer".to_owned());
         }
-        for _ in 0..4 {
+        for _ in 0..views {
             if seed_live_view(
                 left_runner.machine.views(),
                 scaffold.right.fingerprint(),

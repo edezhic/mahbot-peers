@@ -9,11 +9,11 @@ use mahbot_peers::internals::identity::access::{symbolic_link, unreadable_access
 use mahbot_peers::internals::peer::ConnectFailure;
 use mahbot_peers::peer::{
     ActionAnswer, ActionError, ActionMalformed, AuditError, Capability, DropReason, FactError,
-    FolderError, FramingFault, Label, LabelError, Listing, MAX_LIVE_STREAMS, MessageError,
-    MessageMalformed, Pair, PairError, RecordError, RecordMalformed, Refusal, RefusedReason, Retry,
-    RightsError, SinkError, Step, StreamError, TempDirError, Timestamp, ToolNameError,
-    TransferError, TransferFailure, TransferLimit, TransferNameError, TransportError, TunnelReason,
-    ViewOutcome, ViewRefusal,
+    FolderError, FramingFault, Label, LabelError, Listing, MAX_FOLDER_ENTRIES, MAX_LIVE_STREAMS,
+    MessageError, MessageMalformed, Pair, PairError, RecordError, RecordMalformed, Refusal,
+    RefusedReason, Retry, RightsError, SinkError, Step, StreamError, TempDirError, Timestamp,
+    ToolNameError, TransferError, TransferFailure, TransferLimit, TransferNameError,
+    TransportError, TunnelReason, ViewOutcome, ViewRefusal,
 };
 
 use super::support::StrErr;
@@ -248,7 +248,9 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
                 bytes: None,
                 limit: 1 << 30,
             },
-            FolderError::TooManyEntries { limit: 4096 },
+            FolderError::TooManyEntries {
+                limit: MAX_FOLDER_ENTRIES,
+            },
             FolderError::DigestMismatch,
             FolderError::StoreFailed,
             FolderError::Stale,

@@ -116,7 +116,8 @@ pub const MAX_OFFERS_PER_WINDOW: u32 = 1024;
 pub(crate) const MESSAGE_POLL: Duration = Duration::from_secs(1);
 
 /// How long one four-mebibyte offer and its answer may take on a slow path, measured by the
-/// injected runtime: about thirty-four KiB/s, the same allowance the action wire gives one frame.
+/// injected runtime: about thirty-four KiB/s, the same allowance the action and folder wires give
+/// one frame.
 pub const MESSAGE_BUDGET: Duration = Duration::from_secs(120);
 
 pub(crate) const MAX_MESSAGE_BYTES: usize = MAX_BODY_BYTES + 256;

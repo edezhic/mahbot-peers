@@ -20,11 +20,12 @@
 //! folder is the security boundary — the library proves only that a file name is a relative
 //! sequence of ordinary components and that a folder name is a short printable ASCII label.
 //! A listing, a read and a chunk buffer are charged to the peer's shared in-flight budget after
-//! the right and the floor are settled; an operation the budget cannot admit is answered
-//! `SlowDown` with the shortest retry wait. The request frame itself is bounded and read before
-//! the capability is known, so it is not charged; the right and the floor precede the budget. An
-//! outgoing answer frame or chunk buffer reserves its bytes before its request leaves, so a local
-//! budget refusal fails with a retrying `Limit` without attempting anything at the peer.
+//! the right and the floor are settled; a listing is charged for its entries and the answer frame
+//! they are encoded into together. An operation the budget cannot admit is answered `SlowDown`
+//! with the shortest retry wait. The request frame itself is bounded and read before the
+//! capability is known, so it is not charged; the right and the floor precede the budget. An
+//! outgoing answer frame or chunk buffer reserves its worst-case room before its request leaves,
+//! so a local budget refusal fails with a retrying `Limit` without attempting anything at the peer.
 
 mod wire;
 
@@ -78,16 +79,22 @@ pub const MAX_FOLDER_COMPONENT_BYTES: usize = 255;
 /// The most components a folder path may have.
 pub const MAX_FOLDER_DEPTH: usize = 32;
 
-/// The most entries one listing may carry.
-pub const MAX_FOLDER_ENTRIES: usize = 4096;
+/// The most entries one listing may carry. The entry and byte ceilings are independent: a folder
+/// whose paths are long can reach [`MAX_FOLDER_LISTING_BYTES`] first.
+pub const MAX_FOLDER_ENTRIES: usize = 16_384;
 
-/// The most bytes an encoded listing may take.
-pub const MAX_FOLDER_LISTING_BYTES: usize = 1024 * 1024;
+/// The most bytes an encoded listing may take, independent of [`MAX_FOLDER_ENTRIES`].
+pub const MAX_FOLDER_LISTING_BYTES: usize = 8 * 1024 * 1024;
 
 /// The most memory a listing returned by a product can hold before it is encoded: one full path
 /// and one entry per name.
 const MAX_FOLDER_LISTING_HELD_BYTES: usize =
     MAX_FOLDER_ENTRIES * (MAX_FOLDER_PATH_BYTES + std::mem::size_of::<FolderEntry>());
+
+/// The most memory a listing holds while it is encoded: the entries and the answer frame they are
+/// encoded into together.
+const MAX_FOLDER_LISTING_PEAK_BYTES: usize =
+    MAX_FOLDER_LISTING_HELD_BYTES + wire::LISTING_ANSWER_CAP;
 
 /// The most memory a cloned folder-name list and its encoded answer can hold together.
 const FOLDERS_ANSWER_HELD_BYTES: usize = wire::FOLDERS_ANSWER_CAP
@@ -104,7 +111,7 @@ pub const MAX_WATCHES: usize = 1024;
 
 /// How many folder operations one peer may start in one [`FOLDER_START_WINDOW`]. One walk of a
 /// full listing (`MAX_FOLDER_ENTRIES`) with one read per entry fits inside it.
-pub(crate) const MAX_FOLDER_STARTS: u32 = 8192;
+pub(crate) const MAX_FOLDER_STARTS: u32 = 32_768;
 
 /// The window [`MAX_FOLDER_STARTS`] is counted over.
 pub(crate) const FOLDER_START_WINDOW: Duration = Duration::from_secs(60);
@@ -113,11 +120,31 @@ pub(crate) const FOLDER_START_WINDOW: Duration = Duration::from_secs(60);
 /// own limit, so a throttle is clamped to this.
 pub(crate) const FOLDER_THROTTLE_CAP: Duration = FOLDER_START_WINDOW;
 
-/// Bounds one answer or event frame write and the wait for a fetch's `FetchStart` request.
+/// Bounds one small answer or event frame write and the wait for a fetch's `FetchStart` request.
 pub(crate) const FOLDER_ANSWER_BUDGET: Duration = Duration::from_secs(30);
 
-/// How long reaching the pair may take: the record read and the dial share it.
-pub const FOLDER_BUDGET: Duration = REACH_BUDGET;
+/// The slow-path allowance for writing one listing answer: about thirty-four KiB/s, the same
+/// allowance the message and action wires give one frame, so a full eight-mebibyte listing fits.
+const FOLDER_LISTING_BUDGET: Duration = Duration::from_secs(240);
+
+/// The receiver's prefix read, decision and the wire's transit: three times the stream prefix's
+/// ten-second read, so the receiver's own allowances never meet the requester's deadline.
+const FOLDER_DISPATCH_BUDGET: Duration = Duration::from_secs(30);
+
+/// The requester's allowance for one exchange after reaching, sized for a full listing on a slow
+/// path: the receiver's dispatch and the listing answer's allowance.
+const FOLDER_EXCHANGE_BUDGET: Duration =
+    Duration::from_secs(FOLDER_DISPATCH_BUDGET.as_secs() + FOLDER_LISTING_BUDGET.as_secs());
+
+/// The requester's allowance for one exchange after reaching that answers with a small frame:
+/// the receiver's dispatch and a small answer's allowance.
+const FOLDER_SMALL_EXCHANGE_BUDGET: Duration =
+    Duration::from_secs(FOLDER_DISPATCH_BUDGET.as_secs() + FOLDER_ANSWER_BUDGET.as_secs());
+
+/// How long reaching the pair and the request's answer may take, sized for a full listing on a
+/// slow path; a write's or fetch's data phase that follows streams under its own stall bound.
+pub const FOLDER_BUDGET: Duration =
+    Duration::from_secs(REACH_BUDGET.as_secs() + FOLDER_EXCHANGE_BUDGET.as_secs());
 
 const _: () = assert!(
     MIN_THROTTLE_WAIT.as_secs() <= FOLDER_START_WINDOW.as_secs(),
@@ -125,16 +152,20 @@ const _: () = assert!(
 );
 const _: () = assert!(MAX_FOLDER_COMPONENT_BYTES < MAX_FOLDER_PATH_BYTES);
 const _: () = assert!(
-    crate::peer::MAX_IN_FLIGHT_BYTES >= MAX_FOLDER_LISTING_HELD_BYTES,
-    "one full listing must fit in one peer's in-flight budget"
+    crate::peer::MAX_IN_FLIGHT_BYTES >= MAX_FOLDER_LISTING_PEAK_BYTES,
+    "a full listing and the frame it is encoded into must fit in one peer's in-flight budget"
 );
-const _: () = assert!(crate::peer::MAX_IN_FLIGHT_BYTES >= wire::LISTING_ANSWER_CAP);
 const _: () = assert!(crate::peer::MAX_IN_FLIGHT_BYTES >= wire::READ_ANSWER_CAP);
 const _: () = assert!(crate::peer::MAX_IN_FLIGHT_BYTES >= wire::FOLDERS_ANSWER_CAP);
 const _: () = assert!(crate::peer::MAX_IN_FLIGHT_BYTES >= FOLDERS_ANSWER_HELD_BYTES);
 const _: () = assert!(
-    MAX_FOLDER_STARTS as usize > MAX_FOLDER_ENTRIES,
-    "a full folder walk must fit in one start window"
+    MAX_FOLDER_STARTS as usize >= 2 * MAX_FOLDER_ENTRIES,
+    "a full listing and one read per entry must fit in one start window"
+);
+const _: () = assert!(
+    MAX_FOLDER_LISTING_BYTES as u64 * crate::peer::messages::MESSAGE_BUDGET.as_secs()
+        <= crate::peer::messages::MAX_MESSAGE_BYTES as u64 * FOLDER_LISTING_BUDGET.as_secs(),
+    "the listing budget is a slower allowance than one message frame"
 );
 const _: () = assert!(MAX_WATCH_QUEUE > 0 && MAX_WATCHES > 0);
 
@@ -1423,6 +1454,7 @@ impl Folders {
         connections: &Connections,
         endpoint: &Endpoint,
         peer: &Fingerprint,
+        exchange: Duration,
     ) -> Result<(Traffic, Instant), FolderError> {
         let now = self.runtime.now();
         connections
@@ -1433,6 +1465,9 @@ impl Folders {
                 ReachFault::Refused(refusal) => FolderError::Refused(refusal),
                 ReachFault::NotReached => FolderError::NotReached,
             })
+            // Reaching is bounded by `REACH_BUDGET` inside the manager; the exchange that follows
+            // gets its own allowance, sized for the answer it may carry.
+            .map(|(traffic, _)| (traffic, self.runtime.now() + exchange))
     }
 
     async fn send_request(
@@ -1464,9 +1499,16 @@ impl Folders {
         answer_cap: usize,
         deadline: Instant,
     ) -> Result<(wire::Reply, Charge), FolderError> {
-        // Reserve the answer's room before the request leaves, so a local budget refusal means
-        // nothing was attempted at the peer.
-        let Some(mut charge) = self.budget.charge(peer, Direction::Outbound, answer_cap) else {
+        // A listing reserves its worst case — the frame and the decoded entries held together —
+        // before the request leaves; another request reserves its answer's room. Either way a
+        // local budget refusal means nothing was attempted at the peer.
+        let listing = matches!(request, wire::Request::List { .. });
+        let reserve = if listing {
+            MAX_FOLDER_LISTING_PEAK_BYTES
+        } else {
+            answer_cap
+        };
+        let Some(mut charge) = self.budget.charge(peer, Direction::Outbound, reserve) else {
             return Err(budget_wait());
         };
         let runtime = &*self.runtime;
@@ -1479,8 +1521,21 @@ impl Folders {
                 return Err(error);
             }
         };
-        charge.resize(frame.len());
+        if !listing {
+            charge.resize(frame.len());
+        }
         let reply = wire::decode_reply(&frame).ok_or(FolderError::Malformed)?;
+        if listing {
+            // The frame and its decoded entries are held together until the frame drops; the
+            // reservation already covered the worst case, so this only shrinks.
+            let held = match &reply {
+                wire::Reply::Listing(entries) => frame
+                    .len()
+                    .saturating_add(listing_held(entries, entries.capacity())),
+                _ => frame.len(),
+            };
+            charge.resize(held);
+        }
         Ok((reply, charge))
     }
 
@@ -1492,7 +1547,9 @@ impl Folders {
         peer: &Fingerprint,
         folder: &FolderName,
     ) -> Result<Vec<FolderEntry>, FolderError> {
-        let (traffic, deadline) = self.reach(connections, endpoint, peer).await?;
+        let (traffic, deadline) = self
+            .reach(connections, endpoint, peer, FOLDER_EXCHANGE_BUDGET)
+            .await?;
         let _round = traffic.round();
         let (answer, _charge) = self
             .ask(
@@ -1507,11 +1564,6 @@ impl Folders {
             .await?;
         match answer {
             wire::Reply::Listing(entries) => {
-                if entries.len() > MAX_FOLDER_ENTRIES {
-                    return Err(FolderError::TooManyEntries {
-                        limit: MAX_FOLDER_ENTRIES,
-                    });
-                }
                 traffic.took();
                 Ok(entries)
             }
@@ -1534,7 +1586,9 @@ impl Folders {
         endpoint: &Endpoint,
         peer: &Fingerprint,
     ) -> Result<Vec<FolderName>, FolderError> {
-        let (traffic, deadline) = self.reach(connections, endpoint, peer).await?;
+        let (traffic, deadline) = self
+            .reach(connections, endpoint, peer, FOLDER_SMALL_EXCHANGE_BUDGET)
+            .await?;
         let _round = traffic.round();
         let (answer, _charge) = self
             .ask(
@@ -1581,7 +1635,9 @@ impl Folders {
             });
         }
         let want = u32::try_from(length).expect("a read length is bounded by MAX_FILE_READ_BYTES");
-        let (traffic, deadline) = self.reach(connections, endpoint, peer).await?;
+        let (traffic, deadline) = self
+            .reach(connections, endpoint, peer, FOLDER_SMALL_EXCHANGE_BUDGET)
+            .await?;
         let _round = traffic.round();
         let (reply, _charge) = self
             .ask(
@@ -1639,7 +1695,9 @@ impl Folders {
                 limit: MAX_TRANSFER_BYTES,
             });
         }
-        let (traffic, deadline) = self.reach(connections, endpoint, peer).await?;
+        let (traffic, deadline) = self
+            .reach(connections, endpoint, peer, FOLDER_SMALL_EXCHANGE_BUDGET)
+            .await?;
         let _round = traffic.round();
         let runtime = &*self.runtime;
         let request = wire::Request::Write {
@@ -1757,7 +1815,9 @@ impl Folders {
         peer: &Fingerprint,
         request: &wire::Request,
     ) -> Result<(), FolderError> {
-        let (traffic, deadline) = self.reach(connections, endpoint, peer).await?;
+        let (traffic, deadline) = self
+            .reach(connections, endpoint, peer, FOLDER_SMALL_EXCHANGE_BUDGET)
+            .await?;
         let _round = traffic.round();
         let (reply, _charge) = self
             .ask(&traffic, peer, request, wire::ANSWER_CAP, deadline)
@@ -1835,7 +1895,9 @@ impl Folders {
         let Some(sink) = self.fetch_sinks.get(destination).map(Arc::as_ref) else {
             return Err(FolderError::UnknownDestination);
         };
-        let (traffic, deadline) = self.reach(connections, endpoint, peer).await?;
+        let (traffic, deadline) = self
+            .reach(connections, endpoint, peer, FOLDER_SMALL_EXCHANGE_BUDGET)
+            .await?;
         let _round = traffic.round();
         let runtime = &*self.runtime;
         let request = wire::Request::Fetch {
@@ -2013,7 +2075,9 @@ impl Folders {
         peer: &Fingerprint,
         folder: &FolderName,
     ) -> Result<FolderWatch, FolderError> {
-        let (traffic, deadline) = self.reach(connections, endpoint, peer).await?;
+        let (traffic, deadline) = self
+            .reach(connections, endpoint, peer, FOLDER_SMALL_EXCHANGE_BUDGET)
+            .await?;
         let _round = traffic.round();
         let request = wire::Request::Watch {
             folder: folder.clone(),
@@ -2135,20 +2199,22 @@ impl Folders {
                 return self.answer(send, &answer).await;
             }
         };
-        if !charge.resize(listing_held(&entries, entries.capacity())) {
+        let Ok(size) = wire::listing_answer_size(&entries) else {
+            return self.answer(send, &wire::Answer::TooLarge).await;
+        };
+        // Reserve the frame as well: encoding holds the entries and the answer together.
+        let peak = listing_held(&entries, entries.capacity()).saturating_add(size);
+        if !charge.resize(peak) {
             drop(entries);
             return self.budget_limit(send).await;
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
-        let Ok(listing) = wire::encode_listing(&entries) else {
+        let Ok(answer) = wire::encode_listing_answer(&entries, size) else {
             return self.answer(send, &wire::Answer::TooLarge).await;
         };
         let count = u64::try_from(entries.len()).unwrap_or(u64::MAX);
         drop(entries);
-        if !charge.resize(listing.len()) {
-            drop(listing);
-            return self.budget_limit(send).await;
-        }
+        charge.resize(answer.len());
         let act = Act::FolderListed {
             pair,
             capability: right.capability(),
@@ -2158,8 +2224,7 @@ impl Folders {
             expires_at: right.expires_at(),
         };
         let send = self.audit_row(now, act, send).await?;
-        let answer = wire::encode_listing_answer(&listing);
-        stream::write_reply(&*self.runtime, send, &answer, FOLDER_ANSWER_BUDGET).await;
+        stream::write_reply(&*self.runtime, send, &answer, FOLDER_LISTING_BUDGET).await;
         Ok(())
     }
 

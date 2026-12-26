@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use mahbot_peers::internals::peer::screen::{clear_live_views, seed_live_view};
 use mahbot_peers::peer::{
-    Act, Capability, Direction, Label, MAX_IN_FLIGHT_BYTES, MAX_VIEWS, MIN_INTERVAL,
-    MIN_THROTTLE_WAIT, Pair, PersonName, Refusal, Retry, View, ViewOutcome, ViewRefusal, ViewState,
-    Want,
+    Act, Capability, Direction, Label, MAX_FRAME_BYTES, MAX_IN_FLIGHT_BYTES, MAX_VIEWS,
+    MIN_INTERVAL, MIN_THROTTLE_WAIT, Pair, PersonName, Refusal, Retry, View, ViewOutcome,
+    ViewRefusal, ViewState, Want,
 };
 
 use crate::clock::block_on;
@@ -328,11 +328,12 @@ pub(crate) fn multiple_views_have_ids_and_stop_individually() -> Result<(), Stri
                 return Err(format!("a view refusal said a person can help: {refusal}"));
             }
         }
-        // Four views at a quarter of the shared budget fill it; the fifth is refused with the
-        // service's slow-down, and stopping one releases its reservation.
+        // Views at the frame cap fill the shared budget; one past it is refused with the service's
+        // slow-down, and stopping one releases its reservation.
         clear_live_views(right_runner.machine.views());
-        let big = MAX_IN_FLIGHT_BYTES / 4;
-        for index in 0..4 {
+        let big = MAX_FRAME_BYTES;
+        let views = MAX_IN_FLIGHT_BYTES / big;
+        for index in 0..views {
             if seed_live_view(
                 right_runner.machine.views(),
                 scaffold.left.fingerprint(),
@@ -343,7 +344,7 @@ pub(crate) fn multiple_views_have_ids_and_stop_individually() -> Result<(), Stri
             .is_none()
             {
                 return Err(format!(
-                    "seeding watched view {} of 4 was refused",
+                    "seeding watched view {} of {views} was refused",
                     index + 1
                 ));
             }
@@ -358,7 +359,7 @@ pub(crate) fn multiple_views_have_ids_and_stop_individually() -> Result<(), Stri
             ));
         }
         if !left_runner.machine.views().running().is_empty()
-            || right_runner.machine.views().running().len() != 4
+            || right_runner.machine.views().running().len() != views
         {
             return Err(
                 "a watched view refused by the in-flight budget changed the live views".to_owned(),
@@ -366,7 +367,7 @@ pub(crate) fn multiple_views_have_ids_and_stop_individually() -> Result<(), Stri
         }
         clear_live_views(right_runner.machine.views());
         let mut big_views = Vec::new();
-        for index in 0..4 {
+        for index in 0..views {
             let view = within(
                 &scaffold.sim,
                 Duration::from_secs(20),
@@ -396,7 +397,7 @@ pub(crate) fn multiple_views_have_ids_and_stop_individually() -> Result<(), Stri
         }
         big_views[0].stop();
         let mut waited = Duration::ZERO;
-        while right_runner.machine.views().running().len() != 3 {
+        while right_runner.machine.views().running().len() != views - 1 {
             if waited >= Duration::from_secs(20) {
                 return Err("stopping a view did not release its watched reservation".to_owned());
             }

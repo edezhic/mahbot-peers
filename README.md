@@ -166,7 +166,7 @@ that sets no limits can make the machine do, and the product's real limits are i
 peer and per direction the backstops are 1024 concurrent transfers, screen views and raw byte
 streams, 1024 queued messages, and 1024 starts or offers a minute for transfers (and 1024 resumes),
 streams, views, messages and tool listings; a peer may hold one watch per folder, with 1024 watches
-machine-wide and 1024 queued changes per watch; folder-operation starts stay 8192 a minute. The
+machine-wide and 1024 queued changes per watch; folder-operation starts stay 32,768 a minute. The
 connection admits 8192 concurrent streams over a 64 MiB connection window with an 8 MiB stream
 window. The shipped sink holds 1024 maximum-size files unfinished and
 remembers the last 1024 published names. `.limits` is not a ceiling surface: it sets the record
@@ -188,31 +188,33 @@ its churn room or its dead-record threshold is crossed. The journal's header rec
 count, and a file beyond the full queue plus churn room, or past the derived record bound, is
 refused from its header and length without being decoded. Wire and format bounds (4 MiB message body,
 4 MiB action body and result, 4 MiB screen frame, 1 GiB file, folder path limits, a 256 KiB folder
-read, a 4,096-entry / 1 MiB folder listing, a 32 KiB tool catalogue, retention times), liveness
-bounds (stall, silence, the waiting-transfer wait, the offer-silence threshold of six),
+read, a 16,384-entry / 8 MiB folder listing — the entry and byte ceilings are independent, so a
+folder with long paths can hit the byte ceiling first — a 32 KiB tool catalogue, retention times),
+liveness bounds (stall, silence, the waiting-transfer wait, the offer-silence threshold of six),
 pre-authentication flood bounds and the beacon's own limits stay technical.
 
 One shared ceiling bounds what one peer can have in flight at once in one direction:
-`peer::MAX_IN_FLIGHT_BYTES`, 16 MiB, across every service that holds a decoded body or a frame —
-messages, actions and their results, folder listings, reads and chunk buffers, screen frames, tool
-catalogues and transfer chunks — and it is a fixed backstop, not a `Limits` field and not a
-protocol field. The right and the floor are settled before the budget; bytes are then charged
-before the allocation, an outgoing answer or chunk reserves its room before its request leaves,
-and a charge is released when the operation completes, fails or is cancelled; a running action
-keeps its charge until its execution ends, even if the connection is lost; durable queues, action
-memories and watches have their own ceilings and are not charged. Each direction also admits at
-most 1024 operations in flight at once, so the ceiling bounds concurrent work whatever its size.
-A live screen view reserves its frame cap when admitted and releases it when the view ends.
-Exceeding the ceiling is the slow-down answer the service already carries with the shortest retry
-wait — `Answer::Throttled` for a message, `ActionAnswer::SlowDown` for an action,
-`FolderError::Limit { retry_after: Some(_) }` for a folder operation or answer,
-`ViewRefusal::TooManyStarts` for a view start, the listing slow-down for a tool catalogue, and a
-transfer waiting on the receiver's in-flight capacity (`Limit` with a retry wait); a sender whose
-own outgoing budget is full waits locally for up to `TRANSFER_WAIT` and then reports a retrying
-`TransferFailure::Limit` — never a new wire answer, so the protocol version does not move. A
-running operation is not cancelled when the ceiling is reached: new admissions are refused until
-its bytes are released. The ceiling is per peer and per direction, so one peer's in-flight bytes
-neither refuse another peer nor its own opposite direction.
+`peer::MAX_IN_FLIGHT_BYTES`, 32 MiB, across every service that holds a decoded body or a frame —
+messages, actions and their results, folder listings (with the entries they are built from and
+their encoded answer), reads and chunk buffers, screen frames, tool catalogues and transfer chunks
+— and it is a fixed backstop, not a `Limits` field and not a protocol field. The right and the
+floor are settled before the budget; bytes are then charged before the allocation, an outgoing
+answer or chunk reserves its worst-case room before its request leaves, and a charge is released
+when the operation completes, fails or is cancelled; a running action keeps its charge until its
+execution ends, even if the connection is lost; durable queues, action memories and watches have
+their own ceilings and are not charged. Each direction also admits at most 1024 operations in
+flight at once, so the ceiling bounds concurrent work whatever its size. A live screen view
+reserves its frame cap when admitted and releases it when the view ends. Exceeding the ceiling is
+the slow-down answer the service already carries with the shortest retry wait — `Answer::Throttled`
+for a message, `ActionAnswer::SlowDown` for an action, `FolderError::Limit { retry_after: Some(_) }`
+for a folder operation or answer, `ViewRefusal::TooManyStarts` for a view start, the listing
+slow-down for a tool catalogue, and a transfer waiting on the receiver's in-flight capacity
+(`Limit` with a retry wait); a sender whose own outgoing budget is full waits locally for up to
+`TRANSFER_WAIT` and then reports a retrying `TransferFailure::Limit` — never a new wire answer, so
+the protocol version does not move. A running operation is not cancelled when the ceiling is
+reached: new admissions are refused until its bytes are released. The ceiling is per peer and per
+direction, so one peer's in-flight bytes neither refuse another peer nor its own opposite
+direction.
 
 One root is one machine, and two roots are two peers even on one machine. The root must already exist
 and is never created. `Machine::open` resolves the storage root once and uses that resolved path for

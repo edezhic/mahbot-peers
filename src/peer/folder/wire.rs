@@ -53,8 +53,15 @@ pub(super) const ANSWER_CAP: usize = 256;
 /// The most bytes a read answer may have: the read's bound plus framing.
 pub(super) const READ_ANSWER_CAP: usize = MAX_FILE_READ_BYTES + 1024;
 
-/// The most bytes a listing answer may have: the listing's bound plus framing.
+/// The most bytes a listing answer may have: the listing's bound plus framing. A full listing
+/// answer is a little larger than one stream's window (`crate::net::MAX_STREAM_BYTES`), so it
+/// crosses the stream's credit as its reader consumes it.
 pub(super) const LISTING_ANSWER_CAP: usize = MAX_FOLDER_LISTING_BYTES + 1024;
+
+/// The wire bytes one listing entry adds: its `ENTRIES` field around the name, size and digest.
+const fn entry_bytes(name: usize) -> usize {
+    4 * tlv::HEADER_BYTES + name + 8 + 32
+}
 
 /// The most bytes a folder-names answer may have: every name at its bound plus framing.
 pub(super) const FOLDERS_ANSWER_CAP: usize = ANSWER_MAGIC.len()
@@ -88,6 +95,15 @@ const _: () = assert!(
     EVENT_HEADER_BYTES + 6 * tlv::HEADER_BYTES + 2 + 2 * super::MAX_FOLDER_PATH_BYTES + 8
         <= EVENT_CAP
 );
+// A full listing answer is its magic, header, status field and the listing's own bytes.
+const _: () = assert!(
+    ANSWER_MAGIC.len() + FRAME_HEADER_BYTES + MAX_FOLDER_LISTING_BYTES + tlv::HEADER_BYTES + 1
+        < LISTING_ANSWER_CAP
+);
+// A full listing answer is the one frame larger than one stream's window; it crosses the stream's
+// credit as its reader consumes it, and still fits the connection's window.
+const _: () = assert!(LISTING_ANSWER_CAP > crate::net::MAX_STREAM_BYTES);
+const _: () = assert!(LISTING_ANSWER_CAP <= crate::net::MAX_BUFFERED_BYTES);
 
 mod request_tag {
     pub const OP: u8 = 0x01;
@@ -530,13 +546,37 @@ pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
     tlv::framed(ANSWER_MAGIC, &body)
 }
 
-/// Frame a listing whose fields were already encoded by [`encode_listing`], so a listing is
-/// encoded once.
-pub(super) fn encode_listing_answer(listing: &[u8]) -> Vec<u8> {
-    let mut body = Vec::with_capacity(listing.len() + tlv::HEADER_BYTES + 1);
-    body.extend_from_slice(listing);
-    tlv::put_short(&mut body, answer_tag::STATUS, &[status::LISTING]);
-    tlv::framed(ANSWER_MAGIC, &body)
+/// The frame size a listing of `entries` encodes into, or `Err` when the listing is over its
+/// byte bound.
+pub(super) fn listing_answer_size(entries: &[FolderEntry]) -> Result<usize, ()> {
+    let listing = entries
+        .iter()
+        .try_fold(0usize, |sum, entry| {
+            sum.checked_add(entry_bytes(entry.name.as_bytes().len()))
+        })
+        .ok_or(())?;
+    if listing > MAX_FOLDER_LISTING_BYTES {
+        return Err(());
+    }
+    Ok(ANSWER_MAGIC.len() + FRAME_HEADER_BYTES + listing + tlv::HEADER_BYTES + 1)
+}
+
+/// Frame a listing of `size` bytes in one allocation.
+pub(super) fn encode_listing_answer(entries: &[FolderEntry], size: usize) -> Result<Vec<u8>, ()> {
+    let mut bytes = Vec::with_capacity(size);
+    tlv::open_frame(&mut bytes, ANSWER_MAGIC);
+    let mut one = Vec::new();
+    for entry in entries {
+        one.clear();
+        tlv::put(&mut one, entry_tag::NAME, entry.name.as_bytes()).map_err(|_| ())?;
+        tlv::put_short(&mut one, entry_tag::SIZE, &entry.size.to_be_bytes());
+        tlv::put_short(&mut one, entry_tag::DIGEST, entry.digest.as_bytes());
+        tlv::put_short(&mut bytes, answer_tag::ENTRIES, &one);
+    }
+    tlv::put_short(&mut bytes, answer_tag::STATUS, &[status::LISTING]);
+    tlv::close_frame(&mut bytes, ANSWER_MAGIC);
+    debug_assert_eq!(bytes.len(), size);
+    Ok(bytes)
 }
 
 /// Frame a listing of folder names.
@@ -561,6 +601,7 @@ pub(super) fn decode_reply(bytes: &[u8]) -> Option<Reply> {
     let mut retry = None;
     let mut retry_after = None;
     let mut entries = Vec::new();
+    let mut listing_bytes = 0usize;
     let mut folders = Vec::new();
     let mut bytes_field: Option<Vec<u8>> = None;
     let mut eof = None;
@@ -581,7 +622,13 @@ pub(super) fn decode_reply(bytes: &[u8]) -> Option<Reply> {
             answer_tag::STEP => step = Some(Step::from_byte(tlv::one_byte(body)?)?),
             answer_tag::RETRY => retry = Some(Retry::from_wire(body)?),
             answer_tag::RETRY_AFTER => retry_after = Some(tlv::duration_of(tag, body).ok()?),
-            answer_tag::ENTRIES => entries.push(decode_entry(body)?),
+            answer_tag::ENTRIES => {
+                listing_bytes = listing_bytes.saturating_add(tlv::HEADER_BYTES + body.len());
+                if entries.len() >= MAX_FOLDER_ENTRIES || listing_bytes > MAX_FOLDER_LISTING_BYTES {
+                    return None;
+                }
+                entries.push(decode_entry(body)?);
+            }
             answer_tag::FOLDERS => {
                 folders.push(FolderName::new(std::str::from_utf8(body).ok()?).ok()?);
             }
@@ -644,26 +691,6 @@ pub(super) fn decode_reply(bytes: &[u8]) -> Option<Reply> {
         status::UNAUTHORISED => Reply::Answer(Answer::Unauthorised { retry: retry? }),
         _ => return None,
     })
-}
-
-/// The encoded listing fields, one `ENTRIES` field per entry, or `Err` when the listing is over
-/// its count or byte bound.
-pub(super) fn encode_listing(entries: &[FolderEntry]) -> Result<Vec<u8>, ()> {
-    if entries.len() > MAX_FOLDER_ENTRIES {
-        return Err(());
-    }
-    let mut bytes = Vec::new();
-    for entry in entries {
-        let mut one = Vec::new();
-        tlv::put(&mut one, entry_tag::NAME, entry.name.as_bytes()).map_err(|_| ())?;
-        tlv::put_short(&mut one, entry_tag::SIZE, &entry.size.to_be_bytes());
-        tlv::put_short(&mut one, entry_tag::DIGEST, entry.digest.as_bytes());
-        if bytes.len() + tlv::HEADER_BYTES + one.len() > MAX_FOLDER_LISTING_BYTES {
-            return Err(());
-        }
-        tlv::put_short(&mut bytes, answer_tag::ENTRIES, &one);
-    }
-    Ok(bytes)
 }
 
 fn decode_entry(bytes: &[u8]) -> Option<FolderEntry> {

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use mahbot_peers::internals::beacon::sleep;
 use mahbot_peers::internals::identity::PeerId;
 use mahbot_peers::internals::net::MAX_STREAM_BYTES;
 use mahbot_peers::internals::peer::folder::seed_live_watch;
@@ -15,11 +16,12 @@ use mahbot_peers::peer::{
     Act, ActionAnswer, ActionId, Capability, ChangeKind, Digest, Direction, Fetched, FileRead,
     Folder, FolderChange, FolderConfigError, FolderEntry, FolderError, FolderName, FolderNameError,
     FolderPath, FolderPathError, FolderRequest, FolderSink, FolderSource, FolderWatch, Limits,
-    Listing, Listings, MAX_FETCH_DESTINATIONS, MAX_FILE_READ_BYTES, MAX_FOLDER_NAME_BYTES,
-    MAX_FOLDERS, MAX_IN_FLIGHT_BYTES, MAX_LIVE_STREAMS, MAX_TRANSFER_BYTES, MAX_WATCH_QUEUE,
-    MAX_WATCHES, MIN_INTERVAL, MIN_THROTTLE_WAIT, MachineError, OnStale, Pair, PersonName, Read,
-    Recovery, Refusal, Retry, Step, Stream, StreamError, StreamHandler, TransferOutcome, Transport,
-    Want,
+    Listing, Listings, MAX_FETCH_DESTINATIONS, MAX_FILE_READ_BYTES, MAX_FOLDER_COMPONENT_BYTES,
+    MAX_FOLDER_ENTRIES, MAX_FOLDER_LISTING_BYTES, MAX_FOLDER_NAME_BYTES, MAX_FOLDER_PATH_BYTES,
+    MAX_FOLDERS, MAX_FRAME_BYTES, MAX_IN_FLIGHT_BYTES, MAX_LIVE_STREAMS, MAX_TRANSFER_BYTES,
+    MAX_WATCH_QUEUE, MAX_WATCHES, MIN_INTERVAL, MIN_THROTTLE_WAIT, MachineError, OnStale, Pair,
+    PersonName, Read, Recovery, Refusal, Retry, Step, Stream, StreamError, StreamHandler,
+    TransferOutcome, Transport, Want,
 };
 
 use crate::actions::Executions;
@@ -29,10 +31,10 @@ use crate::folders::{BytesSource, ListingsGate, MemoryFolder, MemorySink, digest
 use crate::machine::Machine;
 use crate::pairing::{self, RIGHT_ASSISTANT};
 use crate::runner::{Runner, Supplies};
-use crate::sim::{Sim, poll_until, within};
+use crate::sim::{Sim, poll_until, within, within_by};
 use crate::streams::Accepted;
 
-use super::support::{StrErr, audit_acts, io_error};
+use super::support::{StrErr, answer_exchange, audit_acts, field, io_error, pair_both};
 
 const BUDGET: Duration = Duration::from_secs(120);
 
@@ -655,14 +657,15 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
         duo.right_folder.put("a.txt", b"hello")?;
         let name = path("a.txt")?;
         let pair = duo.pair_right()?;
-        let big = MAX_IN_FLIGHT_BYTES / 4;
-        for _ in 0..4 {
+        let fill = MAX_FRAME_BYTES;
+        let views = MAX_IN_FLIGHT_BYTES / fill;
+        for _ in 0..views {
             if seed_live_view(
                 duo.right_runner.machine.views(),
                 duo.left.fingerprint(),
                 Direction::Watched,
                 Some(&pair),
-                Want::new(big, MIN_INTERVAL),
+                Want::new(fill, MIN_INTERVAL),
             )
             .is_none()
             {
@@ -763,13 +766,13 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
         }
         duo.executions.run(b"ok".to_vec());
         duo.grant(Capability::WORK)?;
-        for _ in 0..4 {
+        for _ in 0..views {
             if seed_live_view(
                 duo.right_runner.machine.views(),
                 duo.left.fingerprint(),
                 Direction::Watched,
                 Some(&pair),
-                Want::new(big, MIN_INTERVAL),
+                Want::new(fill, MIN_INTERVAL),
             )
             .is_none()
             {
@@ -862,13 +865,13 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
                 "an action admitted after the budget was released answered {answer:?}"
             ));
         }
-        for _ in 0..4 {
+        for _ in 0..views {
             if seed_live_view(
                 duo.left_runner.machine.views(),
                 duo.right.fingerprint(),
                 Direction::Watching,
                 None,
-                Want::new(big, MIN_INTERVAL),
+                Want::new(fill, MIN_INTERVAL),
             )
             .is_none()
             {
@@ -1000,10 +1003,143 @@ pub(crate) fn folder_names_stay_inside_the_folder() -> Result<(), String> {
     Ok(())
 }
 
+/// A unique relative path of exactly `bytes` bytes, split into components of at most
+/// [`MAX_FOLDER_COMPONENT_BYTES`].
+fn sized_path(tag: char, index: usize, bytes: usize) -> String {
+    let mut path = format!("{tag}{index:05}-");
+    let mut remaining = bytes - path.len();
+    while remaining > MAX_FOLDER_COMPONENT_BYTES + 1 {
+        let take = MAX_FOLDER_COMPONENT_BYTES - 1;
+        path.push('/');
+        path.push_str(&"a".repeat(take));
+        remaining -= take + 1;
+    }
+    path.push('/');
+    path.push_str(&"a".repeat(remaining - 1));
+    path
+}
+
+/// The wire bytes one listing entry adds beyond its name: four field headers, an eight-byte size
+/// and a thirty-two-byte digest.
+const ENTRY_FRAMING_BYTES: usize = 52;
+
+/// A listing answer carrying `entries` tiny entries, with no folder behind it.
+fn raw_listing_answer(entries: usize) -> Vec<u8> {
+    raw_listing_answer_of((0..entries).map(|index| format!("f{index:05}")))
+}
+
+/// A listing answer carrying `names` as its entries, with no folder behind it.
+fn raw_listing_answer_of(names: impl IntoIterator<Item = String>) -> Vec<u8> {
+    // Answer fields: status `0x01`, entry `0x04`; an entry's name `0x01`, size `0x02`, digest
+    // `0x03`; status `3` is a listing.
+    let mut body = Vec::new();
+    for name in names {
+        let mut entry = Vec::new();
+        entry.extend_from_slice(&field(0x01, name.as_bytes()));
+        entry.extend_from_slice(&field(0x02, &0u64.to_be_bytes()));
+        entry.extend_from_slice(&field(0x03, &[0u8; 32]));
+        body.extend_from_slice(&field(0x04, &entry));
+    }
+    body.extend_from_slice(&field(0x01, &[3]));
+    let mut frame = Vec::with_capacity(b"mahbot-peer-folder-answer".len() + 5 + body.len());
+    frame.extend_from_slice(b"mahbot-peer-folder-answer");
+    frame.push(1);
+    frame.extend_from_slice(
+        &u32::try_from(body.len())
+            .expect("a frame fits a u32")
+            .to_be_bytes(),
+    );
+    frame.extend_from_slice(&body);
+    frame
+}
+
+/// How one chunk of a paced listing is sent, and how long the peer waits before the next.
+const PACED_CHUNK: usize = 64 * 1024;
+const PACED_WAIT: Duration = Duration::from_millis(1875);
+
+/// A raw peer that answers every folder request with `answer`, without a folder behind it; with
+/// `paced`, it sends one chunk per [`PACED_WAIT`], about thirty-four KiB/s.
+fn raw_listing_peer(
+    machine: &Machine,
+    answer: Vec<u8>,
+    paced: bool,
+) -> Result<tokio::task::JoinHandle<()>, String> {
+    let endpoint = machine.endpoint().str_err()?;
+    let clock = machine.clock.clone();
+    Ok(tokio::spawn(async move {
+        let runtime = clock.runtime();
+        while let Some(incoming) = endpoint.accept().await {
+            let Ok(connecting) = incoming.accept() else {
+                continue;
+            };
+            let Ok(connection) = connecting.await else {
+                continue;
+            };
+            let answer = answer.clone();
+            let runtime = runtime.clone();
+            tokio::spawn(async move {
+                answer_exchange(&connection).await;
+                while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                    let mut request = [0u8; 512];
+                    let _ = recv.read(&mut request).await;
+                    if paced {
+                        for (index, piece) in answer.chunks(PACED_CHUNK).enumerate() {
+                            if index > 0 {
+                                sleep(&*runtime, PACED_WAIT).await;
+                            }
+                            if send.write_all(piece).await.is_err() {
+                                return;
+                            }
+                        }
+                    } else {
+                        let _ = send.write_all(&answer).await;
+                    }
+                    let _ = send.finish();
+                }
+            });
+        }
+    }))
+}
+
 pub(crate) fn folder_bounds_hold() -> Result<(), String> {
     block_on(async {
-        let duo = Duo::start(true, true).await?;
+        // Three folders: one over the entry ceiling, one over the byte ceiling with fewer
+        // entries than the entry ceiling, and one full listing that reaches both ceilings.
+        let per_entry = MAX_FOLDER_LISTING_BYTES / MAX_FOLDER_ENTRIES;
+        if per_entry <= ENTRY_FRAMING_BYTES + 7 {
+            return Err("the full listing cannot carry a bounded path per entry".to_owned());
+        }
+        let full_name_len = per_entry - ENTRY_FRAMING_BYTES;
+        let full = MemoryFolder::new();
+        for index in 0..MAX_FOLDER_ENTRIES {
+            full.put(&sized_path('f', index, full_name_len), b"x")?;
+        }
+        let over = MemoryFolder::new();
+        for index in 0..=MAX_FOLDER_ENTRIES {
+            over.put(&format!("f{index:05}"), b"x")?;
+        }
+        let long = MemoryFolder::new();
+        let long_count =
+            MAX_FOLDER_LISTING_BYTES / (ENTRY_FRAMING_BYTES + MAX_FOLDER_PATH_BYTES) + 1;
+        if long_count >= MAX_FOLDER_ENTRIES {
+            return Err("the long-path case does not hit the byte ceiling first".to_owned());
+        }
+        for index in 0..long_count {
+            long.put(&sized_path('l', index, MAX_FOLDER_PATH_BYTES), b"x")?;
+        }
+        let over_folder = named("over");
+        let long_folder = named("long");
+        let duo = Duo::start_with_folders(
+            vec![
+                (folder_name(), full),
+                (over_folder.clone(), over),
+                (long_folder.clone(), long),
+            ],
+            Vec::new(),
+        )
+        .await?;
         duo.grant(Capability::PUT_FILES)?;
+        duo.grant(Capability::TAKE_FILES)?;
         let name = path("huge.bin")?;
         let too_big = MAX_TRANSFER_BYTES + 1;
         let written = duo
@@ -1023,6 +1159,113 @@ pub(crate) fn folder_bounds_hold() -> Result<(), String> {
             .await?;
         if !matches!(read, Err(FolderError::TooLarge { .. })) {
             return Err(format!("a read past its bound answered {read:?}"));
+        }
+        let listed = duo.list_folder(&over_folder).await?;
+        if !matches!(
+            listed,
+            Err(FolderError::TooManyEntries { limit }) if limit == MAX_FOLDER_ENTRIES
+        ) {
+            return Err(format!(
+                "a listing over the entry ceiling answered {listed:?}"
+            ));
+        }
+        let listed = duo.list_folder(&long_folder).await?;
+        if !matches!(
+            listed,
+            Err(FolderError::TooLarge { bytes: None, limit })
+                if limit == MAX_FOLDER_LISTING_BYTES as u64
+        ) {
+            return Err(format!(
+                "a listing over the byte ceiling answered {listed:?}"
+            ));
+        }
+        let listed = duo.list_folder(&folder_name()).await?.str_err()?;
+        if listed.len() != MAX_FOLDER_ENTRIES {
+            return Err(format!(
+                "a full listing carried {} entries, not {MAX_FOLDER_ENTRIES}",
+                listed.len()
+            ));
+        }
+        if listed
+            .iter()
+            .any(|entry| entry.name.as_str().len() != full_name_len)
+        {
+            return Err("the full listing did not carry every entry at its path".to_owned());
+        }
+        // A peer that sends more entries than the ceiling allows in a frame the cap admits is
+        // refused while decoding, not handed to the product.
+        let raw = duo.sim.machine().map_err(io_error)?;
+        pair_both(&duo.left, &raw)?;
+        let raw_task = raw_listing_peer(&raw, raw_listing_answer(MAX_FOLDER_ENTRIES + 1), false)?;
+        let malformed = within(
+            &duo.sim,
+            BUDGET,
+            duo.left_runner
+                .machine
+                .list_folder(&raw.fingerprint(), &folder_name()),
+        )
+        .await?;
+        raw_task.abort();
+        if !matches!(malformed, Err(FolderError::Malformed)) {
+            return Err(format!(
+                "a listing with more than {MAX_FOLDER_ENTRIES} entries answered {malformed:?}"
+            ));
+        }
+        // A peer that sends a frame under the frame cap but over the listing byte ceiling, with
+        // fewer entries than the entry ceiling, is refused while decoding too.
+        let byte_cap_listing = long_count * (ENTRY_FRAMING_BYTES + MAX_FOLDER_PATH_BYTES);
+        if byte_cap_listing <= MAX_FOLDER_LISTING_BYTES {
+            return Err("the byte-cap frame does not cross the listing byte ceiling".to_owned());
+        }
+        let raw_byte = duo.sim.machine().map_err(io_error)?;
+        pair_both(&duo.left, &raw_byte)?;
+        let answer = raw_listing_answer_of(
+            (0..long_count).map(|index| sized_path('r', index, MAX_FOLDER_PATH_BYTES)),
+        );
+        if answer.len() > MAX_FOLDER_LISTING_BYTES + 1024 {
+            return Err("the byte-cap frame does not fit the answer frame cap".to_owned());
+        }
+        let byte_task = raw_listing_peer(&raw_byte, answer, false)?;
+        let malformed = within(
+            &duo.sim,
+            BUDGET,
+            duo.left_runner
+                .machine
+                .list_folder(&raw_byte.fingerprint(), &folder_name()),
+        )
+        .await?;
+        byte_task.abort();
+        if !matches!(malformed, Err(FolderError::Malformed)) {
+            return Err(format!(
+                "a listing over the byte ceiling answered {malformed:?}"
+            ));
+        }
+        // A full listing paced at about thirty-four KiB/s arrives inside the exchange allowance.
+        let raw_slow = duo.sim.machine().map_err(io_error)?;
+        pair_both(&duo.left, &raw_slow)?;
+        let slow = raw_listing_answer_of(
+            (0..MAX_FOLDER_ENTRIES).map(|index| sized_path('s', index, full_name_len)),
+        );
+        if slow.len() > MAX_FOLDER_LISTING_BYTES + 1024 {
+            return Err("the paced full listing does not fit the answer frame cap".to_owned());
+        }
+        let slow_task = raw_listing_peer(&raw_slow, slow, true)?;
+        let slow_listed = within_by(
+            &duo.sim,
+            Duration::from_secs(300),
+            Duration::from_secs(2),
+            duo.left_runner
+                .machine
+                .list_folder(&raw_slow.fingerprint(), &folder_name()),
+        )
+        .await?
+        .str_err()?;
+        slow_task.abort();
+        if slow_listed.len() != MAX_FOLDER_ENTRIES {
+            return Err(format!(
+                "a paced full listing carried {} entries, not {MAX_FOLDER_ENTRIES}",
+                slow_listed.len()
+            ));
         }
         Ok(())
     })

@@ -86,7 +86,8 @@ pub const MAX_ACTIONS_PER_WINDOW: u32 = 4096;
 pub const EXECUTION_BUDGET: Duration = Duration::from_mins(60);
 
 /// How long one four-mebibyte frame — the request or the answer — may take on a slow path: about
-/// thirty-four KiB/s, four times the folder answer's allowance for its one-mebibyte listing.
+/// thirty-four KiB/s, the same allowance the message wire gives one frame and the folder wire
+/// gives its eight-mebibyte listing.
 const ACTION_TRANSFER_BUDGET: Duration = Duration::from_secs(120);
 
 /// The receiver's prefix read, decision and the wire's transit: three times the stream prefix's

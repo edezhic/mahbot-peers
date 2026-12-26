@@ -13,7 +13,7 @@ use crate::peer::MIN_THROTTLE_WAIT;
 
 /// The most bytes one peer may have held in flight in one direction across every service before
 /// new operations are refused with the service's slow-down answer.
-pub const MAX_IN_FLIGHT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_IN_FLIGHT_BYTES: usize = 32 * 1024 * 1024;
 
 /// The most operations one peer may have in flight in one direction at once, so the same ceiling
 /// also bounds concurrent work whatever its size.
