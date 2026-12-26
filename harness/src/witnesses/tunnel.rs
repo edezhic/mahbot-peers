@@ -31,7 +31,7 @@ use crate::folders::{BytesSource, MemoryFolder, digest_of, generated};
 use crate::link::FaultPlan;
 use crate::machine::Machine;
 use crate::messages::{Collected, NOW};
-use crate::pairing::{self, LEFT_ASSISTANT, RIGHT_ASSISTANT};
+use crate::pairing::{self, LEFT_LABEL, RIGHT_LABEL};
 use crate::runner::{SEAM_BUDGET, Supplies};
 use crate::sim::{Sim, poll_until, within};
 use crate::streams::Accepted;
@@ -1560,8 +1560,8 @@ pub(crate) fn a_floor_holds_over_the_tunnel() -> Result<(), String> {
                 floor,
                 ..Supplies::default()
             },
-            Some(pairing::binding(LEFT_ASSISTANT)?),
-            Some(pairing::binding(RIGHT_ASSISTANT)?),
+            Some(pairing::binding(LEFT_LABEL)?),
+            Some(pairing::binding(RIGHT_LABEL)?),
         )?;
         pairing::registered(&scaffold.sim, &left_runner, &right_runner).await?;
         scaffold
@@ -1608,8 +1608,8 @@ pub(crate) fn carries_everything() -> Result<(), String> {
             &scaffold,
             left,
             right,
-            Some(pairing::binding(LEFT_ASSISTANT)?),
-            Some(pairing::binding(RIGHT_ASSISTANT)?),
+            Some(pairing::binding(LEFT_LABEL)?),
+            Some(pairing::binding(RIGHT_LABEL)?),
         )?;
         pairing::registered(&scaffold.sim, &left_runner, &right_runner).await?;
         scaffold
@@ -1623,7 +1623,7 @@ pub(crate) fn carries_everything() -> Result<(), String> {
         pairing::joined_over(&scaffold, &left_runner, &right_runner, Route::Beacon).await?;
         let pair = Pair::new(
             scaffold.left.fingerprint(),
-            &Label::new(RIGHT_ASSISTANT).str_err()?,
+            &Label::new(RIGHT_LABEL).str_err()?,
         );
         let person = PersonName::new("egor").str_err()?;
         for capability in [
@@ -1845,8 +1845,8 @@ pub(crate) fn state_names_the_beacon() -> Result<(), String> {
             &scaffold,
             Supplies::default(),
             Supplies::default(),
-            Some(pairing::binding(LEFT_ASSISTANT)?),
-            Some(pairing::binding(RIGHT_ASSISTANT)?),
+            Some(pairing::binding(LEFT_LABEL)?),
+            Some(pairing::binding(RIGHT_LABEL)?),
         )?;
         pairing::registered(&scaffold.sim, &left_runner, &right_runner).await?;
         if left_runner

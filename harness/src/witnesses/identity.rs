@@ -15,8 +15,7 @@ use mahbot_peers::internals::peer::audit::{self, PEER_BUDGET, PERSON_BUDGET};
 use mahbot_peers::internals::peer::{RecordStore, staging_scope};
 use mahbot_peers::peer::paths;
 use mahbot_peers::peer::{
-    Account, Binding, Instance, Label, Limits, Machine, MachineError, TempDirError, Timestamp,
-    Transport,
+    Binding, Label, Limits, Machine, MachineError, TempDirError, Timestamp, Transport,
 };
 
 use crate::clock::block_on;
@@ -480,17 +479,9 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
     records
         .record_pairing(peer_key, Timestamp::from_unix_seconds(1))
         .map_err(|error| format!("a record store did not write a pairing: {error}"))?;
-    let binding = |account: &str, instance: &str| -> Result<Binding, String> {
-        Ok(Binding::new(
-            Account::new(account).str_err()?,
-            Instance::new(instance).str_err()?,
-            Label::new("assistant").str_err()?,
-        ))
-    };
-    if let Err(error) = machine
-        .rights()
-        .bind(&staged_peer_id, binding("account", "one")?)
-    {
+    let binding =
+        |label: &str| -> Result<Binding, String> { Ok(Binding::new(Label::new(label).str_err()?)) };
+    if let Err(error) = machine.rights().bind(&staged_peer_id, binding("one")?) {
         return Err(format!(
             "a record write with the temporary directory present failed: {error}"
         ));
@@ -498,7 +489,7 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
     fs::remove_dir_all(write_temp.path()).str_err()?;
     if machine
         .rights()
-        .bind(&staged_peer_id, binding("account", "two")?)
+        .bind(&staged_peer_id, binding("two")?)
         .is_ok()
     {
         return Err(

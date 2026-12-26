@@ -71,8 +71,8 @@ pub(crate) const SWEEP_EVERY: Duration = Duration::from_secs(30);
 pub use crate::net::{TlsError, Transport, TransportError};
 pub use crate::retry::Retry;
 pub use access::{
-    Account, Binding, Capability, Claim, Fact, FactError, Instance, Issuer, Label, LabelError,
-    MAX_LABEL_BYTES, Pair, PersonName, Right, Standing,
+    Binding, Capability, Claim, Fact, FactError, Issuer, Label, LabelError, MAX_LABEL_BYTES, Pair,
+    PersonName, Right, Standing,
 };
 pub use actions::{
     ACTION_ID_BYTES, ActionAnswer, ActionError, ActionId, ActionMalformed, ActionMark, Actions,

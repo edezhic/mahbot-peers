@@ -1,7 +1,7 @@
 //! The client an operator runs on two machines to exercise the library against a real beacon: it
 //! pairs, sends messages, grants and withdraws rights, and shows which route a pair takes. It is
-//! not a product: it hosts no assistant and runs no actions. The storage root is the operator's to
-//! create.
+//! not a product: it supplies only a label and runs no actions. The storage root is the operator's
+//! to create.
 
 #![warn(clippy::pedantic)]
 #![allow(
@@ -26,9 +26,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{
-    Account, AuditError, BeaconConfig, Binding, Capability, Confirmation, Instance, Label, Machine,
-    MachineConfig, MachineState, Moment, NoFloor, Opening, Outcome, Pair, PairError, PairedPeer,
-    Peer, PeerState, Person, PersonName, Recovery, Refusal, Timestamp,
+    AuditError, BeaconConfig, Binding, Capability, Confirmation, Label, Machine, MachineConfig,
+    MachineState, Moment, NoFloor, Opening, Outcome, Pair, PairError, PairedPeer, Peer, PeerState,
+    Person, PersonName, Recovery, Refusal, Timestamp,
 };
 use quinn::{Runtime, TokioRuntime};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -49,7 +49,7 @@ const DOCUMENT_TIMEOUT: Duration = Duration::from_secs(20);
 const SOCKET_BUFFER: usize = 4 * 1024 * 1024;
 
 const USAGE: &str = "\
-usage: mahbot-peers-client --root DIR --assistant LABEL --listen ADDR:PORT
+usage: mahbot-peers-client --root DIR --label LABEL --listen ADDR:PORT
                            [--beacon ADDR:PORT --pin FINGERPRINT]
 ";
 
@@ -109,14 +109,14 @@ enum Arguments {
 
 struct Invocation {
     root: PathBuf,
-    assistant: Label,
+    label: Label,
     listen: SocketAddr,
     beacon: Option<BeaconConfig>,
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Arguments, String> {
     let mut root = None;
-    let mut assistant = None;
+    let mut label = None;
     let mut listen = None;
     let mut beacon = None;
     let mut pin = None;
@@ -127,11 +127,11 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Arguments, Strin
                 let text = value(&mut args, "--root")?;
                 set(&mut root, PathBuf::from(text), "--root")?;
             }
-            "--assistant" => {
-                let text = value(&mut args, "--assistant")?;
-                let label = Label::new(&text)
-                    .map_err(|error| format!("--assistant is not a label: {error}"))?;
-                set(&mut assistant, label, "--assistant")?;
+            "--label" => {
+                let text = value(&mut args, "--label")?;
+                let parsed = Label::new(&text)
+                    .map_err(|error| format!("--label is not a label: {error}"))?;
+                set(&mut label, parsed, "--label")?;
             }
             "--listen" => {
                 let text = value(&mut args, "--listen")?;
@@ -167,7 +167,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Arguments, Strin
         }
     }
     let root = root.ok_or_else(|| "--root is missing".to_owned())?;
-    let assistant = assistant.ok_or_else(|| "--assistant is missing".to_owned())?;
+    let label = label.ok_or_else(|| "--label is missing".to_owned())?;
     let listen = listen.ok_or_else(|| "--listen is missing".to_owned())?;
     let beacon = match (beacon, pin) {
         (Some(address), Some(pinned)) => Some(BeaconConfig::new(address, pinned)),
@@ -176,7 +176,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Arguments, Strin
     };
     Ok(Arguments::Run(Invocation {
         root,
-        assistant,
+        label,
         listen,
         beacon,
     }))
@@ -383,11 +383,7 @@ async fn run(
         .map_err(|error| format!("the socket could not be handed to the runtime: {error}"))?;
     let person = PersonName::new("operator")
         .map_err(|error| format!("the operator's name is not a label: {error}"))?;
-    let binding = Binding::new(
-        Account::new("client").map_err(|error| error.to_string())?,
-        Instance::new("manual-test").map_err(|error| error.to_string())?,
-        invocation.assistant.clone(),
-    );
+    let binding = Binding::new(invocation.label.clone());
     let config = MachineConfig::new(
         invocation.root.clone(),
         socket,
@@ -412,7 +408,7 @@ async fn run(
         invocation.listen
     );
     println!("storage root {}", invocation.root.display());
-    println!("the pair's assistant label is \"{}\"", invocation.assistant);
+    println!("the pair's label is \"{}\"", invocation.label);
     println!("type `help` for the commands");
 
     let running = tokio::spawn(machine.clone().run());

@@ -28,7 +28,7 @@ use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::folders::{BytesSource, ListingsGate, MemoryFolder, MemorySink, digest_of, generated};
 use crate::machine::Machine;
-use crate::pairing::{self, RIGHT_ASSISTANT};
+use crate::pairing::{self, RIGHT_LABEL};
 use crate::runner::{Runner, Supplies};
 use crate::sim::{Sim, poll_until, within, within_by};
 use crate::streams::Accepted;
@@ -188,7 +188,7 @@ impl Duo {
     fn pair_right(&self) -> Result<Pair, String> {
         Ok(Pair::new(
             self.left.fingerprint(),
-            &mahbot_peers::peer::Label::new(RIGHT_ASSISTANT).str_err()?,
+            &mahbot_peers::peer::Label::new(RIGHT_LABEL).str_err()?,
         ))
     }
 

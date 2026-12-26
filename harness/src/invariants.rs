@@ -245,7 +245,7 @@ pub const EXEMPT: &[Exemption] = &[
             "workspace.no_real_sockets",
             "workspace.single_source_of_time",
         ],
-        reason: "the client's process entry point: the operator's tool, which binds the UDP socket it declares, reads the storage root, the listening address, the beacon and the assistant label from the command line, owns the wall clock and the display's pacing, and fetches the published document over HTTPS — the one HTTP connection the client makes, issued from this file through the HTTP client. It is not the library and not a product: every other invariant scans it, so it keeps no process-global state and spawns no process, and it reaches the key only through `Machine::open`, which mints `identity.key` when the root has none — so it is not a second mint site.",
+        reason: "the client's process entry point: the operator's tool, which binds the UDP socket it declares, reads the storage root, the listening address, the beacon and the pair label from the command line, owns the wall clock and the display's pacing, and fetches the published document over HTTPS — the one HTTP connection the client makes, issued from this file through the HTTP client. It is not the library and not a product: every other invariant scans it, so it keeps no process-global state and spawns no process, and it reaches the key only through `Machine::open`, which mints `identity.key` when the root has none — so it is not a second mint site.",
     },
     Exemption {
         path: BINDING_FILE,

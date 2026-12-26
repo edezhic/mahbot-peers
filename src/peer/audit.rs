@@ -156,7 +156,7 @@ mod refusal_code {
 
 mod field_tag {
     pub const PEER: u8 = 0x01;
-    pub const ASSISTANT: u8 = 0x02;
+    pub const LABEL: u8 = 0x02;
     pub const CAPABILITY: u8 = 0x03;
     pub const ISSUER: u8 = 0x04;
     pub const EXPIRY: u8 = 0x05;
@@ -1449,7 +1449,7 @@ fn put_field(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) -> Result<(), String> {
 #[derive(Default)]
 struct Fields {
     peer: Option<Fingerprint>,
-    assistant: Option<Label>,
+    label: Option<Label>,
     capability: Option<Capability>,
     issuer: Option<Issuer>,
     expiry: Option<Timestamp>,
@@ -1490,7 +1490,7 @@ impl Fields {
             }
             match tag {
                 field_tag::PEER => fields.peer = Some(read_peer(tag, body)?),
-                field_tag::ASSISTANT => fields.assistant = Some(read_label(tag, body)?),
+                field_tag::LABEL => fields.label = Some(read_label(tag, body)?),
                 field_tag::CAPABILITY => {
                     let byte = one_byte(tag, body)?;
                     fields.capability = Some(Capability::from_byte(byte).ok_or_else(|| {
@@ -1591,8 +1591,8 @@ impl Fields {
 
     fn pair(&self) -> Result<Pair, String> {
         let peer = act_named(self.peer, "machine")?;
-        let assistant = act_named(self.assistant.clone(), "assistant")?;
-        Ok(Pair::from_parts(peer, assistant))
+        let label = act_named(self.label.clone(), "label")?;
+        Ok(Pair::from_parts(peer, label))
     }
 
     fn capability(&self) -> Result<Capability, String> {
@@ -2032,8 +2032,8 @@ fn detail_bytes(reason: &str) -> &[u8] {
 fn put_pair(bytes: &mut Vec<u8>, pair: &Pair) -> Result<(), String> {
     put_field(bytes, field_tag::PEER, pair.peer().as_bytes())?;
     let mut label = Vec::new();
-    pair.assistant().encode_into(&mut label);
-    put_field(bytes, field_tag::ASSISTANT, &label)
+    pair.label().encode_into(&mut label);
+    put_field(bytes, field_tag::LABEL, &label)
 }
 
 fn put_capability(bytes: &mut Vec<u8>, pair: &Pair, capability: Capability) -> Result<(), String> {

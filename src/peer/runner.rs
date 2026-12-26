@@ -417,7 +417,7 @@ pub struct MachineState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairedPeer {
     pub peer: Fingerprint,
-    pub assistant: Option<Label>,
+    pub label: Option<Label>,
     pub trouble: Option<Refusal>,
 }
 
@@ -990,15 +990,15 @@ impl Machine {
             match self.inner.connections.record(&peer) {
                 Ok(Some(record)) if record.is_paired() => peers.push(PairedPeer {
                     peer,
-                    assistant: record
+                    label: record
                         .binding()
-                        .map(|binding| binding.fact().assistant().clone()),
+                        .map(|binding| binding.fact().label().clone()),
                     trouble: None,
                 }),
                 Ok(_) => {}
                 Err(fault) => peers.push(PairedPeer {
                     peer,
-                    assistant: None,
+                    label: None,
                     trouble: Some(fault.into()),
                 }),
             }
@@ -1025,8 +1025,8 @@ impl Machine {
         self.inner.identity.fingerprint()
     }
 
-    /// A trusted peer answers the same runner until it is dropped: re-binding it to the other
-    /// assistant does not create a second one. A withdrawn, closed, unpaired or unreadable peer
+    /// A trusted peer answers the same runner until it is dropped: re-binding it to another label
+    /// does not create a second one. A withdrawn, closed, unpaired or unreadable peer
     /// answers `Err` even while its runner is alive, so an `Err` does not mean a live runner stopped;
     /// the same peer answers that runner again once it is trusted.
     pub fn peer(&self, peer: &Fingerprint) -> Result<Arc<Peer>, Refusal> {
@@ -1156,7 +1156,7 @@ impl Machine {
     }
 
     /// On a machine with a binding the pair is bound as part of the act and the default right
-    /// issued; a ceremony does not move a pair to another assistant — `Rights::bind` is that act. A
+    /// issued; a ceremony does not move a pair to another label — `Rights::bind` is that act. A
     /// machine with no binding binds nothing and issues nothing: the far side's claim names it.
     pub async fn pair<P: Person>(&self, opening: Opening, person: P) -> Result<Outcome, PairError> {
         let presence = self.inner.presence.as_ref().ok_or(PairError::NoBeacon)?;

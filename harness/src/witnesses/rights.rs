@@ -42,10 +42,10 @@ pub(super) fn person(name: &str) -> Result<PersonName, String> {
     PersonName::new(name).str_err()
 }
 
-fn question(peer: &Machine, assistant: &Label, capability: Capability) -> Question {
+fn question(peer: &Machine, label: &Label, capability: Capability) -> Question {
     Question {
         speaker: Speaker::Authenticated(peer.fingerprint()),
-        pair: pair(peer, assistant),
+        pair: pair(peer, label),
         capability,
     }
 }
@@ -87,10 +87,10 @@ fn only_right(
         .ok_or_else(|| format!("no `{capability}` right is on file"))
 }
 
-pub(super) fn paired_to(sim: &Sim, assistant: &Label) -> Result<(Machine, Machine), String> {
+pub(super) fn paired_to(sim: &Sim, label: &Label) -> Result<(Machine, Machine), String> {
     let (main, laptop) = paired_machines(sim)?;
     main.rights()?
-        .bind(&laptop.fingerprint(), main_binding(assistant)?)
+        .bind(&laptop.fingerprint(), main_binding(label)?)
         .str_err()?;
     Ok((main, laptop))
 }
@@ -114,7 +114,7 @@ pub(super) async fn wait_claim(
             .ok()
             .flatten()
             .and_then(|record| record.claim())
-            .filter(|claim| named.is_none_or(|named| claim.fact().assistant() == named)))
+            .filter(|claim| named.is_none_or(|named| claim.fact().label() == named)))
     })
     .await
 }
@@ -759,7 +759,7 @@ pub(crate) fn the_hosts_floor_refuses_a_granted_right_and_the_grant_stays() -> R
             pairing::paired(&scaffold, Supplies::default(), right_supplies).await?;
         let right_pair = Pair::new(
             scaffold.left.fingerprint(),
-            &Label::new(pairing::RIGHT_ASSISTANT).str_err()?,
+            &Label::new(pairing::RIGHT_LABEL).str_err()?,
         );
         right_runner
             .machine
@@ -936,10 +936,7 @@ pub(crate) fn rights_survive_a_restart_of_both_machines() -> Result<(), String> 
         let (main, laptop) = paired_to(&sim, &guest)?;
         laptop
             .rights()?
-            .bind(
-                &main.fingerprint(),
-                binding("laptop-account", "laptop-instance", &guest)?,
-            )
+            .bind(&main.fingerprint(), binding(&guest)?)
             .str_err()?;
         let egor = person("egor")?;
         let pair_main = pair(&laptop, &guest);
@@ -1614,13 +1611,13 @@ pub(crate) fn the_audit_records_every_act() -> Result<(), String> {
 fn craft_unknown_capability(
     machine: &Machine,
     peer: &PeerId,
-    assistant: &Label,
+    label: &Label,
 ) -> Result<Vec<u8>, String> {
-    let name = assistant.as_str().as_bytes();
+    let name = label.as_str().as_bytes();
     let mut body = vec![9u8];
     body.extend_from_slice(
         &u16::try_from(name.len())
-            .map_err(|_| "the assistant's label is too long".to_owned())?
+            .map_err(|_| "the pair's label is too long".to_owned())?
             .to_be_bytes(),
     );
     body.extend_from_slice(name);
@@ -2066,12 +2063,8 @@ pub(crate) fn the_audit_repairs_a_torn_header() -> Result<(), String> {
                 ));
             }
         }
-        let runner = crate::runner::Runner::bare(
-            &sim,
-            None,
-            &machine,
-            Some(binding("left-account", "left-instance", &label("left")?)?),
-        )?;
+        let runner =
+            crate::runner::Runner::bare(&sim, None, &machine, Some(binding(&label("left")?)?))?;
         runner.run();
         for _ in 0..10 {
             tokio::task::yield_now().await;
@@ -2232,12 +2225,12 @@ pub(super) fn small_log(machine: &Machine) -> Result<(), String> {
 pub(super) fn refuse_one(
     machine: &Machine,
     peer: &Machine,
-    assistant: &Label,
+    label: &Label,
     capability: Capability,
 ) -> Result<(), String> {
     match mahbot_peers::internals::peer::rights::decide(
         &machine.rights()?,
-        &question(peer, assistant, capability),
+        &question(peer, label, capability),
         &NoFloor,
         NOW,
     )

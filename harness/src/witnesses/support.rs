@@ -21,8 +21,8 @@ use mahbot_peers::internals::peer::{
 };
 use mahbot_peers::peer::Moment;
 use mahbot_peers::peer::{
-    Account, Act, AuditLog, Binding, Capability, Floor, Instance, Label, Pair, Refusal,
-    RefusedReason, Registration, Step,
+    Act, AuditLog, Binding, Capability, Floor, Label, Pair, Refusal, RefusedReason, Registration,
+    Step,
 };
 use quinn::Connection;
 
@@ -292,20 +292,16 @@ pub(super) async fn single_ending(
 }
 
 /// The two sides of a case never share one, so a claim that arrived is always the peer's.
-pub(super) fn binding(account: &str, instance: &str, assistant: &Label) -> Result<Binding, String> {
-    Ok(Binding::new(
-        Account::new(account).str_err()?,
-        Instance::new(instance).str_err()?,
-        assistant.clone(),
-    ))
+pub(super) fn binding(label: &Label) -> Result<Binding, String> {
+    Ok(Binding::new(label.clone()))
 }
 
-pub(super) fn main_binding(assistant: &Label) -> Result<Binding, String> {
-    binding("main-account", "main-instance", assistant)
+pub(super) fn main_binding(label: &Label) -> Result<Binding, String> {
+    binding(label)
 }
 
-pub(super) fn pair(peer: &Machine, assistant: &Label) -> Pair {
-    Pair::new(peer.fingerprint(), assistant)
+pub(super) fn pair(peer: &Machine, label: &Label) -> Pair {
+    Pair::new(peer.fingerprint(), label)
 }
 
 pub(super) fn spawn_keeper(
@@ -424,14 +420,7 @@ async fn ready_bound(
     if bind_laptop {
         laptop
             .rights()?
-            .bind(
-                &main.fingerprint(),
-                binding(
-                    "laptop-account",
-                    "laptop-instance",
-                    &label("laptop-assistant")?,
-                )?,
-            )
+            .bind(&main.fingerprint(), binding(&label("laptop-label")?)?)
             .str_err()?;
     }
     let ready = connect(sim, beacon, main, laptop, floor, path).await?;

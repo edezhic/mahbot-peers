@@ -1414,20 +1414,16 @@ pub(crate) fn a_record_writes_version_one_and_damage_is_refused() -> Result<(), 
             record_field(bytes, tag, &body);
         };
         for _ in 0..2 {
-            label_field(&mut fact, 0x01, b"an-account");
+            label_field(&mut fact, 0x01, b"an-label");
         }
-        label_field(&mut fact, 0x02, b"an-instance");
-        label_field(&mut fact, 0x03, b"an-assistant");
-        fact.extend_from_slice(&[0x04, 0x00, 0x08]);
+        fact.extend_from_slice(&[0x02, 0x00, 0x08]);
         fact.extend_from_slice(&NOW.unix_seconds().to_be_bytes());
         record_field(&mut repeated, 0x07, &fact);
         let mut placeholder_claim = written.clone();
         let mut fact = b"mahbot-peer-binding".to_vec();
         fact.push(2);
-        label_field(&mut fact, 0x01, b"an-account");
-        label_field(&mut fact, 0x02, b"an-instance");
-        label_field(&mut fact, 0x03, b"an-assistant");
-        fact.extend_from_slice(&[0x04, 0x00, 0x08]);
+        label_field(&mut fact, 0x01, b"an-label");
+        fact.extend_from_slice(&[0x02, 0x00, 0x08]);
         fact.extend_from_slice(&NOW.unix_seconds().to_be_bytes());
         record_field(&mut placeholder_claim, 0x07, &fact);
         for (what, planted, named) in [
@@ -2649,7 +2645,7 @@ pub(crate) fn peer_record_refuses_an_oversized_write() -> Result<(), String> {
     })
 }
 
-/// A record refuses a repeated assistant, so every marker names a distinct one.
+/// A record refuses a repeated label, so every marker names a distinct one.
 fn pad_with_defaults(bytes: &mut Vec<u8>, room: usize) -> Result<(), String> {
     let mut index = 0u32;
     while bytes.len() < room {

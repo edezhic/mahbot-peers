@@ -1,8 +1,8 @@
 //! The second level of the peer record: the connection, the pair and the rights. A right belongs to
-//! one pair — a machine together with the assistant it is connected to — so a machine moved to
-//! another assistant never inherits the previous pair's rights. The four capabilities are a closed
-//! list, and the two file capabilities are distinct rights: "take files from me" is byte 2 and "put
-//! files on me" is byte 5. Byte 4 is retired and never given another meaning.
+//! one pair — a machine together with the label naming it — so a machine moved to another label
+//! never inherits the previous pair's rights. The four capabilities are a closed list, and the two
+//! file capabilities are distinct rights: "take files from me" is byte 2 and "put files on me" is
+//! byte 5. Byte 4 is retired and never given another meaning.
 
 use std::fmt;
 
@@ -21,10 +21,8 @@ const FACT_MAGIC: &[u8] = b"mahbot-peer-binding";
 pub const FACT_VERSION: u8 = 1;
 
 mod fact_tag {
-    pub const ACCOUNT: u8 = 0x01;
-    pub const INSTANCE: u8 = 0x02;
-    pub const ASSISTANT: u8 = 0x03;
-    pub const DECIDED_AT: u8 = 0x04;
+    pub const LABEL: u8 = 0x01;
+    pub const DECIDED_AT: u8 = 0x02;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,84 +129,61 @@ impl fmt::Display for Label {
     }
 }
 
-/// A distinct type per role, so an account cannot be passed where an instance is meant; the crate
-/// never reads one to decide anything.
-macro_rules! label_role {
-    ($role:literal, $(#[$doc:meta])* $name:ident) => {
-        $(#[$doc])*
-        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(Label);
+/// A person's name, distinct from a label so one cannot be passed where the other is meant.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PersonName(Label);
 
-        impl $name {
-            #[doc = concat!("Read the ", $role, " label.")]
-            pub fn new(text: &str) -> Result<Self, LabelError> {
-                Label::new(text).map(Self)
-            }
+impl PersonName {
+    pub fn new(text: &str) -> Result<Self, LabelError> {
+        Label::new(text).map(Self)
+    }
 
-            #[doc = concat!("The ", $role, " label.")]
-            #[must_use]
-            pub fn label(&self) -> &Label {
-                &self.0
-            }
+    #[must_use]
+    pub fn label(&self) -> &Label {
+        &self.0
+    }
 
-            pub(crate) const fn from_label(label: Label) -> Self {
-                Self(label)
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                self.0.fmt(f)
-            }
-        }
-    };
+    pub(crate) const fn from_label(label: Label) -> Self {
+        Self(label)
+    }
 }
 
-label_role! {
-    "account",
-    Account
-}
-
-label_role! {
-    "instance",
-    Instance
-}
-
-label_role! {
-    "person",
-    PersonName
+impl fmt::Display for PersonName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Pair {
     peer: Fingerprint,
-    assistant: Label,
+    label: Label,
 }
 
 impl Pair {
     #[must_use]
-    pub fn new(peer: Fingerprint, assistant: &Label) -> Self {
+    pub fn new(peer: Fingerprint, label: &Label) -> Self {
         Self {
             peer,
-            assistant: assistant.clone(),
+            label: label.clone(),
         }
     }
 
     #[must_use]
     pub fn of_binding(peer: Fingerprint, binding: &Binding) -> Self {
-        Self::new(peer, binding.fact().assistant())
+        Self::new(peer, binding.fact().label())
     }
 
     #[must_use]
     pub fn of_claim(claim: &Claim) -> Self {
         Self {
             peer: claim.peer,
-            assistant: claim.fact.assistant.clone(),
+            label: claim.fact.label.clone(),
         }
     }
 
-    pub(crate) const fn from_parts(peer: Fingerprint, assistant: Label) -> Self {
-        Self { peer, assistant }
+    pub(crate) const fn from_parts(peer: Fingerprint, label: Label) -> Self {
+        Self { peer, label }
     }
 
     #[must_use]
@@ -217,8 +192,8 @@ impl Pair {
     }
 
     #[must_use]
-    pub const fn assistant(&self) -> &Label {
-        &self.assistant
+    pub const fn label(&self) -> &Label {
+        &self.label
     }
 }
 
@@ -310,7 +285,7 @@ struct Term {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Right {
-    assistant: Label,
+    label: Label,
     capability: Capability,
     term: Option<Term>,
     issuer: Issuer,
@@ -319,13 +294,13 @@ pub struct Right {
 
 impl Right {
     pub(crate) fn new(
-        assistant: Label,
+        label: Label,
         capability: Capability,
         expires_at: Option<Timestamp>,
         issuer: Issuer,
     ) -> Self {
         Self {
-            assistant,
+            label,
             capability,
             term: expires_at.map(|end| Term {
                 end,
@@ -337,8 +312,8 @@ impl Right {
     }
 
     #[must_use]
-    pub const fn assistant(&self) -> &Label {
-        &self.assistant
+    pub const fn label(&self) -> &Label {
+        &self.label
     }
 
     #[must_use]
@@ -424,7 +399,7 @@ impl Right {
     pub(crate) fn encode_body(&self) -> Vec<u8> {
         let mut body = Vec::with_capacity(32);
         body.push(self.capability.as_byte());
-        self.assistant.encode_into(&mut body);
+        self.label.encode_into(&mut body);
         put_moment(&mut body, self.expires_at());
         match &self.issuer {
             Issuer::Default => body.push(1),
@@ -444,7 +419,7 @@ impl Right {
         let (capability, rest) = body
             .split_first()
             .ok_or_else(|| "names no capability".to_owned())?;
-        let (assistant, rest) = Label::decode_from(rest)?;
+        let (label, rest) = Label::decode_from(rest)?;
         let (expires_at, rest) = take_moment(rest)?;
         let (&kind, rest) = rest
             .split_first()
@@ -470,7 +445,7 @@ impl Right {
             None => return Err("names an ending with no term".to_owned()),
         };
         Ok(Self {
-            assistant,
+            label,
             capability,
             term,
             issuer,
@@ -519,12 +494,10 @@ pub struct Binding {
 impl Binding {
     /// The decision moment is not the caller's: the machine stamps it from the clock it was given.
     #[must_use]
-    pub const fn new(account: Account, instance: Instance, assistant: Label) -> Self {
+    pub const fn new(label: Label) -> Self {
         Self {
             fact: Fact {
-                account,
-                instance,
-                assistant,
+                label,
                 decided_at: Timestamp::from_unix_seconds(0),
             },
         }
@@ -571,15 +544,12 @@ impl Claim {
 }
 
 /// The binding as it travels and as a record keeps it: `mahbot-peer-binding`, the version
-/// placeholder byte, then `[tag][len u16 big-endian][body]` fields: `0x01` the account label,
-/// `0x02` the instance label, `0x03` the assistant's name, `0x04` the decision moment (8, seconds).
-/// A label is `[len u16][bytes]`. An unknown field tag is refused, as there is no additivity and no
-/// forward compatibility.
+/// placeholder byte, then `[tag][len u16 big-endian][body]` fields: `0x01` the label naming the
+/// pair, `0x02` the decision moment (8, seconds). A label is `[len u16][bytes]`. An unknown field
+/// tag is refused, as there is no additivity and no forward compatibility.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Fact {
-    account: Account,
-    instance: Instance,
-    assistant: Label,
+    label: Label,
     decided_at: Timestamp,
 }
 
@@ -588,9 +558,7 @@ impl fmt::Debug for Fact {
     /// sentinel, so a machine whose clock reads the epoch itself renders as unstamped.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut held = f.debug_struct("Fact");
-        held.field("account", &self.account)
-            .field("instance", &self.instance)
-            .field("assistant", &self.assistant);
+        held.field("label", &self.label);
         if self.decided_at != Timestamp::from_unix_seconds(0) {
             held.field("decided_at", &self.decided_at);
         }
@@ -603,9 +571,7 @@ impl Fact {
         let mut bytes = Vec::with_capacity(32);
         bytes.extend_from_slice(FACT_MAGIC);
         bytes.push(FACT_VERSION);
-        put_label_field(&mut bytes, fact_tag::ACCOUNT, self.account.label())?;
-        put_label_field(&mut bytes, fact_tag::INSTANCE, self.instance.label())?;
-        put_label_field(&mut bytes, fact_tag::ASSISTANT, &self.assistant)?;
+        put_label_field(&mut bytes, fact_tag::LABEL, &self.label)?;
         put_fact_field(
             &mut bytes,
             fact_tag::DECIDED_AT,
@@ -620,16 +586,12 @@ impl Fact {
     pub fn decode(bytes: &[u8]) -> Result<Self, FactError> {
         let rest = bytes.strip_prefix(FACT_MAGIC).ok_or(FactError::Magic)?;
         let (_, rest) = rest.split_first().ok_or(FactError::Magic)?;
-        let mut account = None;
-        let mut instance = None;
-        let mut assistant = None;
+        let mut label = None;
         let mut decided_at = None;
         for field in tlv::Fields::new(rest) {
             let (tag, body) = field.map_err(field_fault)?;
             match tag {
-                fact_tag::ACCOUNT => account = Some(Account::from_label(read_label(tag, body)?)),
-                fact_tag::INSTANCE => instance = Some(Instance::from_label(read_label(tag, body)?)),
-                fact_tag::ASSISTANT => assistant = Some(read_label(tag, body)?),
+                fact_tag::LABEL => label = Some(read_label(tag, body)?),
                 fact_tag::DECIDED_AT => {
                     let seconds = tlv::u64_of(tag, body).map_err(field_fault)?;
                     decided_at = Some(Timestamp::from_unix_seconds(seconds));
@@ -643,9 +605,7 @@ impl Fact {
             }
         }
         Ok(Self {
-            account: account.ok_or(FactError::Missing { field: "account" })?,
-            instance: instance.ok_or(FactError::Missing { field: "instance" })?,
-            assistant: assistant.ok_or(FactError::Missing { field: "assistant" })?,
+            label: label.ok_or(FactError::Missing { field: "label" })?,
             decided_at: decided_at.ok_or(FactError::Missing {
                 field: "decision moment",
             })?,
@@ -668,18 +628,8 @@ impl Fact {
     }
 
     #[must_use]
-    pub const fn account(&self) -> &Account {
-        &self.account
-    }
-
-    #[must_use]
-    pub const fn instance(&self) -> &Instance {
-        &self.instance
-    }
-
-    #[must_use]
-    pub const fn assistant(&self) -> &Label {
-        &self.assistant
+    pub const fn label(&self) -> &Label {
+        &self.label
     }
 
     /// A binding this machine has not stamped yet has no decision moment a host reads.

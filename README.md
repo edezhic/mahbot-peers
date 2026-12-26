@@ -81,7 +81,7 @@ when the granted set changes (a capability granted or withdrawn, a term renewed,
 or ended, a rebind, the default on acquaintance, a restored or withdrawn trust) and never as a live
 term's remaining wait counts down, and cleared when the connection ends — so a restarted machine
 starts empty and its next connection brings the current state. Each entry names the granting
-machine's assistant label, the capability, whether it stands live, withdrawn or ended, and for a
+pair's label, the capability, whether it stands live, withdrawn or ended, and for a
 live term the remaining wait the granting machine measured, counted down on this machine's clock (a
 relative wait, not an instant). Never-granted capabilities are not listed, gone rights carry no wait,
 and only the connection's pair appears. The projection is informational only: the granting machine
@@ -142,7 +142,7 @@ entry, a queued message, a remembered action identifier or a recorded pairing at
 machine is refused, naming what was found: restore the key, or clear that state to start a new
 machine. Empty files, empty directories, lock files and leftover temporary files are not state; a
 leftover of this crate's own interrupted write is swept when the machine opens, under the lock that
-guards that write. It never invents an account name or label, and never executes a message, an
+guards that write. It never invents a label, and never executes a message, an
 action body or a file: an action goes to your `Executor`, a message body is opaque, and a folder's
 bytes go only to the product's `Folder` and `FolderSink`. The library ships no folder, sink or fetch
 destination of its own, reads and writes no file for a folder operation, and never hashes a file;
@@ -433,11 +433,14 @@ failure stays a store failure:
 missing digest are still `StoreFailed`. A panic in a refusal supply is caught and treated as a
 refusal, never as a grant.
 
-A machine may host no assistant of its own: it calls no `.binding(...)`. A finished ceremony then
-leaves the pair unbound and invents no assistant, and the far side's claim is what names the pair,
+A machine may name no label of its own: it calls no `.binding(...)`. A finished ceremony then
+leaves the pair unbound and invents no label, and the far side's claim is what names the pair,
 read with `machine.claim(&peer)` until you bind this machine with `machine.rights().bind`. On a machine
-with no binding the default is remembered per peer, so renaming the far side's assistant earns no
+with no binding the default is remembered per peer, so renaming the far side's label earns no
 fresh default, and such a machine must not be presented as paired to one until you have bound it.
+The binding is this machine's own statement and names the pair; the claim is the far side's and
+grants nothing; the pair is the peer together with that label, so moving to another label is a new
+pair that inherits nothing.
 
 `quinn`'s `AsyncUdpSocket` and `Runtime` are re-exported as `peer::AsyncUdpSocket` and `peer::Runtime`:
 name your socket and runtime through this crate, and still supply an implementation, because no runtime
@@ -449,13 +452,13 @@ crate adds no system dependency, no external binary and no C toolchain beyond it
 ## The client
 
 The member `client` (`mahbot-peers-client`) is the program an operator runs on two machines to reach a
-working pair over a real network. It is not a product — no assistant of its own and no
+working pair over a real network. It is not a product — it supplies only a label and runs no
 actions — and is macOS and Linux only.
 
 ```sh
 cargo build -p mahbot-peers-client   # add --release for a real path
 
-mahbot-peers-client --root DIR --assistant LABEL --listen ADDR:PORT
+mahbot-peers-client --root DIR --label LABEL --listen ADDR:PORT
                     [--beacon ADDR:PORT --pin FINGERPRINT]
 ```
 
@@ -465,7 +468,7 @@ CMake, because `aws-lc-rs` builds AWS-LC from source: the Xcode command line too
 
 The root directory is the operator's to create: a missing one is reported as a fact, with the
 command that creates it, and the process exits 1. `--root` must already exist, be owned by the account that runs the client, and not
-be writable by group or others — `0700` and `0755` pass, `0777` is refused. `--assistant` names the
+be writable by group or others — `0700` and `0755` pass, `0777` is refused. `--label` names the
 pair, and both machines must be given the same label: each side shows its own and it is not echoed
 from the far side. `--listen` is the address and port the client binds and declares; a port of zero
 asks the system for one, and a wildcard address is refused because it declares nothing. `--beacon`
@@ -782,11 +785,11 @@ install -d -m 700 /tmp/beacon-root
 ./target/release/mahbot-beacon-server --listen 0.0.0.0:4433 --root /tmp/beacon-root
 
 ./target/release/mahbot-peers-client --root /tmp/a-root \
-    --assistant work --listen 192.168.1.20:4434 --beacon 192.168.1.20:4433 --pin <identity>
+    --label work --listen 192.168.1.20:4434 --beacon 192.168.1.20:4433 --pin <identity>
 ```
 
 The beacon's `identity` line is the fingerprint both clients pin. Start the client on the second
-machine with its own root, address, port and the same `--assistant work`.
+machine with its own root, address, port and the same `--label work`.
 
 1. **Pair.** `wait` on B, `pair <B's fingerprint>` on A, compare the six symbols, answer `y` on both.
 2. **Message.** `send <fingerprint> hello` on A and B prints it.

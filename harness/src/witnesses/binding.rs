@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use mahbot_peers::identity::PeerId;
 use mahbot_peers::internals::peer::{
-    Account, Binding, Capability, ConnectFailure, Connections, FACT_VERSION, Fact, FactError,
-    Instance, Label, MAX_EXCHANGE_BYTES, NoFloor, NotTrustedCause, Pair, Question, RECOVERY_DIALS,
-    RecordError, Recovery, Refusal, Speaker, StopCause, Timestamp, fact_decided_at,
+    Binding, Capability, ConnectFailure, Connections, FACT_VERSION, Fact, FactError, Label,
+    MAX_EXCHANGE_BYTES, NoFloor, NotTrustedCause, Pair, Question, RECOVERY_DIALS, RecordError,
+    Recovery, Refusal, Speaker, StopCause, Timestamp, fact_decided_at,
 };
 use mahbot_peers::internals::tls::PeerPolicy;
 
@@ -31,16 +31,12 @@ const FACT_MAGIC: &[u8] = b"mahbot-peer-binding";
 /// waiting for the measurement.
 const EXCHANGE_TURNS: usize = 32;
 
-fn binding_at(assistant: &Label) -> Result<Binding, String> {
-    Ok(Binding::new(
-        Account::new("main-account").str_err()?,
-        Instance::new("main-instance").str_err()?,
-        assistant.clone(),
-    ))
+fn binding_at(label: &Label) -> Result<Binding, String> {
+    Ok(Binding::new(label.clone()))
 }
 
-fn fact_at(assistant: &Label) -> Result<Vec<u8>, String> {
-    binding_at(assistant)?.fact().encode().str_err()
+fn fact_at(label: &Label) -> Result<Vec<u8>, String> {
+    binding_at(label)?.fact().encode().str_err()
 }
 
 async fn wait_no_live(sim: &Sim, connections: &Connections, peer: &PeerId) -> Result<(), String> {
@@ -76,15 +72,41 @@ fn without_field(bytes: &[u8], drop_tag: u8) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// The three-role shape an older build wrote: account, instance and assistant labels with a
+/// decision moment. This build refuses it as an unknown field.
+fn old_shape_fact(moment: Timestamp) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(FACT_MAGIC);
+    bytes.push(FACT_VERSION);
+    let mut field = |tag: u8, text: &[u8]| {
+        let mut body = u16::try_from(text.len())
+            .expect("a label fits in u16")
+            .to_be_bytes()
+            .to_vec();
+        body.extend_from_slice(text);
+        bytes.push(tag);
+        bytes.extend_from_slice(
+            &u16::try_from(body.len())
+                .expect("a field fits in u16")
+                .to_be_bytes(),
+        );
+        bytes.extend_from_slice(&body);
+    };
+    field(0x01, b"old-account");
+    field(0x02, b"oldins");
+    field(0x03, b"old-assistant");
+    bytes.extend_from_slice(&[0x04, 0x00, 0x08]);
+    bytes.extend_from_slice(&moment.unix_seconds().to_be_bytes());
+    bytes
+}
+
 fn same_fields(found: &Fact, expected: &Fact) -> Result<(), String> {
     if found == expected {
         return Ok(());
     }
     Err(format!(
-        "the fact decoded as `{}`/`{}`/`{}` at {}, not the one that was encoded",
-        found.account().label(),
-        found.instance().label(),
-        found.assistant(),
+        "the fact decoded as `{}` at {}, not the one that was encoded",
+        found.label(),
         fact_decided_at(found)
     ))
 }
@@ -108,9 +130,9 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
             main.audit()?,
             Arc::clone(&moment) as Arc<dyn mahbot_peers::peer::Moment>,
         );
-        let decided = |assistant: &Label| -> Result<Vec<u8>, String> {
+        let decided = |label: &Label| -> Result<Vec<u8>, String> {
             rights
-                .bind(&laptop.fingerprint(), binding_at(assistant)?)
+                .bind(&laptop.fingerprint(), binding_at(label)?)
                 .str_err()?;
             let binding = main
                 .records()
@@ -128,10 +150,10 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
         store.record_claim(&peer, &first_at_now).str_err()?;
         let record = store.get(&peer).ok_or("the first fact left no record")?;
         let claim = record.claim().ok_or("the first fact left no claim")?;
-        if claim.fact().assistant() != &first || claim.decided_at() != NOW {
+        if claim.fact().label() != &first || claim.decided_at() != NOW {
             return Err(format!(
                 "the first fact left `{}` at {}, not `{}` at {NOW}",
-                claim.fact().assistant(),
+                claim.fact().label(),
                 claim.decided_at(),
                 first
             ));
@@ -142,10 +164,10 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
             .get(&peer)
             .ok_or("the stale fact removed the record")?;
         let claim = record.claim().ok_or("the stale fact removed the claim")?;
-        if claim.fact().assistant() != &first || claim.decided_at() != NOW {
+        if claim.fact().label() != &first || claim.decided_at() != NOW {
             return Err(format!(
                 "an older fact decided at {older} replaced the claim with `{}` at {}",
-                claim.fact().assistant(),
+                claim.fact().label(),
                 claim.decided_at()
             ));
         }
@@ -153,14 +175,33 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
         store.record_claim(&peer, &second_at_newer).str_err()?;
         let record = store.get(&peer).ok_or("the claim's record vanished")?;
         let claim = record.claim().ok_or("the newer fact left no claim")?;
-        if claim.fact().assistant() != &second || claim.decided_at() != newer {
+        if claim.fact().label() != &second || claim.decided_at() != newer {
             return Err(format!(
                 "the newer fact left `{}` at {}, not `{}` at {newer}",
-                claim.fact().assistant(),
+                claim.fact().label(),
                 claim.decided_at(),
                 second
             ));
         }
+        match store.record_claim(&peer, &old_shape_fact(newer)) {
+            Err(RecordError::Claim { .. }) => {}
+            Err(other) => {
+                return Err(format!(
+                    "an old three-role claim was refused as `{other}`, not as the peer's"
+                ));
+            }
+            Ok(()) => return Err("an old three-role claim was kept".to_owned()),
+        }
+        let record = store
+            .get(&peer)
+            .ok_or("the old three-role claim removed the record")?;
+        let claim = record
+            .claim()
+            .ok_or("the old three-role claim removed the claim")?;
+        if claim.fact().label() != &second || claim.decided_at() != newer {
+            return Err("an old three-role claim changed the claim on file".to_owned());
+        }
+
         let stranger = sim.machine().map_err(io_error)?.fingerprint();
         store.record_claim(&stranger, &first_at_now).str_err()?;
         if laptop.reopen_records()?.get(&stranger).is_some() {
@@ -191,6 +232,25 @@ pub(crate) fn a_fact_writes_version_one_and_damage_is_refused() -> Result<(), St
 
         let decoded = Fact::decode(&bytes).str_err()?;
         same_fields(&decoded, &fact)?;
+        let mut tags = Vec::new();
+        let mut rest = &bytes[FACT_MAGIC.len() + 1..];
+        while !rest.is_empty() {
+            let (&tag, after) = rest.split_first().ok_or("a fact field has no tag")?;
+            let (length, after) = after
+                .split_first_chunk::<2>()
+                .ok_or("a fact field has no length")?;
+            let length = usize::from(u16::from_be_bytes(*length));
+            let (_, after) = after
+                .split_at_checked(length)
+                .ok_or("a fact field runs past the end")?;
+            tags.push(tag);
+            rest = after;
+        }
+        if tags != [0x01, 0x02] {
+            return Err(format!(
+                "the fact writes fields {tags:?}, not a label and a decision moment"
+            ));
+        }
 
         let mut other_placeholder = bytes.clone();
         other_placeholder[FACT_MAGIC.len()] = FACT_VERSION.wrapping_add(1);
@@ -246,17 +306,44 @@ pub(crate) fn a_fact_writes_version_one_and_damage_is_refused() -> Result<(), St
             }
         }
 
-        let missing = without_field(&bytes, 0x03)?;
+        let missing = without_field(&bytes, 0x01)?;
         let refused = Fact::decode(&missing)
             .err()
-            .ok_or("a fact with no assistant field was read")?;
-        if !matches!(refused, FactError::Missing { field: "assistant" }) {
+            .ok_or("a fact with no label field was read")?;
+        if !matches!(refused, FactError::Missing { field: "label" }) {
             return Err(format!(
-                "a fact with no assistant field read as {refused:?}, not a missing assistant"
+                "a fact with no label field read as {refused:?}, not a missing label"
             ));
         }
         if refused.person_can_help() {
             return Err("a fact missing a field answered as a person's to mend".to_owned());
+        }
+
+        let no_moment = without_field(&bytes, 0x02)?;
+        let refused = Fact::decode(&no_moment)
+            .err()
+            .ok_or("a fact with no decision moment was read")?;
+        if !matches!(
+            refused,
+            FactError::Missing {
+                field: "decision moment"
+            }
+        ) {
+            return Err(format!(
+                "a fact with no decision moment read as {refused:?}, not a missing decision \
+                 moment"
+            ));
+        }
+
+        // A fact of the old three-role shape names fields this build does not read.
+        let old_shape = old_shape_fact(NOW);
+        let refused = Fact::decode(&old_shape)
+            .err()
+            .ok_or("a fact of the old three-role shape was read")?;
+        if !matches!(refused, FactError::Field { tag: 0x03, .. }) {
+            return Err(format!(
+                "a fact of the old three-role shape read as {refused:?}, not an unknown field"
+            ));
         }
         Ok(())
     })
@@ -300,9 +387,9 @@ pub(crate) fn a_malformed_fact_changes_nothing() -> Result<(), String> {
         if after != before {
             return Err(format!(
                 "the refused fact changed the claim from `{}` at {} to `{}` at {}",
-                before.fact().assistant(),
+                before.fact().label(),
                 before.decided_at(),
-                after.fact().assistant(),
+                after.fact().label(),
                 after.decided_at()
             ));
         }
@@ -380,10 +467,10 @@ pub(crate) fn a_binding_only_connection_carried_nothing() -> Result<(), String> 
         }
         keeper.abort();
         let claim = wait_claim(&sim, &claims, &main.fingerprint(), None).await?;
-        if claim.fact().assistant() != &admin {
+        if claim.fact().label() != &admin {
             return Err(format!(
                 "the laptop's claim names `{}`, not `{}`",
-                claim.fact().assistant(),
+                claim.fact().label(),
                 admin
             ));
         }
@@ -696,10 +783,10 @@ pub(crate) fn a_withdrawn_machine_is_not_reached() -> Result<(), String> {
             .dial(&sim, &main.fingerprint(), Duration::from_secs(60))
             .await?;
         let claim = wait_claim(&sim, &laptop.records(), &main.fingerprint(), None).await?;
-        if claim.fact().assistant() != &admin {
+        if claim.fact().label() != &admin {
             return Err(format!(
                 "the laptop's claim names `{}`, not `{}`",
-                claim.fact().assistant(),
+                claim.fact().label(),
                 admin
             ));
         }
@@ -861,10 +948,10 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
             .dial(&sim, &main.fingerprint(), Duration::from_secs(60))
             .await?;
         let claim = wait_claim(&sim, &laptop.records(), &main.fingerprint(), None).await?;
-        if claim.fact().assistant() != &first {
+        if claim.fact().label() != &first {
             return Err(format!(
                 "the first connection's claim names `{}`, not `{}`",
-                claim.fact().assistant(),
+                claim.fact().label(),
                 first
             ));
         }
@@ -911,10 +998,10 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
             .and_then(|record| record.binding().cloned())
             .ok_or("the main's record holds no binding")?;
         let fact = binding.fact();
-        if fact.assistant() != &second || fact_decided_at(fact) != at {
+        if fact.label() != &second || fact_decided_at(fact) != at {
             return Err(format!(
                 "the main's record names `{}` at {}, not `{}` at {at}",
-                fact.assistant(),
+                fact.label(),
                 fact_decided_at(fact),
                 second
             ));

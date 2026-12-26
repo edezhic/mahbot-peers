@@ -1,8 +1,8 @@
 //! The projection's bytes and the push frame that carries it.
 //!
 //! A projection is `[count u8]` then one entry per granted capability:
-//! `[capability u8][status u8][remaining secs u64][assistant label]`, where a remaining of zero is
-//! no remaining wait and a label is `[len u16][bytes]`. The exchange appends the projection after
+//! `[capability u8][status u8][remaining secs u64][label]`, where a remaining of zero is no
+//! remaining wait and a label is `[len u16][bytes]`. The exchange appends the projection after
 //! the version placeholder and the binding fact; a push wraps it in `mahbot-peer-rights`, one form
 //! byte, the four-byte body length and the projection.
 
@@ -32,7 +32,7 @@ impl Projection {
             bytes.push(entry.status.as_byte());
             let remaining = entry.remaining.map_or(0, |remaining| remaining.as_secs());
             bytes.extend_from_slice(&remaining.to_be_bytes());
-            entry.assistant.encode_into(&mut bytes);
+            entry.label.encode_into(&mut bytes);
         }
         bytes
     }
@@ -61,9 +61,9 @@ impl Projection {
                 _ if seconds == 0 => None,
                 _ => return None,
             };
-            let (assistant, after) = Label::decode_from(after).ok()?;
+            let (label, after) = Label::decode_from(after).ok()?;
             entries.push(HeldRight {
-                assistant,
+                label,
                 capability,
                 status,
                 remaining,

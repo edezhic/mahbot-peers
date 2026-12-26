@@ -4,7 +4,7 @@
 //! granting machine still decides every request against its own record, so a stale, missing or
 //! raced projection grants nothing. The projection is the granting machine's current pair, one
 //! entry per capability that was granted, never the capabilities it never granted and never a row
-//! left by an earlier assistant. A live right with a term carries the remaining wait the granting
+//! left under an earlier label. A live right with a term carries the remaining wait the granting
 //! machine measured, counted down here on this machine's own clock.
 
 mod wire;
@@ -56,8 +56,8 @@ impl HeldStatus {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeldRight {
-    /// The assistant label of the granting machine's pair.
-    pub assistant: Label,
+    /// The label of the granting machine's pair.
+    pub label: Label,
     pub capability: Capability,
     pub status: HeldStatus,
     /// For a live right with a term, the wait the granting machine measured, counted down on this
@@ -77,7 +77,7 @@ pub(crate) struct Projection {
 /// it ends, so its countdown alone is not one.
 #[derive(PartialEq, Eq)]
 struct Grant {
-    assistant: Label,
+    label: Label,
     capability: Capability,
     status: HeldStatus,
     end: Option<u64>,
@@ -91,8 +91,8 @@ impl Projection {
         }
     }
 
-    /// The record's current pair and the rights granted under it. Rows left by an earlier
-    /// assistant are not this pair's and never appear.
+    /// The record's current pair and the rights granted under it. Rows left under an earlier
+    /// label are not this pair's and never appear.
     pub(crate) fn of_record(record: &PeerRecord, now: Timestamp) -> Self {
         let Some(pair) = record.pair() else {
             return Self::empty();
@@ -110,7 +110,7 @@ impl Projection {
                     Standing::Ended(_) => (HeldStatus::Ended, None),
                 };
                 HeldRight {
-                    assistant: right.assistant().clone(),
+                    label: right.label().clone(),
                     capability: right.capability(),
                     status,
                     remaining,
@@ -147,8 +147,8 @@ impl Projection {
 
     /// Whether two snapshots describe the same granted set. A live term is compared by the
     /// absolute second it ends, so a countdown ticked between snapshots is not a change while a
-    /// renewed, widened or shortened term is; the capability, standing and assistant label are
-    /// compared as they stand. A snapshot without a local read time (an empty or wire-decoded
+    /// renewed, widened or shortened term is; the capability, standing and label are compared as
+    /// they stand. A snapshot without a local read time (an empty or wire-decoded
     /// projection) has no absolute end to compare, so such a pair falls back to exact entry
     /// equality.
     pub(crate) fn same_grants_as(&self, other: &Self) -> bool {
@@ -164,7 +164,7 @@ impl Projection {
             .entries
             .iter()
             .map(|entry| Grant {
-                assistant: entry.assistant.clone(),
+                label: entry.label.clone(),
                 capability: entry.capability,
                 status: entry.status,
                 end: match (entry.status, entry.remaining, at) {

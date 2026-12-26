@@ -69,7 +69,7 @@ struct AddressFact {
     proved: bool,
 }
 
-/// The record ceiling: 10 MiB, room for a machine bound to very many assistants, since a pair's
+/// The record ceiling: 10 MiB, room for a machine bound to very many labels, since a pair's
 /// rights and markers take under 2 KiB. A write that would cross it is refused as too large. A
 /// hostile file is not read into memory.
 pub const MAX_RECORD_BYTES: u64 = 10 * 1024 * 1024;
@@ -516,14 +516,14 @@ impl PeerRecord {
     pub fn rights_of(&self, pair: &Pair) -> impl Iterator<Item = &Right> {
         self.rights
             .iter()
-            .filter(move |right| right.assistant() == pair.assistant())
+            .filter(move |right| right.label() == pair.label())
     }
 
     #[must_use]
     pub fn right(&self, pair: &Pair, capability: Capability) -> Option<&Right> {
         self.rights
             .iter()
-            .find(|right| right.assistant() == pair.assistant() && right.capability() == capability)
+            .find(|right| right.label() == pair.label() && right.capability() == capability)
     }
 
     #[must_use]
@@ -546,7 +546,7 @@ impl PeerRecord {
     /// The peer itself when this machine bound nothing: a claim that renames itself must not
     /// earn a fresh default.
     fn default_key(&self, pair: &Pair) -> Option<Label> {
-        self.binding.as_ref().map(|_| pair.assistant().clone())
+        self.binding.as_ref().map(|_| pair.label().clone())
     }
 
     /// The binding is this machine's own fact; writing the same one changes nothing.
@@ -561,7 +561,7 @@ impl PeerRecord {
     /// One row per pair and capability: a grant, a widening and a restore all write the one row.
     pub(crate) fn store_right(&mut self, right: Right) -> Change {
         match self.rights.iter_mut().find(|stored| {
-            stored.assistant() == right.assistant() && stored.capability() == right.capability()
+            stored.label() == right.label() && stored.capability() == right.capability()
         }) {
             Some(stored) if *stored == right => Change::Nothing,
             Some(stored) => {
@@ -1524,9 +1524,11 @@ impl Locked<'_> {
     ) -> Result<bool, RecordError> {
         let mut marked = false;
         self.change(Absent::Skip, |record, _| {
-            let Some(right) = record.rights.iter_mut().find(|right| {
-                right.assistant() == pair.assistant() && right.capability() == capability
-            }) else {
+            let Some(right) = record
+                .rights
+                .iter_mut()
+                .find(|right| right.label() == pair.label() && right.capability() == capability)
+            else {
                 return Ok(Change::Nothing);
             };
             if !ends_now(right, at) {
@@ -2132,10 +2134,10 @@ fn encode(record: &PeerRecord, path: &Path) -> Result<Vec<u8>, RecordError> {
     if let Some(claim) = &record.claim {
         field(&mut bytes, tag::CLAIM, claim, path)?;
     }
-    for (assistant, at) in &record.defaults {
+    for (label, at) in &record.defaults {
         let mut body = Vec::with_capacity(12);
-        match assistant {
-            Some(assistant) => assistant.encode_into(&mut body),
+        match label {
+            Some(label) => label.encode_into(&mut body),
             None => body.extend_from_slice(&[0, 0]),
         }
         body.extend_from_slice(&at.unix_seconds().to_be_bytes());
@@ -2413,25 +2415,24 @@ fn read_default(
     body: &[u8],
     seen: &mut BTreeSet<Option<Label>>,
 ) -> Result<(), RecordMalformed> {
-    let (assistant, rest) = if body.starts_with(&[0, 0]) {
+    let (label, rest) = if body.starts_with(&[0, 0]) {
         (None, &body[2..])
     } else {
-        let (assistant, rest) =
-            Label::decode_from(body).map_err(|detail| malformed(tag, detail))?;
-        (Some(assistant), rest)
+        let (label, rest) = Label::decode_from(body).map_err(|detail| malformed(tag, detail))?;
+        (Some(label), rest)
     };
     let seconds: [u8; 8] = rest
         .try_into()
         .map_err(|_| malformed(tag, "does not end in a moment"))?;
-    if !seen.insert(assistant.clone()) {
-        let which = assistant.as_ref().map_or_else(
+    if !seen.insert(label.clone()) {
+        let which = label.as_ref().map_or_else(
             || "this peer with no binding".to_owned(),
-            |assistant| format!("the pair with `{assistant}`"),
+            |label| format!("the pair with `{label}`"),
         );
         return Err(malformed(tag, format!("repeats {which}")));
     }
     record.defaults.push((
-        assistant,
+        label,
         Timestamp::from_unix_seconds(u64::from_be_bytes(seconds)),
     ));
     Ok(())
@@ -2444,14 +2445,10 @@ fn read_right(
     seen: &mut BTreeSet<(Label, Capability)>,
 ) -> Result<(), RecordMalformed> {
     let right = Right::decode_body(body).map_err(|detail| malformed(tag, detail))?;
-    if !seen.insert((right.assistant().clone(), right.capability())) {
+    if !seen.insert((right.label().clone(), right.capability())) {
         return Err(malformed(
             tag,
-            format!(
-                "repeats `{}` for `{}`",
-                right.capability(),
-                right.assistant()
-            ),
+            format!("repeats `{}` for `{}`", right.capability(), right.label()),
         ));
     }
     record.rights.push(right);

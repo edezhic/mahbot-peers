@@ -1,4 +1,4 @@
-//! The decision: may this connection, as this assistant, exercise this capability on this
+//! The decision: may this connection, under this pair's label, exercise this capability on this
 //! machine now?
 //!
 //! One order and no other: authenticate, the library's supply check (a capability this machine
@@ -476,7 +476,7 @@ impl Rights {
         }
         if record
             .binding()
-            .is_some_and(|binding| binding.fact().assistant() != pair.assistant())
+            .is_some_and(|binding| binding.fact().label() != pair.label())
         {
             return refuse(Refusal::NoRight { capability });
         }
@@ -544,7 +544,7 @@ impl Rights {
     }
 
     /// A grant for a pair the binding does not name is kept — a person's act is not unmade —
-    /// and `decide` refuses it while the machine is bound to another assistant. A capability
+    /// and `decide` refuses it while the machine is bound to another label. A capability
     /// this machine has no supply for is refused before anything is written.
     pub fn grant(
         &self,
@@ -578,7 +578,7 @@ impl Rights {
         let expires_at = term.map(|term| now.plus(term));
         let (right, kind) = match record.right(pair, capability) {
             None => (
-                Right::new(pair.assistant().clone(), capability, expires_at, issuer),
+                Right::new(pair.label().clone(), capability, expires_at, issuer),
                 GrantKind::Created,
             ),
             Some(existing) => {
@@ -656,7 +656,7 @@ impl Rights {
         Ok(issued(act?))
     }
 
-    /// A new assistant is a new pair, which starts from the default and inherits nothing.
+    /// A new label is a new pair, which starts from the default and inherits nothing.
     pub fn bind(&self, peer: &Fingerprint, binding: Binding) -> Result<Option<Right>, RightsError> {
         let now = self.moment.now();
         let _acts = self.acts();
@@ -925,7 +925,7 @@ impl Rights {
                 {
                     continue;
                 }
-                let pair = Pair::from_parts(peer, right.assistant().clone());
+                let pair = Pair::from_parts(peer, right.label().clone());
                 match self.note_ending(&pair, right.capability(), now) {
                     Ok(true) => ended += 1,
                     Ok(false) => {}
@@ -1165,7 +1165,7 @@ fn default_grant(
         Some(existing) => (existing.clone().bounded(now), GrantKind::AlreadyHeld),
         None => (
             Right::new(
-                pair.assistant().clone(),
+                pair.label().clone(),
                 Capability::WRITE,
                 None,
                 Issuer::Default,
@@ -1280,7 +1280,7 @@ impl fmt::Display for RightsError {
                 f,
                 "{:?} holds no `{capability}` right for `{}`",
                 pair.peer(),
-                pair.assistant()
+                pair.label()
             ),
             Self::NotSupplied { capability } => write!(
                 f,

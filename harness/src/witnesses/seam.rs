@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mahbot_peers::peer::{
-    Account, Act, ActionAnswer, ActionId, Binding, Capability, Envelope, Instance, Issuer, Label,
-    MessageError, Opening, Outcome, Pair, Peer, PersonName, Recovery, Refusal, RefusedReason,
-    Registration, Retry, RightsError, Standing, Step, TunnelReason,
+    Act, ActionAnswer, ActionId, Binding, Capability, Envelope, Issuer, Label, MessageError,
+    Opening, Outcome, Pair, Peer, PersonName, Recovery, Refusal, RefusedReason, Registration,
+    Retry, RightsError, Standing, Step, TunnelReason,
 };
 #[cfg(unix)]
 use mahbot_peers::peer::{Confirmation, Person};
@@ -25,7 +25,7 @@ use crate::clock::block_on;
 use crate::link::{FaultPlan, Rates};
 use crate::machine::Machine;
 use crate::messages::{Collected, NOW};
-use crate::pairing::{self, LEFT_ASSISTANT, RIGHT_ASSISTANT, binding};
+use crate::pairing::{self, LEFT_LABEL, RIGHT_LABEL, binding};
 use crate::runner::{Runner, SEAM_BUDGET, Supplies};
 use crate::sim::{Sim, poll_until, within};
 
@@ -88,15 +88,15 @@ impl SeamPair {
 
     async fn registered_with(left: Supplies) -> Result<Self, String> {
         Self::assemble(
-            Some(binding(LEFT_ASSISTANT)?),
+            Some(binding(LEFT_LABEL)?),
             left,
-            Some(binding(RIGHT_ASSISTANT)?),
+            Some(binding(RIGHT_LABEL)?),
         )
         .await
     }
 
     async fn registered_unbound(left: Supplies) -> Result<Self, String> {
-        Self::assemble(None, left, Some(binding(RIGHT_ASSISTANT)?)).await
+        Self::assemble(None, left, Some(binding(RIGHT_LABEL)?)).await
     }
     async fn assemble(
         left_binding: Option<Binding>,
@@ -146,7 +146,7 @@ impl SeamPair {
                 .rights
                 .iter()
                 .any(|right| {
-                    right.assistant() == claim.fact().assistant()
+                    right.label() == claim.fact().label()
                         && right.capability() == Capability::WRITE
                         && *right.issuer() == Issuer::Default
                         && right_standing(right, NOW) == Standing::Live
@@ -297,7 +297,7 @@ impl SeamPair {
     fn receiving_pair(&self) -> Result<Pair, String> {
         Ok(Pair::new(
             self.left.fingerprint(),
-            &Label::new(RIGHT_ASSISTANT).str_err()?,
+            &Label::new(RIGHT_LABEL).str_err()?,
         ))
     }
 
@@ -318,7 +318,7 @@ impl SeamPair {
     fn sending_pair(&self) -> Result<Pair, String> {
         Ok(Pair::new(
             self.right.fingerprint(),
-            &Label::new(LEFT_ASSISTANT).str_err()?,
+            &Label::new(LEFT_LABEL).str_err()?,
         ))
     }
 }
@@ -428,8 +428,8 @@ impl Person for Answering {
     }
 }
 
-/// An unbound machine lists the pair with no assistant and holds no right until the far side's fact
-/// arrives; the claim then names the assistant that machine bound this one to.
+/// An unbound machine lists the pair with no label and holds no right until the far side's fact
+/// arrives; the claim then names the label that machine bound this one to.
 pub(crate) fn an_unbound_machine_pairs_reads_the_claim_and_speaks() -> Result<(), String> {
     block_on(async {
         let left_mail = Collected::new();
@@ -447,10 +447,10 @@ pub(crate) fn an_unbound_machine_pairs_reads_the_claim_and_speaks() -> Result<()
                 listed.len()
             ));
         }
-        if listed[0].assistant.is_some() {
+        if listed[0].label.is_some() {
             return Err(format!(
-                "the ceremony invented an assistant on a machine that has none: {:?}",
-                listed[0].assistant
+                "the ceremony invented a label on a machine that has none: {:?}",
+                listed[0].label
             ));
         }
         if pair
@@ -472,15 +472,15 @@ pub(crate) fn an_unbound_machine_pairs_reads_the_claim_and_speaks() -> Result<()
         // The claim is one write and the default it selects the next, so a read between them sees a
         // pair with a name and no right.
         let claim = pair.claimed().await?;
-        let claimed = Label::new(RIGHT_ASSISTANT).str_err()?;
-        if claim.fact().assistant() != &claimed {
+        let claimed = Label::new(RIGHT_LABEL).str_err()?;
+        if claim.fact().label() != &claimed {
             return Err(format!(
-                "the claim names `{}`, not the assistant the far side bound this machine to",
-                claim.fact().assistant()
+                "the claim names `{}`, not the label the far side bound this machine to",
+                claim.fact().label()
             ));
         }
         let listed = pair.left_runner.state().peers;
-        if listed.len() != 1 || listed[0].assistant.is_some() {
+        if listed.len() != 1 || listed[0].label.is_some() {
             return Err("the claim was merged into the pair this machine reports".to_owned());
         }
         let body = b"an unbound machine speaks under the default";
@@ -507,11 +507,7 @@ pub(crate) fn a_product_binds_from_the_claim_without_a_second_ceremony() -> Resu
         pair.connected().await?;
         let peer = pair.right.fingerprint();
         let claim = pair.claimed().await?;
-        let binding = Binding::new(
-            Account::new("laptop-account").str_err()?,
-            Instance::new("laptop-instance").str_err()?,
-            claim.fact().assistant().clone(),
-        );
+        let binding = Binding::new(claim.fact().label().clone());
         pair.left_runner
             .machine
             .rights()
@@ -524,10 +520,10 @@ pub(crate) fn a_product_binds_from_the_claim_without_a_second_ceremony() -> Resu
             .bound_pair(&peer)
             .str_err()?
             .ok_or("the product's bind left the pair unbound")?;
-        if bound.assistant() != claim.fact().assistant() {
+        if bound.label() != claim.fact().label() {
             return Err(format!(
-                "the pair is bound to `{}`, not the assistant the claim named",
-                bound.assistant()
+                "the pair is bound to `{}`, not the label the claim named",
+                bound.label()
             ));
         }
         let reopened = pair.left.reopen_records()?;
@@ -536,7 +532,7 @@ pub(crate) fn a_product_binds_from_the_claim_without_a_second_ceremony() -> Resu
             .ok_or("the peer's record did not survive the store")?;
         if record
             .claim()
-            .is_none_or(|held| held.fact().assistant() != claim.fact().assistant())
+            .is_none_or(|held| held.fact().label() != claim.fact().label())
         {
             return Err("the claim did not survive the store".to_owned());
         }
@@ -544,21 +540,17 @@ pub(crate) fn a_product_binds_from_the_claim_without_a_second_ceremony() -> Resu
             .binding()
             .cloned()
             .ok_or("the product's bind did not survive the store")?;
-        if stored.fact().assistant() != bound.assistant()
-            || stored.fact().account().label().as_str() != "laptop-account"
-            || stored.fact().instance().label().as_str() != "laptop-instance"
-        {
+        if stored.fact().label() != bound.label() {
             return Err(format!(
-                "the stored binding is {:?}, not this machine's own account and instance under \
-                 the claim's assistant",
+                "the stored binding is {:?}, not this machine's own label",
                 stored.fact()
             ));
         }
         let listed = pair.left_runner.state().peers;
-        if listed.len() != 1 || listed[0].assistant.as_ref() != Some(bound.assistant()) {
+        if listed.len() != 1 || listed[0].label.as_ref() != Some(bound.label()) {
             return Err(format!(
-                "the machine lists the pair as {:?}, not under the assistant it was bound to",
-                listed.first().and_then(|peer| peer.assistant.as_ref())
+                "the machine lists the pair as {:?}, not under the label it was bound to",
+                listed.first().and_then(|peer| peer.label.as_ref())
             ));
         }
         let granted = pair
@@ -574,9 +566,11 @@ pub(crate) fn a_product_binds_from_the_claim_without_a_second_ceremony() -> Resu
             .left_runner
             .peer_state(&pair.right)
             .ok_or("the machine keeps no runner for the peer")?;
-        if !held.rights.iter().any(|right| {
-            right.assistant() == bound.assistant() && right.capability() == Capability::WORK
-        }) {
+        if !held
+            .rights
+            .iter()
+            .any(|right| right.label() == bound.label() && right.capability() == Capability::WORK)
+        {
             return Err(
                 "the pair bound from the claim holds no right beyond the default".to_owned(),
             );
@@ -615,7 +609,7 @@ pub(crate) fn a_bound_machine_with_no_delivery_sink_refuses_a_message_once() -> 
 pub(crate) fn a_sinkless_machine_refuses_at_use_and_still_sends() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::registered_bound_sinkless().await?;
-        let left_pair = Pair::of_binding(pair.right.fingerprint(), &binding(LEFT_ASSISTANT)?);
+        let left_pair = Pair::of_binding(pair.right.fingerprint(), &binding(LEFT_LABEL)?);
         pair.ceremony().await?;
         pair.left_runner.run_peer(&pair.right)?;
         pair.right_runner.run_peer(&pair.left)?;
@@ -681,7 +675,7 @@ pub(crate) fn a_claim_read_over_an_unreadable_record_is_the_reads_fault() -> Res
         let sim = Sim::new().map_err(io_error)?;
         let machine = sim.machine().map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?;
-        let runner = Runner::bare(&sim, None, &machine, Some(binding(LEFT_ASSISTANT)?))?;
+        let runner = Runner::bare(&sim, None, &machine, Some(binding(LEFT_LABEL)?))?;
         let path = mahbot_peers::peer::paths::record(machine.root.path(), &peer.fingerprint());
         std::fs::create_dir(&path).map_err(io_error)?;
         match runner.machine.claim(&peer.fingerprint()) {
@@ -725,12 +719,11 @@ pub(crate) fn a_claim_a_held_record_kept_out_is_carried_by_the_next_connection()
         pair.left_runner.cancel_peer();
         pair.left_runner.run_peer(&pair.right)?;
         let claim = pair.claimed().await?;
-        let claimed = Label::new(RIGHT_ASSISTANT).str_err()?;
-        if claim.fact().assistant() != &claimed {
+        let claimed = Label::new(RIGHT_LABEL).str_err()?;
+        if claim.fact().label() != &claimed {
             return Err(format!(
-                "the carried claim names `{}`, not the assistant the far side bound this machine \
-                 to",
-                claim.fact().assistant()
+                "the carried claim names `{}`, not the label the far side bound this machine to",
+                claim.fact().label()
             ));
         }
         Ok(())
@@ -1127,10 +1120,10 @@ pub(crate) fn the_machine_state_is_true_when_read() -> Result<(), String> {
             .peers
             .iter()
             .find(|peer| peer.peer == pair.right.fingerprint())
-            .and_then(|peer| peer.assistant.clone());
-        if bound.as_ref().map(Label::as_str) != Some(LEFT_ASSISTANT) {
+            .and_then(|peer| peer.label.clone());
+        if bound.as_ref().map(Label::as_str) != Some(LEFT_LABEL) {
             return Err(format!(
-                "the state names the assistant {bound:?}, not the machine's own"
+                "the state names the label {bound:?}, not the machine's own"
             ));
         }
         Ok(())
@@ -1527,16 +1520,16 @@ pub(crate) fn the_persons_acts_through_the_seam() -> Result<(), String> {
         pair.right_runner
             .machine
             .rights()
-            .bind(&pair.left.fingerprint(), binding("another-assistant")?)
+            .bind(&pair.left.fingerprint(), binding("another-label")?)
             .str_err()?;
         if !pair.right_runner.state().peers.iter().any(|held| {
             held.peer == pair.left.fingerprint()
                 && held
-                    .assistant
+                    .label
                     .as_ref()
-                    .is_some_and(|name| name.as_str() == "another-assistant")
+                    .is_some_and(|name| name.as_str() == "another-label")
         }) {
-            return Err("the state does not show the new assistant".to_owned());
+            return Err("the state does not show the new label".to_owned());
         }
         pair.left_runner
             .machine
@@ -1617,7 +1610,7 @@ pub(crate) fn a_machine_without_an_executor_refuses_work_at_grant_and_at_use() -
             &scaffold.beacon,
             &scaffold.left,
             Supplies::default(),
-            Some(binding(LEFT_ASSISTANT)?),
+            Some(binding(LEFT_LABEL)?),
             &scaffold.executions,
         )?;
         let right_runner = Runner::start_without_executor(
@@ -1625,7 +1618,7 @@ pub(crate) fn a_machine_without_an_executor_refuses_work_at_grant_and_at_use() -
             Some(&scaffold.beacon),
             &scaffold.right,
             Supplies::default(),
-            Some(binding(RIGHT_ASSISTANT)?),
+            Some(binding(RIGHT_LABEL)?),
         )?;
         left_runner.run();
         right_runner.run();
@@ -1633,7 +1626,7 @@ pub(crate) fn a_machine_without_an_executor_refuses_work_at_grant_and_at_use() -
         pairing::joined(&scaffold, &left_runner, &right_runner).await?;
         let pair = Pair::new(
             scaffold.left.fingerprint(),
-            &Label::new(RIGHT_ASSISTANT).str_err()?,
+            &Label::new(RIGHT_LABEL).str_err()?,
         );
         match right_runner.machine.rights().grant(
             &pair,
@@ -1837,12 +1830,7 @@ pub(crate) fn a_dropped_machine_stops_its_registration() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
-        let runner = Runner::bare(
-            &sim,
-            Some(&beacon),
-            &machine,
-            Some(binding(LEFT_ASSISTANT)?),
-        )?;
+        let runner = Runner::bare(&sim, Some(&beacon), &machine, Some(binding(LEFT_LABEL)?))?;
         runner.run();
         wait_registered(&sim, &runner).await?;
         drop(runner);
@@ -1864,12 +1852,7 @@ pub(crate) fn a_stopped_machine_run_stops_its_registration() -> Result<(), Strin
     block_on(async {
         let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
-        let runner = Runner::bare(
-            &sim,
-            Some(&beacon),
-            &machine,
-            Some(binding(LEFT_ASSISTANT)?),
-        )?;
+        let runner = Runner::bare(&sim, Some(&beacon), &machine, Some(binding(LEFT_LABEL)?))?;
         runner.run();
         wait_registered(&sim, &runner).await?;
         runner.abort_machine();
@@ -1891,12 +1874,7 @@ pub(crate) fn a_stop_during_a_dial_stays_idle() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
-        let runner = Runner::bare(
-            &sim,
-            Some(&beacon),
-            &machine,
-            Some(binding(LEFT_ASSISTANT)?),
-        )?;
+        let runner = Runner::bare(&sim, Some(&beacon), &machine, Some(binding(LEFT_LABEL)?))?;
         sim.link().silence(beacon.address());
         runner.run();
         for _ in 0..4 {
@@ -2062,7 +2040,7 @@ pub(crate) fn a_lapsed_term_is_ended_at_startup() -> Result<(), String> {
                 ..Default::default()
             },
             executions,
-            Some(binding(RIGHT_ASSISTANT)?),
+            Some(binding(RIGHT_LABEL)?),
         )?;
         let state = restarted
             .peer_state(&left)

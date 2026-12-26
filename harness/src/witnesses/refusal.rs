@@ -23,7 +23,7 @@ const NOW: Timestamp = Timestamp::from_unix_seconds(1_700_000_000);
 pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), String> {
     let peer = Fingerprint::from_hex(&"0".repeat(64)).ok_or("a fingerprint is 64 hex digits")?;
     let id = PeerId::from_hex(&"0".repeat(64)).ok_or("a peer id is 64 hex digits")?;
-    let pair = Pair::new(peer, &Label::new("assistant").str_err()?);
+    let pair = Pair::new(peer, &Label::new("label").str_err()?);
     let path = || PathBuf::from("/root/peers");
     let refused = || Refusal::NotPaired;
     let privacy = symbolic_link();

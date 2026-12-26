@@ -8,7 +8,7 @@ use mahbot_peers::peer::{Capability, Label, Opening, Outcome, Pair, Recovery, Re
 
 use crate::clock::block_on;
 use crate::messages::NOW;
-use crate::pairing::{LEFT_ASSISTANT, RIGHT_ASSISTANT, binding};
+use crate::pairing::{LEFT_LABEL, RIGHT_LABEL, binding};
 use crate::runner::{Runner, SEAM_BUDGET};
 use crate::sim::{poll_until, within};
 
@@ -29,12 +29,7 @@ pub(crate) fn startup_prunes_expired_attempts() -> Result<(), String> {
         let store = machine.records_with(limits)?;
         store.begin_attempt(&peer.fingerprint(), NOW).str_err()?;
         sim.clock().advance(Duration::from_secs(10)).await;
-        let _runner = Runner::bare(
-            &sim,
-            Some(&beacon),
-            &machine,
-            Some(binding(LEFT_ASSISTANT)?),
-        )?;
+        let _runner = Runner::bare(&sim, Some(&beacon), &machine, Some(binding(LEFT_LABEL)?))?;
         let store = mahbot_peers::internals::peer::RecordStore::open(machine.root.path(), limits)
             .str_err()?;
         let record = store
@@ -63,8 +58,8 @@ pub(crate) fn a_cadence_fault_does_not_stop_another_peer() -> Result<(), String>
         let store = machine.records();
         record_pair(&store, &expiring)?;
         record_pair(&store, &corrupt)?;
-        let assistant = Label::new(LEFT_ASSISTANT).str_err()?;
-        let pair = Pair::new(expiring.fingerprint(), &assistant);
+        let label = Label::new(LEFT_LABEL).str_err()?;
+        let pair = Pair::new(expiring.fingerprint(), &label);
         machine
             .rights()?
             .grant(
@@ -74,12 +69,7 @@ pub(crate) fn a_cadence_fault_does_not_stop_another_peer() -> Result<(), String>
                 Some(Duration::from_secs(1)),
             )
             .str_err()?;
-        let runner = Runner::bare(
-            &sim,
-            Some(&beacon),
-            &machine,
-            Some(binding(LEFT_ASSISTANT)?),
-        )?;
+        let runner = Runner::bare(&sim, Some(&beacon), &machine, Some(binding(LEFT_LABEL)?))?;
         runner.run();
         for _ in 0..10 {
             tokio::task::yield_now().await;
@@ -125,12 +115,7 @@ pub(crate) fn an_unreadable_record_does_not_hide_other_peers() -> Result<(), Str
             .root
             .write(&bad_name, b"not a record")
             .map_err(io_error)?;
-        let runner = Runner::bare(
-            &sim,
-            Some(&beacon),
-            &machine,
-            Some(binding(LEFT_ASSISTANT)?),
-        )?;
+        let runner = Runner::bare(&sim, Some(&beacon), &machine, Some(binding(LEFT_LABEL)?))?;
         runner.run();
         for _ in 0..10 {
             tokio::task::yield_now().await;
@@ -227,9 +212,8 @@ pub(crate) fn an_unreadable_record_keeps_a_stop() -> Result<(), String> {
         let (sim, beacon) = world()?;
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
-        let left_runner = Runner::bare(&sim, Some(&beacon), &left, Some(binding(LEFT_ASSISTANT)?))?;
-        let right_runner =
-            Runner::bare(&sim, Some(&beacon), &right, Some(binding(RIGHT_ASSISTANT)?))?;
+        let left_runner = Runner::bare(&sim, Some(&beacon), &left, Some(binding(LEFT_LABEL)?))?;
+        let right_runner = Runner::bare(&sim, Some(&beacon), &right, Some(binding(RIGHT_LABEL)?))?;
         left_runner.run();
         right_runner.run();
         let (paired, answered) = within(&sim, SEAM_BUDGET, async {
@@ -358,12 +342,7 @@ pub(crate) fn a_startup_prune_fault_is_reported() -> Result<(), String> {
         sim.clock().advance(Duration::from_secs(10)).await;
         let lock = machine.storage().lock_record().map_err(io_error)?;
         lock.lock().map_err(io_error)?;
-        let runner = Runner::bare(
-            &sim,
-            Some(&beacon),
-            &machine,
-            Some(binding(LEFT_ASSISTANT)?),
-        )?;
+        let runner = Runner::bare(&sim, Some(&beacon), &machine, Some(binding(LEFT_LABEL)?))?;
         lock.unlock().map_err(io_error)?;
         let trouble = runner.state().trouble;
         if !matches!(

@@ -248,7 +248,7 @@ fn recovery(recovery: &Recovery) -> String {
 }
 
 #[must_use]
-fn assistant(label: Option<&Label>) -> String {
+fn label(label: Option<&Label>) -> String {
     match label {
         Some(label) => format!("\"{label}\""),
         None => "none".to_owned(),
@@ -282,9 +282,9 @@ fn standing(standing: Standing) -> String {
 #[must_use]
 pub fn peer_line(peer: &PairedPeer, state: Option<&PeerState>) -> String {
     format!(
-        "peer     {}  assistant {}  route {}  {}  queued {}  rights {}",
+        "peer     {}  label {}  route {}  {}  queued {}  rights {}",
         peer.peer,
-        assistant(peer.assistant.as_ref()),
+        label(peer.label.as_ref()),
         route(state.and_then(|state| state.route)),
         recovery(state.map_or(&Recovery::Idle, |state| &state.recovery)),
         state.map_or(0, |state| state.waiting),

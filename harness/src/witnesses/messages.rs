@@ -1769,7 +1769,7 @@ pub(crate) fn a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot
         };
         let (left_runner, right_runner) =
             pairing::paired(&scaffold, Supplies::default(), right_supplies).await?;
-        let right_pair = pair(&scaffold.left, &label(pairing::RIGHT_ASSISTANT)?);
+        let right_pair = pair(&scaffold.left, &label(pairing::RIGHT_LABEL)?);
         right_runner
             .machine
             .rights()

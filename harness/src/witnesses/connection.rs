@@ -23,7 +23,7 @@ use mahbot_peers::internals::peer::{
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::machine::Machine;
-use crate::pairing::{LEFT_ASSISTANT, RIGHT_ASSISTANT, binding};
+use crate::pairing::{LEFT_LABEL, RIGHT_LABEL, binding};
 use crate::runner::Runner;
 use crate::sim::{Sim, poll_until, within};
 
@@ -2484,7 +2484,7 @@ pub(crate) fn nowhere_to_dial_stops_the_keeper() -> Result<(), String> {
         if let Some(old) = left.endpoint_slot().take() {
             old.close(0u32.into(), b"the peer runner opens its own endpoint");
         }
-        let runner = Runner::bare(&sim, None, &left, Some(binding(LEFT_ASSISTANT)?))?;
+        let runner = Runner::bare(&sim, None, &left, Some(binding(LEFT_LABEL)?))?;
         let peer = runner.machine.peer(&right.fingerprint()).str_err()?;
         runner.run_peer(&right)?;
         let reason = within(&sim, Duration::from_secs(10), runner.wait_end())
@@ -2554,7 +2554,7 @@ pub(crate) fn nowhere_to_dial_stops_the_keeper() -> Result<(), String> {
         if runner.machine.peer(&right.fingerprint()).is_err() {
             return Err("a pair that is eligible again refused its runner".to_owned());
         }
-        let right_runner = Runner::bare(&sim, None, &right, Some(binding(RIGHT_ASSISTANT)?))?;
+        let right_runner = Runner::bare(&sim, None, &right, Some(binding(RIGHT_LABEL)?))?;
         right_runner.run();
         right_runner.run_peer(&left)?;
         runner.run();

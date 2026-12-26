@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use mahbot_peers::peer::{
-    Account, Binding, Confirmation, Executor, Instance, Label, Opening, Outcome, PeerState, Person,
-    Registration, Route,
+    Binding, Confirmation, Executor, Label, Opening, Outcome, PeerState, Person, Registration,
+    Route,
 };
 
 use crate::actions::Executions;
@@ -16,15 +16,13 @@ use crate::machine::Machine;
 use crate::runner::{Runner, SEAM_BUDGET, Supplies};
 use crate::sim::{Sim, poll_until, within};
 
-pub const LEFT_ASSISTANT: &str = "left-assistant";
+pub const LEFT_LABEL: &str = "left-label";
 
-pub const RIGHT_ASSISTANT: &str = "right-assistant";
+pub const RIGHT_LABEL: &str = "right-label";
 
-pub fn binding(assistant: &str) -> Result<Binding, String> {
+pub fn binding(label: &str) -> Result<Binding, String> {
     Ok(Binding::new(
-        Account::new("harness-account").map_err(|error| error.to_string())?,
-        Instance::new("harness-instance").map_err(|error| error.to_string())?,
-        Label::new(assistant).map_err(|error| error.to_string())?,
+        Label::new(label).map_err(|error| error.to_string())?,
     ))
 }
 
@@ -162,7 +160,7 @@ pub async fn joined_over(
     .await
 }
 
-/// The standard pair: both machines bound to `LEFT_ASSISTANT` and `RIGHT_ASSISTANT`, then
+/// The standard pair: both machines bound to `LEFT_LABEL` and `RIGHT_LABEL`, then
 /// registered at the beacon and joined (the accepting ceremony, both runners and a connection over
 /// any route). A case with other bindings or a chosen route builds from `runners` directly.
 pub async fn paired(
@@ -174,8 +172,8 @@ pub async fn paired(
         scaffold,
         left,
         right,
-        Some(binding(LEFT_ASSISTANT)?),
-        Some(binding(RIGHT_ASSISTANT)?),
+        Some(binding(LEFT_LABEL)?),
+        Some(binding(RIGHT_LABEL)?),
     )?;
     registered(&scaffold.sim, &left_runner, &right_runner).await?;
     joined(scaffold, &left_runner, &right_runner).await?;
@@ -205,7 +203,7 @@ pub fn scaffold() -> Result<Scaffold, String> {
     })
 }
 
-/// `binding` is the machine's own fact, `None` for a machine that hosts no assistant.
+/// `binding` is the machine's own fact, `None` for a machine that names no label.
 pub fn runner(
     sim: &Sim,
     beacon: &TestBeacon,
