@@ -17,8 +17,7 @@ pub const MAX_LABEL_BYTES: usize = 128;
 
 const FACT_MAGIC: &[u8] = b"mahbot-peer-binding";
 
-/// The binding fact's own durable format version, separate from the peer protocol's version: a
-/// protocol change must not make every stored binding and claim unreadable.
+/// Version one: the placeholder byte the binding fact carries, written and never read.
 pub const FACT_VERSION: u8 = 1;
 
 mod fact_tag {
@@ -572,12 +571,11 @@ impl Claim {
     }
 }
 
-/// The binding as it travels and as a record keeps it: `mahbot-peer-binding`, `FACT_VERSION`,
-/// then `[tag][len u16 big-endian][body]` fields: `0x01` the account label, `0x02` the instance
-/// label, `0x03` the assistant's name, `0x04` the decision moment (8, seconds). A label is
-/// `[len u16][bytes]`. The version byte is the fact format's own, separate from the peer protocol
-/// version; an unknown field tag is refused, as there is no additivity and no forward
-/// compatibility.
+/// The binding as it travels and as a record keeps it: `mahbot-peer-binding`, the version
+/// placeholder byte, then `[tag][len u16 big-endian][body]` fields: `0x01` the account label,
+/// `0x02` the instance label, `0x03` the assistant's name, `0x04` the decision moment (8, seconds).
+/// A label is `[len u16][bytes]`. An unknown field tag is refused, as there is no additivity and no
+/// forward compatibility.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Fact {
     account: Account,
@@ -602,13 +600,6 @@ impl fmt::Debug for Fact {
 }
 
 impl Fact {
-    pub(crate) fn version_of(bytes: &[u8]) -> Option<u8> {
-        bytes
-            .strip_prefix(FACT_MAGIC)
-            .and_then(<[u8]>::first)
-            .copied()
-    }
-
     pub fn encode(&self) -> Result<Vec<u8>, FactError> {
         let mut bytes = Vec::with_capacity(32);
         bytes.extend_from_slice(FACT_MAGIC);
@@ -624,15 +615,12 @@ impl Fact {
         Ok(bytes)
     }
 
-    /// A missing field, a bad label, a field with bytes after its value, an unknown tag, or another
-    /// version is a refusal. A repeated field keeps its last value; `decode_stored` requires
-    /// canonical bytes instead.
+    /// A missing field, a bad label, a field with bytes after its value, or an unknown tag is a
+    /// refusal. A repeated field keeps its last value; `decode_stored` requires canonical bytes
+    /// instead.
     pub fn decode(bytes: &[u8]) -> Result<Self, FactError> {
         let rest = bytes.strip_prefix(FACT_MAGIC).ok_or(FactError::Magic)?;
-        let (&version, rest) = rest.split_first().ok_or(FactError::Magic)?;
-        if version != FACT_VERSION {
-            return Err(FactError::Version { found: version });
-        }
+        let (_, rest) = rest.split_first().ok_or(FactError::Magic)?;
         let mut account = None;
         let mut instance = None;
         let mut assistant = None;
@@ -665,13 +653,15 @@ impl Fact {
         })
     }
 
-    /// A fact in a record is a field this build wrote, so it is exactly `encode`'s bytes: each
-    /// field once, in that order. The check re-encodes what it read, which buys one encoder and one
-    /// parser rather than a second parser that could drift from the writer.
+    /// A fact in a record is a field this build wrote, so it is `encode`'s bytes: each field once,
+    /// in that order. The check re-encodes what it read, which buys one encoder and one parser
+    /// rather than a second parser that could drift from the writer. The placeholder byte is
+    /// written and never read, so a stored fact that differs only there is still this build's.
     pub(crate) fn decode_stored(bytes: &[u8]) -> Result<Self, String> {
         let fact = Self::decode(bytes).map_err(|error| error.to_string())?;
         let canonical = fact.encode().map_err(|error| error.to_string())?;
-        if canonical == bytes {
+        let body = FACT_MAGIC.len() + 1;
+        if canonical.len() == bytes.len() && canonical[body..] == bytes[body..] {
             Ok(fact)
         } else {
             Err("is not a fact this build writes".to_owned())
@@ -735,7 +725,6 @@ fn read_label(tag: u8, body: &[u8]) -> Result<Label, FactError> {
 #[non_exhaustive]
 pub enum FactError {
     Magic,
-    Version { found: u8 },
     Field { tag: u8, detail: String },
     Missing { field: &'static str },
 }
@@ -744,12 +733,6 @@ impl fmt::Display for FactError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Magic => f.write_str("the bytes are not a connection fact"),
-            Self::Version { found } => {
-                write!(
-                    f,
-                    "the fact's version byte is {found}; this build writes {FACT_VERSION}"
-                )
-            }
             Self::Field { tag, detail } => write!(f, "fact field {tag:#04x} {detail}"),
             Self::Missing { field } => write!(f, "the fact names no {field}"),
         }
@@ -766,11 +749,10 @@ impl FactError {
         Retry::Never
     }
 
-    /// A fact of another version is one a person mends by running the build that wrote it; the
-    /// other faults are bytes this build does not read at all.
+    /// Every fault is bytes this build does not read at all.
     #[must_use]
     pub const fn person_can_help(&self) -> bool {
-        matches!(self, Self::Version { .. })
+        false
     }
 }
 

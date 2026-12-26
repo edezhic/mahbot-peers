@@ -1,4 +1,5 @@
-//! The beacon's closed message set, as bytes: one frame is `[version][kind][body_len u32][body]`.
+//! The beacon's closed message set, as bytes: one frame is
+//! `[version placeholder][kind][body_len u32][body]`.
 //! The set is closed: an unlisted kind, a body not exactly the length its kind implies, or a second
 //! frame on a stream is refused. A tunnel request's answer is read with [`Frame::read_open`], after
 //! which the same stream carries opaque bytes both ways. Frames name handles, never fingerprints,
@@ -16,8 +17,8 @@ use crate::address;
 
 use super::{BeaconError, Handle, MAX_KEY_BLOB_BYTES, MAX_SEALED_BYTES};
 
-/// The ALPN does not carry it: a change to the message set bumps this number only.
-pub const PROTOCOL_VERSION: u8 = 3;
+/// Version one: the placeholder byte every frame carries, written and never read.
+pub const PROTOCOL_VERSION: u8 = 1;
 
 /// The largest frame this protocol reads or writes, header included; a bigger announcement is
 /// refused.
@@ -71,24 +72,14 @@ mod kind {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Frame {
-    version: u8,
     kind: u8,
     body: Vec<u8>,
 }
 
 impl Frame {
     #[must_use]
-    pub fn new(version: u8, kind: u8, body: Vec<u8>) -> Self {
-        Self {
-            version,
-            kind,
-            body,
-        }
-    }
-
-    #[must_use]
-    pub const fn version(&self) -> u8 {
-        self.version
+    pub fn new(kind: u8, body: Vec<u8>) -> Self {
+        Self { kind, body }
     }
 
     #[must_use]
@@ -101,23 +92,11 @@ impl Frame {
         &self.body
     }
 
-    /// The decoders read the body only after the caller checked the version.
-    pub fn require_version(&self) -> Result<(), BeaconError> {
-        if self.version == PROTOCOL_VERSION {
-            Ok(())
-        } else {
-            Err(BeaconError::VersionMismatch {
-                beacon: self.version,
-                spoken: PROTOCOL_VERSION,
-            })
-        }
-    }
-
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let len = u32::try_from(self.body.len()).unwrap_or(u32::MAX);
         let mut bytes = Vec::with_capacity(HEADER_BYTES + self.body.len());
-        bytes.push(self.version);
+        bytes.push(PROTOCOL_VERSION);
         bytes.push(self.kind);
         bytes.extend_from_slice(&len.to_be_bytes());
         bytes.extend_from_slice(&self.body);
@@ -163,7 +142,6 @@ impl Frame {
             return Err(BeaconError::Malformed);
         }
         Ok(Self {
-            version: bytes[0],
             kind: bytes[1],
             body: bytes[HEADER_BYTES..].to_vec(),
         })
@@ -252,7 +230,7 @@ impl Request {
                 (kind::TUNNEL, body)
             }
         };
-        Frame::new(PROTOCOL_VERSION, kind, body).encode()
+        Frame::new(kind, body).encode()
     }
 
     pub fn decode(frame: &Frame) -> Result<Self, BeaconError> {
@@ -359,7 +337,7 @@ impl Response {
                 (kind::REFUSED, body)
             }
         };
-        Frame::new(PROTOCOL_VERSION, kind, body).encode()
+        Frame::new(kind, body).encode()
     }
 
     pub fn decode(frame: &Frame) -> Result<Self, BeaconError> {
@@ -418,7 +396,7 @@ impl Push {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let Self::Introduction { blob } = self;
-        Frame::new(PROTOCOL_VERSION, kind::INTRODUCTION, with_blob(&[], blob)).encode()
+        Frame::new(kind::INTRODUCTION, with_blob(&[], blob)).encode()
     }
 
     pub fn decode(frame: &Frame) -> Result<Self, BeaconError> {
@@ -433,10 +411,9 @@ impl Push {
 }
 
 /// The set is closed like the messages it answers: an unknown code is reported as an unknown
-/// message.
+/// message. Code 1 is retired and never reused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Refusal {
-    VersionMismatch,
     UnknownMessage,
     Malformed,
     PayloadTooLarge,
@@ -456,7 +433,6 @@ pub enum Refusal {
 impl Refusal {
     const fn code(self) -> u8 {
         match self {
-            Self::VersionMismatch => 1,
             Self::UnknownMessage => 2,
             Self::Malformed => 3,
             Self::PayloadTooLarge => 4,
@@ -469,7 +445,6 @@ impl Refusal {
 
     const fn decode(code: u8, retry_after: Duration) -> Result<Self, BeaconError> {
         let refusal = match code {
-            1 => Self::VersionMismatch,
             2 => Self::UnknownMessage,
             3 => Self::Malformed,
             4 => Self::PayloadTooLarge,

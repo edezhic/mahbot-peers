@@ -1,8 +1,9 @@
 //! The durable queue: one append-only journal per peer under `messages/`, named
 //! `<64 hex>.messages`.
 //!
-//! `mahbot-peer-messages`, one version byte, an eight-byte generation, the next count, the highest
-//! count delivered and the record count (each eight bytes), then `[tag][len u32 big-endian][body]`
+//! `mahbot-peer-messages`, the version placeholder byte, an eight-byte generation, the next count,
+//! the highest count delivered and the record count (each eight bytes), then
+//! `[tag][len u32 big-endian][body]`
 //! records: `0x01` a queued message (`id` 16, count 8, composed 8, queued 8, then the body),
 //! `0x02` a taken identifier (`id`, count, moment), `0x03` a receipt (`id`, moment), `0x04` a
 //! removal (`id`) and `0x05` a cut (moment) dropping taken entries and receipts older than it.
@@ -15,9 +16,9 @@
 //! not evicted and can transiently exceed it. A further peer scans its journal's headers on the
 //! next touch, and a body is read from the file only when it is offered. A journal larger than the
 //! file bound or declaring more records than [`MAX_RECORDS`] allows is refused from its header and
-//! length before its records are decoded. Any other version or an unknown tag is refused, never
-//! rewritten. A rewrite flushes its temporary file before the rename, then `messages/` after it
-//! and, when the temporary was staged in the configured temporary directory, that directory too.
+//! length before its records are decoded. An unknown tag is refused, never rewritten. A rewrite
+//! flushes its temporary file before the rename, then `messages/` after it and, when the temporary
+//! was staged in the configured temporary directory, that directory too.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -45,7 +46,8 @@ use crate::private::{self, PrivateFileError, Staging};
 /// it must be a queue.
 const NAME: &str = "messages";
 
-const VERSION: u8 = 3;
+/// Version one: the placeholder byte the header carries, written and never read.
+const VERSION: u8 = 1;
 
 const GENERATION_BYTES: usize = 8;
 
@@ -55,7 +57,7 @@ const COUNTS_BYTES: usize = 2 * MOMENT_BYTES;
 
 const RECORDS_BYTES: usize = 8;
 
-/// The magic, version, generation, two counts and record count.
+/// The magic, version placeholder, generation, two counts and record count.
 const HEADER_LEN: usize = QUEUE_MAGIC.len() + 1 + GENERATION_BYTES + COUNTS_BYTES + RECORDS_BYTES;
 
 /// Where the header's record count lives.
@@ -1393,15 +1395,9 @@ fn parse_header(bytes: &[u8]) -> Result<(u64, u64, u64, u64), MessageMalformed> 
     let rest = bytes
         .strip_prefix(QUEUE_MAGIC)
         .ok_or_else(|| framing(FramingFault::Magic))?;
-    let (&version, rest) = rest
+    let (_, rest) = rest
         .split_first()
         .ok_or_else(|| framing(FramingFault::Truncated))?;
-    if version != VERSION {
-        return Err(framing(FramingFault::Version {
-            found: version,
-            spoken: VERSION,
-        }));
-    }
     let needed = GENERATION_BYTES + COUNTS_BYTES + RECORDS_BYTES;
     if rest.len() < needed {
         return Err(framing(FramingFault::Truncated));

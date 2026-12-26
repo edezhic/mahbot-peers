@@ -1,12 +1,12 @@
 //! The durable peer record: one file per peer under the storage root.
-//! `mahbot-peer-record`, one version byte, then `[tag][len u16 big-endian][body]`. Tags:
-//! `0x01` name (32-byte digest, the file's 64-hex name), `0x02` pairing moment, `0x03`
+//! `mahbot-peer-record`, the version placeholder byte, then `[tag][len u16 big-endian][body]`.
+//! Tags: `0x01` name (32-byte digest, the file's 64-hex name), `0x02` pairing moment, `0x03`
 //! failures, `0x04` attempt (8 expiry, 4 lifetime), `0x05` withdrawal, `0x06` binding, `0x07`
 //! claim, `0x08` default marker, `0x09` right, `0x0a` last withdrawal, `0x0b` addresses,
 //! `0x0c` moments, `0x0d` disproved, `0x0e` composite public key (whose own first byte is
-//! `PUBLIC_KEY_VERSION` `0x01`; the record's `VERSION` is `2`). A publish flushes the file before
-//! the rename, then `peers/` after it and, when the temporary was staged in the configured
-//! temporary directory, that directory too; a removal flushes `peers/` too.
+//! `PUBLIC_KEY_TAG` `0x01`). A publish flushes the file before the rename, then `peers/` after it
+//! and, when the temporary was staged in the configured temporary directory, that directory too; a
+//! removal flushes `peers/` too.
 
 // The rig reads and writes records directly; a default build reaches them through the layers.
 #![cfg_attr(not(feature = "internals"), allow(dead_code))]
@@ -26,7 +26,7 @@ use crate::durable;
 use crate::identity::access::Insecurity;
 use crate::identity::{FINGERPRINT_LEN, Fingerprint, PeerId, PublicKey};
 use crate::peer::access::{
-    Binding, Capability, Claim, FACT_VERSION, Fact, FactError, Label, Pair, Right, Standing,
+    Binding, Capability, Claim, Fact, FactError, Label, Pair, Right, Standing,
 };
 use crate::peer::store::{self, Fault, LOCK_ATTEMPTS, Lock, Locking, ONE_ATTEMPT};
 use crate::peer::tlv;
@@ -42,11 +42,11 @@ const RECORD_EXTENSION: &str = "record";
 
 const MAGIC: &[u8] = b"mahbot-peer-record";
 
-/// The only version this build reads: any other is refused, naming the file and both versions.
-const VERSION: u8 = 2;
+/// Version one: the placeholder byte the record carries, written and never read.
+const VERSION: u8 = 1;
 
 /// A permanent format bound: a reader refuses a count above it; more addresses need a new
-/// version.
+/// format.
 pub const MAX_REMEMBERED_ADDRESSES: usize = 4;
 
 // The count is one byte on the wire, so the bound must fit one.
@@ -352,7 +352,7 @@ impl PeerRecord {
     /// Written by the source address of an accepted connection the tie-break kept, the address a
     /// dial completed at when that dial is the connection the pair kept, or the address a
     /// successful pairing carried for the peer. A hint that turns out wrong leaves like any other
-    /// address: a handshake there that proves another key or another build disproves it.
+    /// address: a handshake there that proves another key disproves it.
     #[must_use]
     pub fn addresses(&self) -> &[SocketAddr] {
         &self.addresses
@@ -1688,16 +1688,6 @@ pub enum RecordMalformed {
         bytes: u64,
     },
     Magic,
-    /// A record of another version is refused, naming the file and both versions, and never
-    /// rewritten.
-    Version {
-        found: u8,
-    },
-    /// A record whose embedded fact was written by another build is refused by that version,
-    /// naming both.
-    FactVersion {
-        found: u8,
-    },
     Field {
         tag: u8,
         detail: String,
@@ -1802,14 +1792,11 @@ impl fmt::Display for RecordError {
             ),
             Self::Insecure { path, reason } => reason.write_file_finding(f, path),
             Self::Malformed { path, reason } => {
-                write!(f, "{} is not a peer record: {reason}", path.display())?;
-                if !matches!(
-                    reason,
-                    RecordMalformed::Version { .. } | RecordMalformed::FactVersion { .. }
-                ) {
-                    f.write_str("; the repair is deleting this file")?;
-                }
-                Ok(())
+                write!(
+                    f,
+                    "{} is not a peer record: {reason}; the repair is deleting this file",
+                    path.display()
+                )
             }
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
             Self::TooLarge { path, bytes } => write!(
@@ -1880,20 +1867,6 @@ impl fmt::Display for RecordMalformed {
                 )
             }
             Self::Magic => f.write_str("the file does not open with the record magic"),
-            Self::Version { found } => {
-                write!(
-                    f,
-                    "the version byte is {found}; this build writes {VERSION}; the build that wrote \
-                     it opens it"
-                )
-            }
-            Self::FactVersion { found } => {
-                write!(
-                    f,
-                    "the embedded fact's version byte is {found}; this build writes \
-                     {FACT_VERSION}; the build that wrote it opens it"
-                )
-            }
             Self::Field { tag, detail } => write!(f, "field {tag:#04x} {detail}"),
             Self::Duplicate { tag } => write!(f, "field {tag:#04x} appears twice"),
             Self::NoName => f.write_str("the record carries no name"),
@@ -1919,7 +1892,7 @@ pub(crate) struct Listing {
     pub(crate) malformed: Vec<RecordError>,
 }
 
-/// One damaged or wrong-version record is isolated to that file: the store opens over every
+/// One damaged record is isolated to that file: the store opens over every
 /// record it can read and leaves the rest to be reported where they are read.
 fn load(dir: &Path) -> Result<BTreeMap<PeerId, PeerRecord>, RecordError> {
     let mut records = BTreeMap::new();
@@ -2195,13 +2168,10 @@ fn field_moment(
     }
 }
 
-/// The version must be exactly `VERSION`; any other is refused, as is an unknown field tag.
+/// An unknown field tag is refused; the placeholder byte is skipped without being read.
 fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, RecordMalformed> {
     let rest = bytes.strip_prefix(MAGIC).ok_or(RecordMalformed::Magic)?;
-    let (&version, rest) = rest.split_first().ok_or(RecordMalformed::Magic)?;
-    if version != VERSION {
-        return Err(RecordMalformed::Version { found: version });
-    }
+    let (_, rest) = rest.split_first().ok_or(RecordMalformed::Magic)?;
     let mut record = PeerRecord::empty(*expected);
     let mut seen = tlv::Seen::default();
     let mut listed: Vec<SocketAddr> = Vec::new();
@@ -2252,13 +2222,11 @@ fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, RecordMalformed
                 record.last_withdrawn_at = Some(Timestamp::from_unix_seconds(read_u64(tag, body)?));
             }
             tag::BINDING => {
-                record.binding = Some(
-                    Binding::decode_body(body)
-                        .map_err(|detail| fact_malformed(tag, body, detail))?,
-                );
+                record.binding =
+                    Some(Binding::decode_body(body).map_err(|detail| malformed(tag, detail))?);
             }
             tag::CLAIM => {
-                Fact::decode_stored(body).map_err(|detail| fact_malformed(tag, body, detail))?;
+                Fact::decode_stored(body).map_err(|detail| malformed(tag, detail))?;
                 record.claim = Some(body.to_vec());
             }
             tag::DEFAULT => read_default(&mut record, tag, body, &mut seen_defaults)?,
@@ -2336,8 +2304,8 @@ fn compose(
             "names an address the record does not list",
         ));
     }
-    // The two lists are disjoint: an address that answered with another key or another build is
-    // not offered to a dial again.
+    // The two lists are disjoint: an address that answered with another key is not offered to a
+    // dial again.
     if record
         .addresses
         .iter()
@@ -2420,13 +2388,6 @@ fn malformed(tag: u8, detail: impl Into<String>) -> RecordMalformed {
     RecordMalformed::Field {
         tag,
         detail: detail.into(),
-    }
-}
-
-fn fact_malformed(tag: u8, body: &[u8], detail: String) -> RecordMalformed {
-    match Fact::version_of(body) {
-        Some(found) if found != FACT_VERSION => RecordMalformed::FactVersion { found },
-        _ => malformed(tag, detail),
     }
 }
 

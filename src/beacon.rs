@@ -35,7 +35,7 @@ pub use wire::{
     Request, Response, TUNNEL_EXPIRED_CODE, TUNNEL_LIMIT_CODE, TUNNEL_PEER_GONE_CODE,
 };
 
-/// The beacon's own ALPN; the version travels in every frame, so a change is a named refusal.
+/// The beacon's own ALPN.
 pub const ALPN: &[u8] = b"mahbot-beacon";
 
 /// With raw public keys the pinned key identifies the service, so this is only a DNS name.
@@ -184,12 +184,6 @@ pub enum BeaconError {
     /// This machine could not seal a blob: the provider or entropy failed locally, not the beacon.
     SealFailed,
     PayloadTooLarge(usize),
-    VersionMismatch {
-        /// The version the beacon speaks.
-        beacon: u8,
-        /// The version this build speaks.
-        spoken: u8,
-    },
     UnknownMessage(u8),
     Malformed,
     Refused(Refusal),
@@ -225,10 +219,6 @@ impl fmt::Display for BeaconError {
             }
             Self::SealFailed => f.write_str("the payload could not be sealed on this machine"),
             Self::PayloadTooLarge(len) => write!(f, "a blob of {len} bytes exceeds its bound"),
-            Self::VersionMismatch { beacon, spoken } => {
-                f.write_str("the beacon speaks ")?;
-                version_disagreement(f, *spoken, *beacon)
-            }
             Self::UnknownMessage(kind) => write!(f, "{kind:#04x} is not a beacon message"),
             Self::Malformed => f.write_str("the beacon frame is malformed"),
             Self::Refused(refusal) => write!(f, "the beacon refused the request: {refusal:?}"),
@@ -253,21 +243,6 @@ impl fmt::Display for BeaconError {
 }
 
 impl std::error::Error for BeaconError {}
-
-/// The remedy is this protocol's, because a person updates the one beacon every machine speaks to.
-pub(crate) fn version_disagreement(
-    f: &mut fmt::Formatter<'_>,
-    spoken: u8,
-    theirs: u8,
-) -> fmt::Result {
-    crate::version::disagreement(
-        f,
-        "beacon",
-        spoken,
-        theirs,
-        "a person updates the beacon to this build's version",
-    )
-}
 
 /// The signature proves who sent it and that it was not altered, but not freshness. On the wire it
 /// travels only inside a payload sealed to the recipient.

@@ -12,7 +12,7 @@ use zeroize::Zeroize;
 use super::key::{MLKEM_CIPHERTEXT_LEN, X25519_KEY_LEN};
 use super::{Fingerprint, Identity, PublicKey};
 
-const SEAL_VERSION: u8 = 1;
+const SEAL_TAG: u8 = 1;
 const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
 const HEADER_LEN: usize = 1 + X25519_KEY_LEN + MLKEM_CIPHERTEXT_LEN + NONCE_LEN;
@@ -21,7 +21,7 @@ const HEADER_LEN: usize = 1 + X25519_KEY_LEN + MLKEM_CIPHERTEXT_LEN + NONCE_LEN;
 pub(crate) const SEAL_OVERHEAD: usize = HEADER_LEN + TAG_LEN;
 
 const SEAL_DOMAIN: &[u8] = b"mahbot-peers seal v1";
-const KEY_BLOB_VERSION: u8 = 1;
+const KEY_BLOB_TAG: u8 = 1;
 const KEY_BLOB_DOMAIN: &[u8] = b"mahbot-peers key blob v1";
 
 /// The bytes a key blob for a public key of `key_len` occupies.
@@ -98,7 +98,7 @@ pub(crate) fn seal(recipient: &PublicKey, aad: &[u8], plaintext: &[u8]) -> Optio
             return None;
         }
         let mut out = Vec::with_capacity(SEAL_OVERHEAD + plaintext.len());
-        out.push(SEAL_VERSION);
+        out.push(SEAL_TAG);
         out.extend_from_slice(public.as_ref());
         out.extend_from_slice(ciphertext.as_ref());
         out.extend_from_slice(&nonce);
@@ -115,8 +115,8 @@ pub(crate) fn open(me: &Identity, aad: &[u8], blob: &[u8]) -> Option<Vec<u8>> {
     if blob.len() < SEAL_OVERHEAD {
         return None;
     }
-    let (&version, rest) = blob.split_first()?;
-    if version != SEAL_VERSION {
+    let (&tag, rest) = blob.split_first()?;
+    if tag != SEAL_TAG {
         return None;
     }
     let (ephemeral, rest) = rest.split_at(X25519_KEY_LEN);
@@ -179,7 +179,7 @@ pub(crate) fn seal_public(fingerprint: &Fingerprint, public: &PublicKey) -> Opti
         )
         .ok()?;
     let mut out = Vec::with_capacity(1 + NONCE_LEN + body.len());
-    out.push(KEY_BLOB_VERSION);
+    out.push(KEY_BLOB_TAG);
     out.extend_from_slice(&nonce);
     out.extend_from_slice(&body);
     Some(out)
@@ -188,8 +188,8 @@ pub(crate) fn seal_public(fingerprint: &Fingerprint, public: &PublicKey) -> Opti
 /// Open a registration's key material and check it names `fingerprint`; `None` for a blob this
 /// fingerprint does not open or a key whose digest is another name.
 pub(crate) fn open_public(fingerprint: &Fingerprint, blob: &[u8]) -> Option<PublicKey> {
-    let (&version, rest) = blob.split_first()?;
-    if version != KEY_BLOB_VERSION || rest.len() < NONCE_LEN + TAG_LEN {
+    let (&tag, rest) = blob.split_first()?;
+    if tag != KEY_BLOB_TAG || rest.len() < NONCE_LEN + TAG_LEN {
         return None;
     }
     let (nonce, body) = rest.split_at(NONCE_LEN);

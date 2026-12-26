@@ -80,7 +80,7 @@ pub(crate) const RECEIPT_RECORD_BYTES: u64 = RECORD_HEADER_BYTES + (ENVELOPE_ID_
 /// One cut's record, framing included: header and moment.
 pub(crate) const CUT_RECORD_BYTES: u64 = RECORD_HEADER_BYTES + 8;
 
-/// The queue file's magic, version, generation, two counts and record count.
+/// The queue file's magic, version placeholder, generation, two counts and record count.
 const QUEUE_HEADER_BYTES: u64 = (QUEUE_MAGIC.len() + 1 + 4 * 8) as u64;
 
 /// The most bytes one peer's queue may hold live: a full queue of largest bodies plus every
@@ -1027,7 +1027,7 @@ pub enum MessageError {
     Record(RecordError),
     Audit(AuditError),
     Rights(RightsError),
-    /// The bytes are not a frame this layer writes; a frame's refusal is the peer's build's.
+    /// The bytes are not a frame this layer writes; a frame's refusal is the sender's to mend.
     Frame {
         reason: FramingFault,
     },
@@ -1239,7 +1239,7 @@ impl From<RightsError> for MessageError {
 impl MessageError {
     /// Whether a person's act can change this: a carried refusal's or malformation's rule. A
     /// permission, read-only, full-disk or wrong-kind I/O fault is a person's to repair, a busy or
-    /// temporary one is not, a frame is the peer's build's, and a missing root, an oversized body,
+    /// temporary one is not, a frame is the sender's to mend, and a missing root, an oversized body,
     /// a panicked delivery and missing randomness are not a person's to repair.
     #[must_use]
     pub fn person_can_help(&self) -> bool {

@@ -13,7 +13,6 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use crate::identity::{Fingerprint, PeerId};
-use crate::peer::binding::version_disagreement;
 use crate::peer::connect::TRUST_POLL;
 use crate::peer::record::Untrusted;
 use crate::retry::Retry;
@@ -24,20 +23,6 @@ pub enum ConnectFailure {
     BeaconUnreachable {
         peer: Fingerprint,
         cause: String,
-    },
-    /// The version byte is read before any frame, so the connection is not kept; a direct address
-    /// that answered so is forgotten like one that answered with another key.
-    Version {
-        peer: Fingerprint,
-        spoken: u8,
-        theirs: u8,
-    },
-    /// A fact about the service and not the pair: the dial is retried because the beacon can be
-    /// upgraded.
-    BeaconVersion {
-        peer: Fingerprint,
-        spoken: u8,
-        theirs: u8,
     },
     /// A person's act is a beacon on a machine with more memory.
     BeaconFull {
@@ -125,22 +110,6 @@ impl fmt::Display for ConnectFailure {
                 // The prefix claims nothing the cause has not: naming the beacon would assert one
                 // the first case rules out.
                 write!(f, "could not reach {peer}: {cause}")
-            }
-            Self::Version {
-                peer,
-                spoken,
-                theirs,
-            } => {
-                write!(f, "a connection that answered with {peer}'s key speaks ")?;
-                version_disagreement(f, *spoken, *theirs)
-            }
-            Self::BeaconVersion {
-                peer,
-                spoken,
-                theirs,
-            } => {
-                write!(f, "the beacon a dial for {peer} reached speaks ")?;
-                crate::beacon::version_disagreement(f, *spoken, *theirs)
             }
             Self::BeaconFull { peer, cause } => {
                 write!(f, "the beacon has no room for a dial for {peer}: {cause}")
@@ -323,7 +292,8 @@ pub enum Recovery {
     Exhausted {
         until: Instant,
         dials: u32,
-        /// `None` once the peer's own connection disproved it, which only a version refusal can be.
+        /// `None` while a re-check dial runs after a successful record read disproved the fault
+        /// that used the episode up; the dial's own failure is put back when it fails.
         last: Option<ConnectFailure>,
     },
     /// A stop is a decision, not a network state that passes; `ensure` re-opens it once its cause
@@ -412,21 +382,6 @@ impl Recovery {
             }
         } else {
             Self::waiting(now + after(dial, recheck), dial, Some(failure))
-        };
-    }
-
-    /// The episode is spent at once. `reached` never changes the episode state: what reopens a
-    /// spent one is `restarted`, `network_changed`, `settled`, `located` or `trust_restored`.
-    pub(crate) fn spent(&mut self, now: Instant, failure: ConnectFailure, recheck: Duration) {
-        let dials = match self {
-            Self::Dialling { .. } | Self::Waiting { .. } => RECOVERY_DIALS,
-            Self::Exhausted { dials, .. } => *dials,
-            Self::Unwatched | Self::Connected | Self::Stopped { .. } => return,
-        };
-        *self = Self::Exhausted {
-            until: now + recheck,
-            dials,
-            last: Some(failure),
         };
     }
 
@@ -526,20 +481,6 @@ impl Recovery {
     pub(crate) fn settled(&mut self, now: Instant) {
         if !matches!(self, Self::Stopped { .. }) {
             *self = Self::waiting(now, 0, None);
-        }
-    }
-
-    /// Only the reason goes: the episode keeps its count and its pace, because nothing about the
-    /// dials changed.
-    pub(crate) fn reached(&mut self) {
-        let last = match self {
-            Self::Dialling { last, .. }
-            | Self::Waiting { last, .. }
-            | Self::Exhausted { last, .. } => last,
-            Self::Unwatched | Self::Connected | Self::Stopped { .. } => return,
-        };
-        if matches!(last, Some(ConnectFailure::Version { .. })) {
-            *last = None;
         }
     }
 
@@ -645,13 +586,10 @@ impl fmt::Display for Recovery {
                 Ok(())
             }
             Self::Exhausted { dials, last, .. } => {
-                write!(
-                    f,
-                    "not connected: {dials} dials have reached nothing, the last of which met ",
-                )?;
+                write!(f, "not connected: {dials} dials have reached nothing")?;
                 match last {
-                    Some(last) => write!(f, "{last}")?,
-                    None => f.write_str("a fact the pair's own connection disproved")?,
+                    Some(last) => write!(f, ", the last of which met {last}")?,
+                    None => f.write_str(", and no refusal is on file")?,
                 }
                 f.write_str("; the episode is used up")
             }

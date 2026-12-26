@@ -1197,14 +1197,6 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
         Refusal::NotPaired,
         Refusal::TrustWithdrawn,
         Refusal::Closed,
-        Refusal::Version {
-            spoken: 1,
-            theirs: 2,
-        },
-        Refusal::BeaconVersion {
-            spoken: 1,
-            theirs: 2,
-        },
         Refusal::RecordUnusable {
             detail: "a record another writer holds".to_owned(),
         },

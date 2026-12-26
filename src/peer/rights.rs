@@ -1308,8 +1308,8 @@ pub enum RightsError {
 }
 
 impl RightsError {
-    /// A fault of one record or audit file (damage or another version) is isolated to that file
-    /// and reported by the machine's damage scan, not treated as a fault of this sweep.
+    /// A fault of one record or audit file (damage) is isolated to that file and reported by the
+    /// machine's damage scan, not treated as a fault of this sweep.
     fn is_file_fault(&self) -> bool {
         match self {
             Self::Record(error) => error.is_file_fault(),

@@ -6,21 +6,23 @@ use std::time::Duration;
 
 use mahbot_peers::identity::PeerId;
 use mahbot_peers::internals::peer::{
-    Account, Act, Binding, Capability, ConnectFailure, Connections, Entry, FACT_VERSION, Fact,
-    FactError, Instance, Label, MAX_EXCHANGE_BYTES, NoFloor, NotTrustedCause, Pair, Question,
-    RECOVERY_DIALS, RecordError, Recovery, Refusal, Speaker, StopCause, Timestamp, fact_decided_at,
+    Account, Binding, Capability, ConnectFailure, Connections, FACT_VERSION, Fact, FactError,
+    Instance, Label, MAX_EXCHANGE_BYTES, NoFloor, NotTrustedCause, Pair, Question, RECOVERY_DIALS,
+    RecordError, Recovery, Refusal, Speaker, StopCause, Timestamp, fact_decided_at,
 };
 use mahbot_peers::internals::tls::PeerPolicy;
 
 use crate::clock::block_on;
-use crate::machine::Machine;
 use crate::sim::{Sim, poll_until, within};
 
 use super::connection::Managed;
-use super::messages::raw_peer;
+use super::messages::{raw_peer, raw_peer_exchange_after_answer};
 use super::peer::NOW;
 use super::rights::{label, paired_machines, person, refused, wait_claim};
-use super::support::{StrErr, answer_exchange, answer_version, io_error, spawn_keeper, world};
+use super::support::{
+    StrErr, answer_exchange, answer_exchange_bytes, answer_placeholder, io_error, spawn_keeper,
+    unreadable_exchange, world,
+};
 use super::transfers::raw_side;
 
 const FACT_MAGIC: &[u8] = b"mahbot-peer-binding";
@@ -51,7 +53,7 @@ async fn wait_no_live(sim: &Sim, connections: &Connections, peer: &PeerId) -> Re
 fn without_field(bytes: &[u8], drop_tag: u8) -> Result<Vec<u8>, String> {
     let mut out = bytes
         .get(..=FACT_MAGIC.len())
-        .ok_or("the fact is shorter than its magic and version")?
+        .ok_or("the fact is shorter than its magic and placeholder")?
         .to_vec();
     let mut rest = &bytes[FACT_MAGIC.len() + 1..];
     while !rest.is_empty() {
@@ -173,33 +175,33 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
     })
 }
 
-/// A version of zero, bytes that are not a fact and a fact naming no assistant each keep their
-/// own error.
-pub(crate) fn a_fact_of_another_version_is_refused() -> Result<(), String> {
+/// A fact writes placeholder one, another placeholder byte is ignored, and genuine damage keeps
+/// its own error.
+pub(crate) fn a_fact_writes_version_one_and_damage_is_refused() -> Result<(), String> {
     block_on(async {
         let admin = label("admin")?;
         let fact = binding_at(&admin)?.fact().clone();
         let bytes = fact.encode().str_err()?;
+        if bytes.get(FACT_MAGIC.len()) != Some(&1) {
+            return Err(format!(
+                "the fact wrote placeholder {:?}, not 1",
+                bytes.get(FACT_MAGIC.len())
+            ));
+        }
 
         let decoded = Fact::decode(&bytes).str_err()?;
         same_fields(&decoded, &fact)?;
 
-        let mut newer = bytes.clone();
-        let other = FACT_VERSION.wrapping_add(1);
-        newer[FACT_MAGIC.len()] = other;
-        let refused = Fact::decode(&newer)
-            .err()
-            .ok_or("a fact of another version was read as this build's")?;
-        if !matches!(refused, FactError::Version { found } if found == other) {
-            return Err(format!(
-                "a fact of another version read as {refused:?}, not a refusal of version {other}"
-            ));
-        }
-        if !refused.person_can_help() {
-            return Err("a fact of another version is not a person's to mend".to_owned());
-        }
+        let mut other_placeholder = bytes.clone();
+        other_placeholder[FACT_MAGIC.len()] = FACT_VERSION.wrapping_add(1);
+        let decoded = Fact::decode(&other_placeholder)
+            .str_err()
+            .map_err(|error| {
+                format!("a fact with another placeholder byte was refused: {error}")
+            })?;
+        same_fields(&decoded, &fact)?;
 
-        // A field this build does not write, under this build's version.
+        // A field this build does not write.
         let mut stranger = bytes.clone();
         stranger.extend_from_slice(&[0x7f, 0x00, 0x00]);
         let refused = Fact::decode(&stranger)
@@ -218,15 +220,21 @@ pub(crate) fn a_fact_of_another_version_is_refused() -> Result<(), String> {
             );
         }
 
-        let mut zero = bytes.clone();
-        zero[FACT_MAGIC.len()] = 0;
-        match Fact::decode(&zero) {
-            Err(FactError::Version { found: 0 }) => {}
-            other => {
-                return Err(format!(
-                    "a fact of version zero read as {other:?}, not a refusal of version zero"
-                ));
-            }
+        let mut bad_length = bytes.clone();
+        bad_length.extend_from_slice(&[0x7f, 0x00, 0x05, 0xde]);
+        let refused = Fact::decode(&bad_length)
+            .err()
+            .ok_or("a fact with a field running past its end was read")?;
+        if !matches!(refused, FactError::Field { tag: 0x7f, .. }) {
+            return Err(format!(
+                "a fact with a field running past its end read as {refused:?}, not a field refusal"
+            ));
+        }
+        if refused.person_can_help() {
+            return Err(
+                "a fact with a field running past its end answered as a person's to mend"
+                    .to_owned(),
+            );
         }
 
         match Fact::decode(b"not a fact") {
@@ -239,13 +247,16 @@ pub(crate) fn a_fact_of_another_version_is_refused() -> Result<(), String> {
         }
 
         let missing = without_field(&bytes, 0x03)?;
-        match Fact::decode(&missing) {
-            Err(FactError::Missing { field: "assistant" }) => {}
-            other => {
-                return Err(format!(
-                    "a fact with no assistant field read as {other:?}, not a missing assistant"
-                ));
-            }
+        let refused = Fact::decode(&missing)
+            .err()
+            .ok_or("a fact with no assistant field was read")?;
+        if !matches!(refused, FactError::Missing { field: "assistant" }) {
+            return Err(format!(
+                "a fact with no assistant field read as {refused:?}, not a missing assistant"
+            ));
+        }
+        if refused.person_can_help() {
+            return Err("a fact missing a field answered as a person's to mend".to_owned());
         }
         Ok(())
     })
@@ -380,144 +391,122 @@ pub(crate) fn a_binding_only_connection_carried_nothing() -> Result<(), String> 
     })
 }
 
-/// The version is settled once per connection by the binding exchange, before the connection is
-/// adopted.
-pub(crate) fn a_peer_of_another_version_is_refused() -> Result<(), String> {
+/// The opening exchange is read before adoption: an exchange this build cannot parse is not
+/// adopted on either the dial or the accept path, and a differing placeholder byte is adopted.
+pub(crate) fn an_unreadable_exchange_is_not_adopted() -> Result<(), String> {
     block_on(async {
-        let (sim, beacon) = world()?;
-        let spoken = mahbot_peers::internals::peer::PROTOCOL_VERSION;
-        let theirs = spoken + 1;
+        let sim = Sim::new().map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
         let peer = laptop.fingerprint();
-        let raw = raw_side(&laptop, move |connection| async move {
-            answer_version(&connection, theirs).await;
+        let raw = raw_side(&laptop, |connection| async move {
+            answer_exchange_bytes(&connection, &unreadable_exchange()).await;
             let _ = connection.closed().await;
         })?;
-        let managed = Managed::start(&sim, &beacon, &main, &main.records())?;
-        let (state, failure) = within(
+        let managed = Managed::start_without_beacon(&sim, &main, &main.records())?;
+        let (_state, failure) = within(
             &sim,
             Duration::from_secs(120),
             managed.connections.ensure(&managed.endpoint, &peer),
         )
         .await?;
         let Some(failure) = failure else {
-            return Err("a peer of another version answered a connection".to_owned());
+            return Err("a peer with an unreadable exchange answered a connection".to_owned());
         };
-        match &failure {
-            ConnectFailure::Version {
-                spoken: ours,
-                theirs: answered,
-                ..
-            } if *ours == spoken && *answered == theirs => {}
+        let cause = match &failure {
+            ConnectFailure::NoDirectPath { cause, .. }
+            | ConnectFailure::BeaconUnreachable { cause, .. } => cause,
             other => {
                 return Err(format!(
-                    "a peer of another version was answered `{other}`, not as its version"
+                    "a peer with an unreadable exchange was answered `{other}`, not a failed path"
                 ));
             }
-        }
-        if managed.connections.live(&peer).is_some() {
-            return Err("a connection to a peer of another version was adopted".to_owned());
-        }
-        if !matches!(
-            mahbot_peers::internals::peer::last_failure(&managed.connections, &peer),
-            Some(ConnectFailure::Version { .. })
-        ) {
-            return Err("the manager's last failure does not name the version".to_owned());
-        }
-        match state {
-            Recovery::Exhausted {
-                last:
-                    Some(ConnectFailure::Version {
-                        spoken: ours,
-                        theirs: answered,
-                        ..
-                    }),
-                dials,
-                ..
-            } if ours == spoken && answered == theirs && dials == RECOVERY_DIALS => {}
-            other => {
-                return Err(format!(
-                    "a peer of another version left the pair reading `{other}`, not an episode \
-                     spent naming the two versions"
-                ));
-            }
-        }
-        let refusal = mahbot_peers::internals::peer::refusal::from_connect(failure.clone());
-        match &refusal {
-            Refusal::Version {
-                spoken: ours,
-                theirs: answered,
-            } if *ours == spoken && *answered == theirs => {}
-            other => {
-                return Err(format!(
-                    "the version disagreement reads as `{other}`, not as `Refusal::Version`"
-                ));
-            }
-        }
-        if !refusal.person_can_help() {
-            return Err("a version disagreement is not a person's to fix".to_owned());
-        }
-        let before = refused_versions(&main)?;
-        if before.len() != 1 {
+        };
+        if !cause.contains("did not answer the opening exchange") {
             return Err(format!(
-                "the dial left {} version refusals in the log, not one",
-                before.len()
+                "the dial's cause is `{cause}`, not the unreadable opening exchange"
             ));
         }
-        match &before[0].act {
-            Act::VersionRefused {
-                peer: named,
-                spoken: ours,
-                theirs: answered,
-            } if *named == peer && *ours == spoken && *answered == theirs => {}
-            other => {
-                return Err(format!(
-                    "the dial's audit entry is `{other:?}`, not the version it refused"
-                ));
-            }
+        let raw_address = laptop.addr().to_string();
+        // The dial names the address it tried as context; the exchange failure itself names no
+        // path and no address.
+        let exchange_cause = cause
+            .strip_prefix(&format!(
+                "the address {raw_address} completed a handshake and "
+            ))
+            .unwrap_or(cause.as_str());
+        if cause.contains('/') || cause.contains('\\') || exchange_cause.contains(&raw_address) {
+            return Err(format!(
+                "the unreadable-exchange cause names a path or address: `{cause}`"
+            ));
+        }
+        if managed.connections.live(&peer).is_some() {
+            return Err("a connection with an unreadable exchange was adopted".to_owned());
+        }
+        if !main.audit()?.entries().str_err()?.is_empty() {
+            return Err("a dial with an unreadable exchange wrote an audit row".to_owned());
         }
         raw.abort();
-        let (_endpoint, connection) = raw_peer(
+        let (endpoint, connection, _answer) = raw_peer_exchange_after_answer(
             &sim,
             &laptop,
             main.fingerprint(),
             main.addr(),
-            None,
-            Some(theirs),
+            &unreadable_exchange(),
+            || async { Ok(()) },
         )
         .await?;
-        within(&sim, Duration::from_secs(60), connection.closed()).await?;
+        let end = within(&sim, Duration::from_secs(60), connection.closed()).await?;
+        match &end {
+            quinn::ConnectionError::ApplicationClosed(close)
+                if std::str::from_utf8(&close.reason).is_ok_and(|text| {
+                    text.contains("did not answer the opening exchange")
+                        && !text.contains('/')
+                        && !text.contains('\\')
+                        && !text.contains(&laptop.addr().to_string())
+                }) => {}
+            other => {
+                return Err(format!(
+                    "an accepted connection with an unreadable exchange closed with {other:?}"
+                ));
+            }
+        }
         if managed.connections.live(&peer).is_some() {
-            return Err("an accepted connection of another version was adopted".to_owned());
+            return Err(
+                "an accepted connection with an unreadable exchange was adopted".to_owned(),
+            );
         }
-        if !matches!(
-            mahbot_peers::internals::peer::last_failure(&managed.connections, &peer),
-            Some(ConnectFailure::Version { .. })
-        ) {
-            return Err("the manager's last failure does not name the accepted version".to_owned());
+        if !main.audit()?.entries().str_err()?.is_empty() {
+            return Err("an accept with an unreadable exchange wrote an audit row".to_owned());
         }
-        let after = refused_versions(&main)?;
-        if after.len() != before.len() + 1 {
+        endpoint.close(0u32.into(), b"done");
+        let placeholder = mahbot_peers::internals::peer::PROTOCOL_VERSION.wrapping_add(1);
+        let raw = raw_side(&laptop, move |connection| async move {
+            answer_placeholder(&connection, placeholder).await;
+            let _ = connection.closed().await;
+        })?;
+        sim.clock().advance(Duration::from_secs(3600)).await;
+        let (_state, failure) = within(
+            &sim,
+            Duration::from_secs(120),
+            managed.connections.ensure(&managed.endpoint, &peer),
+        )
+        .await?;
+        if let Some(failure) = failure {
             return Err(format!(
-                "the accept left {} version refusals in the log, not one more than the dial's {}",
-                after.len(),
-                before.len()
+                "a peer with placeholder {placeholder} was answered `{failure}`, not adopted"
             ));
         }
-        match &after[after.len() - 1].act {
-            Act::VersionRefused {
-                peer: named,
-                spoken: ours,
-                theirs: answered,
-            } if *named == peer && *ours == spoken && *answered == theirs => Ok(()),
-            other => Err(format!(
-                "the accept's audit entry is `{other:?}`, not the version it refused"
-            )),
+        if managed.connections.live(&peer).is_none() {
+            return Err(format!(
+                "a peer with placeholder {placeholder} was not adopted"
+            ));
         }
+        raw.abort();
+        Ok(())
     })
 }
 
-pub(crate) fn a_peer_that_answers_no_version_is_not_adopted() -> Result<(), String> {
+pub(crate) fn a_peer_that_answers_no_exchange_is_not_adopted() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
@@ -536,29 +525,27 @@ pub(crate) fn a_peer_that_answers_no_version_is_not_adopted() -> Result<(), Stri
         )
         .await?;
         let Err(failure) = answer else {
-            return Err("a peer that answered no version was adopted".to_owned());
+            return Err("a peer that answered no exchange was adopted".to_owned());
         };
         let cause = match &failure {
             ConnectFailure::NoDirectPath { cause, .. }
             | ConnectFailure::BeaconUnreachable { cause, .. } => cause,
             other => {
                 return Err(format!(
-                    "a peer that answered no version was answered `{other}`, not as the exchange"
+                    "a peer that answered no exchange was answered `{other}`, not as the exchange"
                 ));
             }
         };
-        if !cause.contains("did not answer the version exchange") {
+        if !cause.contains("did not answer the opening exchange") {
             return Err(format!(
                 "the dial's cause is `{cause}`, not the exchange the peer never finished"
             ));
         }
         if managed.connections.live(&peer).is_some() {
-            return Err("a peer that answered no version was adopted".to_owned());
+            return Err("a peer that answered no exchange was adopted".to_owned());
         }
-        if !refused_versions(&main)?.is_empty() {
-            return Err(
-                "a peer that answered no version left a version refusal in the log".to_owned(),
-            );
+        if !main.audit()?.entries().str_err()?.is_empty() {
+            return Err("a peer that answered no exchange wrote an audit row".to_owned());
         }
         raw.abort();
         let (_endpoint, connection) =
@@ -566,42 +553,33 @@ pub(crate) fn a_peer_that_answers_no_version_is_not_adopted() -> Result<(), Stri
         let end = within(&sim, Duration::from_secs(60), connection.closed()).await?;
         match &end {
             quinn::ConnectionError::ApplicationClosed(close)
-                if std::str::from_utf8(&close.reason)
-                    .is_ok_and(|text| text.contains("did not answer the version exchange")) => {}
+                if std::str::from_utf8(&close.reason).is_ok_and(|text| {
+                    text.contains("did not answer the opening exchange")
+                        && !text.contains('/')
+                        && !text.contains('\\')
+                        && !text.contains(&laptop.addr().to_string())
+                }) => {}
             other => {
                 return Err(format!(
-                    "an accepted connection that answered no version closed with {other:?}"
+                    "an accepted connection that answered no exchange closed with {other:?}"
                 ));
             }
         }
         if managed.connections.live(&peer).is_some() {
-            return Err("an accepted connection that answered no version was adopted".to_owned());
+            return Err("an accepted connection that answered no exchange was adopted".to_owned());
         }
-        if !refused_versions(&main)?.is_empty() {
+        if !main.audit()?.entries().str_err()?.is_empty() {
             return Err(
-                "an accepted connection that answered no version left a version refusal in the log"
-                    .to_owned(),
+                "an accepted connection that answered no exchange wrote an audit row".to_owned(),
             );
         }
         Ok(())
     })
 }
 
-fn refused_versions(machine: &Machine) -> Result<Vec<Entry>, String> {
-    Ok(machine
-        .audit()?
-        .entries()
-        .str_err()?
-        .into_iter()
-        .filter(|entry| matches!(entry.act, Act::VersionRefused { .. }))
-        .collect())
-}
-
-pub(crate) fn a_copy_of_the_peer_on_another_build_is_not_a_route() -> Result<(), String> {
+pub(crate) fn a_copy_whose_exchange_is_unreadable_keeps_its_address() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
-        let spoken = mahbot_peers::internals::peer::PROTOCOL_VERSION;
-        let theirs = spoken + 1;
         let (main, laptop) = paired_machines(&sim)?;
         let peer = laptop.fingerprint();
         let answered = Arc::new(AtomicUsize::new(0));
@@ -626,7 +604,7 @@ pub(crate) fn a_copy_of_the_peer_on_another_build_is_not_a_route() -> Result<(),
                 let at_copy = Arc::clone(&at_copy);
                 async move {
                     at_copy.fetch_add(1, Ordering::SeqCst);
-                    answer_version(&connection, theirs).await;
+                    answer_exchange_bytes(&connection, &unreadable_exchange()).await;
                     let _ = connection.closed().await;
                 }
             })?;
@@ -644,11 +622,13 @@ pub(crate) fn a_copy_of_the_peer_on_another_build_is_not_a_route() -> Result<(),
         .await?;
         if let Some(failure) = failure {
             return Err(format!(
-                "a set that held the peer's own build was answered `{failure}`, not reached"
+                "a set that held the peer was answered `{failure}`, not reached"
             ));
         }
         if managed.connections.live(&peer).is_none() {
-            return Err("the address that speaks this build's version was not adopted".to_owned());
+            return Err(
+                "the address that answered the opening exchange was not adopted".to_owned(),
+            );
         }
         if answered.load(Ordering::SeqCst) != 3 {
             return Err(format!(
@@ -656,12 +636,8 @@ pub(crate) fn a_copy_of_the_peer_on_another_build_is_not_a_route() -> Result<(),
                 answered.load(Ordering::SeqCst)
             ));
         }
-        let rows = refused_versions(&main)?;
-        if rows.len() != 1 {
-            return Err(format!(
-                "one dial at a set that answered with two builds wrote {} rows, not one",
-                rows.len()
-            ));
+        if !main.audit()?.entries().str_err()?.is_empty() {
+            return Err("a dial past an unreadable exchange wrote an audit row".to_owned());
         }
         let record = main
             .records()
@@ -669,23 +645,25 @@ pub(crate) fn a_copy_of_the_peer_on_another_build_is_not_a_route() -> Result<(),
             .str_err()?
             .ok_or("the pair's record is gone after the dial")?;
         for (copy, _) in &copies {
-            if record.addresses().contains(&copy.addr()) {
+            if !record.addresses().contains(&copy.addr()) {
                 return Err(format!(
-                    "{} answered with another build and is still a route to the peer",
+                    "{} answered with an unreadable exchange and was forgotten from the record",
                     copy.addr()
                 ));
             }
         }
         if !record.addresses().contains(&laptop.addr()) {
-            return Err("the address that speaks this build's version left the record".to_owned());
+            return Err(
+                "the address that answered the opening exchange left the record".to_owned(),
+            );
         }
         if matches!(state, Recovery::Exhausted { .. }) {
             return Err(format!(
-                "a set that held the peer's own build left the pair reading `{state}`, not reached"
+                "a set that held the peer left the pair reading `{state}`, not reached"
             ));
         }
         if mahbot_peers::internals::peer::last_failure(&managed.connections, &peer).is_some() {
-            return Err("a set that held the peer's own build left a refusal on file".to_owned());
+            return Err("a set that held the peer left a refusal on file".to_owned());
         }
         if !managed.connections.disconnect(&peer) {
             return Err("the pair's connection was gone before the case could drop it".to_owned());

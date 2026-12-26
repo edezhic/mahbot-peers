@@ -1,9 +1,8 @@
-//! The connection level's wire fact, and the one exchange that carries it: the version byte,
-//! `PROTOCOL_VERSION`, then the binding fact and the rights projection for the pair the connection
-//! serves, read before the connection is kept so a peer of another build is never adopted. The
-//! fact may be absent; the version and the projection are not.
+//! The connection level's wire fact, and the one exchange that carries it: the version placeholder
+//! byte, then the binding fact and the rights projection for the pair the connection serves, read
+//! before the connection is kept so an exchange this build cannot read is never adopted. The fact
+//! may be absent; the placeholder and the projection are not.
 
-use std::fmt;
 use std::time::Duration;
 
 use quinn::{Connection, Runtime};
@@ -13,14 +12,13 @@ use crate::peer::access::Fact;
 use crate::peer::connect::Started;
 use crate::peer::held::{MAX_PROJECTION_BYTES, Projection};
 
-/// It travels once per connection, as the first byte of this exchange, and in the two payloads a
-/// pair has the beacon relay — the ceremony's and the punch's. Raising it moves every place at
-/// once; the domain-separation labels ending in `v1` are labels, not versions.
-pub const PROTOCOL_VERSION: u8 = 10;
+/// Version one: the placeholder byte every wire format carries, written and never read. The
+/// domain-separation labels ending in `v1` are labels, not versions.
+pub const PROTOCOL_VERSION: u8 = 1;
 
 const MAX_FACT_BYTES: usize = 1024;
 
-/// The version byte, the fact's two-byte length, the fact and the projection.
+/// The placeholder byte, the fact's two-byte length, the fact and the projection.
 pub const MAX_EXCHANGE_BYTES: usize = 1 + 2 + MAX_FACT_BYTES + MAX_PROJECTION_BYTES;
 
 /// Every place that adopts a completed handshake starts it when the handshake completes, and a set
@@ -28,23 +26,8 @@ pub const MAX_EXCHANGE_BYTES: usize = 1 + 2 + MAX_FACT_BYTES + MAX_PROJECTION_BY
 /// budget.
 pub const EXCHANGE_BUDGET: Duration = Duration::from_secs(10);
 
-pub(crate) fn version_disagreement(
-    f: &mut fmt::Formatter<'_>,
-    spoken: u8,
-    theirs: u8,
-) -> fmt::Result {
-    crate::version::disagreement(
-        f,
-        "peer",
-        spoken,
-        theirs,
-        "a person runs the same version on both machines",
-    )
-}
-
 pub(super) enum Greeting {
     Fact(Exchanged),
-    Version { theirs: u8 },
     Unfinished,
 }
 
@@ -56,8 +39,8 @@ pub(super) struct Exchanged {
     pub ours: Projection,
 }
 
-/// The fact may be absent; the version and the projection are not, so a peer that said nothing or
-/// a projection this build cannot read is not adopted.
+/// The fact may be absent; the placeholder and the projection are not, so a peer that said nothing
+/// or a projection this build cannot read is not adopted.
 pub(super) async fn exchange(
     connection: &Connection,
     local: Option<Fact>,
@@ -95,8 +78,7 @@ async fn exchange_within(
         own
     };
     let (bytes, ours) = match started {
-        // Write first: the peer is waiting for our frame, and its read must complete with our
-        // version even when it is the one that is wrong.
+        // Write first: the peer is waiting for our frame.
         Started::Here => {
             let Ok((mut send, mut recv)) = connection.open_bi().await else {
                 return Greeting::Unfinished;
@@ -111,9 +93,9 @@ async fn exchange_within(
                 Err(_) => return Greeting::Unfinished,
             }
         }
-        // Read first, then write: the peer wrote before it read, and its read must complete with
-        // our version whichever it sent. The snapshot is taken after the peer's frame arrived, so
-        // a right changed while the exchange was in flight is the one this frame carries.
+        // Read first, then write: the peer wrote before it read. The snapshot is taken after the
+        // peer's frame arrived, so a right changed while the exchange was in flight is the one this
+        // frame carries.
         Started::There => {
             let Ok((mut send, mut recv)) = connection.accept_bi().await else {
                 return Greeting::Unfinished;
@@ -129,12 +111,9 @@ async fn exchange_within(
             (bytes, ours)
         }
     };
-    let Some((&version, rest)) = bytes.split_first() else {
+    let Some((_, rest)) = bytes.split_first() else {
         return Greeting::Unfinished;
     };
-    if version != PROTOCOL_VERSION {
-        return Greeting::Version { theirs: version };
-    }
     let Some((length, rest)) = rest.split_first_chunk::<2>() else {
         return Greeting::Unfinished;
     };

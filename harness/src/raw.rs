@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mahbot_peers::identity::Identity;
-use mahbot_peers::internals::beacon::{Frame, Request, Response, SERVER_NAME, client_config};
+use mahbot_peers::internals::beacon::{
+    Frame, MAX_FRAME_BYTES, Request, Response, SERVER_NAME, client_config,
+};
 use quinn::{Connection, Endpoint};
 
 use crate::beacon::TestBeacon;
@@ -55,6 +57,11 @@ impl RawClient {
     }
 
     pub async fn send(&self, bytes: &[u8]) -> Result<Frame, String> {
+        Frame::parse(&self.send_raw(bytes).await?).map_err(|error| error.to_string())
+    }
+
+    /// Sends one request and answers the reply's bytes as they arrived on the wire.
+    pub async fn send_raw(&self, bytes: &[u8]) -> Result<Vec<u8>, String> {
         let (mut send, mut recv) = self
             .connection
             .open_bi()
@@ -64,7 +71,7 @@ impl RawClient {
             .await
             .map_err(|error| error.to_string())?;
         send.finish().map_err(|error| error.to_string())?;
-        Frame::read(&mut recv)
+        recv.read_to_end(MAX_FRAME_BYTES)
             .await
             .map_err(|error| error.to_string())
     }

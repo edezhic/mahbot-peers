@@ -73,12 +73,6 @@ pub enum Unavailable {
     /// Not [`Self::Beacon`]: the service answered; a place can come free, and a person gives the
     /// beacon more memory.
     Full(String),
-    /// Not [`Self::Beacon`]: the service answered that the two sides are different builds; a person
-    /// updates the beacon.
-    BeaconVersion {
-        beacon: u8,
-        spoken: u8,
-    },
     Refused(TunnelReason),
     Carried,
 }
@@ -96,7 +90,7 @@ pub struct Tunnelled {
 }
 
 /// The caller adopts the connection as it adopts any other, and hands the endpoint to the watcher
-/// that ends with it. `Unavailable` names which of its five facts. Dropping the future before
+/// that ends with it. `Unavailable` names which way the stage failed. Dropping the future before
 /// adoption closes the beacon session, as a failed attempt does.
 pub async fn open(
     beacon: &Beacon,
@@ -166,9 +160,6 @@ async fn tunnelled(
                 }
                 refused = Some(reason);
                 sleep(runtime.as_ref(), RETRY).await;
-            }
-            Err(BeaconError::VersionMismatch { beacon, spoken }) => {
-                return Err(Unavailable::BeaconVersion { beacon, spoken });
             }
             Err(error @ BeaconError::Full) => return Err(Unavailable::Full(error.to_string())),
             Err(error) => return Err(Unavailable::Beacon(error.to_string())),

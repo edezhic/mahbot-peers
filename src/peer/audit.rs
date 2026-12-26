@@ -1,12 +1,12 @@
 //! The record of what happened: one `audit.log` under the storage root, in two parts.
 //!
-//! `mahbot-peer-audit`, one 64-byte header: magic (17), version (1), generation (8), entries of
-//! each part that gave way (8 + 8), the person's budget (4), the peer-driven budget (4), 14
-//! reserved zeros. Frames follow: `[len u32][body]`, each body
+//! `mahbot-peer-audit`, one 64-byte header: magic (17), the version placeholder (1), generation
+//! (8), entries of each part that gave way (8 + 8), the person's budget (4), the peer-driven budget
+//! (4), 14 reserved zeros. Frames follow: `[len u32][body]`, each body
 //! `[tag][len u16][body]` — `0x01` the moment, `0x02` the act as `[code u8]` and fields. Tags
-//! `0x0d`, `0x0e`, `0x17` and `0x18` are retired. A create or compaction stages its temporary
-//! beside the log or in the configured temporary directory, and flushes both directories after
-//! the rename.
+//! `0x0d`, `0x0e`, `0x17`, `0x18`, `0x1a` and `0x1b` are retired. A create or compaction stages its
+//! temporary beside the log or in the configured temporary directory, and flushes both directories
+//! after the rename.
 
 use std::fmt;
 use std::fs::File;
@@ -42,9 +42,8 @@ pub(crate) fn empty(budgets: Budgets) -> Vec<u8> {
 
 const MAGIC: &[u8] = b"mahbot-peer-audit";
 
-/// The header's fields are read at the offsets this build chose, so another version is not a
-/// prefix to guess at.
-const VERSION: u8 = 3;
+/// Version one: the placeholder byte the header carries, written and never read.
+const VERSION: u8 = 1;
 
 /// The bytes the header takes, and where the frames start.
 pub(crate) const HEADER_LEN: usize = 64;
@@ -114,7 +113,8 @@ const MAX_DETAIL_BYTES: usize = 1024;
 /// The cap plus room for the one entry a torn write can leave past it.
 const READ_LIMIT: u64 = MAX_FILE_BYTES + MAX_ENTRY_BYTES as u64 + 4;
 
-/// The act codes are a closed set; codes 8, 13 and 14 are retired and no act may take them again.
+/// The act codes are a closed set; codes 8, 13, 14 and 17 are retired and no act may take them
+/// again.
 mod code {
     pub const GRANTED: u8 = 1;
     pub const REFUSED: u8 = 2;
@@ -129,7 +129,6 @@ mod code {
     pub const TRANSFER_ALLOWED: u8 = 12;
     pub const TOOL_EXECUTED: u8 = 15;
     pub const LISTING_REFUSED: u8 = 16;
-    pub const VERSION_REFUSED: u8 = 17;
     pub const STREAM_OPENED: u8 = 18;
     pub const FOLDER_LISTED: u8 = 19;
     pub const FILE_READ: u8 = 20;
@@ -181,8 +180,6 @@ mod field_tag {
     pub const TRANSFER_LENGTH: u8 = 0x15;
     pub const TRANSFER_DIGEST: u8 = 0x16;
     pub const TOOL_NAME: u8 = 0x19;
-    pub const SPOKEN: u8 = 0x1a;
-    pub const THEIRS: u8 = 0x1b;
     pub const FILE_NAME: u8 = 0x1c;
     pub const FILE_TO: u8 = 0x1d;
     pub const OFFSET: u8 = 0x1e;
@@ -287,13 +284,6 @@ pub enum Act {
         digest: [u8; 32],
         issuer: Issuer,
         expires_at: Option<Timestamp>,
-    },
-    /// One row per dial however many addresses answered with another build; an arrival writes
-    /// its own.
-    VersionRefused {
-        peer: Fingerprint,
-        spoken: u8,
-        theirs: u8,
     },
     /// Written before the stream is handed to this machine's product.
     StreamOpened {
@@ -513,8 +503,7 @@ impl Act {
             | Self::TrustRestored { peer, .. }
             | Self::AttemptLockCleared { peer, .. }
             | Self::MessageRefused { peer, .. }
-            | Self::MessagesDropped { peer, .. }
-            | Self::VersionRefused { peer, .. } => *peer,
+            | Self::MessagesDropped { peer, .. } => *peer,
         }
     }
 }
@@ -591,20 +580,16 @@ impl Header {
         bytes
     }
 
-    /// The fields after the magic are read at the offsets this build chose, so a version this
-    /// build did not write is refused.
+    /// The fields after the magic are read at the offsets this build chose; the placeholder byte
+    /// is skipped without being read.
     fn decode(bytes: &[u8], path: &Path) -> Result<Self, AuditError> {
         let malformed = |detail: &str| malformed_fault(path, detail);
         if bytes.len() < HEADER_LEN {
             return Err(malformed("the file is shorter than the log's header"));
         }
-        let rest = bytes
+        bytes
             .strip_prefix(MAGIC)
             .ok_or_else(|| malformed("the file does not open with the log magic"))?;
-        let version = rest[0];
-        if version != VERSION {
-            return Err(version_fault(path, version));
-        }
         let generation = u64::from_be_bytes(at::<8>(bytes, 18));
         let person_removed = u64::from_be_bytes(at::<8>(bytes, 26));
         let peer_removed = u64::from_be_bytes(at::<8>(bytes, 34));
@@ -639,13 +624,6 @@ impl Header {
     const fn cap(&self) -> u64 {
         HEADER_BYTES + self.budget(Part::Person) + self.budget(Part::PeerDriven)
     }
-}
-
-/// The one wording of the fact, whether the header that carries the byte is whole or short.
-fn version_detail(found: u8) -> String {
-    format!(
-        "the version byte is {found}; this build writes {VERSION}; the build that wrote it opens it"
-    )
 }
 
 /// Only called on a slice `Header::decode` has already found to be a whole header long.
@@ -1039,7 +1017,7 @@ impl AuditLog {
         file.read_exact(&mut there)
             .map_err(|source| unreadable_fault(&self.path, source))?;
         if !header.starts_with(&there) {
-            return Err(short_header_fault(&self.path, &there));
+            return Err(short_header_fault(&self.path));
         }
         file.set_len(0)
             .map_err(|source| io_fault(&self.path, source))?;
@@ -1368,13 +1346,6 @@ fn malformed_fault(path: &Path, detail: impl Into<String>) -> AuditError {
     }
 }
 
-fn version_fault(path: &Path, found: u8) -> AuditError {
-    AuditError::Version {
-        path: path.to_owned(),
-        found,
-    }
-}
-
 fn unencodable_fault(path: &Path, detail: impl Into<String>) -> AuditError {
     AuditError::Unencodable {
         path: path.to_owned(),
@@ -1382,14 +1353,9 @@ fn unencodable_fault(path: &Path, detail: impl Into<String>) -> AuditError {
     }
 }
 
-/// A short file that is not a prefix of a fresh header: another build's version is named as that
-/// fact, and anything else is corruption rather than a truncated create.
-fn short_header_fault(path: &Path, bytes: &[u8]) -> AuditError {
-    if let Some(&version) = bytes.strip_prefix(MAGIC).and_then(<[u8]>::first)
-        && version != VERSION
-    {
-        return version_fault(path, version);
-    }
+/// A short file that is not a prefix of a fresh header is corruption rather than a truncated
+/// create.
+fn short_header_fault(path: &Path) -> AuditError {
     malformed_fault(
         path,
         "the file is shorter than the log's header and is not its start",
@@ -1464,7 +1430,7 @@ fn header_from(bytes: &[u8], budgets: Budgets, path: &Path) -> Result<Header, Au
         if fresh.encode().starts_with(bytes) {
             return Ok(fresh);
         }
-        return Err(short_header_fault(path, bytes));
+        return Err(short_header_fault(path));
     }
     Header::decode(bytes, path)
 }
@@ -1548,8 +1514,6 @@ struct Fields {
     transfer_length: Option<u64>,
     transfer_digest: Option<[u8; 32]>,
     tool_name: Option<Vec<u8>>,
-    spoken: Option<u8>,
-    theirs: Option<u8>,
     file_name: Option<Vec<u8>>,
     file_to: Option<Vec<u8>>,
     offset: Option<u64>,
@@ -1655,8 +1619,6 @@ impl Fields {
                     );
                 }
                 field_tag::TOOL_NAME => fields.tool_name = Some(body.to_vec()),
-                field_tag::SPOKEN => fields.spoken = Some(one_byte(tag, body)?),
-                field_tag::THEIRS => fields.theirs = Some(one_byte(tag, body)?),
                 field_tag::FILE_NAME => fields.file_name = Some(body.to_vec()),
                 field_tag::FILE_TO => fields.file_to = Some(body.to_vec()),
                 field_tag::FOLDER => {
@@ -1895,16 +1857,6 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
                 issuer,
                 *expires_at,
             )?;
-        }
-        Act::VersionRefused {
-            peer,
-            spoken,
-            theirs,
-        } => {
-            bytes.push(code::VERSION_REFUSED);
-            put_field(&mut bytes, field_tag::PEER, peer.as_bytes())?;
-            put_field(&mut bytes, field_tag::SPOKEN, &[*spoken])?;
-            put_field(&mut bytes, field_tag::THEIRS, &[*theirs])?;
         }
         Act::StreamOpened {
             pair,
@@ -2386,11 +2338,6 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             issuer: act_named(fields.issuer.clone(), "issuer")?,
             expires_at: fields.expiry,
         }),
-        code::VERSION_REFUSED => Ok(Act::VersionRefused {
-            peer: act_named(fields.peer, "machine")?,
-            spoken: act_named(fields.spoken, "spoken version")?,
-            theirs: act_named(fields.theirs, "peer version")?,
-        }),
         code::STREAM_OPENED => Ok(Act::StreamOpened {
             pair: fields.pair()?,
             capability: fields.capability()?,
@@ -2528,11 +2475,6 @@ pub enum AuditError {
         path: PathBuf,
         detail: String,
     },
-    /// The log was written by another build: refused by version, naming both, and never rewritten.
-    Version {
-        path: PathBuf,
-        found: u8,
-    },
     /// The entry itself cannot be encoded: a fault of the row, not of the log's file.
     Unencodable {
         path: PathBuf,
@@ -2561,13 +2503,12 @@ pub enum AuditError {
 
 impl AuditError {
     /// Whether this is a fault of the audit's own files rather than a fault of the moment or a
-    /// write: such a fault is isolated to the audit and reported for that file alone. A wrong
-    /// version is isolated the same way; an entry over its own bound is not a file fault.
+    /// write: such a fault is isolated to the audit and reported for that file alone. An entry
+    /// over its own bound is not a file fault.
     #[must_use]
     pub(crate) const fn is_file_fault(&self) -> bool {
         match self {
             Self::Malformed { .. }
-            | Self::Version { .. }
             | Self::Unreadable { .. }
             | Self::Insecure { .. }
             | Self::LogTooLarge { .. } => true,
@@ -2585,7 +2526,6 @@ impl AuditError {
         match self {
             Self::RootMissing { .. }
             | Self::Malformed { .. }
-            | Self::Version { .. }
             | Self::Unencodable { .. }
             | Self::TooLarge { .. }
             | Self::LogTooLarge { .. } => Retry::Never,
@@ -2604,7 +2544,6 @@ impl AuditError {
             Self::Insecure { reason, .. } => !reason.person_can_help(),
             Self::RootMissing { .. }
             | Self::Malformed { .. }
-            | Self::Version { .. }
             | Self::Unencodable { .. }
             | Self::TooLarge { .. }
             | Self::LogTooLarge { .. } => false,
@@ -2641,12 +2580,6 @@ impl fmt::Display for AuditError {
                 "{} cannot be framed as an audit log: {detail}; the repair is deleting this file",
                 path.display()
             ),
-            Self::Version { path, found } => write!(
-                f,
-                "{} cannot be framed as an audit log: {}",
-                path.display(),
-                version_detail(*found)
-            ),
             Self::Unencodable { path, detail } => write!(
                 f,
                 "{}: this entry cannot be recorded: {detail}",
@@ -2678,7 +2611,6 @@ impl std::error::Error for AuditError {
             Self::RootMissing { .. }
             | Self::Insecure { .. }
             | Self::Malformed { .. }
-            | Self::Version { .. }
             | Self::Unencodable { .. }
             | Self::TooLarge { .. }
             | Self::LogTooLarge { .. } => None,
@@ -2696,7 +2628,6 @@ impl AuditError {
             Self::RootMissing { .. } | Self::Unencodable { .. } => false,
             Self::Unreadable { .. }
             | Self::Malformed { .. }
-            | Self::Version { .. }
             | Self::TooLarge { .. }
             | Self::LogTooLarge { .. } => true,
             Self::Io { .. } => matches!(self.retry(), Retry::Never),

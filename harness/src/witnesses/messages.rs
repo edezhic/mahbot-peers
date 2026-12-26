@@ -82,7 +82,7 @@ const ANSWER_MAGIC: &[u8] = b"mahbot-peer-answer";
 
 fn queue_head(next: u64, last: u64, records: u64) -> Vec<u8> {
     let mut bytes = QUEUE_MAGIC.to_vec();
-    bytes.push(3);
+    bytes.push(1);
     bytes.extend_from_slice(&1u64.to_be_bytes());
     bytes.extend_from_slice(&next.to_be_bytes());
     bytes.extend_from_slice(&last.to_be_bytes());
@@ -1423,12 +1423,14 @@ pub(super) async fn raw_peer(
     trusts: Fingerprint,
     at: SocketAddr,
     window: Option<u32>,
-    version: Option<u8>,
+    placeholder: Option<u8>,
 ) -> Result<(quinn::Endpoint, Connection), String> {
     let (endpoint, connection) = raw_connection(sim, peer, trusts, at, window).await?;
-    if let Some(version) = version {
+    if let Some(placeholder) = placeholder {
         let (mut send, mut recv) = connection.open_bi().await.str_err()?;
-        send.write_all(&exchange_frame(version)).await.str_err()?;
+        send.write_all(&exchange_frame(placeholder))
+            .await
+            .str_err()?;
         send.finish().str_err()?;
         let _ = recv.read_to_end(MAX_EXCHANGE_BYTES).await;
     }
@@ -2262,33 +2264,48 @@ pub(crate) fn a_message_file_is_private_to_the_account() -> Result<(), String> {
     })
 }
 
-/// A queue this build cannot read is a person's to clear or repair, and the file is never
-/// rewritten.
-pub(crate) fn a_message_file_of_another_version_is_refused() -> Result<(), String> {
+/// A queue writes placeholder one, another placeholder byte is read and delivered normally, and
+/// a queue this build cannot read is a person's to clear or repair, never rewritten.
+pub(crate) fn a_message_file_writes_version_one_and_damage_is_refused() -> Result<(), String> {
     block_on(async {
         let (_sim, main, laptop, messaging) = messaging_pair()?;
         let peer = main.fingerprint();
         messages::send(&messaging.messages, &peer, b"the first").str_err()?;
         let bytes = laptop.storage().read_message(&peer).map_err(io_error)?;
-        let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
-        let mut newer = bytes.clone();
-        newer[QUEUE_MAGIC.len()] = 4;
-        let refused = refused_and_kept(
-            &laptop,
-            &messaging,
-            &peer,
-            &newer,
-            "the version byte is 4; this build writes 3",
-            &path,
-        )?;
-        if !refused.person_can_help() {
-            return Err("a queue of another version is not a person's to mend".to_owned());
+        if bytes.get(QUEUE_MAGIC.len()) != Some(&1) {
+            return Err(format!(
+                "the queue wrote placeholder {:?}, not 1",
+                bytes.get(QUEUE_MAGIC.len())
+            ));
         }
-        let top = queue_record(0x7f, b"written-by-another-build");
+        let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
+        let mut other = bytes.clone();
+        other[QUEUE_MAGIC.len()] = 4;
+        laptop
+            .storage()
+            .write_message(&peer, &other)
+            .map_err(io_error)?;
+        let pending = messaging.messages.pending(&peer).str_err()?;
+        if pending.len() != 1 {
+            return Err(format!(
+                "a queue with placeholder 4 was read as {} envelopes, not one",
+                pending.len()
+            ));
+        }
+        messages::send(&messaging.messages, &peer, b"the second").str_err()?;
+        let pending = messaging.messages.pending(&peer).str_err()?;
+        if pending.len() != 2 {
+            return Err(format!(
+                "a queue with placeholder 4 delivered {} envelopes, not two",
+                pending.len()
+            ));
+        }
+        let bytes = laptop.storage().read_message(&peer).map_err(io_error)?;
+        let top = queue_record(0x7f, b"unknown-record");
         let mut with_top = bytes.clone();
         with_top.extend_from_slice(&top);
         set_queue_records(&mut with_top, queue_records(&bytes) + 1);
-        refused_and_kept(
+        let refused = refused_and_kept(
             &laptop,
             &messaging,
             &peer,
@@ -2296,6 +2313,9 @@ pub(crate) fn a_message_file_of_another_version_is_refused() -> Result<(), Strin
             "its field 0x7f is not a record this build reads",
             &path,
         )?;
+        if !refused.person_can_help() {
+            return Err("a damaged queue is not a person's to mend".to_owned());
+        }
         let mut wrong_length = bytes.clone();
         wrong_length.extend_from_slice(&queue_record(0x02, &[0u8; 31]));
         set_queue_records(&mut wrong_length, queue_records(&bytes) + 1);
@@ -2323,7 +2343,7 @@ pub(crate) fn a_message_file_of_another_version_is_refused() -> Result<(), Strin
         )?;
         // A queue missing the header's next count.
         let mut short_header = QUEUE_MAGIC.to_vec();
-        short_header.push(3);
+        short_header.push(1);
         short_header.extend_from_slice(&1u64.to_be_bytes());
         refused_and_kept(
             &laptop,
@@ -2428,7 +2448,7 @@ fn refused_and_kept(
         }) => {
             if refused != path {
                 return Err(format!(
-                    "a queue of another build was refused naming {}, not {}",
+                    "a damaged queue was refused naming {}, not {}",
                     refused.display(),
                     path.display()
                 ));
@@ -2436,7 +2456,7 @@ fn refused_and_kept(
             let said = reason.to_string();
             if !said.contains(named) {
                 return Err(format!(
-                    "a queue of another build was refused as `{said}`, not `{named}`"
+                    "a damaged queue was refused as `{said}`, not `{named}`"
                 ));
             }
             if laptop.storage().read_message(peer).map_err(io_error)? != planted {
@@ -2445,10 +2465,10 @@ fn refused_and_kept(
             Ok(reason)
         }
         Err(error) => Err(format!(
-            "a queue of another build was refused as `{error}`, not as its fields"
+            "a damaged queue was refused as `{error}`, not as its fields"
         )),
         Ok(envelope) => Err(format!(
-            "a queue of another build accepted count {} as well",
+            "a damaged queue accepted count {} as well",
             envelope.count()
         )),
     }

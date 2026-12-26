@@ -40,8 +40,9 @@ use crate::raw::{Rogue, RogueBeacon};
 
 use super::connection::Managed;
 use super::support::{
-    StrErr, answer_version, io_error, moment_now, open_session as session, pair_both,
-    pair_without_address, paired_tunnels, record_pair, rendered, spawn_keeper, world,
+    StrErr, answer_exchange_bytes, io_error, moment_now, open_session as session, pair_both,
+    pair_without_address, paired_tunnels, record_pair, rendered, spawn_keeper, unreadable_exchange,
+    world,
 };
 
 struct TunnelPair {
@@ -348,11 +349,9 @@ pub(crate) fn teaches_no_address() -> Result<(), String> {
     })
 }
 
-pub(crate) fn a_tunnel_of_another_build_is_refused() -> Result<(), String> {
+pub(crate) fn a_tunnel_whose_exchange_is_unreadable_is_not_adopted() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let spoken = mahbot_peers::internals::peer::PROTOCOL_VERSION;
-        let theirs = spoken + 1;
         let main = sim.machine().map_err(io_error)?;
         let laptop = sim.machine().map_err(io_error)?;
         let laptop_id = laptop.fingerprint();
@@ -385,12 +384,12 @@ pub(crate) fn a_tunnel_of_another_build_is_refused() -> Result<(), String> {
                         let connection = tunnelled.connection.clone();
                         if laptop_id < main_id {
                             if let Ok((mut send, mut recv)) = connection.open_bi().await {
-                                let _ = send.write_all(&[theirs]).await;
+                                let _ = send.write_all(&unreadable_exchange()).await;
                                 let _ = send.finish();
                                 let _ = recv.read_to_end(MAX_EXCHANGE_BYTES).await;
                             }
                         } else {
-                            answer_version(&connection, theirs).await;
+                            answer_exchange_bytes(&connection, &unreadable_exchange()).await;
                         }
                         let _ = connection.closed().await;
                         return Ok::<(), String>(());
@@ -408,61 +407,51 @@ pub(crate) fn a_tunnel_of_another_build_is_refused() -> Result<(), String> {
         )
         .await?;
         asking.abort();
-        match &failure {
-            Some(ConnectFailure::Version {
-                spoken: ours,
-                theirs: answered,
-                ..
-            }) if *ours == spoken && *answered == theirs => {}
+        let Some(failure) = failure else {
+            return Err("a tunnel whose exchange is unreadable answered a connection".to_owned());
+        };
+        let cause = match &failure {
+            ConnectFailure::TunnelEnded { cause, .. } => cause,
             other => {
                 return Err(format!(
-                    "a tunnel of another build was answered `{other:?}`, not as its version"
+                    "a tunnel whose exchange is unreadable was answered `{other}`, not the \
+                     tunnel's end"
                 ));
             }
-        }
-        if managed.connections.live(&laptop_id).is_some() {
-            return Err("a tunnel of another build was adopted".to_owned());
-        }
-        match state {
-            DialRecovery::Exhausted {
-                last:
-                    Some(ConnectFailure::Version {
-                        spoken: ours,
-                        theirs: answered,
-                        ..
-                    }),
-                ..
-            } if ours == spoken && answered == theirs => {}
-            other => {
-                return Err(format!(
-                    "a tunnel of another build left the pair reading `{other}`, not the version \
-                     fact"
-                ));
-            }
-        }
-        let refusal = mahbot_peers::internals::peer::refusal::from_connect(
-            failure.expect("the match above proved the dial answered a version"),
-        );
-        let text = refusal.to_string();
-        if !text.contains("a connection that answered with") || text.contains("address") {
+        };
+        if !cause.contains("did not answer the opening exchange") {
             return Err(format!(
-                "the refusal a tunnelled disagreement becomes names an address: {text}"
+                "a tunnel whose exchange is unreadable answered cause `{cause}`, not the \
+                 unreadable opening exchange"
             ));
         }
-        let rows = main
-            .audit()?
-            .entries()
-            .str_err()?
-            .into_iter()
-            .filter(|entry| {
-                matches!(
-                    entry.act,
-                    mahbot_peers::internals::peer::Act::VersionRefused { .. }
-                )
-            })
-            .count();
-        if rows != 1 {
-            return Err(format!("the dial wrote {rows} version rows, not one"));
+        if managed.connections.live(&laptop_id).is_some() {
+            return Err("a tunnel whose exchange is unreadable was adopted".to_owned());
+        }
+        if matches!(state, DialRecovery::Exhausted { .. }) {
+            return Err(format!(
+                "a tunnel whose exchange is unreadable left the pair reading `{state}`, not an \
+                 ordinary failed dial"
+            ));
+        }
+        if !main.audit()?.entries().str_err()?.is_empty() {
+            return Err("a tunnel whose exchange is unreadable wrote an audit row".to_owned());
+        }
+        let refusal = mahbot_peers::internals::peer::refusal::from_connect(failure);
+        match &refusal {
+            Refusal::TunnelLost { cause }
+                if cause.contains("did not answer the opening exchange") => {}
+            other => {
+                return Err(format!(
+                    "an unreadable tunnel exchange reads as `{other}`, not as the tunnel lost"
+                ));
+            }
+        }
+        let text = refusal.to_string();
+        if text.contains("address") {
+            return Err(format!(
+                "the refusal a tunnelled exchange becomes names an address: {text}"
+            ));
         }
         Ok(())
     })
@@ -501,7 +490,7 @@ async fn abandoned_setup(sim: &Sim, beacon: &TestBeacon) -> Result<(), String> {
             abort();
             return Err("the beacon never carried the tunnel the case abandons".to_owned());
         }
-        // A side reading the peer's version has finished the tunnel handshake and not adopted.
+        // A side reading the peer's opening exchange has finished the tunnel handshake and not adopted.
         let exchanging = sim
             .clock()
             .advance_until(Duration::from_secs(60), Duration::from_millis(10), || {
@@ -511,7 +500,7 @@ async fn abandoned_setup(sim: &Sim, beacon: &TestBeacon) -> Result<(), String> {
             .await;
         if !exchanging {
             abort();
-            return Err("the tunnel setup never reached the version exchange".to_owned());
+            return Err("the tunnel setup never reached the opening exchange".to_owned());
         }
         if left_dial.is_finished() || right_dial.is_finished() {
             abort();

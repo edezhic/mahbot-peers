@@ -352,7 +352,7 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "workspace.every_failure_answers_person_can_help",
-        claim: "every host-reachable type whose name marks it as a failure — `*Error`, `*Refusal`, `*Failure`, `*Malformed`, `*Reason` — or as an outcome or reason a state answer carries answers both `person_can_help` (whether a person's act can change it) and `retry` (whether trying again later with nobody changing anything may succeed, and the shortest relative wait), so the two questions about failure have one place to ask them. `Step` answers `person_can_help` alone, because the precise `Retry` travels beside it in every answer that carries a step. `FramingFault` answers neither, the vocabulary a message or action frame and a queue or action memory are worded in: who mends one is its carrier's question — the peer's build for bytes that arrived, a person for a file on this machine's own root — so the carriers answer and the shared vocabulary states the rule instead",
+        claim: "every host-reachable type whose name marks it as a failure — `*Error`, `*Refusal`, `*Failure`, `*Malformed`, `*Reason` — or as an outcome or reason a state answer carries answers both `person_can_help` (whether a person's act can change it) and `retry` (whether trying again later with nobody changing anything may succeed, and the shortest relative wait), so the two questions about failure have one place to ask them. `Step` answers `person_can_help` alone, because the precise `Retry` travels beside it in every answer that carries a step. `FramingFault` answers neither, the vocabulary a message or action frame and a queue or action memory are worded in: who mends one is its carrier's question — the sender for bytes that arrived, a person for a file on this machine's own root — so the carriers answer and the shared vocabulary states the rule instead",
         scope: &["src/"],
         control: "pub enum SomethingError { One }\npub enum OtherError { Two }\nimpl OtherError {\n    fn person_can_help(&self) -> bool { true }\n}\n",
         check: every_failure_answers_person_can_help,
@@ -523,19 +523,6 @@ pub const INVARIANTS: &[Invariant] = &[
         scope: &["src/"],
         control: "let lifetime = session.register(handle).await?;\nlet flight = session.next_introduction_within(WAIT).await?;",
         check: one_beacon_registration,
-    },
-    Invariant {
-        id: "peer.one_protocol_version",
-        claim: "the peer protocol's version is one constant — `PROTOCOL_VERSION`, declared once beside the exchange that carries it — and no frame or payload module of the peer protocol declares a `*VERSION` constant of its own; the five peer-side durable formats under `src/peer/` — record, audit, messages, actions and the binding fact — and the identity formats — the composite public key's encoding, the seal envelope, the key blob and the identity key file — each carry their own `*VERSION` constant, and those are the only other place a `*VERSION` constant belongs. The beacon protocol's own `PROTOCOL_VERSION` sits beside its wire in `src/beacon/wire.rs` and is outside this invariant's scope",
-        scope: &[
-            "src/peer.rs",
-            "src/peer/",
-            "src/identity/key.rs",
-            "src/identity/keyfile.rs",
-            "src/identity/seal.rs",
-        ],
-        control: "const PAYLOAD_VERSION: u8 = 1;",
-        check: one_peer_protocol_version,
     },
 ];
 
@@ -1104,55 +1091,6 @@ fn one_beacon_registration(source: &Source) -> Vec<Finding> {
         return Vec::new();
     }
     forbidden(source, &["session.register(", ".next_introduction_within("])
-}
-
-/// The peer-side durable formats and the identity formats, whose version bytes are their own: disk
-/// and key encodings, not the peer wire.
-const DISK_VERSION_FILES: &[&str] = &[
-    "src/identity/key.rs",
-    "src/identity/keyfile.rs",
-    "src/identity/seal.rs",
-    "src/peer/access.rs",
-    "src/peer/actions/store.rs",
-    "src/peer/audit.rs",
-    "src/peer/messages/store.rs",
-    "src/peer/record.rs",
-];
-
-fn declared_version(line: &str) -> Option<&str> {
-    let name = item_of(line)?
-        .strip_prefix("const ")?
-        .split(':')
-        .next()?
-        .trim();
-    name.ends_with("VERSION").then_some(name)
-}
-
-/// Every frame and payload of the peer protocol reads one number, so a wire format with its own
-/// `*VERSION` constant would be a second number to move in step; the peer-side durable formats and
-/// the identity formats carry their own under the same exact-match rule.
-fn one_peer_protocol_version(source: &Source) -> Vec<Finding> {
-    let mut findings = Vec::new();
-    for (line, text) in code_lines(&source.text) {
-        let Some(name) = declared_version(text) else {
-            continue;
-        };
-        let allowed = if name == "PROTOCOL_VERSION" {
-            source.path == "src/peer/binding.rs"
-        } else {
-            DISK_VERSION_FILES.contains(&source.path.as_str())
-        };
-        if !allowed {
-            findings.push(source.finding(
-                line,
-                format!(
-                    "declares `{name}`, a second version beside `PROTOCOL_VERSION`: {}",
-                    text.trim()
-                ),
-            ));
-        }
-    }
-    findings
 }
 
 /// A peer layer names no capability and asks no question of its own: a body enters as bytes.

@@ -16,8 +16,6 @@ pub mod peer;
 mod private;
 mod retry;
 mod tls;
-// The one wording of a version disagreement, shared by the peer protocol and the beacon.
-mod version;
 
 // The one mechanism the rig and the beacon use to reach what the crate closes; not a default build.
 #[cfg(feature = "internals")]

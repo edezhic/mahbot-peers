@@ -17,7 +17,6 @@ use crate::beacon::{BeaconError, Introduction, sleep, timeout};
 use crate::identity::{Fingerprint, Identity, PublicKey};
 use crate::peer::PROTOCOL_VERSION;
 use crate::peer::access::{Binding, Capability};
-use crate::peer::binding::version_disagreement;
 use crate::peer::moment::Moment;
 use crate::peer::presence::{Flights, Presence, TakenOpening};
 use crate::peer::record::{AttemptClaim, RecordError, Timestamp};
@@ -267,34 +266,14 @@ impl Body {
 
 /// The one question an introduction payload from the network is asked before it is allowed near a
 /// ceremony: `None` when it is not a ceremony flight, `Some(opens)` when it is. Only a commitment
-/// opens a ceremony; a foreign build's other flights are still classified by kind, so they are
-/// dropped or retired instead of being mistaken for an opening and answered with its version.
+/// opens a ceremony; a payload this build cannot parse is not an opening.
 pub(crate) fn ceremony_flight(payload: &[u8]) -> Option<bool> {
-    match Message::parse(payload) {
-        Ok(message) => Some(message.kind() == Kind::Commit),
-        Err(PairError::Version { .. }) => foreign_kind(payload).map(|kind| kind == Kind::Commit),
-        Err(_) => None,
-    }
+    Message::parse(payload)
+        .ok()
+        .map(|message| message.kind() == Kind::Commit)
 }
 
-/// The shape is this build's exactly, flags and confirmation bit included: a foreign flight that
-/// sets a reserved flag bit is an unrecognised payload, dropped like any other. A commitment body
-/// may also be the older 32-byte shape, so a build from before the opening carried its moment is
-/// still classified as a ceremony flight and answered with its version.
-fn foreign_kind(payload: &[u8]) -> Option<Kind> {
-    let (&version, rest) = payload.split_first()?;
-    if version == PROTOCOL_VERSION {
-        return None;
-    }
-    let outer = outer(rest).ok()?;
-    let known = body_shape(outer.kind, outer.body).is_ok()
-        || (outer.kind == Kind::Commit && outer.body.len() == COMMITMENT_LEN);
-    known.then_some(outer.kind)
-}
-
-/// The exact body shape this build writes for each kind, parsed once for both message parsing and
-/// the classification of a foreign build's flight so the two cannot drift apart. A commitment may
-/// also be the older 32-byte shape, which only a foreign build is allowed to send.
+/// The exact body shape this build writes for each kind, parsed once for message parsing.
 fn body_shape(kind: Kind, body: &[u8]) -> Result<Body, &'static str> {
     match kind {
         Kind::Commit => {
@@ -346,15 +325,9 @@ pub(crate) fn waits_for_the_attempt(payload: &[u8]) -> bool {
 
 impl Message {
     fn parse(bytes: &[u8]) -> Result<Self, PairError> {
-        let (&version, rest) = bytes
+        let (_, rest) = bytes
             .split_first()
             .ok_or(PairError::Malformed("the message is empty"))?;
-        if version != PROTOCOL_VERSION {
-            return Err(PairError::Version {
-                spoken: PROTOCOL_VERSION,
-                theirs: version,
-            });
-        }
         Self::body(rest)
     }
 
@@ -374,8 +347,8 @@ impl Message {
     }
 
     fn encode(&self) -> Vec<u8> {
-        // Version, kind and flag, the longest address, and the longest body (a 32-byte nonce and
-        // a 32-byte binding).
+        // Placeholder, kind and flag, the longest address, and the longest body (a 32-byte nonce
+        // and a 32-byte binding).
         let mut bytes = Vec::with_capacity(3 + 27 + 64);
         bytes.push(PROTOCOL_VERSION);
         bytes.push(self.body.kind().byte());
@@ -397,7 +370,8 @@ struct Outer<'a> {
     body: &'a [u8],
 }
 
-/// The version-less header shared by every ceremony message: kind, flags, address and body.
+/// The header after the placeholder byte, shared by every ceremony message: kind, flags, address
+/// and body.
 fn outer(rest: &[u8]) -> Result<Outer<'_>, PairError> {
     let (&kind, rest) = rest
         .split_first()
@@ -906,14 +880,9 @@ async fn open(
                         moment.now(),
                     ) {
                         Ok(answer) => answer,
-                        // A foreign build's opening is answered as a version refusal, not silently
-                        // retired. A stale, malformed, misaddressed or own-key introduction is
-                        // retired and the wait goes on: a compromised beacon cannot end a person's
-                        // pending wait with one.
-                        Err(PairError::Version { spoken, theirs }) => {
-                            taken.disarm();
-                            return Err(PairError::Version { spoken, theirs });
-                        }
+                        // A stale, malformed, misaddressed or own-key introduction is retired and
+                        // the wait goes on: a compromised beacon cannot end a person's pending wait
+                        // with one.
                         Err(PairError::Entropy) => {
                             taken.disarm();
                             return Err(PairError::Entropy);
@@ -1142,8 +1111,8 @@ impl Drop for Flight<'_> {
 }
 
 /// A flight of any kind — opening, answer, nonce or confirmation — that is stale, malformed,
-/// misaddressed, of another build's version or a replay of an already-spent flight never ends a
-/// pending ceremony on either side: it is retired and the wait continues. Only a local failure of
+/// misaddressed or a replay of an already-spent flight never ends a pending ceremony on either
+/// side: it is retired and the wait continues. Only a local failure of
 /// this machine (`Entropy`) is propagated.
 fn retired<T>(result: Result<T, PairError>) -> Result<Option<T>, PairError> {
     match result {
@@ -1429,12 +1398,6 @@ pub enum PairError {
         peer: Fingerprint,
     },
     Malformed(&'static str),
-    /// Not `Malformed`: the payload is a ceremony message, and what it says is that the two
-    /// machines are different builds.
-    Version {
-        spoken: u8,
-        theirs: u8,
-    },
     CommitmentMismatch,
     BindingMismatch,
     NotPaired,
@@ -1483,10 +1446,6 @@ impl fmt::Display for PairError {
                 "the pair with {peer} is closed on this machine until a person clears it"
             ),
             Self::Malformed(detail) => write!(f, "the ceremony message is malformed: {detail}"),
-            Self::Version { spoken, theirs } => {
-                f.write_str("the peer speaks ")?;
-                version_disagreement(f, *spoken, *theirs)
-            }
             Self::CommitmentMismatch => {
                 f.write_str("the revealed value does not match the commitment")
             }
@@ -1555,7 +1514,6 @@ impl PairError {
             Self::OwnIdentity
             | Self::Closed { .. }
             | Self::Malformed(..)
-            | Self::Version { .. }
             | Self::CommitmentMismatch
             | Self::BindingMismatch
             | Self::NotPaired
@@ -1582,7 +1540,6 @@ impl PairError {
             Self::Rights(error) => error.person_can_help(),
             Self::NotPaired
             | Self::Closed { .. }
-            | Self::Version { .. }
             | Self::NoBeacon
             | Self::OpeningTimeout { .. } => true,
             Self::OwnIdentity

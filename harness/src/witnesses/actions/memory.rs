@@ -29,7 +29,7 @@ use super::{
 
 const MAGIC: &[u8] = b"mahbot-peer-actions";
 
-const VERSION: u8 = 2;
+const VERSION: u8 = 1;
 
 const GENERATION_BYTES: usize = 8;
 
@@ -898,8 +898,9 @@ pub(crate) fn an_action_file_is_private_to_the_account() -> Result<(), String> {
     })
 }
 
-/// The file is never rewritten, and no action runs over a memory this build cannot read.
-pub(crate) fn an_action_file_of_another_version_is_refused() -> Result<(), String> {
+/// The file writes placeholder one, another placeholder byte is read, and no action runs over a
+/// memory this build cannot read; the file is never rewritten.
+pub(crate) fn an_action_file_writes_version_one_and_damage_is_refused() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
@@ -907,27 +908,42 @@ pub(crate) fn an_action_file_of_another_version_is_refused() -> Result<(), Strin
         ready.serve_main();
         let peer = ready.laptop.fingerprint();
         let path = mahbot_peers::peer::paths::action_memory(ready.main.root.path(), &peer);
-        let mut newer = memory(&[], &[], &[]);
-        newer[MAGIC.len()] = 3;
-        let mut older = memory(&[], &[], &[]);
-        older[MAGIC.len()] = 1;
+        actions::remember(&ready.main_messages.actions, &peer, id(700), NOW, None).str_err()?;
+        let written = ready.main.root.read_action(&peer).map_err(io_error)?;
+        if written.get(MAGIC.len()) != Some(&1) {
+            return Err(format!(
+                "the action memory wrote placeholder {:?}, not 1",
+                written.get(MAGIC.len())
+            ));
+        }
+        let mut other_placeholder = memory(&[], &[], &[]);
+        other_placeholder[MAGIC.len()] = 3;
+        ready
+            .main
+            .root
+            .write_action(&peer, &other_placeholder)
+            .map_err(io_error)?;
+        match ready.main_messages.actions.unknown(&peer) {
+            Ok(marks) if marks.is_empty() => {}
+            Ok(marks) => {
+                return Err(format!(
+                    "a memory with placeholder 3 was read as {} marks",
+                    marks.len()
+                ));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "a memory with placeholder 3 was refused as `{error}`"
+                ));
+            }
+        }
         let too_many = format!(
             "it holds {} executed identifiers, more than {MAX_EXECUTED}",
             MAX_EXECUTED + 1
         );
-        let top = field(0x7f, b"written-by-another-build");
+        let top = field(0x7f, b"unknown-field");
         let inner = field(0x7e, b"nested-in-an-executed-identifier");
         for (what, planted, named) in [
-            (
-                "a memory of another version",
-                newer,
-                "the version byte is 3; this build writes 2",
-            ),
-            (
-                "a memory of the older whole-file version",
-                older,
-                "the version byte is 1; this build writes 2",
-            ),
             (
                 "a memory carrying more executed identifiers than one peer's memory holds",
                 memory(&journal(NOW, MAX_EXECUTED + 1), &[], &[]),
@@ -1029,21 +1045,23 @@ pub(crate) fn an_action_file_of_another_version_is_refused() -> Result<(), Strin
                 ));
             }
         }
-        let mut unversioned = MAGIC.to_vec();
-        unversioned.push(0);
+        let mut short_header = MAGIC.to_vec();
+        short_header.push(0);
         ready
             .main
             .root
-            .write_action(&peer, &unversioned)
+            .write_action(&peer, &short_header)
             .map_err(io_error)?;
         match ready.main_messages.actions.unknown(&peer) {
             Err(error) if error.to_string().contains("is not an action memory") => {}
             Err(error) => {
-                return Err(format!("a memory of version zero was refused as `{error}`"));
+                return Err(format!(
+                    "a memory with no generation was refused as `{error}`"
+                ));
             }
             Ok(marks) => {
                 return Err(format!(
-                    "a memory of version zero was read as {} marks",
+                    "a memory with no generation was read as {} marks",
                     marks.len()
                 ));
             }

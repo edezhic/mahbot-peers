@@ -32,8 +32,8 @@ pub(crate) const MLKEM_SECRET_LEN: usize = 2400;
 /// The encryption public key: X25519 followed by ML-KEM-768.
 pub const ENCRYPTION_KEY_LEN: usize = X25519_KEY_LEN + MLKEM_KEY_LEN;
 
-/// The composite public key's one encoding version.
-pub const PUBLIC_KEY_VERSION: u8 = 1;
+/// The composite public key's fixed encoding tag, not a version field.
+pub const PUBLIC_KEY_TAG: u8 = 1;
 
 /// The SHA-256 digest that names a machine, which is also the peer id.
 pub const FINGERPRINT_LEN: usize = 32;
@@ -46,7 +46,7 @@ pub(crate) const SEED_LEN: usize = 32;
 /// The encryption secret: the X25519 private key followed by the ML-KEM-768 decapsulation key.
 pub(crate) const ENCRYPTION_SECRET_LEN: usize = X25519_KEY_LEN + MLKEM_SECRET_LEN;
 
-/// The whole public key material: one version byte, the signing SPKI, the encryption key.
+/// The whole public key material: one tag byte, the signing SPKI, the encryption key.
 pub const PUBLIC_KEY_LEN: usize = 1 + SIGNING_KEY_LEN + ENCRYPTION_KEY_LEN;
 
 /// The composite public key exactly as presented: the handshake's raw public key and the key peers
@@ -58,7 +58,7 @@ impl PublicKey {
     /// `None` unless the bytes are exactly this build's composite encoding, both keys valid.
     #[must_use]
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != PUBLIC_KEY_LEN || bytes[0] != PUBLIC_KEY_VERSION {
+        if bytes.len() != PUBLIC_KEY_LEN || bytes[0] != PUBLIC_KEY_TAG {
             return None;
         }
         let signing = &bytes[1..=SIGNING_KEY_LEN];
@@ -239,7 +239,7 @@ impl Identity {
                 return None;
             }
             let mut bytes = Vec::with_capacity(PUBLIC_KEY_LEN);
-            bytes.push(PUBLIC_KEY_VERSION);
+            bytes.push(PUBLIC_KEY_TAG);
             bytes.extend_from_slice(&signing_spki);
             bytes.extend_from_slice(x_public.as_ref());
             bytes.extend_from_slice(mlkem_public);

@@ -9,7 +9,6 @@ use std::net::SocketAddr;
 
 use crate::identity::Fingerprint;
 use crate::peer::access::Capability;
-use crate::peer::binding::version_disagreement;
 use crate::peer::record::Timestamp;
 use crate::retry::Retry;
 
@@ -19,16 +18,6 @@ use crate::retry::Retry;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
     NotAuthenticated,
-    /// The version travels once per connection, before any frame, so nothing on it is read and the
-    /// connection is not kept; a direct address that answered so is not a route and is forgotten.
-    Version {
-        spoken: u8,
-        theirs: u8,
-    },
-    BeaconVersion {
-        spoken: u8,
-        theirs: u8,
-    },
     NotPaired,
     TrustWithdrawn,
     Closed,
@@ -227,8 +216,6 @@ impl Refusal {
             | Self::TrustWithdrawn
             | Self::Closed
             | Self::RecordUnusable { .. }
-            | Self::Version { .. }
-            | Self::BeaconVersion { .. }
             | Self::BeaconFull { .. }
             | Self::RightWithdrawn { .. }
             | Self::RightEnded { .. }
@@ -266,9 +253,7 @@ impl Refusal {
             | Self::TunnelLost { .. } => Retry::Now,
             Self::BeaconFull { .. } => Retry::Later,
             Self::Tunnel { reason } => reason.retry(),
-            Self::Version { .. }
-            | Self::BeaconVersion { .. }
-            | Self::NotPaired
+            Self::NotPaired
             | Self::TrustWithdrawn
             | Self::Closed
             | Self::RecordUnusable { .. }
@@ -290,14 +275,6 @@ impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotAuthenticated => f.write_str("the connection did not prove which peer it is"),
-            Self::Version { spoken, theirs } => {
-                f.write_str("a connection that answered with the peer's key speaks ")?;
-                version_disagreement(f, *spoken, *theirs)
-            }
-            Self::BeaconVersion { spoken, theirs } => {
-                f.write_str("the beacon speaks ")?;
-                crate::beacon::version_disagreement(f, *spoken, *theirs)
-            }
             Self::NotPaired => f.write_str("no person paired this machine with the peer"),
             Self::TrustWithdrawn => f.write_str("trust in the peer was withdrawn"),
             Self::Closed => {
@@ -407,10 +384,6 @@ pub(crate) fn from_connect(failure: crate::peer::recovery::ConnectFailure) -> Re
     match failure {
         ConnectFailure::BeaconUnreachable { cause, .. } => Refusal::BeaconUnreachable { cause },
         ConnectFailure::BeaconFull { cause, .. } => Refusal::BeaconFull { cause },
-        ConnectFailure::Version { spoken, theirs, .. } => Refusal::Version { spoken, theirs },
-        ConnectFailure::BeaconVersion { spoken, theirs, .. } => {
-            Refusal::BeaconVersion { spoken, theirs }
-        }
         ConnectFailure::NoDirectPath {
             candidates, cause, ..
         } => Refusal::NoPath { candidates, cause },
@@ -593,11 +566,10 @@ impl From<crate::peer::record::RecordError> for Refusal {
     }
 }
 
-/// A beacon that could not be asked is the fact that says so, one that answered that it has no room
-/// is its own capacity fact, and one that speaks another version is that fact and not an
-/// unreachable service. A peer the beacon holds no registration for or does not know, a payload it
-/// did not hand over, a tunnel it already carries, and a payload it could not seal are all
-/// retryable; the slow-down carries its wait.
+/// A beacon that could not be asked is the fact that says so, and one that answered that it has no
+/// room is its own capacity fact. A peer the beacon holds no registration for or does not know, a
+/// payload it did not hand over, a tunnel it already carries, and a payload it could not seal are
+/// all retryable; the slow-down carries its wait.
 impl From<crate::beacon::BeaconError> for Refusal {
     fn from(error: crate::beacon::BeaconError) -> Self {
         use crate::beacon::BeaconError;
@@ -608,10 +580,6 @@ impl From<crate::beacon::BeaconError> for Refusal {
             },
             BeaconError::Full => Self::BeaconFull {
                 cause: error.to_string(),
-            },
-            BeaconError::VersionMismatch { beacon, spoken } => Self::BeaconVersion {
-                spoken: *spoken,
-                theirs: *beacon,
             },
             BeaconError::Refused(BeaconRefusal::TunnelNotAsked) => Self::Tunnel {
                 reason: TunnelReason::NotAsked,

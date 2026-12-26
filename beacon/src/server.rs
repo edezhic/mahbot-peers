@@ -1013,9 +1013,6 @@ fn handle(
     id: ConnectionId,
     frame: &Frame,
 ) -> Option<Action> {
-    if frame.require_version().is_err() {
-        return Some(Action::Reply(Response::Refused(Refusal::VersionMismatch)));
-    }
     let request = match Request::decode(frame) {
         Ok(request) => request,
         Err(BeaconError::UnknownMessage(_)) => {

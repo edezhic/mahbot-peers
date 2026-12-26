@@ -543,7 +543,7 @@ async fn connect(
     })
 }
 
-/// The version exchange runs before adoption, so a connection handed out may carry a case's stream.
+/// The opening exchange runs before adoption, so a connection handed out may carry a case's stream.
 pub(super) async fn wait_live(
     sim: &Sim,
     connections: &mahbot_peers::internals::peer::Connections,
@@ -577,23 +577,33 @@ pub(crate) async fn carries(connection: &quinn::Connection) -> Result<(), String
 
 const TRAFFIC: &[u8] = b"traffic";
 
-pub(super) async fn answer_version(connection: &Connection, version: u8) {
+pub(super) async fn answer_placeholder(connection: &Connection, placeholder: u8) {
+    answer_exchange_bytes(connection, &exchange_frame(placeholder)).await;
+}
+
+/// Answer an exchange with arbitrary bytes, so a case can speak bytes this build cannot parse.
+pub(super) async fn answer_exchange_bytes(connection: &Connection, bytes: &[u8]) {
     if let Ok((mut send, mut recv)) = connection.accept_bi().await {
         let _ = recv.read_to_end(MAX_EXCHANGE_BYTES).await;
-        let _ = send.write_all(&exchange_frame(version)).await;
+        let _ = send.write_all(bytes).await;
         let _ = send.finish();
     }
 }
 
-/// The exchange frame a raw peer answers with: its version, no binding fact, an empty projection.
-pub(crate) fn exchange_frame(version: u8) -> Vec<u8> {
-    let mut bytes = vec![version, 0, 0];
+/// The exchange frame a raw peer answers with: its placeholder, no binding fact, an empty projection.
+pub(crate) fn exchange_frame(placeholder: u8) -> Vec<u8> {
+    let mut bytes = vec![placeholder, 0, 0];
     bytes.push(0);
     bytes
 }
 
+/// Exchange bytes this build cannot parse: a two-byte fact length past `MAX_FACT_BYTES`.
+pub(super) fn unreadable_exchange() -> Vec<u8> {
+    vec![mahbot_peers::internals::peer::PROTOCOL_VERSION, 0x04, 0x01]
+}
+
 pub(super) async fn answer_exchange(connection: &Connection) {
-    answer_version(connection, mahbot_peers::internals::peer::PROTOCOL_VERSION).await;
+    answer_placeholder(connection, mahbot_peers::internals::peer::PROTOCOL_VERSION).await;
 }
 
 /// [`carries`] proves a connection takes data; this proves the two halves a case holds are one

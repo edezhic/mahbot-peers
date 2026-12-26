@@ -1,9 +1,9 @@
 //! The key file: one ML-DSA-44 signing identity and its hybrid encryption key under one storage
 //! root, at `<root>/identity.key`. Its container is this crate's own: the magic
-//! `mahbot-peer-identity`, one version byte, the signing seed, the encryption secret and the
+//! `mahbot-peer-identity`, one fixed tag byte (2), the signing seed, the encryption secret and the
 //! composite public key they must expand to. Fixed length, never rewritten: bytes after it, another
-//! version, or secrets that do not expand to the key beside them are refused. A publish is staged
-//! beside the key or in the configured temporary directory, and both the root and a separate
+//! tag, or secrets that do not expand to the key beside them are damage and refused. A publish is
+//! staged beside the key or in the configured temporary directory, and both the root and a separate
 //! temporary directory are flushed after the rename, so the key's entry is durable before the
 //! identity is returned.
 //!
@@ -33,8 +33,9 @@ const FILE_NAME: &str = "identity.key";
 /// The container's magic, which is what tells a key file from anything else.
 const MAGIC: &[u8] = b"mahbot-peer-identity";
 
-/// Any other value is refused: the file is never rewritten, so another version is not this build's.
-const VERSION: u8 = 2;
+/// The container's fixed tag, not a version field. Any other value is damage: the file is never
+/// rewritten.
+const TAG: u8 = 2;
 
 const SECRETS: usize = SEED_LEN + ENCRYPTION_SECRET_LEN;
 
@@ -147,10 +148,6 @@ pub enum Malformed {
     NotAKey {
         bytes: usize,
     },
-    /// Named as a version, not "not a key": the file is never rewritten, so the operator decides.
-    Unsupported {
-        version: u8,
-    },
     Truncated {
         bytes: usize,
     },
@@ -210,12 +207,6 @@ impl fmt::Display for KeyFileError {
                     "{} holds {bytes} bytes that this build does not read as a \
                      {KEY_FILE_BYTES}-byte mahbot-peer-identity key file; refusing rather than \
                      replacing this machine's identity",
-                    path.display()
-                ),
-                Malformed::Unsupported { version } => write!(
-                    f,
-                    "{} holds a mahbot-peer-identity key file of version {version}; this build \
-                     reads version {VERSION} and never rewrites the file",
                     path.display()
                 ),
                 Malformed::Truncated { bytes } => write!(
@@ -307,7 +298,7 @@ fn read(path: &Path) -> Result<Option<Identity>, KeyFileError> {
 fn encode(identity: &Identity) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(KEY_FILE_BYTES);
     bytes.extend_from_slice(MAGIC);
-    bytes.push(VERSION);
+    bytes.push(TAG);
     bytes.extend_from_slice(identity.seed());
     let mut secret = identity.encryption_secret();
     bytes.extend_from_slice(&secret);
@@ -321,11 +312,11 @@ fn decode(bytes: &[u8], found: usize) -> Result<Identity, Malformed> {
     let Some(rest) = bytes.strip_prefix(MAGIC) else {
         return Err(Malformed::NotAKey { bytes: found });
     };
-    let Some((version, rest)) = rest.split_first() else {
+    let Some((tag, rest)) = rest.split_first() else {
         return Err(Malformed::NotAKey { bytes: found });
     };
-    if *version != VERSION {
-        return Err(Malformed::Unsupported { version: *version });
+    if *tag != TAG {
+        return Err(Malformed::NotAKey { bytes: found });
     }
     if rest.len() < SECRETS + PUBLIC_KEY_LEN {
         return Err(Malformed::Truncated { bytes: found });

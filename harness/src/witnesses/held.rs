@@ -235,11 +235,13 @@ fn exchange_frame(projection: &[u8]) -> Vec<u8> {
 }
 
 fn answered_projection(answer: &[u8]) -> Result<&[u8], String> {
-    let Some((&version, rest)) = answer.split_first() else {
+    let Some((&placeholder, rest)) = answer.split_first() else {
         return Err("the exchange answer was empty".to_owned());
     };
-    if version != PROTOCOL_VERSION {
-        return Err(format!("the exchange answer spoke version {version}"));
+    if placeholder != 1 {
+        return Err(format!(
+            "the exchange answer wrote placeholder {placeholder}, not 1"
+        ));
     }
     let Some((length, rest)) = rest.split_first_chunk::<2>() else {
         return Err("the exchange answer carried no fact length".to_owned());

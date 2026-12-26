@@ -18,7 +18,8 @@ use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 
 use crate::identity::{Fingerprint, Identity, PublicKey};
 
-/// The peer layer's ALPN name; the version travels in the connection-level exchange, not here.
+/// The peer layer's ALPN name; the version placeholder travels in the connection-level exchange,
+/// not here.
 pub const ALPN: &[u8] = b"mahbot-peers";
 
 /// A stranger or a revoked machine; our own key arriving is a copy of the storage root.

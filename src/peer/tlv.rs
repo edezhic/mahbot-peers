@@ -223,13 +223,11 @@ impl Seen {
     }
 }
 
-/// `Version` is a stored file's fault, not a frame's: a frame's reader never produces it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FramingFault {
     Magic,
     Truncated,
-    Version { found: u8, spoken: u8 },
     Field { tag: u8, detail: String },
 }
 
@@ -253,9 +251,6 @@ impl fmt::Display for FramingFault {
                 f.write_str("it does not begin with the magic and form this build writes")
             }
             Self::Truncated => f.write_str("it stops before the byte that follows the magic"),
-            Self::Version { found, spoken } => {
-                write!(f, "the version byte is {found}; this build writes {spoken}")
-            }
             Self::Field { tag, detail } => write!(f, "its field {tag:#04x} {detail}"),
         }
     }

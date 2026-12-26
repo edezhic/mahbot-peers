@@ -3,8 +3,9 @@
 //! the one vocabulary for a pair that is not working, and every public failure answers the two
 //! independent questions `person_can_help` and `retry`; `Step` answers `person_can_help` alone,
 //! because the precise `Retry` travels beside it in every answer that carries a step, and
-//! `FramingFault` answers neither. One version: the number this build writes is read and anything
-//! else is refused, naming both, with no negotiation and no compatibility path.
+//! `FramingFault` answers neither. Every format and protocol is version one: the placeholder byte
+//! each carries is written as 1 and never read, and a thing this build cannot read is damaged or
+//! malformed rather than a different edition.
 
 use std::time::Duration;
 
@@ -46,8 +47,7 @@ pub(crate) use binding::PROTOCOL_VERSION;
 pub use budget::MAX_IN_FLIGHT_BYTES;
 
 /// A frame's opening is its magic then this byte, and an answer's magic extends its request's on
-/// purpose, so the byte is a form and not a version: the protocol's one version is
-/// `PROTOCOL_VERSION`, checked once per connection.
+/// purpose, so the byte is a form and not a version.
 pub(crate) const FORM: u8 = 1;
 
 /// A wait of nothing would read as "ask now" and turn a caller's retry into a spin, so every

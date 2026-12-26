@@ -1181,15 +1181,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             Retry::Now,
             false,
         ),
-        (
-            "a version mismatch",
-            Refusal::Version {
-                spoken: 1,
-                theirs: 2,
-            },
-            Retry::Never,
-            true,
-        ),
         ("an unpaired peer", Refusal::NotPaired, Retry::Never, true),
     ] {
         if reason.retry() != want_retry {

@@ -1214,7 +1214,7 @@ pub enum ActionError {
     /// The log refused, in the log's own words.
     Audit(AuditError),
     Rights(RightsError),
-    /// The bytes are not a frame this layer writes; a frame's refusal is the peer's build's.
+    /// The bytes are not a frame this layer writes; a frame's refusal is the sender's to mend.
     Frame {
         reason: FramingFault,
     },

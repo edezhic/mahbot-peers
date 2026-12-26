@@ -31,8 +31,8 @@ pub(crate) const PUNCH_DIAL_BUDGET: Duration = Duration::from_secs(5);
 /// The least time between two re-arms of the same pair from coordination payloads.
 pub const PUNCH_REARM: Duration = Duration::from_secs(5);
 
-/// The bytes every coordination payload opens with; the name carries no version, because the byte
-/// after it is the peer protocol's.
+/// The bytes every coordination payload opens with; the name carries no version, and the byte after
+/// it is the version placeholder.
 const MAGIC: &[u8] = b"mahbot-peers coordinate";
 
 /// The addresses one punch may dial, deduplicated and capped at `MAX_CANDIDATES`.
@@ -73,15 +73,12 @@ impl Candidates {
         Some(bytes)
     }
 
-    /// `None` for every way of not being one: another magic or version, a count of zero or past
+    /// `None` for every way of not being one: another magic, a count of zero or past
     /// `MAX_CANDIDATES`, an address that does not decode, or a byte after the last. The verdict is
     /// the whole payload's, never a prefix's.
     pub(crate) fn decode(payload: &[u8]) -> Option<Self> {
         let rest = payload.strip_prefix(MAGIC)?;
-        let (&version, rest) = rest.split_first()?;
-        if version != PROTOCOL_VERSION {
-            return None;
-        }
+        let (_, rest) = rest.split_first()?;
         let (&count, mut rest) = rest.split_first()?;
         let count = usize::from(count);
         if count == 0 || count > MAX_CANDIDATES {
@@ -105,8 +102,7 @@ pub(crate) enum Payload {
     /// A ceremony flight, and whether it can start a ceremony: only an opening is worth holding for
     /// a person who has not started yet.
     Ceremony {
-        /// Whether it is an opening. A flight of another build is offered as one: its version is
-        /// read by the ceremony.
+        /// Whether it is an opening.
         opens: bool,
     },
     Coordination(Candidates),

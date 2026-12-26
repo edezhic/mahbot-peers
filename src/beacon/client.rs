@@ -234,7 +234,6 @@ impl Session {
         else {
             return Ok(None);
         };
-        frame.require_version()?;
         match Response::decode(&frame)? {
             Response::Tunneled => Ok(Some(Tunnel {
                 connection: self.connection.clone(),
@@ -309,7 +308,6 @@ impl Session {
             Some(frame) => frame?,
             None => return Err(BeaconError::Unavailable),
         };
-        frame.require_version()?;
         let Push::Introduction { blob } = Push::decode(&frame)?;
         Introduction::open(&self.me, &blob)
     }
@@ -342,7 +340,6 @@ impl Session {
             .exchange_on(&request)
             .await
             .map_err(|error| self.unusable().unwrap_or(error))?;
-        frame.require_version()?;
         match Response::decode(&frame)? {
             Response::Refused(refusal) => Err(BeaconError::Refused(refusal)),
             response => Ok(response),

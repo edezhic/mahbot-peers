@@ -5,8 +5,7 @@
 //! share no handle; a lookup tries the epochs around its own clock. Every flight is sealed to its
 //! recipient and signed by its sender, so the beacon carries only handles and blobs. No request
 //! dials: a request rides the registration and, at `BEACON_REQUEST_TIMEOUT`, answers the last
-//! recorded fact — `Full`, `VersionMismatch` or `Unavailable`. A payload this build does not know
-//! is dropped.
+//! recorded fact — `Full` or `Unavailable`. A payload this build does not know is dropped.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -91,17 +90,11 @@ pub enum Registration {
     Idle,
     Registered,
     Renewing,
-    /// A beacon of another protocol version is not this: it answered, so it is `VersionMismatch`.
     Unreachable {
         after: Duration,
         dials: u32,
         /// The reason as text, never a decision this crate makes from.
         last: String,
-    },
-    VersionMismatch {
-        after: Duration,
-        beacon: u8,
-        spoken: u8,
     },
     /// Not `Unreachable`: the beacon answered, and a person's act is a beacon with more memory.
     Full {
@@ -119,10 +112,6 @@ impl fmt::Display for Registration {
             Self::Unreachable { dials, last, .. } => {
                 write!(f, "the beacon is not reachable ({last})")?;
                 episode(f, *dials)
-            }
-            Self::VersionMismatch { beacon, spoken, .. } => {
-                f.write_str("the beacon speaks ")?;
-                crate::beacon::version_disagreement(f, *spoken, *beacon)
             }
             Self::Full { dials, .. } => {
                 f.write_str("the beacon is full: it has no room for another machine")?;
@@ -155,11 +144,6 @@ enum Status {
         dials: u32,
         last: String,
     },
-    VersionMismatch {
-        retry_at: Instant,
-        beacon: u8,
-        spoken: u8,
-    },
     Full {
         retry_at: Instant,
         dials: u32,
@@ -180,15 +164,6 @@ impl Status {
                 after: retry_at.saturating_duration_since(now),
                 dials: *dials,
                 last: last.clone(),
-            },
-            Self::VersionMismatch {
-                retry_at,
-                beacon,
-                spoken,
-            } => Registration::VersionMismatch {
-                after: retry_at.saturating_duration_since(now),
-                beacon: *beacon,
-                spoken: *spoken,
             },
             Self::Full { retry_at, dials } => Registration::Full {
                 after: retry_at.saturating_duration_since(now),
@@ -364,7 +339,7 @@ impl Presence {
 
     /// A request rides the machine's registration and never dials a second. When the wait runs out
     /// the answer is the last fact recorded: `Full` if the last dial was answered with no room,
-    /// `VersionMismatch` if it was answered by another protocol version, `Unavailable` otherwise.
+    /// `Unavailable` otherwise.
     async fn session(&self) -> Result<Session, BeaconError> {
         self.bounded(async { Ok(self.session_wait().await) }).await
     }
@@ -387,9 +362,6 @@ impl Presence {
     fn timed_out(&self) -> BeaconError {
         match self.inner.state() {
             Status::Full { .. } => BeaconError::Full,
-            Status::VersionMismatch { beacon, spoken, .. } => {
-                BeaconError::VersionMismatch { beacon, spoken }
-            }
             _ => BeaconError::Unavailable,
         }
     }
@@ -576,8 +548,7 @@ impl TakenOpening {
     }
 
     /// Stops the drop from returning the opening to the mail: the answer flight was sent, or the
-    /// opening was refused as stale, malformed, misaddressed, of another build's version or for a
-    /// closed peer.
+    /// opening was refused as stale, malformed, misaddressed or for a closed peer.
     pub(crate) fn disarm(&mut self) {
         self.held = None;
     }
@@ -1278,18 +1249,12 @@ async fn read(inner: Arc<Inner>, run: u64) {
 }
 
 impl Inner {
-    /// A beacon of another version is `VersionMismatch`, one with no room `Full`, everything else
-    /// `Unreachable`.
+    /// One with no room is `Full`, everything else `Unreachable`.
     async fn failed_dial(&self, dials: &mut u32, error: &BeaconError, token: u64) {
         let next = dials.saturating_add(1).min(RECOVERY_DIALS);
         let wait = after(next, recheck(&self.beacon.me()));
         let retry_at = self.runtime().now() + wait;
         let state = match error {
-            BeaconError::VersionMismatch { beacon, spoken } => Status::VersionMismatch {
-                retry_at,
-                beacon: *beacon,
-                spoken: *spoken,
-            },
             BeaconError::Full => Status::Full {
                 retry_at,
                 dials: next,

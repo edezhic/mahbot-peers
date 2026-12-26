@@ -489,15 +489,15 @@ pub(crate) fn closed_message_set_refuses_unknown_kinds() -> Result<(), String> {
         let machine = sim.machine().map_err(io_error)?;
         let raw = RawClient::connect(&machine, &beacon).await?;
 
-        let unknown = Frame::new(PROTOCOL_VERSION, 0x77, Vec::new()).encode();
+        let unknown = Frame::new(0x77, Vec::new()).encode();
         expect_refusal(&raw, &unknown, Refusal::UnknownMessage).await?;
 
-        let response_kind = Frame::new(PROTOCOL_VERSION, 0x81, Vec::new()).encode();
+        let response_kind = Frame::new(0x81, Vec::new()).encode();
         expect_refusal(&raw, &response_kind, Refusal::UnknownMessage).await?;
-        let push_kind = Frame::new(PROTOCOL_VERSION, 0xC1, Vec::new()).encode();
+        let push_kind = Frame::new(0xC1, Vec::new()).encode();
         expect_refusal(&raw, &push_kind, Refusal::UnknownMessage).await?;
 
-        let wrong_length = Frame::new(PROTOCOL_VERSION, 0x02, vec![0; 33]).encode();
+        let wrong_length = Frame::new(0x02, vec![0; 33]).encode();
         expect_refusal(&raw, &wrong_length, Refusal::Malformed).await?;
 
         let handle = handle_of(&machine.fingerprint(), moment_now(&sim));
@@ -518,7 +518,13 @@ pub(crate) fn closed_message_set_refuses_unknown_kinds() -> Result<(), String> {
     })
 }
 
-pub(crate) fn version_mismatch_is_explicit() -> Result<(), String> {
+/// The same frame stamped with another placeholder byte, which the beacon never reads.
+fn with_placeholder(mut frame: Vec<u8>, placeholder: u8) -> Vec<u8> {
+    frame[0] = placeholder;
+    frame
+}
+
+pub(crate) fn a_frame_writes_version_one_and_its_placeholder_is_ignored() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
@@ -529,25 +535,30 @@ pub(crate) fn version_mismatch_is_explicit() -> Result<(), String> {
         let key = sealed_key(&machine.fingerprint(), machine.identity.public_key())
             .ok_or("the key did not seal")?;
         let register = Request::Register { handle, key };
-        let parsed = Frame::parse(&register.encode()).str_err()?;
-        let wrong = Frame::new(other, parsed.kind(), parsed.body().to_vec());
-        let frame = raw.send(&wrong.encode()).await?;
-        if frame.version() != PROTOCOL_VERSION {
+        let encoded = register.encode();
+        if encoded.first() != Some(&1) {
             return Err(format!(
-                "the refusal came under version {}, not {PROTOCOL_VERSION}",
-                frame.version()
+                "a beacon frame wrote placeholder {:?}, not 1",
+                encoded.first()
             ));
         }
+        let wrong = with_placeholder(encoded, other);
+        let frame = raw.send(&wrong).await?;
         match Response::decode(&frame).str_err()? {
-            Response::Refused(Refusal::VersionMismatch) => {}
+            Response::Registered { .. } => {}
             answered => {
                 return Err(format!(
-                    "a version-{other} request was answered {answered:?}"
+                    "a request with placeholder {other} was answered {answered:?}, not registered"
                 ));
             }
         }
 
-        let reply = Frame::new(other, 0x81, Vec::new()).encode();
+        let unknown = with_placeholder(Frame::new(0x77, Vec::new()).encode(), other);
+        expect_refusal(&raw, &unknown, Refusal::UnknownMessage).await?;
+        let malformed = with_placeholder(Frame::new(0x02, vec![0; 33]).encode(), other);
+        expect_refusal(&raw, &malformed, Refusal::Malformed).await?;
+
+        let reply = with_placeholder(Frame::new(0x81, Vec::new()).encode(), other);
         let rogue = RogueBeacon::start(&sim, beacon.identity(), Rogue::Reply(reply))?;
         let client = Beacon::new(
             machine.endpoint().str_err()?,
@@ -558,20 +569,17 @@ pub(crate) fn version_mismatch_is_explicit() -> Result<(), String> {
         );
         let session = within(&sim, BUDGET, client.connect()).await?.str_err()?;
         match within(&sim, BUDGET, session.register(handle)).await? {
-            Err(BeaconError::VersionMismatch {
-                beacon: found,
-                spoken,
-            }) if found == other && spoken == PROTOCOL_VERSION => {}
+            Err(BeaconError::Malformed) => {}
             answered => {
                 return Err(format!(
-                    "a version-{other} answer was not reported as a mismatch: {answered:?}"
+                    "a malformed beacon reply was reported as {answered:?}, not malformed"
                 ));
             }
         }
         drop(session);
 
-        // A request that waits out its timeout while the presence holds the mismatch answers the
-        // same disagreement. Wait for a retry gap longer than the request timeout so no session is
+        // A request that waits out its timeout while the presence is unreachable answers the
+        // unreachable beacon. Wait for a retry gap longer than the request timeout so no session is
         // installed while the request waits.
         let moment = crate::messages::layer_moment(sim.clock().clone());
         let presence =
@@ -579,12 +587,12 @@ pub(crate) fn version_mismatch_is_explicit() -> Result<(), String> {
         poll_until(&sim, Duration::from_secs(90), || {
             Ok(matches!(
                 presence.state(),
-                Registration::VersionMismatch {
+                Registration::Unreachable {
                     after,
-                    beacon: found,
-                    spoken,
-                } if found == other
-                    && spoken == PROTOCOL_VERSION
+                    dials,
+                    last,
+                } if dials >= 1
+                    && last.contains("malformed")
                     && after > BEACON_REQUEST_TIMEOUT + Duration::from_secs(1)
             )
             .then_some(()))
@@ -597,13 +605,9 @@ pub(crate) fn version_mismatch_is_explicit() -> Result<(), String> {
         )
         .await?;
         match refused {
-            Err(BeaconError::VersionMismatch {
-                beacon: found,
-                spoken,
-            }) if found == other && spoken == PROTOCOL_VERSION => Ok(()),
+            Err(BeaconError::Unavailable) => Ok(()),
             answered => Err(format!(
-                "a request during a version-{other} mismatch answered {answered:?}, not the \
-                 version disagreement"
+                "a request during an unreachable beacon answered {answered:?}, not unavailable"
             )),
         }
     })
@@ -1791,9 +1795,9 @@ pub(crate) fn tunnel_nothing_stored() -> Result<(), String> {
 }
 
 pub(crate) fn wire_tunnel() -> Result<(), String> {
-    if PROTOCOL_VERSION != 3 {
+    if PROTOCOL_VERSION != 1 {
         return Err(format!(
-            "the protocol speaks version {PROTOCOL_VERSION}, not 3"
+            "the protocol writes placeholder {PROTOCOL_VERSION}, not 1"
         ));
     }
     let machine = detached_identity().map_err(io_error)?;
@@ -1802,13 +1806,14 @@ pub(crate) fn wire_tunnel() -> Result<(), String> {
         from: handle_of(&machine.fingerprint(), 0),
         to: handle_of(&other.fingerprint(), 0),
     };
-    let frame = Frame::parse(&request.encode()).str_err()?;
-    if frame.version() != PROTOCOL_VERSION {
+    let encoded = request.encode();
+    if encoded.first() != Some(&1) {
         return Err(format!(
-            "a tunnel request travelled under version {}, not {PROTOCOL_VERSION}",
-            frame.version()
+            "a tunnel request wrote placeholder {:?}, not 1",
+            encoded.first()
         ));
     }
+    let frame = Frame::parse(&encoded).str_err()?;
     let decoded = Request::decode(&frame).str_err()?;
     if decoded != request {
         return Err("the tunnel request did not round-trip".to_owned());
@@ -1951,13 +1956,14 @@ async fn expect_refusal(raw: &RawClient, bytes: &[u8], expected: Refusal) -> Res
 }
 
 async fn refused(raw: &RawClient, bytes: &[u8]) -> Result<Refusal, String> {
-    let frame = raw.send(bytes).await?;
-    if frame.version() != PROTOCOL_VERSION {
+    let raw_bytes = raw.send_raw(bytes).await?;
+    if raw_bytes.first() != Some(&1) {
         return Err(format!(
-            "the refusal came under version {}, not {PROTOCOL_VERSION}",
-            frame.version()
+            "the refusal wrote placeholder {:?}, not 1",
+            raw_bytes.first()
         ));
     }
+    let frame = Frame::parse(&raw_bytes).str_err()?;
     match Response::decode(&frame).str_err()? {
         Response::Refused(refusal) => Ok(refusal),
         other => Err(format!("the beacon answered {other:?} instead of refusing")),

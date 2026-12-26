@@ -3,8 +3,8 @@
 //! A projection is `[count u8]` then one entry per granted capability:
 //! `[capability u8][status u8][remaining secs u64][assistant label]`, where a remaining of zero is
 //! no remaining wait and a label is `[len u16][bytes]`. The exchange appends the projection after
-//! the version and the binding fact; a push wraps it in `mahbot-peer-rights`, one form byte, the
-//! four-byte body length and the projection.
+//! the version placeholder and the binding fact; a push wraps it in `mahbot-peer-rights`, one form
+//! byte, the four-byte body length and the projection.
 
 use std::time::Duration;
 

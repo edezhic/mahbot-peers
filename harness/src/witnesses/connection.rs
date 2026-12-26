@@ -27,13 +27,13 @@ use crate::pairing::{LEFT_ASSISTANT, RIGHT_ASSISTANT, binding};
 use crate::runner::Runner;
 use crate::sim::{Sim, poll_until, within};
 
-use super::messages::raw_peer;
+use super::messages::raw_peer_exchange_after_answer;
 use super::peer::NOW;
 use super::rights::{label, person};
 use super::support::{
     BUDGET, StrErr, carries, counted_dial, exchange_frame, io_error, keep_findable, moment_now,
     pair, pair_both, pair_without_address, record_pair, round_trip, send_via_beacon, snapshot,
-    spawn_keeper, world,
+    spawn_keeper, unreadable_exchange, world,
 };
 
 /// The accept loop is the case's own task: the library returns the future and the caller keeps
@@ -2416,86 +2416,45 @@ pub(crate) fn nowhere_to_dial_stops_the_keeper() -> Result<(), String> {
         {
             return Err("a pair with nowhere to dial was dialled anyway".to_owned());
         }
-        // An inbound connection from another build on the pair already stopped with nowhere to
-        // dial re-opens the stop and spends the episode naming the two versions: the arrival is
-        // proof the peer is somewhere.
+        // An inbound connection whose exchange is unparseable on the pair already stopped with
+        // nowhere to dial leaves the stop in place: the arrival proves nothing about the peer.
         let accept = tokio::spawn(Arc::clone(&fresh).serve(endpoint.clone()));
-        let theirs = PROTOCOL_VERSION + 1;
-        let (_raw_endpoint, connection) = raw_peer(
+        let (_raw_endpoint, connection, _answer) = raw_peer_exchange_after_answer(
             &sim,
             &right,
             left.fingerprint(),
             left.addr(),
-            None,
-            Some(theirs),
+            &unreadable_exchange(),
+            || async { Ok(()) },
         )
         .await?;
         within(&sim, Duration::from_secs(60), connection.closed()).await?;
         accept.abort();
         let _ = accept.await;
         let (state, failure) = fresh.ensure(&endpoint, &right.fingerprint()).await;
-        let until = match &state {
-            Recovery::Exhausted {
-                until,
-                dials,
-                last:
-                    Some(ConnectFailure::Version {
-                        spoken,
-                        theirs: answered,
-                        ..
-                    }),
-            } if *spoken == PROTOCOL_VERSION && *answered == theirs && *dials == RECOVERY_DIALS => {
-                *until
-            }
-            other => {
-                return Err(format!(
-                    "an inbound version refusal on a stopped pair left it reading `{other}`, not \
-                     an episode spent naming the two versions"
-                ));
-            }
-        };
-        if failure.is_some() {
-            return Err(format!(
-                "an inbound version refusal on a stopped pair reported `{failure:?}` before its \
-                 re-check was due"
-            ));
-        }
-        sim.clock()
-            .advance(until.saturating_duration_since(sim.clock().now()))
-            .await;
-        let (state, failure) = fresh.ensure(&endpoint, &right.fingerprint()).await;
         match (&state, &failure) {
             (
-                Recovery::Exhausted {
-                    dials,
-                    last: Some(ConnectFailure::Version { .. }),
-                    ..
+                Recovery::Stopped {
+                    cause: StopCause::Nowhere,
                 },
-                Some(ConnectFailure::Version {
-                    spoken,
-                    theirs: answered,
-                    ..
-                }),
-            ) if *dials == RECOVERY_DIALS && *spoken == PROTOCOL_VERSION && *answered == theirs => {
-            }
+                Some(ConnectFailure::Nowhere { peer }),
+            ) if *peer == right.fingerprint() => {}
             other => {
                 return Err(format!(
-                    "a re-check on a pair refused for its version answered `{other:?}`, not \
-                     the same disagreement"
+                    "an inbound unreadable exchange on a stopped pair left it reading `{other:?}`, \
+                     not the stop with nowhere to dial"
                 ));
             }
         }
-        // An inbound connection from another build is refused by its version; the next dial has
-        // nowhere to go, and the episode is spent rather than paced as an ordinary failure.
+        // An inbound unreadable exchange with nowhere to dial is not an episode's failure either.
         let managed = Managed::start_without_beacon(&sim, &left, &left_store)?;
-        let theirs = PROTOCOL_VERSION + 1;
-        let (_raw_endpoint, connection) = raw_peer(
+        let (_raw_endpoint, connection, _answer) = raw_peer_exchange_after_answer(
             &sim,
             &right,
             left.fingerprint(),
             left.addr(),
-            None,
-            Some(theirs),
+            &unreadable_exchange(),
+            || async { Ok(()) },
         )
         .await?;
         within(&sim, Duration::from_secs(60), connection.closed()).await?;
@@ -2503,34 +2462,17 @@ pub(crate) fn nowhere_to_dial_stops_the_keeper() -> Result<(), String> {
             .connections
             .ensure(&managed.endpoint, &right.fingerprint())
             .await;
-        match state {
-            Recovery::Exhausted {
-                dials,
-                last:
-                    Some(ConnectFailure::Version {
-                        spoken,
-                        theirs: answered,
-                        ..
-                    }),
-                ..
-            } if spoken == PROTOCOL_VERSION && answered == theirs && dials == RECOVERY_DIALS => {}
+        match (&state, &failure) {
+            (
+                Recovery::Stopped {
+                    cause: StopCause::Nowhere,
+                },
+                Some(ConnectFailure::Nowhere { peer }),
+            ) if *peer == right.fingerprint() => {}
             other => {
                 return Err(format!(
-                    "an inbound version refusal with nowhere to dial left the pair reading \
-                     `{other}`, not an episode spent naming the two versions"
-                ));
-            }
-        }
-        match failure {
-            Some(ConnectFailure::Version {
-                spoken,
-                theirs: answered,
-                ..
-            }) if spoken == PROTOCOL_VERSION && answered == theirs => {}
-            other => {
-                return Err(format!(
-                    "an inbound version refusal with nowhere to dial reported `{other:?}`, not \
-                     the version disagreement"
+                    "an inbound unreadable exchange with nowhere to dial left the pair reading \
+                     `{other:?}`, not the stop with nowhere to dial"
                 ));
             }
         }
@@ -2884,7 +2826,7 @@ pub(crate) fn a_withdrawn_pair_is_never_retried() -> Result<(), String> {
             "the connection a trust stop closed",
         )
         .await?;
-        // A withdrawal landing while an incoming connection is in its version exchange keeps the
+        // A withdrawal landing while an incoming connection is in its opening exchange keeps the
         // connection out: no adoption, no live connection, and the pair stops as not trusted.
         let rights = left.rights()?;
         let connections = Arc::clone(&managed_left.connections);

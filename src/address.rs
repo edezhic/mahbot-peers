@@ -2,8 +2,7 @@
 //! the beacon wire: `[family][address][port]`, family 0 "no address", 4 IPv4, 6 IPv6, the port
 //! big-endian, and an IPv6 address with its flow info and scope id.
 //!
-//! Two independently versioned protocols carry these bytes (the peer protocol and the beacon's), so
-//! a change to the format touches both `PROTOCOL_VERSION` constants.
+//! Both the peer protocol and the beacon's carry these bytes.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 

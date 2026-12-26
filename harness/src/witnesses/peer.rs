@@ -13,8 +13,8 @@ use mahbot_peers::internals::peer::pair::{
 };
 use mahbot_peers::internals::peer::presence::{coordination_generation, route as route_push};
 use mahbot_peers::internals::peer::{
-    COMPARISON_SYMBOLS, Capability, Confirmation, ConnectFailure, FACT_VERSION, Issuer, Label,
-    Limits, LimitsError, MAX_LABEL_BYTES, MAX_PUSH_SENDERS, MAX_STRANGER_HELD, NotTrustedCause,
+    COMPARISON_SYMBOLS, Capability, Confirmation, ConnectFailure, Issuer, Label, Limits,
+    LimitsError, MAX_LABEL_BYTES, MAX_PUSH_SENDERS, MAX_STRANGER_HELD, NotTrustedCause,
     PROTOCOL_VERSION, Pair, Person, PersonName, Presence, RecordError, RecordMalformed,
     RecordStore, Recovery, Retry, RightsError, SENDER_PUSH_BURST, STRANGER_PUSH_BURST, StopCause,
     Timestamp, coordination_payload, held_candidates,
@@ -505,10 +505,10 @@ fn record_field(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) {
     bytes.extend_from_slice(&field(tag, body));
 }
 
-/// A version-2 record holding exactly the given fields, in order.
+/// A record holding exactly the given fields, in order, with placeholder one.
 fn record_of(fields: &[(u8, &[u8])]) -> Vec<u8> {
     let mut bytes = b"mahbot-peer-record".to_vec();
-    bytes.push(2);
+    bytes.push(1);
     for &(tag, body) in fields {
         record_field(&mut bytes, tag, body);
     }
@@ -1144,13 +1144,9 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 matches!(reason, RecordMalformed::Magic)
             }),
             (
-                "version zero",
-                {
-                    let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(0);
-                    bytes
-                },
-                |reason| matches!(reason, RecordMalformed::Version { .. }),
+                "a truncated header",
+                b"mahbot-peer-record".to_vec(),
+                |reason| matches!(reason, RecordMalformed::Magic),
             ),
             ("a body with no name", { record_of(&[]) }, |reason| {
                 matches!(reason, RecordMalformed::NoName)
@@ -1218,7 +1214,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 "a withdrawal beside a right",
                 {
                     let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(2);
+                    bytes.push(1);
                     record_field(&mut bytes, 0x01, peer.as_bytes());
                     record_field(&mut bytes, 0x02, &NOW.unix_seconds().to_be_bytes());
                     record_field(&mut bytes, 0x03, &[0]);
@@ -1238,7 +1234,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 "a last-withdrawal moment earlier than the withdrawal",
                 {
                     let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(2);
+                    bytes.push(1);
                     record_field(&mut bytes, 0x01, peer.as_bytes());
                     record_field(&mut bytes, 0x02, &NOW.unix_seconds().to_be_bytes());
                     record_field(&mut bytes, 0x03, &[0]);
@@ -1264,7 +1260,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 "a repeated address",
                 {
                     let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(2);
+                    bytes.push(1);
                     record_field(&mut bytes, 0x01, peer.as_bytes());
                     record_field(&mut bytes, 0x03, &[0]);
                     let mut list = vec![2];
@@ -1279,7 +1275,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 "an address with no moment",
                 {
                     let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(2);
+                    bytes.push(1);
                     record_field(&mut bytes, 0x01, peer.as_bytes());
                     record_field(&mut bytes, 0x03, &[0]);
                     let mut list = vec![1];
@@ -1293,7 +1289,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 "a moment for an address the record does not list",
                 {
                     let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(2);
+                    bytes.push(1);
                     record_field(&mut bytes, 0x01, peer.as_bytes());
                     record_field(&mut bytes, 0x03, &[0]);
                     let mut list = vec![1];
@@ -1313,7 +1309,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 "a disproved address still in the address list",
                 {
                     let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(2);
+                    bytes.push(1);
                     record_field(&mut bytes, 0x01, peer.as_bytes());
                     record_field(&mut bytes, 0x03, &[0]);
                     let mut list = vec![1];
@@ -1349,13 +1345,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                     "{what} was refused without naming the file: {said}"
                 ));
             }
-            let repair = match error {
-                RecordError::Malformed {
-                    reason: RecordMalformed::Version { .. },
-                    ..
-                } => "the build that wrote it opens it",
-                _ => "the repair is deleting this file",
-            };
+            let repair = "the repair is deleting this file";
             if !said.contains(repair) {
                 return Err(format!("{what} was refused without `{repair}`: {said}"));
             }
@@ -1390,24 +1380,31 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
     })
 }
 
-pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
+pub(crate) fn a_record_writes_version_one_and_damage_is_refused() -> Result<(), String> {
     block_on(async {
-        let (sim, machine, peer, _store) = recorded_pair()?;
+        let (_sim, machine, peer, _store) = recorded_pair()?;
         let storage = machine.storage();
         let written = storage.read_record(&peer.fingerprint()).map_err(io_error)?;
+        let magic = b"mahbot-peer-record".len();
+        if written.get(magic) != Some(&1) {
+            return Err(format!(
+                "the record wrote placeholder {:?}, not 1",
+                written.get(magic)
+            ));
+        }
         let path = mahbot_peers::peer::paths::record(machine.root.path(), &peer.fingerprint());
         let mut newer = written.clone();
-        newer[b"mahbot-peer-record".len()] = 3;
+        newer[magic] = 3;
         let mut stranger = written.clone();
         stranger.extend_from_slice(&[0x7f, 0x00, 0x03, 0xde, 0xad, 0xbe]);
         let mut nested = written.clone();
         let mut fact = b"mahbot-peer-binding".to_vec();
-        let other_version = FACT_VERSION.wrapping_add(1);
-        fact.push(other_version);
+        fact.push(1);
+        fact.extend_from_slice(&[0x7f, 0x00, 0x00]);
         record_field(&mut nested, 0x07, &fact);
         let mut repeated = written.clone();
         let mut fact = b"mahbot-peer-binding".to_vec();
-        fact.push(FACT_VERSION);
+        fact.push(1);
         let label_field = |bytes: &mut Vec<u8>, tag: u8, label: &[u8]| {
             let mut body = u16::try_from(label.len())
                 .expect("a label fits in u16")
@@ -1424,24 +1421,25 @@ pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
         fact.extend_from_slice(&[0x04, 0x00, 0x08]);
         fact.extend_from_slice(&NOW.unix_seconds().to_be_bytes());
         record_field(&mut repeated, 0x07, &fact);
+        let mut placeholder_claim = written.clone();
+        let mut fact = b"mahbot-peer-binding".to_vec();
+        fact.push(2);
+        label_field(&mut fact, 0x01, b"an-account");
+        label_field(&mut fact, 0x02, b"an-instance");
+        label_field(&mut fact, 0x03, b"an-assistant");
+        fact.extend_from_slice(&[0x04, 0x00, 0x08]);
+        fact.extend_from_slice(&NOW.unix_seconds().to_be_bytes());
+        record_field(&mut placeholder_claim, 0x07, &fact);
         for (what, planted, named) in [
-            (
-                "a record of another version",
-                &newer,
-                "the version byte is 3; this build writes 2".to_owned(),
-            ),
             (
                 "a record carrying a field this build does not write",
                 &stranger,
                 "field 0x7f is not a field this build reads".to_owned(),
             ),
             (
-                "a record carrying a claim of another version",
+                "a record carrying a fact with a field this build does not write",
                 &nested,
-                format!(
-                    "the embedded fact's version byte is {other_version}; this build writes \
-                     {FACT_VERSION}"
-                ),
+                "fact field 0x7f is not a field this build reads".to_owned(),
             ),
             (
                 "a record carrying a claim this build does not write",
@@ -1457,25 +1455,18 @@ pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
                 return Err(format!("{what} was loaded into the store"));
             }
             match store.reread(&peer.fingerprint()) {
-                Err(RecordError::Malformed {
-                    path: refused,
-                    reason,
-                }) => {
-                    let said = reason.to_string();
+                Err(error @ RecordError::Malformed { .. }) => {
+                    let said = error.to_string();
                     if !said.contains(named.as_str()) {
                         return Err(format!("{what} was refused as `{said}`, not `{named}`"));
                     }
-                    if what.contains("another version")
-                        && (RecordError::Malformed {
-                            path: refused.clone(),
-                            reason: reason.clone(),
-                        })
-                        .to_string()
-                        .contains("the repair is deleting this file")
-                    {
-                        return Err(format!("{what} was refused with a deletion repair: {said}"));
+                    if !said.contains("the repair is deleting this file") {
+                        return Err(format!("{what} was refused without its repair: {said}"));
                     }
-                    if refused != path {
+                    let RecordError::Malformed { path: refused, .. } = &error else {
+                        unreachable!("the pattern above matched Malformed");
+                    };
+                    if refused != &path {
                         return Err(format!(
                             "{what} was refused naming {}, not {}",
                             refused.display(),
@@ -1490,29 +1481,24 @@ pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
                 return Err(format!("the refusal of {what} rewrote the file"));
             }
         }
-        storage
-            .write_record(&peer.fingerprint(), &newer)
-            .map_err(io_error)?;
-        let runner =
-            crate::runner::Runner::bare(&sim, None, &machine, Some(pairing::binding("left")?))?;
-        let state = runner.state();
-        let shown = state
-            .peers
-            .iter()
-            .find(|paired| paired.peer == peer.fingerprint())
-            .ok_or("the machine did not open with the wrong-version record listed")?;
-        let trouble = shown
-            .trouble
-            .as_ref()
-            .ok_or("the wrong-version record was listed without its refusal")?;
-        let said = trouble.to_string();
-        if !said.contains("the version byte is 3; this build writes 2")
-            || !said.contains("the build that wrote it opens it")
-            || said.contains("the repair is deleting this file")
-        {
-            return Err(format!(
-                "the wrong-version record was reported as `{said}`, not as its version"
-            ));
+        for (what, planted) in [
+            ("a record with placeholder 3", &newer),
+            (
+                "a record whose claim wrote placeholder 2",
+                &placeholder_claim,
+            ),
+        ] {
+            storage
+                .write_record(&peer.fingerprint(), planted)
+                .map_err(io_error)?;
+            let store = machine.reopen_records()?;
+            let record = store
+                .reread(&peer.fingerprint())
+                .str_err()?
+                .ok_or_else(|| format!("{what} did not load"))?;
+            if !record.is_paired() {
+                return Err(format!("{what} loaded as unpaired"));
+            }
         }
         Ok(())
     })
@@ -2945,9 +2931,19 @@ pub(crate) fn a_sender_cannot_exceed_its_push_burst() -> Result<(), String> {
         let presence = keep_findable(&sim, &beacon, &recipient).await?;
         let sender = sim.machine().map_err(io_error)?;
         let payload = coordination_payload(&[sender.addr()]).ok_or("a candidate did not encode")?;
+        let placeholder = b"mahbot-peers coordinate".len();
+        if payload.get(placeholder) != Some(&1) {
+            return Err(format!(
+                "a coordination payload wrote placeholder {:?}, not 1",
+                payload.get(placeholder)
+            ));
+        }
+        let mut flipped = payload.clone();
+        flipped[placeholder] = PROTOCOL_VERSION.wrapping_add(1);
         let before = coordination_generation(&presence, &sender.fingerprint()).unwrap_or(0);
-        for _ in 0..=SENDER_PUSH_BURST {
-            let introduction = signed_introduction(&sender, &recipient, payload.clone())?;
+        for index in 0..=SENDER_PUSH_BURST {
+            let body = if index == 0 { &flipped } else { &payload };
+            let introduction = signed_introduction(&sender, &recipient, body.clone())?;
             route_push(&presence, introduction);
         }
         let after = coordination_generation(&presence, &sender.fingerprint()).unwrap_or(0);
@@ -3056,22 +3052,6 @@ pub(crate) fn a_replayed_pairing_opening_is_stale() -> Result<(), String> {
         let introduction = signed_introduction(&left, &right, opening)?;
         Ceremony::respond(right.identity.public_key(), &introduction, None, false, NOW)
             .map_err(|error| format!("an opening inside the window was refused: {error}"))?;
-
-        // A build from before the opening carried its moment is another version, not a malformed
-        // flight.
-        let old_version = PROTOCOL_VERSION.wrapping_sub(1);
-        let mut old = vec![old_version, 0x01, 0x00, 0x00];
-        old.extend_from_slice(&[0u8; 32]);
-        let introduction = signed_introduction(&left, &right, old)?;
-        match Ceremony::respond(right.identity.public_key(), &introduction, None, false, NOW) {
-            Err(PairError::Version { spoken, theirs })
-                if spoken == PROTOCOL_VERSION && theirs == old_version => {}
-            other => {
-                return Err(format!(
-                    "an opening of another version answered {other:?}, not a version refusal"
-                ));
-            }
-        }
         Ok(())
     })
 }
@@ -3339,71 +3319,125 @@ pub(crate) fn the_confirmation_names_the_asker_and_its_grant() -> Result<(), Str
     })
 }
 
-/// A foreign build's opening is answered as a version refusal by a responder; a pending initiator
-/// retires a foreign-version opening, and a responder drops foreign-version non-opening flights,
-/// so the real ceremony still pairs.
-pub(crate) fn a_foreign_version_opening_is_refused_as_version() -> Result<(), String> {
+/// A valid opening with another placeholder byte still parses; a flight this build cannot parse
+/// is not an opening, ends no responder's wait and leaves a pending ceremony to pair.
+pub(crate) fn a_flight_this_build_cannot_parse_is_not_an_opening() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let old_version = PROTOCOL_VERSION.wrapping_sub(1);
+        let other = PROTOCOL_VERSION.wrapping_add(1);
 
+        // A valid opening whose placeholder byte is not this build's is still parsed as an opening.
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
-        let right_presence = keep_findable(&sim, &beacon, &right).await?;
         let mut opening = initiate_opening(&left, &right, None, NOW)?;
-        opening[0] = old_version;
-        route_push(
-            &right_presence,
-            signed_introduction(&left, &right, opening)?,
-        );
-        let outcome = run_one(
-            &sim,
-            PAIRING_BUDGET,
-            &right_presence,
-            &right,
-            Opening::Respond,
+        if opening.first() != Some(&1) {
+            return Err(format!(
+                "a pairing flight wrote placeholder {:?}, not 1",
+                opening.first()
+            ));
+        }
+        opening[0] = other;
+        Ceremony::respond(
+            right.identity.public_key(),
+            &signed_introduction(&left, &right, opening)?,
+            None,
+            false,
+            NOW,
         )
-        .await?;
-        match outcome {
-            Err(PairError::Version { spoken, theirs })
-                if spoken == PROTOCOL_VERSION && theirs == old_version => {}
+        .map_err(|error| {
+            format!("a valid opening with placeholder {other} was refused: {error}")
+        })?;
+
+        // A flight this build cannot parse is not an opening.
+        let left = sim.machine().map_err(io_error)?;
+        let right = sim.machine().map_err(io_error)?;
+        let mut unparseable = initiate_opening(&left, &right, None, NOW)?;
+        unparseable[1] = 0x7f;
+        match Ceremony::respond(
+            right.identity.public_key(),
+            &signed_introduction(&left, &right, unparseable)?,
+            None,
+            false,
+            NOW,
+        ) {
+            Err(PairError::Malformed(_)) => {}
             other => {
                 return Err(format!(
-                    "a responder answered a foreign-version opening as {other:?}"
+                    "a flight this build cannot parse answered {other:?}, not a malformed refusal"
                 ));
             }
         }
 
+        // An unparseable opening is not an opening: the responder waits out its bounded wait.
+        let left = sim.machine().map_err(io_error)?;
+        let right = sim.machine().map_err(io_error)?;
+        let right_presence = keep_findable(&sim, &beacon, &right).await?;
+        let mut unparseable = initiate_opening(&left, &right, None, NOW)?;
+        unparseable[1] = 0x7f;
+        route_push(
+            &right_presence,
+            signed_introduction(&left, &right, unparseable)?,
+        );
+        let store = right.records();
+        let moment = FixedMoment(NOW);
+        let outcome = within_by(
+            &sim,
+            PAIR_OPENING_WAIT + Duration::from_secs(10),
+            Duration::from_secs(10),
+            pair::run(
+                &right_presence,
+                &right.identity,
+                Opening::Respond,
+                &store,
+                &moment,
+                Shown::accepting(),
+                write_grants,
+            ),
+        )
+        .await?;
+        match outcome {
+            Err(PairError::OpeningTimeout { after }) if after == PAIR_OPENING_WAIT => {}
+            other => {
+                return Err(format!(
+                    "an unparseable flight ended the responder's wait as {other:?}, not an \
+                     opening timeout"
+                ));
+            }
+        }
+
+        // A pending ceremony pairs around an unparseable commitment flight.
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
         let left_presence = keep_findable(&sim, &beacon, &left).await?;
         let right_presence = keep_findable(&sim, &beacon, &right).await?;
-        let mut opening = initiate_opening(&right, &left, None, NOW)?;
-        opening[0] = old_version;
-        route_push(&left_presence, signed_introduction(&right, &left, opening)?);
+        let mut unparseable = initiate_opening(&right, &left, None, NOW)?;
+        unparseable[1] = 0x7f;
+        route_push(
+            &left_presence,
+            signed_introduction(&right, &left, unparseable)?,
+        );
         let (left_outcome, right_outcome) =
             run_both(&sim, &left, &right, &left_presence, &right_presence).await?;
         if !matches!(left_outcome, Ok(Outcome::Paired { .. }))
             || !matches!(right_outcome, Ok(Outcome::Paired { .. }))
         {
             return Err(format!(
-                "a foreign-version commitment ended a pending ceremony: {left_outcome:?} / \
+                "an unparseable commitment ended a pending ceremony: {left_outcome:?} / \
                  {right_outcome:?}"
             ));
         }
 
-        // A foreign build's answer, nonce and confirmation are not openings: the responder drops
-        // them instead of ending its wait with a version refusal.
+        // Unparseable answer, nonce and confirmation flights are not openings: the responder drops
+        // them and the real ceremony still pairs.
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
         let left_presence = keep_findable(&sim, &beacon, &left).await?;
         let right_presence = keep_findable(&sim, &beacon, &right).await?;
-        for (kind, body_len) in [(0x02u8, 64usize), (0x03, 32), (0x04, 33)] {
-            let mut foreign = vec![old_version, kind, 0x00, 0x00];
-            foreign.resize(4 + body_len, 0);
+        for kind in [0x02u8, 0x03, 0x04] {
+            let unparseable = vec![PROTOCOL_VERSION, kind, 0x00, 0x00];
             route_push(
                 &right_presence,
-                signed_introduction(&left, &right, foreign)?,
+                signed_introduction(&left, &right, unparseable)?,
             );
         }
         let (left_outcome, right_outcome) =
@@ -3412,7 +3446,7 @@ pub(crate) fn a_foreign_version_opening_is_refused_as_version() -> Result<(), St
             || !matches!(right_outcome, Ok(Outcome::Paired { .. }))
         {
             return Err(format!(
-                "a foreign-version non-opening flight ended the responder's wait: \
+                "an unparseable non-opening flight ended the responder's wait: \
                  {left_outcome:?} / {right_outcome:?}"
             ));
         }

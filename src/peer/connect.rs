@@ -9,11 +9,10 @@
 //!
 //! An address is written to the record only when a handshake proved it or a successful pairing
 //! reported it as the far side's hint — never any other claim, and a tunnelled connection writes
-//! none; a connection is adopted only after the peer's version is read
-//! and the pair's record still vouches for it at the adoption moment, and another build or a
-//! withdrawn trust is refused, never adopted. The tunnel is a fallback: it never
-//! outranks a live direct connection, is never converted into one, and ends with the pair's
-//! connection so the beacon frees the pair's slot.
+//! none; a connection is adopted only after the opening exchange is read and the pair's record
+//! still vouches for it at the adoption moment, and a withdrawn trust is refused, never adopted.
+//! The tunnel is a fallback: it never outranks a live direct connection, is never converted into
+//! one, and ends with the pair's connection so the beacon frees the pair's slot.
 
 // The manager's reading surface — the vanish bound, what a connection carried, the keeper's watch —
 // is what the rig reaches through `internals`; a default build runs none of it.
@@ -47,13 +46,13 @@ use crate::peer::stream::{self, either};
 use crate::peer::traverse::{self, Candidates, PUNCH_DIAL_BUDGET, PUNCH_REARM, PUNCH_WINDOW};
 use crate::peer::tunnel::{self, Tunnelled};
 use crate::peer::wake::Gate;
-use crate::peer::{Act, Entry, Fact, Moment, PROTOCOL_VERSION};
+use crate::peer::{Fact, Moment};
 use crate::tls::PeerPolicy;
 
 /// How long one dial or one handshake may take before it is reported as no path.
 pub(crate) const DEFAULT_CONNECT_BUDGET: Duration = Duration::from_secs(10);
 
-/// The least time an accepted connection's version exchange is given, whatever the handshake and
+/// The least time an accepted connection's opening exchange is given, whatever the handshake and
 /// the record read before it cost: what is left of the budget is floored here rather than spent to
 /// zero, and the floor bounds this machine's own spend only.
 const EXCHANGE_FLOOR: Duration = Duration::from_secs(2);
@@ -65,7 +64,7 @@ const _: () =
 
 /// The longest one dial can take before it answers: the stages are the module's order, and the
 /// paths through the last of them are alternatives rather than additions. A failed direct attempt
-/// cannot eat the fallback's budget and the fallback cannot extend the direct attempt; the version
+/// cannot eat the fallback's budget and the fallback cannot extend the direct attempt; the opening
 /// exchange is added once per stage that can complete one, and a set dialled together runs its
 /// exchanges concurrently under one budget. The two direct budgets are the fresh address set and
 /// the stale one, dialled in turn.
@@ -845,8 +844,7 @@ impl Connections {
         self.projection_sends.load(Ordering::SeqCst)
     }
 
-    /// The last refusal this pair met, kept after a connection comes up — except a version refusal,
-    /// which [`Watched::reached`] clears once the pair reaches this build's version.
+    /// The last refusal this pair met, kept after a connection comes up.
     pub(crate) fn last_failure(&self, peer: &PeerId) -> Option<ConnectFailure> {
         self.retry()
             .get(peer)
@@ -1068,8 +1066,8 @@ impl Connections {
         Arc::clone(arrivals.entry(*peer).or_default())
     }
 
-    /// A live connection at this build's version was adopted for `peer`: every request waiting on
-    /// reachability wakes, without touching the recovery state or its pace.
+    /// A live connection was adopted for `peer`: every request waiting on reachability wakes,
+    /// without touching the recovery state or its pace.
     fn arrived(&self, peer: &PeerId) {
         self.arrival(peer).open();
     }
@@ -1259,8 +1257,8 @@ impl Connections {
                 }
             }
         };
-        // An adoption refusal is the record's decision, not a network fact: no version or wrong-key
-        // answer outranks it.
+        // An adoption refusal is the record's decision, not a network fact: no wrong-key answer
+        // outranks it.
         if let Err(failure) = &answer
             && adoption_refused(failure)
         {
@@ -1273,13 +1271,6 @@ impl Connections {
         if let Some(failure) = wrong_key(peer, &attempt.tried) {
             self.forget_wrong_keys(peer, &attempt.tried);
             return Err(failure);
-        }
-        // A version refusal outranks a network answer, and only when the dial reached nothing.
-        if answer.is_err()
-            && !matches!(&answer, Err(ConnectFailure::Carried))
-            && let Some(theirs) = attempt.version
-        {
-            return Err(self.spend_version(peer, theirs));
         }
         answer
     }
@@ -1493,10 +1484,6 @@ impl Connections {
         failure: ConnectFailure,
         attempt: &mut Dialled,
     ) -> Result<Connection, ConnectFailure> {
-        // The beacon is a different build: asking it to carry the pair cannot change that.
-        if matches!(failure, ConnectFailure::BeaconVersion { .. }) {
-            return Err(failure);
-        }
         // An accept may have connected the pair while the punch was failing, and the tunnel is not
         // needed.
         if let Some(connection) = self.live(peer) {
@@ -1517,7 +1504,7 @@ impl Connections {
         )
         .await
         {
-            Ok(tunnelled) => self.here_tunnelled(peer, tunnelled, attempt).await,
+            Ok(tunnelled) => self.here_tunnelled(peer, tunnelled).await,
             // The addresses the direct attempt tried are named before the beacon's own words.
             Err(tunnel::Unavailable::Beacon(detail)) => Err(ConnectFailure::BeaconUnreachable {
                 peer: *peer,
@@ -1527,13 +1514,6 @@ impl Connections {
                 peer: *peer,
                 cause: cause(&attempt.tried, &detail),
             }),
-            Err(tunnel::Unavailable::BeaconVersion { beacon, spoken }) => {
-                Err(ConnectFailure::BeaconVersion {
-                    peer: *peer,
-                    spoken,
-                    theirs: beacon,
-                })
-            }
             Err(tunnel::Unavailable::Refused(reason)) => Err(ConnectFailure::TunnelRefused {
                 peer: *peer,
                 reason,
@@ -1544,7 +1524,7 @@ impl Connections {
 
     /// Adopt every connection a set of dials completed, and answer the pair's one connection. Every
     /// connection one of them completes is handed back rather than dropped, and each reached
-    /// connection runs its own version exchange concurrently under one budget, so a set that
+    /// connection runs its own opening exchange concurrently under one budget, so a set that
     /// answers and then says nothing costs one budget.
     async fn adopt_all(
         &self,
@@ -1564,7 +1544,6 @@ impl Connections {
                 })
             })
             .collect();
-        let mut versions = Vec::new();
         let mut refusal: Option<ConnectFailure> = None;
         for (address, connection, greeting) in traverse::join_all(exchanges).await {
             if let Some(refused) = &refusal {
@@ -1578,28 +1557,13 @@ impl Connections {
                         refusal = Some(refused);
                     }
                 }
-                binding::Greeting::Version { theirs } => {
-                    versions.push((address, connection, theirs));
-                }
                 binding::Greeting::Unfinished => {
                     note(&mut attempt.tried, address, AddressError::Unfinished);
                 }
             }
         }
         if let Some(refused) = refusal {
-            for (_, connection, _) in versions {
-                connection.close(0u32.into(), record_cause(&refused));
-            }
             return Err(refused);
-        }
-        if let Some(&(_, _, theirs)) = versions.first() {
-            // The row is written before the closes it records.
-            self.note_version(peer, theirs, attempt);
-            let now = self.moment.now();
-            for (address, connection, _) in versions {
-                connection.close(0u32.into(), VERSION_CAUSE.as_bytes());
-                let _ = self.store.forget_address(peer, address, now);
-            }
         }
         // A dial the tie-break dropped is not the answer when the pair holds one.
         let live = self.live(peer);
@@ -1674,8 +1638,7 @@ impl Connections {
         Ok(())
     }
 
-    /// Read the peer's version and apply the connection level's one rule to it: another build is
-    /// refused, never adopted.
+    /// Run the opening exchange with the peer; a greeting this build cannot read is not adopted.
     async fn agreed(
         &self,
         peer: &PeerId,
@@ -1689,7 +1652,7 @@ impl Connections {
                 .unwrap_or_else(Projection::empty)
         };
         let _exchanging = Exchanging::new(&self.exchanges);
-        match binding::exchange(
+        let greeting = binding::exchange(
             connection,
             self.local_fact(peer),
             projection,
@@ -1697,14 +1660,11 @@ impl Connections {
             budget,
             &*self.runtime,
         )
-        .await
-        {
-            binding::Greeting::Unfinished => {
-                connection.close(0u32.into(), UNFINISHED_CAUSE.as_bytes());
-                binding::Greeting::Unfinished
-            }
-            greeting => greeting,
+        .await;
+        if matches!(&greeting, binding::Greeting::Unfinished) {
+            connection.close(0u32.into(), UNFINISHED_CAUSE.as_bytes());
         }
+        greeting
     }
 
     /// Adopt a connection carried by the beacon, from either side of the tunnel. The record is read
@@ -1713,7 +1673,6 @@ impl Connections {
         &self,
         peer: &Fingerprint,
         tunnelled: Tunnelled,
-        attempt: &mut Dialled,
     ) -> Result<Connection, ConnectFailure> {
         let started_by = self.preferred_starter(peer);
         let Tunnelled {
@@ -1727,19 +1686,12 @@ impl Connections {
             link.close(TUNNEL_CLOSED_CAUSE);
             return Err(refused);
         }
-        // The version is read before adoption, as on a direct connection.
+        // The opening exchange is read before adoption, as on a direct connection.
         let binding::Exchanged { fact, theirs, ours } = match self
             .agreed(peer, &connection, started_by, binding::EXCHANGE_BUDGET)
             .await
         {
             binding::Greeting::Fact(exchanged) => exchanged,
-            binding::Greeting::Version { theirs } => {
-                // The dial spends the episode once, whichever stage met another build.
-                self.note_version(peer, theirs, attempt);
-                connection.close(0u32.into(), VERSION_CAUSE.as_bytes());
-                link.close(TUNNEL_CLOSED_CAUSE);
-                return Err(version_failure(peer, theirs));
-            }
             // Nothing was read, so nothing is assumed: a peer that does not answer the exchange is
             // not adopted.
             binding::Greeting::Unfinished => {
@@ -1824,20 +1776,14 @@ impl Connections {
             connection.close(0u32.into(), record_cause(&failure));
             return;
         }
-        // The version is read before adoption, as on a dial, under what the handshake and the
-        // record read left of the budget.
+        // The opening exchange is read before adoption, as on a dial, under what the handshake and
+        // the record read left of the budget.
         let left = DEFAULT_CONNECT_BUDGET
             .saturating_sub(self.runtime.now().saturating_duration_since(started))
             .clamp(EXCHANGE_FLOOR, binding::EXCHANGE_BUDGET);
         let binding::Exchanged { fact, theirs, ours } =
             match self.agreed(&peer, &connection, Started::There, left).await {
                 binding::Greeting::Fact(exchanged) => exchanged,
-                binding::Greeting::Version { theirs } => {
-                    // The row is written before the close it records.
-                    self.refuse_arrival(&peer, theirs);
-                    connection.close(0u32.into(), VERSION_CAUSE.as_bytes());
-                    return;
-                }
                 binding::Greeting::Unfinished => return,
             };
         // The tie-break runs before the address write: the write is a hint that would outlive a
@@ -1965,14 +1911,7 @@ impl Connections {
                 self.watch(peer, &connection, &watch).await;
                 continue;
             }
-            if !record_fault
-                && !self.somewhere_to_dial(peer, endpoint)
-                && self
-                    .retry()
-                    .get(peer)
-                    .and_then(Watched::version_instead_of_nowhere)
-                    .is_none()
-            {
+            if !record_fault && !self.somewhere_to_dial(peer, endpoint) {
                 // Nothing to dial and nothing that could tell this machine where the peer is: the
                 // pair stops.
                 self.transition(*peer, |state| state.stop(StopCause::Nowhere));
@@ -2147,20 +2086,14 @@ impl Connections {
                 // The pair came up while this dial was being judged: nothing is counted against it.
                 watched.state.adopted();
             } else if matches!(failure, ConnectFailure::Nowhere { .. }) {
-                // Nowhere to dial is configuration, not a network state: it is the one stop a
-                // version refusal can replace.
-                if let Some(version) = watched.version_instead_of_nowhere() {
-                    // The pair is down for a build disagreement: the episode is spent and the slow
-                    // re-check paces the next dial.
-                    watched.spent(now, version, self.recheck);
-                } else if !matches!(watched.state, Recovery::Stopped { .. }) {
+                // Nowhere to dial is configuration, not a network state.
+                if !matches!(watched.state, Recovery::Stopped { .. }) {
                     watched.state.stop(StopCause::Nowhere);
                 }
             } else if matches!(failure, ConnectFailure::Carried) {
                 // The beacon already carries this pair: a status, not a failed dial.
                 watched.already_carried(now);
-            } else if !matches!(failure, ConnectFailure::Version { .. }) {
-                // A version refusal already spent the episode where the number was read.
+            } else {
                 watched.failed(now, failure.clone(), self.recheck);
             }
         });
@@ -2809,55 +2742,6 @@ impl Connections {
         }
     }
 
-    /// Keep the first number another build spoke in this dial and write its row.
-    fn note_version(&self, peer: &PeerId, theirs: u8, attempt: &mut Dialled) {
-        if attempt.version.is_none() {
-            attempt.version = Some(theirs);
-            self.record_version(peer, theirs);
-        }
-    }
-
-    /// Refuse a connection that arrived from a machine answering with another build: write the row
-    /// and record the failure; the caller closes it.
-    fn refuse_arrival(&self, peer: &PeerId, theirs: u8) {
-        self.record_version(peer, theirs);
-        if self.live(peer).is_some() {
-            return;
-        }
-        let failure = version_failure(peer, theirs);
-        let now = self.runtime.now();
-        self.adjust(*peer, now, |watched| {
-            watched.noted(now, failure, self.recheck);
-        });
-    }
-
-    /// Write the one `Act::VersionRefused` row this disagreement is recorded with.
-    fn record_version(&self, peer: &PeerId, theirs: u8) {
-        let at = self.moment.now();
-        if let Some(rights) = self.attached_rights() {
-            let _ = rights.audit().append(&Entry {
-                at,
-                act: Act::VersionRefused {
-                    peer: *peer,
-                    spoken: PROTOCOL_VERSION,
-                    theirs,
-                },
-            });
-        }
-    }
-
-    /// Spend the pair's episode on a version refusal, unless it holds a connection.
-    fn spend_version(&self, peer: &PeerId, theirs: u8) -> ConnectFailure {
-        let failure = version_failure(peer, theirs);
-        if self.live(peer).is_none() {
-            let now = self.runtime.now();
-            self.adjust(*peer, now, |watched| {
-                watched.spent(now, failure.clone(), self.recheck);
-            });
-        }
-        failure
-    }
-
     /// Close the pair's live connection so the keeper dials again.
     pub fn disconnect(&self, peer: &PeerId) -> bool {
         self.close_live(peer, |_| true)
@@ -3020,7 +2904,6 @@ impl Connections {
             let answer = (live.connection.clone(), true);
             pairs.insert(peer, live);
             drop(pairs);
-            self.reached(&peer);
             self.arrived(&peer);
             return Ok(Some(answer));
         };
@@ -3069,19 +2952,10 @@ impl Connections {
         let answer = (kept.connection.clone(), keep_new);
         pairs.insert(peer, kept);
         drop(pairs);
-        self.reached(&peer);
         if keep_new {
             self.arrived(&peer);
         }
         Ok(Some(answer))
-    }
-
-    /// The pair's own connection was adopted at this build's version, which disproves a version
-    /// refusal on file.
-    fn reached(&self, peer: &PeerId) {
-        if let Some(watched) = self.retry().get_mut(peer) {
-            watched.reached();
-        }
     }
 
     fn pairs(&self) -> MutexGuard<'_, BTreeMap<PeerId, Live>> {
@@ -3131,8 +3005,7 @@ struct Watched {
     last_dial: Option<Instant>,
     stalls: u32,
     /// The last refusal this pair met — by a dial, or by a tunnel the beacon ended — kept even when
-    /// a connection comes up; [`Watched::reached`] clears a version refusal once the pair reaches
-    /// this build's version.
+    /// a connection comes up.
     last: Option<ConnectFailure>,
     /// When anything last asked about this pair; the entry is released after [`RECOVERY_FORGET`].
     touched: Instant,
@@ -3188,48 +3061,6 @@ impl Watched {
     fn failed(&mut self, now: Instant, failure: ConnectFailure, recheck: Duration) {
         self.judged(now, &failure);
         self.state.failed(now, failure, recheck);
-    }
-
-    /// A version refusal spends the episode at once.
-    fn spent(&mut self, now: Instant, failure: ConnectFailure, recheck: Duration) {
-        self.judged(now, &failure);
-        self.state.spent(now, failure, recheck);
-    }
-
-    /// A version refusal met by a connection that arrived: the fact a product is shown. A pair
-    /// stopped with nowhere to dial is re-opened first — the arrival is proof the peer is
-    /// somewhere, which is what the stop waits for — and its episode spent naming the refusal.
-    fn noted(&mut self, now: Instant, failure: ConnectFailure, recheck: Duration) {
-        if matches!(
-            self.state,
-            Recovery::Stopped {
-                cause: StopCause::Nowhere
-            }
-        ) {
-            self.state.located(now);
-            self.spent(now, failure, recheck);
-        } else {
-            self.touched = now;
-            self.last = Some(failure);
-        }
-    }
-
-    /// The pair was reached at this build's version, which is what a version refusal on file is
-    /// disproved by.
-    fn reached(&mut self) {
-        if matches!(self.last, Some(ConnectFailure::Version { .. })) {
-            self.last = None;
-            self.state.reached();
-        }
-    }
-
-    /// The version refusal that keeps a pair with nowhere to dial from being the configuration's
-    /// fault.
-    fn version_instead_of_nowhere(&self) -> Option<ConnectFailure> {
-        match &self.last {
-            Some(failure @ ConnectFailure::Version { .. }) => Some(failure.clone()),
-            _ => None,
-        }
     }
 
     /// What every judged failure records whatever it does to the episode: the pair was asked about.
@@ -3290,8 +3121,7 @@ impl Watched {
     /// The episode starts over because a keeper took its place, whether or not the pair had one
     /// before and whether or not a non-keeper dial is in flight. The recovery state restarts
     /// (clearing its own `last`), and the stall run and stop check reset. `Watched.last` is kept
-    /// on purpose: it is the pair's last refusal, read by [`Watched::version_instead_of_nowhere`]
-    /// and [`Connections::last_failure`].
+    /// on purpose: it is the pair's last refusal, read by [`Connections::last_failure`].
     fn restart(&mut self, now: Instant) {
         self.touched = now;
         self.stalls = 0;
@@ -3535,11 +3365,8 @@ pub(crate) const MACHINE_GONE_CAUSE: &str = "the machine stopped";
 /// What a connection is closed with when a person withdrew this machine's trust in the pair.
 const TRUST_WITHDRAWN_CAUSE: &str = "this machine's trust in the pair is withdrawn";
 
-/// What a connection that answered with another version of the peer protocol is closed with.
-const VERSION_CAUSE: &str = "the connection speaks another version of this protocol";
-
-/// What a connection whose peer did not finish the version exchange is closed with.
-const UNFINISHED_CAUSE: &str = "the peer did not answer the version exchange";
+/// What a connection whose peer did not finish the opening exchange is closed with.
+const UNFINISHED_CAUSE: &str = "the peer did not answer the opening exchange";
 
 /// What a connection is closed with when this machine could not read the peer's record just now.
 const DEFERRED_CAUSE: &str = "this machine could not read the peer's record just now";
@@ -3586,11 +3413,6 @@ fn beacon_failure(
     error: &BeaconError,
 ) -> ConnectFailure {
     match error {
-        BeaconError::VersionMismatch { beacon, spoken } => ConnectFailure::BeaconVersion {
-            peer,
-            spoken: *spoken,
-            theirs: *beacon,
-        },
         BeaconError::Full => ConnectFailure::BeaconFull {
             peer,
             cause: cause(tried, &error.to_string()),
@@ -3619,9 +3441,6 @@ struct Dialled {
     tried: Vec<(SocketAddr, AddressError)>,
     /// Whether a handshake completed at any of them.
     completed: bool,
-    /// The number the first connection of another build spoke, which is the refusal the dial
-    /// answers with.
-    version: Option<u8>,
 }
 
 /// One read of the record, split the way a dial's stages use it.
@@ -3676,15 +3495,6 @@ fn local_address(endpoint: &Endpoint) -> Option<SocketAddr> {
         .local_addr()
         .ok()
         .filter(|address| !address.ip().is_unspecified())
-}
-
-/// The refusal a connection from another build answers with.
-fn version_failure(peer: &PeerId, theirs: u8) -> ConnectFailure {
-    ConnectFailure::Version {
-        peer: *peer,
-        spoken: PROTOCOL_VERSION,
-        theirs,
-    }
 }
 
 /// The refusal a punch answers when it has nothing to dial: the beacon had no address for the peer
@@ -3758,8 +3568,8 @@ fn punch_cause(
     completed: bool,
     introduced: Option<&Result<(), BeaconError>>,
 ) -> String {
-    // A handshake that completed and left no version read is the sharpest fact of the three, and it
-    // is named first.
+    // A handshake that completed and left no exchange answer is the sharpest fact of the three, and
+    // it is named first.
     let mut text = if let Some((_, error)) = tried
         .iter()
         .find(|(_, error)| matches!(error, AddressError::Unfinished))
@@ -3807,7 +3617,7 @@ pub(crate) enum AddressError {
     Open(String),
     Handshake(String),
     TimedOut,
-    /// A handshake completed and the peer did not answer the version exchange.
+    /// A handshake completed and the peer did not answer the opening exchange.
     Unfinished,
     NoIdentity,
     WrongPeer {

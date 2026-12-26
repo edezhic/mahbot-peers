@@ -1892,9 +1892,15 @@ pub(crate) fn the_audit_repairs_a_torn_header() -> Result<(), String> {
         if !entries.iter().any(|entry| entry.at == at) {
             return Err("the entry appended after the repair is not in the log".to_owned());
         }
+        let placeholder_at = b"mahbot-peer-audit".len();
+        if header.get(placeholder_at) != Some(&1) {
+            return Err(format!(
+                "the log's header wrote placeholder {:?}, not 1",
+                header.get(placeholder_at)
+            ));
+        }
         let mut wrong = header.clone();
-        let version_at = b"mahbot-peer-audit".len();
-        if let Some(byte) = wrong.get_mut(version_at) {
+        if let Some(byte) = wrong.get_mut(placeholder_at) {
             *byte = byte.wrapping_add(1);
         } else {
             return Err("the log's header is shorter than its magic".to_owned());
@@ -1902,56 +1908,50 @@ pub(crate) fn the_audit_repairs_a_torn_header() -> Result<(), String> {
         storage.write_audit(&wrong).map_err(io_error)?;
         let wrong_log = storage.audit().str_err()?;
         let reports = mahbot_peers::internals::peer::audit::damage(&wrong_log);
-        let (path, found, detail) = match reports.as_slice() {
-            [error @ AuditError::Version { path, found }] => (path, *found, error.to_string()),
-            other => {
-                return Err(format!(
-                    "a log of another version was reported as `{other:?}`, not as that version"
-                ));
-            }
-        };
-        if path.file_name().and_then(|name| name.to_str()) != Some("audit.log") {
+        if !reports.is_empty() {
             return Err(format!(
-                "a log of another version was refused without naming its path: {}",
-                path.display()
-            ));
-        }
-        if found != 4
-            || !detail.contains("the version byte is 4; this build writes 3")
-            || !detail.contains("the build that wrote it opens it")
-            || detail.contains("deleting this file")
-        {
-            return Err(format!(
-                "a log of another version was refused as `{detail}`, not as that version"
+                "a log with another placeholder byte was reported as `{reports:?}`, not undamaged"
             ));
         }
         if storage.read_audit().map_err(io_error)? != wrong {
-            return Err("the log of another version was rewritten".to_owned());
+            return Err("reading the log with another placeholder byte rewrote it".to_owned());
         }
         let mut short = b"mahbot-peer-audit".to_vec();
-        short.push(wrong[version_at]);
+        short.push(wrong[placeholder_at]);
         storage.write_audit(&short).map_err(io_error)?;
         let short_log = storage.audit().str_err()?;
         let reports = mahbot_peers::internals::peer::audit::damage(&short_log);
         match reports.as_slice() {
-            [error @ AuditError::Version { found, .. }] => {
-                let detail = error.to_string();
-                if *found != 4 || !detail.contains("the version byte is 4; this build writes 3") {
+            [error @ AuditError::Malformed { path, detail }] => {
+                if path.file_name().and_then(|name| name.to_str()) != Some("audit.log") {
                     return Err(format!(
-                        "a short header of another version was refused as `{detail}`, not as that \
-                         version"
+                        "a short header was refused without naming its path: {}",
+                        path.display()
+                    ));
+                }
+                if !detail.contains("shorter than the log's header and is not its start") {
+                    return Err(format!(
+                        "a short header was refused as `{detail}`, not as a header short of its \
+                         start"
+                    ));
+                }
+                if !error
+                    .to_string()
+                    .contains("the repair is deleting this file")
+                {
+                    return Err(format!(
+                        "a short header was refused without its deletion repair: {error}"
                     ));
                 }
             }
             other => {
                 return Err(format!(
-                    "a short header of another version was reported as `{other:?}`, not as that \
-                     version"
+                    "a short header was reported as `{other:?}`, not as malformed"
                 ));
             }
         }
         if storage.read_audit().map_err(io_error)? != short {
-            return Err("the short header of another version was rewritten".to_owned());
+            return Err("the short header was rewritten".to_owned());
         }
         storage.write_audit(b"garbage").map_err(io_error)?;
         let garbage_log = storage.audit().str_err()?;
@@ -2094,7 +2094,7 @@ pub(crate) fn an_audit_entry_this_build_does_not_write_is_refused() -> Result<()
     })
 }
 
-/// The log's fixed header: the magic, the version byte, the generation, the two gave-way
+/// The log's fixed header: the magic, the placeholder byte, the generation, the two gave-way
 /// counters, the two part budgets and the reserved bytes.
 pub(super) const AUDIT_HEADER: usize = mahbot_peers::internals::peer::audit::HEADER_LEN;
 

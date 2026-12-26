@@ -1,7 +1,7 @@
 //! The durable action memory: one append-only journal per peer under `actions/`, named
 //! `<64 hex>.actions`.
 //!
-//! `mahbot-peer-actions`, one version byte, an eight-byte generation, then
+//! `mahbot-peer-actions`, the version placeholder byte, an eight-byte generation, then
 //! `[tag][len u16 big-endian][body]` records: `0x01` an executed identifier and `0x02` an unknown
 //! mark, each a field list of `0x01` the identifier (16 bytes) and `0x02` the moment (8, seconds),
 //! `0x03` a released identifier, and `0x04` a cut dropping every entry before a moment. Appending
@@ -10,8 +10,8 @@
 //! reader tells a rewrite from an append. One peer's memory holds at most [`MAX_EXECUTED`] executed
 //! identifiers and [`MAX_UNKNOWN`] unknown marks, and a trailing incomplete record is a torn
 //! append that the next write cuts. At most [`MAX_CACHED_MEMORIES`] peers' memories stay decoded
-//! in process. Any other version or an unknown tag is refused, and one lock file per peer is held
-//! over the read-modify-append. A rewrite flushes its temporary file before the rename, then
+//! in process. An unknown tag is refused, and one lock file per peer is held over the
+//! read-modify-append. A rewrite flushes its temporary file before the rename, then
 //! `actions/` after it and, when the temporary was staged in the configured temporary directory,
 //! that directory too.
 
@@ -37,7 +37,8 @@ const NAME: &str = "actions";
 
 const MAGIC: &[u8] = b"mahbot-peer-actions";
 
-const VERSION: u8 = 2;
+/// Version one: the placeholder byte the header carries, written and never read.
+const VERSION: u8 = 1;
 
 const GENERATION_BYTES: usize = 8;
 
@@ -596,13 +597,7 @@ fn header(bytes: &[u8]) -> Result<u64, ActionMalformed> {
     let rest = bytes
         .strip_prefix(MAGIC)
         .ok_or(framing(FramingFault::Magic))?;
-    let (&version, rest) = rest.split_first().ok_or(framing(FramingFault::Truncated))?;
-    if version != VERSION {
-        return Err(framing(FramingFault::Version {
-            found: version,
-            spoken: VERSION,
-        }));
-    }
+    let (_, rest) = rest.split_first().ok_or(framing(FramingFault::Truncated))?;
     let generation = rest
         .get(..GENERATION_BYTES)
         .ok_or(framing(FramingFault::Truncated))?;

@@ -449,9 +449,9 @@ const WITNESSES: &[Witness] = &[
         beacon::closed_message_set_refuses_unknown_kinds
     ),
     witness!(
-        "version_mismatch_is_explicit",
-        ["library.beacon.wire_version"],
-        beacon::version_mismatch_is_explicit
+        "a_frame_writes_version_one_and_its_placeholder_is_ignored",
+        ["library.beacon.wire_placeholder"],
+        beacon::a_frame_writes_version_one_and_its_placeholder_is_ignored
     ),
     witness!(
         "wire_tunnel",
@@ -663,9 +663,9 @@ const WITNESSES: &[Witness] = &[
         peer::peer_record_refuses_garbage
     ),
     witness!(
-        "a_record_of_another_version_is_refused",
-        ["library.peer.record.version"],
-        peer::a_record_of_another_version_is_refused
+        "a_record_writes_version_one_and_damage_is_refused",
+        ["library.peer.record.damage"],
+        peer::a_record_writes_version_one_and_damage_is_refused
     ),
     witness!(
         "peer_record_never_unpairs",
@@ -1100,9 +1100,9 @@ const WITNESSES: &[Witness] = &[
         binding::a_claim_keeps_the_newer_decision
     ),
     witness!(
-        "a_fact_of_another_version_is_refused",
-        ["library.peer.access.fact_version"],
-        binding::a_fact_of_another_version_is_refused
+        "a_fact_writes_version_one_and_damage_is_refused",
+        ["library.peer.access.fact_damage"],
+        binding::a_fact_writes_version_one_and_damage_is_refused
     ),
     witness!(
         "a_malformed_fact_changes_nothing",
@@ -1110,22 +1110,22 @@ const WITNESSES: &[Witness] = &[
         binding::a_malformed_fact_changes_nothing
     ),
     witness!(
-        "a_peer_of_another_version_is_refused",
+        "an_unreadable_exchange_is_not_adopted",
         [
-            "library.peer.binding.version",
-            "library.peer.binding.version_not_a_path"
+            "library.peer.binding.exchange",
+            "library.peer.binding.unreadable_not_a_path"
         ],
-        binding::a_peer_of_another_version_is_refused
+        binding::an_unreadable_exchange_is_not_adopted
     ),
     witness!(
-        "a_peer_that_answers_no_version_is_not_adopted",
-        ["library.peer.binding.version_unread"],
-        binding::a_peer_that_answers_no_version_is_not_adopted
+        "a_peer_that_answers_no_exchange_is_not_adopted",
+        ["library.peer.binding.exchange_unread"],
+        binding::a_peer_that_answers_no_exchange_is_not_adopted
     ),
     witness!(
-        "a_copy_of_the_peer_on_another_build_is_not_a_route",
-        ["library.peer.binding.version_forgotten"],
-        binding::a_copy_of_the_peer_on_another_build_is_not_a_route
+        "a_copy_whose_exchange_is_unreadable_keeps_its_address",
+        ["library.peer.binding.unreadable_address_kept"],
+        binding::a_copy_whose_exchange_is_unreadable_keeps_its_address
     ),
     witness!(
         slow: "a_binding_only_connection_carried_nothing",
@@ -1293,12 +1293,12 @@ const WITNESSES: &[Witness] = &[
         messages::a_message_the_receiver_took_is_never_recorded_as_a_drop
     ),
     witness!(
-        "a_message_file_of_another_version_is_refused",
+        "a_message_file_writes_version_one_and_damage_is_refused",
         [
             "library.peer.messages.format",
             "library.peer.messages.malformed"
         ],
-        messages::a_message_file_of_another_version_is_refused
+        messages::a_message_file_writes_version_one_and_damage_is_refused
     ),
     witness!(
         "an_alternating_journal_keeps_only_live_messages",
@@ -1420,12 +1420,12 @@ const WITNESSES: &[Witness] = &[
         actions::memory::a_body_is_handed_over_as_written
     ),
     witness!(
-        "an_action_file_of_another_version_is_refused",
+        "an_action_file_writes_version_one_and_damage_is_refused",
         [
             "library.peer.actions.format",
             "library.peer.actions.malformed"
         ],
-        actions::memory::an_action_file_of_another_version_is_refused
+        actions::memory::an_action_file_writes_version_one_and_damage_is_refused
     ),
     witness!(
         "a_refused_action_names_its_step_and_runs_once_the_right_is_given",
@@ -2036,9 +2036,9 @@ const WITNESSES: &[Witness] = &[
         tunnel::tunnel_teardown
     ),
     witness!(
-        "a_tunnel_of_another_build_is_refused",
-        ["library.peer.tunnel.version"],
-        tunnel::a_tunnel_of_another_build_is_refused
+        "a_tunnel_whose_exchange_is_unreadable_is_not_adopted",
+        ["library.peer.tunnel.exchange_unreadable"],
+        tunnel::a_tunnel_whose_exchange_is_unreadable_is_not_adopted
     ),
     witness!(
         "tunnel_pairs_across_a_clock_skew",
@@ -2349,9 +2349,9 @@ const WITNESSES: &[Witness] = &[
         peer::a_replayed_opening_does_not_end_the_responders_wait
     ),
     witness!(
-        "a_foreign_version_opening_is_refused_as_version",
+        "a_flight_this_build_cannot_parse_is_not_an_opening",
         ["library.peer.pairing.stale_opening"],
-        peer::a_foreign_version_opening_is_refused_as_version
+        peer::a_flight_this_build_cannot_parse_is_not_an_opening
     ),
     witness!(
         "a_replayed_commit_does_not_end_the_initiators_wait",

@@ -89,8 +89,8 @@ and only the connection's pair appears. The projection is informational only: th
 still checks every request against its own record, so a stale, missing or raced projection grants
 nothing, and the library never pre-refuses a request on it. It lives in memory only, adds no audit
 act and no durable format, and it is pushed as a `mahbot-peer-rights` frame on the pair's
-connection. The peer protocol version is bumped with this exchange, so a peer of another build is
-refused by name rather than adopted.
+connection. The exchange carries this projection beside the binding fact, and an exchange this
+build cannot read is not adopted.
 
 The product supplies each folder it exposes (`.folder(name, folder)`) and each named destination
 fetched files land in (`.fetch_sink(name, sink)`); one implementation per name, and the library
@@ -206,8 +206,8 @@ for a message, `ActionAnswer::SlowDown` for an action, `FolderError::Limit { ret
 for a folder operation or answer, the listing
 slow-down for a tool catalogue, and a transfer waiting on the receiver's in-flight capacity
 (`Limit` with a retry wait); a sender whose own outgoing budget is full waits locally for up to
-`TRANSFER_WAIT` and then reports a retrying `TransferFailure::Limit` — never a new wire answer, so
-the protocol version does not move. A running operation is not cancelled when the ceiling is
+`TRANSFER_WAIT` and then reports a retrying `TransferFailure::Limit` — never a new wire answer. A
+running operation is not cancelled when the ceiling is
 reached: new admissions are refused until its bytes are released. The ceiling is per peer and per
 direction, so one peer's in-flight bytes neither refuse another peer nor its own opposite
 direction.
@@ -251,22 +251,26 @@ by its journal or its per-peer lock file; a journal missing beside an existing p
 damage, reported at open with the repair of deleting that peer's whole store (journal and lock
 included), never read as an empty queue or memory. A peer that never used the queue or action
 memory has no marker and is never reported damaged. A peer record is capped at 10 MiB: a write that
-would take it past that ceiling is refused as too large and leaves the file as it was.
+would take it past that ceiling is refused as too large and leaves the file as it was. The numbers
+retired with removed meanings stay retired and are never reused: capability byte 4, the screen
+answer's statuses 3 and 7, the audit's act codes 8, 13, 14 and 17 with field tags 0x1a and 0x1b, and
+the beacon's refusal code 1. A record carrying the retired right, or an audit log carrying a retired
+act or field, is damaged and mended by that file's existing rule.
 
 One damaged record file is isolated to that file: opening the machine skips it, every other peer
 keeps working, and the damaged peer is listed in `MachineState.peers` with its own trouble until a
 person deletes the record file, which is left in place and never rewritten. A `.record` file whose
-name is not a peer id is reported beside the peers rather than hiding them, and a record or audit
-file of another version is not damage: it is refused by version, the build that wrote it opens it,
-and it does not stop the machine from opening. The audit is the same: a malformed, unreadable,
+name is not a peer id is reported beside the peers rather than hiding them; a record or audit file
+this build cannot read as its own format is damaged like any other damage, and it does not stop the
+machine from opening. The audit is the same: a malformed, unreadable,
 read-only or insecure log does not stop the machine from opening or peers from working, is left in
 place, and is reported in `MachineState.trouble` with the file named and its repair (deleting a
 file this build cannot frame, a link or a non-regular file, making an unreadable or read-only file
 usable by this account or deleting it, and the access repair for a file another account can
 reach). Where an act's audit row is required before the act, a log that cannot record it refuses
-the act; best-effort rows such as drops and version refusals are left unrecorded rather than
-stopping the machine. An incomplete header or tail repaired by truncation stays the silent
-torn-write repair it was, not damage. These reports stay until the file is gone: a peer's own
+the act; best-effort rows such as drops are left unrecorded rather than stopping the machine. An
+incomplete header or tail repaired by truncation stays the silent torn-write repair it was, not
+damage. These reports stay until the file is gone: a peer's own
 trouble is re-read on every state read, and the audit and badly named record reports on the
 machine's thirty-second cadence, so deleting a damaged file clears its report without a restart; no
 new durable file is introduced.
@@ -284,7 +288,7 @@ temporary whose durable file does not exist yet and whose write's lock the opene
 and a key temporary while the root has no key yet are left for a later open. Only regular files are
 candidates, never a directory or a link. A removal that fails does not block the open: it is
 reported as startup trouble in `MachineState.trouble` and writes no audit row. This build sweeps
-only the naming above; a leftover an older build wrote under a peer-less name is not removed. The
+only the naming above; a leftover a previous binary wrote under a peer-less name is not removed. The
 beacon's key root is swept the same way when it opens, and a failure there is printed to stderr.
 
 Once a call reports that a durable change happened, the change survives a sudden power loss: the
@@ -300,7 +304,7 @@ records the take, not when the product's delivery callback returns — at-least-
 happens before the take is recorded — and attempts for a peer with no record file stay in memory
 by design. Background writes (address facts, attempt pruning) are covered like public calls.
 Cross-file atomicity is not promised: a crash may leave an audit row for an act whose record did
-not land, as before. Only changes this build makes are covered; a file an older build created is
+not land, as before. Only changes this build makes are covered; a file a previous binary created is
 not retroactively flushed. If a directory flush fails after the create, rename, link or removal
 succeeded, the call reports an error — the crate never reports success for a change it could not
 make durable, though what was written may or may not survive a crash. A later operation that
@@ -308,27 +312,16 @@ finds the change already in place is a read of existing state and does not promi
 again. A sink publication whose flush fails takes the hard link back rather than reporting the
 file in place.
 
-There is one version per protocol and one rule for all of them: the version this build speaks is read
-and anything else is refused, naming both, with no negotiation, no downgrade and no compatibility
-path. The two sides of a pair run the same build of this crate. The peer protocol's single version
-travels in the exchange every connection opens with, read before the connection is kept, so a peer of
-another build completes the handshake and is answered `Refusal::Version { spoken, theirs }` instead of
-being adopted and misread. It is deliberately not in the TLS application-protocol name, where a
-mismatch fails before a byte is exchanged and can name only one side. The beacon protocol carries its
-own version in every frame; a beacon of another build is `Registration::VersionMismatch { after,
-beacon, spoken }`, a fact a person updates.
-The five durable files — `identity.key`, the record, the audit, the messages file and the actions
-file — each carry their own version, and the binding fact inside a record carries one of its own
-separate from the peer protocol; a file of another version is a person's to mend by
-running the build that wrote it, while a file at this version's number but in a shape this build does
-not write is damaged and the repair is deleting what the refusal names — for a message queue or
-action memory, that peer's whole store, journal and lock included. Raising a version is the owner's
-decision; no migration or rollback to an older build is offered. The messages queue and the
-audit log carry the bumped versions of this release, so a file written by an older build is refused
-by version and removed by the product or the person. The numbers retired with removed meanings stay
-retired and are never reused: capability byte 4, the screen answer's statuses 3 and 7, and the
-audit's act codes 8, 13 and 14. A record carrying the retired right or an audit log carrying a
-retired act is damaged and mended by that file's existing rule.
+Everything this build writes is version one: one shape, this build's, with a placeholder version
+byte of 1 in each format and wire message that carries one. No code reads, compares or branches on
+the placeholder, and there is no negotiation, no second edition and no compatibility path. A thing
+that does not match is damaged: a durable file this build cannot read as its own format is damage
+and the repair is deleting what the refusal names — for a message queue or action memory, that
+peer's whole store, journal and lock included — while a peer this build cannot read is not adopted
+and a beacon it cannot read is unreachable or malformed. The identity key file's header and the
+public-key, seal and key-blob headers are fixed format tags, not version fields, and keep their
+exact bytes; the key file's tag is 2. A second version will be considered only after the peers are
+fully integrated, together with whatever machinery it then needs.
 
 The beacon routes by pseudonymous handles, not fingerprints: a handle is the SHA-256 of a domain
 label, an epoch and the fingerprint — one-way, and different in every five-minute epoch. A
@@ -379,8 +372,8 @@ unavailable file is retryable. `Refusal::Nowhere` answers that a person can help
 configures the beacon or pairs again; pairing against a peer the beacon holds no registration for
 is retryable rather than an unfixable fault; and a beacon that rate-limits an introduction answers
 a slow-down with its wait, not an unknown peer. `FramingFault` answers neither question: a frame's
-refusal answers false, because only the peer's build changes bytes that arrived, and a file's
-answers true, because a person clears or repairs a file on the machine they run. Every public enum
+refusal answers false, because bytes that arrived are the sender's to mend, and a file's answers
+true, because a person clears or repairs a file on the machine they run. Every public enum
 is `#[non_exhaustive]`, so a host's match always needs a wildcard. A remote refusal carries its
 precise `Retry` (with the wait) on the wire, and every layer whose answer has a step carries it
 beside the retry; a message refusal carries only its class and retry. A remote answer that the

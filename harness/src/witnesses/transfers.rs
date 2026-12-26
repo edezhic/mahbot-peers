@@ -3909,7 +3909,7 @@ pub(crate) fn an_oversized_offer_is_refused_before_a_byte() -> Result<(), String
     })
 }
 
-/// The magic, the version, the body's length, then the name, the length and the digest.
+/// The magic, the form byte, the body's length, then the name, the length and the digest.
 async fn offer_answer(connection: &quinn::Connection, bytes: &[u8]) -> Result<Vec<u8>, String> {
     let (mut send, mut recv) = connection.open_bi().await.str_err()?;
     send.write_all(bytes).await.str_err()?;
@@ -4351,11 +4351,11 @@ fn answer_fields(bytes: &[u8]) -> Result<AnswerFields, String> {
     let rest = bytes
         .strip_prefix(b"mahbot-peer-transfer-answer")
         .ok_or("the answer does not open with a transfer answer's magic")?;
-    let (&version, rest) = rest
+    let (&form, rest) = rest
         .split_first()
         .ok_or("the answer ends after its magic")?;
-    if version != 1 {
-        return Err(format!("the answer names version {version}, not one"));
+    if form != 1 {
+        return Err(format!("the answer's form byte is {form}, not 1"));
     }
     let (length, rest) = rest
         .split_first_chunk::<4>()

@@ -6,8 +6,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mahbot_peers::identity::Fingerprint;
+use mahbot_peers::internals::beacon::Introduction;
 use mahbot_peers::internals::identity::{
-    ENCRYPTION_SECRET_LEN, Identity, PUBLIC_KEY_LEN, PublicKey, SEED_LEN,
+    ENCRYPTION_SECRET_LEN, Identity, PUBLIC_KEY_LEN, PublicKey, SEED_LEN, sealed_key,
 };
 use mahbot_peers::internals::keyfile::{self, KeyFileError, Malformed};
 use mahbot_peers::internals::peer::audit::{self, PEER_BUDGET, PERSON_BUDGET};
@@ -24,7 +25,7 @@ use crate::runner::{Runner, Supplies};
 use crate::sim::Sim;
 use crate::witnesses::support::{StrErr, io_error, temp_root};
 
-/// The key file's permanent length: the magic, one version byte, the signing seed, the encryption
+/// The key file's permanent length: the magic, one tag byte, the signing seed, the encryption
 /// secret and the composite public key.
 const KEY_FILE_BYTES: usize =
     KEY_FILE_MAGIC.len() + 1 + SEED_LEN + ENCRYPTION_SECRET_LEN + PUBLIC_KEY_LEN;
@@ -35,8 +36,8 @@ const KEY_FILE_MAGIC: &[u8] = b"mahbot-peer-identity";
 /// about the key.
 fn key_file_name(bytes: &[u8]) -> Option<Fingerprint> {
     let rest = bytes.strip_prefix(KEY_FILE_MAGIC)?;
-    let (version, rest) = rest.split_first()?;
-    if *version != 2 || rest.len() != SEED_LEN + ENCRYPTION_SECRET_LEN + PUBLIC_KEY_LEN {
+    let (tag, rest) = rest.split_first()?;
+    if *tag != 2 || rest.len() != SEED_LEN + ENCRYPTION_SECRET_LEN + PUBLIC_KEY_LEN {
         return None;
     }
     PublicKey::from_bytes(&rest[SEED_LEN + ENCRYPTION_SECRET_LEN..]).map(|key| key.fingerprint())
@@ -67,10 +68,25 @@ pub(crate) fn identity_fingerprint_is_the_digest() -> Result<(), String> {
     if PublicKey::from_bytes(&key.as_bytes()[..PUBLIC_KEY_LEN - 1]).is_some() {
         return Err("a truncated key was accepted".to_owned());
     }
+    if key.as_bytes()[0] != 1 {
+        return Err(format!(
+            "the composite public key's encoding tag is {}, not 1",
+            key.as_bytes()[0]
+        ));
+    }
     let mut tampered = key.as_bytes().to_vec();
     tampered[0] ^= 0xff;
     if PublicKey::from_bytes(&tampered).is_some() {
-        return Err("a key with another encoding version was accepted".to_owned());
+        return Err("a key with another encoding tag was accepted".to_owned());
+    }
+    let blob = sealed_key(&fingerprint, key).ok_or("the public key did not seal")?;
+    if blob[0] != 1 {
+        return Err(format!("the key blob's tag is {}, not 1", blob[0]));
+    }
+    let sealed =
+        Introduction::sealed(&identity, fingerprint, key, b"payload".to_vec()).str_err()?;
+    if sealed[0] != 1 {
+        return Err(format!("the sealed envelope's tag is {}, not 1", sealed[0]));
     }
     let mut broken = key.as_bytes().to_vec();
     broken[1] ^= 0xff;
@@ -103,12 +119,18 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
         return Err("a re-created root kept its identity".to_owned());
     }
     let bytes = fs::read(paths::identity(first_root.path())).str_err()?;
-    // The format is the permanent contract: the 20-byte magic, one version byte, the signing seed,
+    // The format is the permanent contract: the 20-byte magic, one tag byte, the signing seed,
     // the encryption secret and the composite public key.
     if bytes.len() != KEY_FILE_BYTES {
         return Err(format!(
             "the key file is {} bytes, not the {KEY_FILE_BYTES} of the container",
             bytes.len()
+        ));
+    }
+    if bytes.get(KEY_FILE_MAGIC.len()) != Some(&2) {
+        return Err(format!(
+            "the key file's tag byte is {:?}, not 2",
+            bytes.get(KEY_FILE_MAGIC.len())
         ));
     }
     if key_file_name(&bytes) != Some(replaced.fingerprint()) {
@@ -232,13 +254,13 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
     let live_peer = "2".repeat(64);
     let orphan = "3".repeat(64);
     let mut queue_header = b"mahbot-peer-messages".to_vec();
-    queue_header.push(3);
+    queue_header.push(1);
     queue_header.extend_from_slice(&1u64.to_be_bytes());
     queue_header.extend_from_slice(&1u64.to_be_bytes());
     queue_header.extend_from_slice(&0u64.to_be_bytes());
     queue_header.extend_from_slice(&0u64.to_be_bytes());
     let mut action_header = b"mahbot-peer-actions".to_vec();
-    action_header.push(2);
+    action_header.push(1);
     action_header.extend_from_slice(&1u64.to_be_bytes());
     for name in [&peer, &live_peer] {
         root::write_private(
@@ -905,18 +927,17 @@ pub(crate) fn key_file_refuses_a_broken_key() -> Result<(), String> {
     fs::write(&path, &newer).str_err()?;
     match keyfile::load_or_create(root.path()) {
         Err(KeyFileError::Malformed {
-            reason: Malformed::Unsupported { version: 3 },
+            reason: Malformed::NotAKey { bytes },
             ..
-        }) => {}
+        }) if bytes == newer.len() => {}
         other => {
             return Err(format!(
-                "a key file of version 3 was answered {other:?}, not as a version this build \
-                 does not read"
+                "a key file with tag byte 3 was answered {other:?}, not as a damaged key file"
             ));
         }
     }
     if fs::read(&path).str_err()? != newer {
-        return Err("refusing a key file of another version rewrote it".to_owned());
+        return Err("refusing a key file with tag byte 3 rewrote it".to_owned());
     }
     let short = intact[..intact.len() - 1].to_vec();
     fs::write(&path, &short).str_err()?;
