@@ -296,7 +296,6 @@ pub mod peer {
         use crate::peer::moment::Moment;
         use crate::peer::record::{RecordStore, Timestamp};
         use crate::peer::rights::Floor;
-        use crate::peer::tools::Catalogue;
 
         pub const ANSWER_BYTES: usize = crate::peer::actions::ACTION_ANSWER_BYTES;
 
@@ -305,10 +304,6 @@ pub mod peer {
             ActionAnswer::decode(bytes)
         }
 
-        #[expect(
-            clippy::too_many_arguments,
-            reason = "the rig wires one supply per product surface, as the machine runner does"
-        )]
         pub fn open(
             root: &Path,
             records: RecordStore,
@@ -316,7 +311,6 @@ pub mod peer {
             floor: Arc<dyn Floor>,
             moment: Arc<dyn Moment>,
             executor: Arc<dyn Executor>,
-            catalogue: Arc<Catalogue>,
             runtime: Arc<dyn Runtime>,
         ) -> Result<Actions, ActionError> {
             Actions::open(
@@ -326,7 +320,6 @@ pub mod peer {
                 floor,
                 moment,
                 Some(executor),
-                catalogue,
                 runtime,
                 Arc::new(crate::peer::budget::Budget::new()),
             )
@@ -341,20 +334,6 @@ pub mod peer {
             body: &[u8],
         ) -> Result<crate::peer::actions::ActionAnswer, crate::peer::actions::ActionError> {
             actions.request(connections, endpoint, peer, id, body).await
-        }
-
-        pub async fn invoke(
-            actions: &Actions,
-            connections: &crate::peer::connect::Connections,
-            endpoint: &quinn::Endpoint,
-            peer: &crate::identity::Fingerprint,
-            id: crate::peer::actions::ActionId,
-            name: &str,
-            body: &[u8],
-        ) -> Result<crate::peer::actions::ActionAnswer, crate::peer::actions::ActionError> {
-            actions
-                .invoke(connections, endpoint, peer, id, name, body)
-                .await
         }
 
         /// Spend `count` places of the peer's action window at `now`, answering the delay once
@@ -399,58 +378,23 @@ pub mod peer {
         }
     }
 
-    pub mod tools {
+    /// The inbox a rig builds over its own layers, without a machine runner.
+    pub mod inbox {
         use std::sync::Arc;
 
         use quinn::Runtime;
 
         use crate::peer::actions::Actions;
-        use crate::peer::audit::AuditLog;
         use crate::peer::inbox::Inbox;
         use crate::peer::messages::Messages;
-        use crate::peer::moment::Moment;
-        use crate::peer::record::RecordStore;
-        use crate::peer::rights::Floor;
-        use crate::peer::tools::{Catalogue, ToolError, Tools};
 
-        /// The layer a product never holds: it declares a catalogue and reaches it through
-        /// `Machine`.
-        #[derive(Clone)]
-        pub struct Layer(Arc<Tools>);
-
-        impl Layer {
-            pub fn open(
-                records: RecordStore,
-                audit: AuditLog,
-                floor: Arc<dyn Floor>,
-                moment: Arc<dyn Moment>,
-                work: bool,
-                catalogue: Arc<Catalogue>,
-                runtime: Arc<dyn Runtime>,
-            ) -> Result<Self, ToolError> {
-                Tools::open(
-                    records,
-                    audit,
-                    floor,
-                    moment,
-                    work,
-                    catalogue,
-                    None,
-                    runtime,
-                    Arc::new(crate::peer::budget::Budget::new()),
-                )
-                .map(|tools| Self(Arc::new(tools)))
-            }
-
-            #[must_use]
-            pub fn inbox(
-                &self,
-                messages: Arc<Messages>,
-                actions: Arc<Actions>,
-                runtime: Arc<dyn Runtime>,
-            ) -> Inbox {
-                Inbox::new(messages, actions, Arc::clone(&self.0), runtime)
-            }
+        #[must_use]
+        pub fn open(
+            messages: Arc<Messages>,
+            actions: Arc<Actions>,
+            runtime: Arc<dyn Runtime>,
+        ) -> Inbox {
+            Inbox::new(messages, actions, runtime)
         }
     }
 

@@ -1834,7 +1834,6 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.actions.declined"),
     Capability::witnessed("library.peer.actions.body_cannot_reach_a_capability"),
     Capability::witnessed("library.peer.actions.source_has_no_capability"),
-    Capability::witnessed("library.peer.actions.kind_closed"),
     Capability::witnessed("library.peer.actions.one_budget"),
     Capability::witnessed("library.peer.actions.connect_failure"),
     Capability::witnessed("library.peer.actions.audit_first"),
@@ -1860,7 +1859,6 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.actions.service_reports_a_broken_memory"),
     Capability::witnessed("library.peer.actions.identifier_hex"),
     Capability::witnessed("library.peer.actions.not_sent_not_spent"),
-    Capability::witnessed("library.peer.tools.seam_invoke"),
     Capability::unproducible(
         "library.peer.connect.real_network",
         "the suite opens no socket and starts no process, so no real path exists here; the simulated link proves the order the dials go in and what the connection manager does with a wire that drops, delays and reorders, not what a real router does, and the classes that do not connect are refused by construction rather than observed",
@@ -2104,7 +2102,6 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.folder.failed_store_failure"),
     Capability::witnessed("library.peer.streams.product_refusal"),
     Capability::witnessed("library.peer.transfer.product_refusal"),
-    Capability::witnessed("library.peer.tools.listing_refusal"),
 ];
 
 /// A record is for an operator, who can fill nothing in: `<root>` is a guess, and the guess can

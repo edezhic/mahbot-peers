@@ -16,7 +16,7 @@ use mahbot_peers::peer::{
     Act, ActionAnswer, ActionId, Capability, ChangeKind, Digest, Fetched, FileRead, Folder,
     FolderChange, FolderConfigError, FolderEntry, FolderError, FolderName, FolderNameError,
     FolderPath, FolderPathError, FolderRequest, FolderSink, FolderSource, FolderWatch, Limits,
-    Listing, Listings, MAX_FETCH_DESTINATIONS, MAX_FILE_READ_BYTES, MAX_FOLDER_COMPONENT_BYTES,
+    Listings, MAX_FETCH_DESTINATIONS, MAX_FILE_READ_BYTES, MAX_FOLDER_COMPONENT_BYTES,
     MAX_FOLDER_ENTRIES, MAX_FOLDER_LISTING_BYTES, MAX_FOLDER_NAME_BYTES, MAX_FOLDER_PATH_BYTES,
     MAX_FOLDERS, MAX_IN_FLIGHT_BYTES, MAX_LIVE_STREAMS, MAX_TRANSFER_BYTES, MAX_WATCH_QUEUE,
     MAX_WATCHES, MIN_THROTTLE_WAIT, MachineError, OnStale, Pair, PersonName, Read, Recovery,
@@ -778,19 +778,15 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
                 "a folder request past the in-flight budget answered {limited:?}"
             ));
         }
-        let listing = within(
-            &duo.sim,
-            BUDGET,
-            duo.left_runner.machine.list_tools(&duo.right.fingerprint()),
-        )
-        .await?
-        .str_err()?;
+        let listing = duo.list_folders().await?;
         if !matches!(
             listing,
-            Listing::SlowDown { retry_after } if retry_after >= MIN_THROTTLE_WAIT
+            Err(FolderError::Limit {
+                retry_after: Some(wait)
+            }) if wait >= MIN_THROTTLE_WAIT
         ) {
             return Err(format!(
-                "a tool listing past the in-flight budget answered {listing:?}"
+                "a folder-name listing past the in-flight budget answered {listing:?}"
             ));
         }
         let blocked = ActionId::from_bytes([0x71; 16]);
@@ -868,19 +864,15 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
                 "a folder answer past the in-flight budget answered {limited:?}"
             ));
         }
-        let listing = within(
-            &duo.sim,
-            BUDGET,
-            duo.left_runner.machine.list_tools(&duo.right.fingerprint()),
-        )
-        .await?
-        .str_err()?;
+        let listing = duo.list_folders().await?;
         if !matches!(
             listing,
-            Listing::SlowDown { retry_after } if retry_after >= MIN_THROTTLE_WAIT
+            Err(FolderError::Limit {
+                retry_after: Some(wait)
+            }) if wait >= MIN_THROTTLE_WAIT
         ) {
             return Err(format!(
-                "a tool request past the in-flight budget answered {listing:?}"
+                "a folder-name listing request past the in-flight budget answered {listing:?}"
             ));
         }
         let withheld = ActionId::from_bytes([0x72; 16]);

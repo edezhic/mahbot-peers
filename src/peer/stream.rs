@@ -13,7 +13,7 @@ use crate::beacon::timeout;
 use crate::peer::transfer::{Digest, Read, Settled, Stored};
 
 /// The longest magic is `mahbot-peer-transfer-answer`; a whole prefix tells a message from
-/// an action, a listing, a transfer, a folder, a byte-stream request or the rights push.
+/// an action, a transfer, a folder, a byte-stream request or the rights push.
 pub(crate) const PREFIX_BYTES: usize = 32;
 
 /// One that writes a byte and stalls spends this bound; the layer that owns the frame spends its
@@ -22,8 +22,6 @@ const PREFIX_BUDGET: Duration = Duration::from_secs(10);
 
 /// A stalled stream must not pin its task for the time the work it asks for is allowed to take.
 pub(crate) const REQUEST_BUDGET: Duration = Duration::from_secs(10);
-
-pub(crate) const REQUEST_DRAIN: Duration = Duration::from_secs(2);
 
 /// The form byte and four length bytes a length-carrying peer frame header has after its magic.
 pub(crate) const FRAME_HEADER_BYTES: usize = 1 + 4;
@@ -269,7 +267,7 @@ pub(crate) enum Exchange {
     Answered(Vec<u8>),
 }
 
-/// The one shape an action and a listing share: open, write, finish, read. A write that does not
+/// The one shape an action's exchange uses: open, write, finish, read. A write that does not
 /// finish still gets one courtesy read, because the receiver may have answered the opening it saw.
 pub(crate) async fn exchange(
     runtime: &dyn Runtime,

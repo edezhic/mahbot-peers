@@ -12,7 +12,7 @@ use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::internals::net::{MAX_BUFFERED_BYTES, MAX_STREAM_BYTES, SERVER_NAME};
 use mahbot_peers::internals::peer::refusal_step;
 use mahbot_peers::internals::peer::{
-    Act, Capability, Catalogue, Deliveries, Digest, Executor, Floor, Held, InboxError, Issuer,
+    Act, Capability, Deliveries, Digest, Executor, Floor, Held, InboxError, Issuer,
     MAX_PUBLISHED_NAMES, MAX_RUNNING_TRANSFERS, MAX_TRANSFER_BYTES, MAX_TRANSFER_RESUMES,
     MAX_UNFINISHED_BYTES, MIN_THROTTLE_WAIT, Messages, Moment, NoFloor, Offering, Pair,
     RECOVERY_DIALS, Recovery, Refusal, Retry, Route, SILENT_OFFERS, Settled, Sink, Source, Step,
@@ -21,7 +21,7 @@ use mahbot_peers::internals::peer::{
     TransferName, TransferNameError, TransferOutcome, TransferState, Transfers, UNFINISHED_DIR,
     Unfinished,
 };
-use mahbot_peers::internals::peer::{messages, transfer};
+use mahbot_peers::internals::peer::{inbox, messages, transfer};
 
 use crate::actions::Executions;
 use crate::beacon::TestBeacon;
@@ -161,19 +161,8 @@ fn wired(
     let executor: Arc<dyn Executor> = executions.clone();
     let messages =
         Arc::new(machine.messages(Arc::clone(&floor), Arc::clone(&moment), deliveries)?);
-    let actions = Arc::new(machine.actions(
-        Arc::clone(&floor),
-        Arc::clone(&moment),
-        executor,
-        Arc::new(Catalogue::new(Vec::new())),
-    )?);
-    let tools = machine.tools(
-        Arc::clone(&floor),
-        Arc::clone(&moment),
-        true,
-        Arc::new(Catalogue::new(Vec::new())),
-    )?;
-    let mut inbox = tools.inbox(
+    let actions = Arc::new(machine.actions(Arc::clone(&floor), Arc::clone(&moment), executor)?);
+    let mut inbox = inbox::open(
         Arc::clone(&messages),
         Arc::clone(&actions),
         Arc::clone(&runtime),

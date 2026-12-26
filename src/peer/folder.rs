@@ -1,6 +1,6 @@
 //! The named folders one machine exposes to a peer, and the files in them: one bidirectional
-//! stream per operation, told from a message, an action, a listing, a transfer or a byte
-//! stream by the frame's magic.
+//! stream per operation, told from a message, an action, a transfer or a byte stream by the
+//! frame's magic.
 //! The receiver decides every operation on its own machine, in one order: authenticate, the
 //! library's supply check (a capability with no supply is refused before the right is read),
 //! right, the floor, then the product's folder supply, which may refuse the request. A refusal
@@ -46,7 +46,7 @@ use crate::peer::access::{Pair, Right, breaks_a_line};
 use crate::peer::audit::{Act, AuditError, AuditLog, Entry};
 use crate::peer::budget::{BUDGET_RETRY, Budget, Charge, Direction};
 use crate::peer::connect::{Connections, REACH_BUDGET, ReachFault, TRUST_POLL, Traffic};
-use crate::peer::listings::Listings;
+use crate::peer::listings::{Listings, refuses};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp};
 use crate::peer::refusal::{Refusal, Step};
@@ -2384,9 +2384,7 @@ impl Folders {
         else {
             return Ok(());
         };
-        if crate::peer::listings::refuses(self.listings.as_ref(), |listings| {
-            listings.refuses_folders(&peer)
-        }) {
+        if refuses(self.listings.as_ref(), &peer) {
             return self.refuse_product(&pair, &right, None, now, send).await;
         }
         let Some(mut charge) =

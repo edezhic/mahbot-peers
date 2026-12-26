@@ -8,9 +8,9 @@ use mahbot_peers::internals::net::MAX_STREAMS;
 use mahbot_peers::internals::peer::actions;
 use mahbot_peers::internals::peer::messages;
 use mahbot_peers::internals::peer::{
-    ACTION_BUDGET, ACTION_WINDOW, Act, ActionAnswer, ActionError, Capability, Catalogue,
-    ConnectFailure, EXECUTION_BUDGET, MAX_ACTION_BODY_BYTES, MAX_ACTIONS_PER_WINDOW,
-    MAX_RESULT_BYTES, NoFloor, Recovery, Refusal, Route, Step, Tool,
+    ACTION_BUDGET, ACTION_WINDOW, Act, ActionAnswer, ActionError, Capability, ConnectFailure,
+    EXECUTION_BUDGET, MAX_ACTION_BODY_BYTES, MAX_ACTIONS_PER_WINDOW, MAX_RESULT_BYTES, NoFloor,
+    Recovery, Refusal, Route, Step,
 };
 #[cfg(unix)]
 use mahbot_peers::internals::peer::{ActionId, REQUEST_RECORD_READ, TRUST_POLL};
@@ -32,8 +32,8 @@ use super::super::support::{
     single_ending, socket, spawn_keeper, wait_live, world,
 };
 use super::{
-    ACTION_FORM, ACTION_MAGIC, LONG, NOW, PROMPT, RUN_STEP, action_field, action_frame, id, invoke,
-    offer_bytes, ran_with, ready, ready_tunnelled, ready_with_tools, request, wait_for_executions,
+    ACTION_FORM, ACTION_MAGIC, LONG, NOW, PROMPT, RUN_STEP, action_field, action_frame, id,
+    offer_bytes, ran_with, ready, ready_tunnelled, request, wait_for_executions,
 };
 
 pub(crate) fn a_message_and_an_action_share_one_connection() -> Result<(), String> {
@@ -155,16 +155,12 @@ pub(crate) fn a_malformed_action_is_answered_unreadable() -> Result<(), String> 
         );
         let shapes = [
             action_frame(&[action_field(0x01, b"abc")]),
-            action_frame(&[
-                action_field(0x01, id(9).as_bytes()),
-                action_field(0x03, b"a body"),
-            ]),
+            action_frame(&[action_field(0x03, b"a body")]),
             oversized,
             // A body one byte over its own cap inside a frame the receiver can still read whole:
             // the body field refuses it, not the frame's length.
             action_frame(&[
                 action_field(0x01, id(8).as_bytes()),
-                action_field(0x02, &[1]),
                 action_field(0x03, &vec![b'x'; MAX_ACTION_BODY_BYTES + 1]),
             ]),
         ];
@@ -197,29 +193,22 @@ pub(crate) fn a_malformed_action_is_answered_unreadable() -> Result<(), String> 
 pub(crate) fn a_flood_of_actions_is_throttled_and_messages_are_unaffected() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let catalogue =
-            Catalogue::new(vec![Tool::new("read-file", "read a file the person names")]);
-        let ready = ready_with_tools(&sim, &beacon, Arc::new(NoFloor), catalogue).await?;
+        let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"ok");
         ready.serve_main();
-        // A burst of hundreds of tool calls in one minute is admitted and run.
+        // A burst of hundreds of actions in one minute is admitted and run.
         const BURST: usize = 300;
         for n in 1..=BURST {
-            let outcome = within(
-                &sim,
-                LONG,
-                invoke(&ready, id(n as u64), "read-file", b"a tool call"),
-            )
-            .await??;
+            let outcome = within(&sim, LONG, request(&ready, id(n as u64), b"an action")).await??;
             if !ran_with(&outcome, b"ok") {
                 return Err(format!(
-                    "tool call {n} of the burst was answered `{outcome:?}`, not a run"
+                    "action {n} of the burst was answered `{outcome:?}`, not a run"
                 ));
             }
         }
         if ready.main_messages.executions.count() != BURST {
             return Err(format!(
-                "the receiver's code was handed {} tool calls, not the {BURST} the burst made",
+                "the receiver's code was handed {} actions, not the {BURST} the burst made",
                 ready.main_messages.executions.count()
             ));
         }
@@ -238,7 +227,7 @@ pub(crate) fn a_flood_of_actions_is_throttled_and_messages_are_unaffected() -> R
         let throttled = within(
             &sim,
             LONG,
-            invoke(&ready, id(BURST as u64 + 1), "read-file", b"one too many"),
+            request(&ready, id(BURST as u64 + 1), b"one too many"),
         )
         .await??;
         let ActionAnswer::SlowDown { .. } = throttled else {
@@ -254,7 +243,7 @@ pub(crate) fn a_flood_of_actions_is_throttled_and_messages_are_unaffected() -> R
             .ok_or("the pair has no live connection after the flood")?;
         if traffic.taken() != BURST as u64 || traffic.rounds() != 0 {
             return Err(format!(
-                "a slow-down after {BURST} accepted tool calls is measured as {} takes and {} \
+                "a slow-down after {BURST} accepted actions is measured as {} takes and {} \
                  rounds, not {BURST} takes and no round",
                 traffic.taken(),
                 traffic.rounds()
@@ -262,7 +251,7 @@ pub(crate) fn a_flood_of_actions_is_throttled_and_messages_are_unaffected() -> R
         }
         if ready.main_messages.executions.count() != BURST {
             return Err(format!(
-                "the receiver's code was handed {} tool calls, not the {BURST} its window allows",
+                "the receiver's code was handed {} actions, not the {BURST} its window allows",
                 ready.main_messages.executions.count()
             ));
         }
@@ -295,12 +284,7 @@ pub(crate) fn a_flood_of_actions_is_throttled_and_messages_are_unaffected() -> R
         let after = within(
             &sim,
             LONG,
-            invoke(
-                &ready,
-                id(BURST as u64 + 2),
-                "read-file",
-                b"after the window",
-            ),
+            request(&ready, id(BURST as u64 + 2), b"after the window"),
         )
         .await??;
         if !ran_with(&after, b"ok") {
@@ -1163,8 +1147,7 @@ pub(crate) fn an_unpermitted_peer_is_refused_before_its_body_is_read() -> Result
             .await
             .map_err(|error| format!("the pair opened no stream: {error}"))?;
         let id_field = action_field(0x01, id(7).as_bytes());
-        let kind_field = action_field(0x02, &[1]);
-        let body_len = id_field.len() + kind_field.len() + 5 + MAX_ACTION_BODY_BYTES;
+        let body_len = id_field.len() + 5 + MAX_ACTION_BODY_BYTES;
         let mut header = ACTION_MAGIC.to_vec();
         header.push(ACTION_FORM);
         header.extend_from_slice(
@@ -1173,7 +1156,6 @@ pub(crate) fn an_unpermitted_peer_is_refused_before_its_body_is_read() -> Result
                 .to_be_bytes(),
         );
         header.extend_from_slice(&id_field);
-        header.extend_from_slice(&kind_field);
         header.push(0x03);
         header.extend_from_slice(
             &u32::try_from(MAX_ACTION_BODY_BYTES)

@@ -23,7 +23,6 @@ pub(crate) mod refusal;
 pub(crate) mod rights;
 pub(crate) mod runner;
 pub(crate) mod streams;
-pub(crate) mod tools;
 pub(crate) mod transfer;
 
 pub(crate) mod binding;
@@ -63,10 +62,6 @@ const _: () = {
     assert!(
         MIN_THROTTLE_WAIT.as_secs() <= messages::MESSAGE_WINDOW.as_secs(),
         "the shortest wait a message offer can name is longer than its window"
-    );
-    assert!(
-        MIN_THROTTLE_WAIT.as_secs() <= tools::LISTING_WINDOW.as_secs(),
-        "the shortest wait a listing can name is longer than its window"
     );
     assert!(
         MIN_THROTTLE_WAIT.as_secs() <= transfer::TRANSFER_THROTTLE_CAP.as_secs(),
@@ -121,9 +116,6 @@ pub use runner::{
     Recovery, Route, TempDirError,
 };
 pub use streams::{MAX_LIVE_STREAMS, STREAM_BUDGET, Stream, StreamError, StreamHandler};
-pub use tools::{
-    Catalogue, Listing, MAX_CATALOGUE_BYTES, MAX_TOOL_NAME_BYTES, Tool, ToolError, ToolNameError,
-};
 pub use transfer::{
     Digest, Directory, Held, Incoming, MAX_RUNNING_TRANSFERS, MAX_TRANSFER_BYTES,
     MAX_UNFINISHED_BYTES, Read, Settled, Sink, SinkError, Source, Stored, Transfer, TransferError,

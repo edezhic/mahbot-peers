@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use mahbot_peers::peer::Transport;
 use mahbot_peers::peer::{
-    BeaconConfig, Binding, Catalogue, Deliveries, Executor, Floor, Folder, FolderName, FolderSink,
-    Limits, Listings, Machine as Seam, MachineConfig, MachineState, Moment, NoFloor, Peer,
-    PeerState, Refusal, Runtime, Sink, Source, StreamHandler,
+    BeaconConfig, Binding, Deliveries, Executor, Floor, Folder, FolderName, FolderSink, Limits,
+    Listings, Machine as Seam, MachineConfig, MachineState, Moment, NoFloor, Peer, PeerState,
+    Refusal, Runtime, Sink, Source, StreamHandler,
 };
 use quinn::AsyncUdpSocket;
 
@@ -161,7 +161,6 @@ impl Runner {
             fetch_sinks,
             streams,
             listings,
-            tools,
         } = supplies;
         let mut config = MachineConfig::new(
             root,
@@ -170,7 +169,6 @@ impl Runner {
             Arc::clone(&moment) as Arc<dyn Moment>,
             floor,
         )
-        .tools(tools)
         .declared(vec![machine.addr()])
         .limits(limits)
         .transport(transport);
@@ -385,7 +383,6 @@ pub struct Supplies {
     pub fetch_sinks: Vec<(FolderName, Arc<dyn FolderSink>)>,
     pub streams: Option<Arc<dyn StreamHandler>>,
     pub listings: Option<Arc<dyn Listings>>,
-    pub tools: Catalogue,
 }
 
 impl Default for Supplies {
@@ -399,7 +396,6 @@ impl Default for Supplies {
             fetch_sinks: Vec::new(),
             streams: None,
             listings: None,
-            tools: Catalogue::new(Vec::new()),
         }
     }
 }

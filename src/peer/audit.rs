@@ -4,9 +4,9 @@
 //! (8), entries of each part that gave way (8 + 8), the person's budget (4), the peer-driven budget
 //! (4), 14 reserved zeros. Frames follow: `[len u32][body]`, each body
 //! `[tag][len u16][body]` — `0x01` the moment, `0x02` the act as `[code u8]` and fields. Tags
-//! `0x0d`, `0x0e`, `0x17`, `0x18`, `0x1a` and `0x1b` are retired. A create or compaction stages its
-//! temporary beside the log or in the configured temporary directory, and flushes both directories
-//! after the rename.
+//! `0x0d`, `0x0e`, `0x17`, `0x18`, `0x19`, `0x1a` and `0x1b` are retired. A create or compaction
+//! stages its temporary beside the log or in the configured temporary directory, and flushes both
+//! directories after the rename.
 
 use std::fmt;
 use std::fs::File;
@@ -113,8 +113,8 @@ const MAX_DETAIL_BYTES: usize = 1024;
 /// The cap plus room for the one entry a torn write can leave past it.
 const READ_LIMIT: u64 = MAX_FILE_BYTES + MAX_ENTRY_BYTES as u64 + 4;
 
-/// The act codes are a closed set; codes 8, 13, 14 and 17 are retired and no act may take them
-/// again.
+/// The act codes are a closed set; codes 8, 13, 14, 15, 16 and 17 are retired and no act may take
+/// them again.
 mod code {
     pub const GRANTED: u8 = 1;
     pub const REFUSED: u8 = 2;
@@ -127,8 +127,6 @@ mod code {
     pub const MESSAGES_DROPPED: u8 = 10;
     pub const ACTION_EXECUTED: u8 = 11;
     pub const TRANSFER_ALLOWED: u8 = 12;
-    pub const TOOL_EXECUTED: u8 = 15;
-    pub const LISTING_REFUSED: u8 = 16;
     pub const STREAM_OPENED: u8 = 18;
     pub const FOLDER_LISTED: u8 = 19;
     pub const FILE_READ: u8 = 20;
@@ -179,7 +177,6 @@ mod field_tag {
     pub const TRANSFER_NAME: u8 = 0x14;
     pub const TRANSFER_LENGTH: u8 = 0x15;
     pub const TRANSFER_DIGEST: u8 = 0x16;
-    pub const TOOL_NAME: u8 = 0x19;
     pub const FILE_NAME: u8 = 0x1c;
     pub const FILE_TO: u8 = 0x1d;
     pub const OFFSET: u8 = 0x1e;
@@ -215,13 +212,6 @@ pub enum Act {
         refusal: Refusal,
         /// The exposed folder a refusal concerns, when the operation named one.
         folder: Option<FolderName>,
-    },
-    /// Its own row rather than a `Refused` one, so a person can tell a peer that tried to
-    /// enumerate this machine's tools from one that tried to run something.
-    ListingRefused {
-        pair: Pair,
-        capability: Capability,
-        refusal: Refusal,
     },
     Ended {
         pair: Pair,
@@ -261,16 +251,6 @@ pub enum Act {
     ActionExecuted {
         pair: Pair,
         capability: Capability,
-        id: [u8; 16],
-        issuer: Issuer,
-        expires_at: Option<Timestamp>,
-    },
-    /// The tool's name exactly as this machine declared it, and the row is written before the
-    /// run.
-    ToolExecuted {
-        pair: Pair,
-        capability: Capability,
-        name: Vec<u8>,
         id: [u8; 16],
         issuer: Issuer,
         expires_at: Option<Timestamp>,
@@ -484,11 +464,9 @@ impl Act {
         match self {
             Self::Granted { pair, .. }
             | Self::Refused { pair, .. }
-            | Self::ListingRefused { pair, .. }
             | Self::Ended { pair, .. }
             | Self::Withdrawn { pair, .. }
             | Self::ActionExecuted { pair, .. }
-            | Self::ToolExecuted { pair, .. }
             | Self::TransferAllowed { pair, .. }
             | Self::StreamOpened { pair, .. }
             | Self::FolderListed { pair, .. }
@@ -1513,7 +1491,6 @@ struct Fields {
     transfer_name: Option<Vec<u8>>,
     transfer_length: Option<u64>,
     transfer_digest: Option<[u8; 32]>,
-    tool_name: Option<Vec<u8>>,
     file_name: Option<Vec<u8>>,
     file_to: Option<Vec<u8>>,
     offset: Option<u64>,
@@ -1618,7 +1595,6 @@ impl Fields {
                             .map_err(|_| field_detail(tag, "is not a 32-byte digest"))?,
                     );
                 }
-                field_tag::TOOL_NAME => fields.tool_name = Some(body.to_vec()),
                 field_tag::FILE_NAME => fields.file_name = Some(body.to_vec()),
                 field_tag::FILE_TO => fields.file_to = Some(body.to_vec()),
                 field_tag::FOLDER => {
@@ -1755,14 +1731,6 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
                 put_folder_name(&mut bytes, folder)?;
             }
         }
-        Act::ListingRefused {
-            pair,
-            capability,
-            refusal,
-        } => {
-            bytes.push(code::LISTING_REFUSED);
-            put_refusal(&mut bytes, pair, *capability, refusal)?;
-        }
         Act::Ended { pair, capability } => {
             bytes.push(code::ENDED);
             put_capability(&mut bytes, pair, *capability)?;
@@ -1818,26 +1786,7 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
             expires_at,
         } => {
             bytes.push(code::ACTION_EXECUTED);
-            put_action_executed(&mut bytes, pair, *capability, None, id, issuer, *expires_at)?;
-        }
-        Act::ToolExecuted {
-            pair,
-            capability,
-            name,
-            id,
-            issuer,
-            expires_at,
-        } => {
-            bytes.push(code::TOOL_EXECUTED);
-            put_action_executed(
-                &mut bytes,
-                pair,
-                *capability,
-                Some(name),
-                id,
-                issuer,
-                *expires_at,
-            )?;
+            put_action_executed(&mut bytes, pair, *capability, id, issuer, *expires_at)?;
         }
         Act::TransferAllowed {
             pair,
@@ -2046,16 +1995,12 @@ fn put_action_executed(
     act: &mut Vec<u8>,
     pair: &Pair,
     capability: Capability,
-    tool: Option<&[u8]>,
     id: &[u8; 16],
     issuer: &Issuer,
     expires_at: Option<Timestamp>,
 ) -> Result<(), String> {
     put_capability(act, pair, capability)?;
     put_field(act, field_tag::ACTION_ID, id)?;
-    if let Some(name) = tool {
-        put_field(act, field_tag::TOOL_NAME, name)?;
-    }
     put_issuer(act, issuer)?;
     put_expiry(act, expires_at)
 }
@@ -2271,11 +2216,6 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             refusal: refusal_of(&fields)?,
             folder: fields.folder.clone(),
         }),
-        code::LISTING_REFUSED => Ok(Act::ListingRefused {
-            pair: fields.pair()?,
-            capability: fields.capability()?,
-            refusal: refusal_of(&fields)?,
-        }),
         code::ENDED => Ok(Act::Ended {
             pair: fields.pair()?,
             capability: fields.capability()?,
@@ -2317,14 +2257,6 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
         code::ACTION_EXECUTED => Ok(Act::ActionExecuted {
             pair: fields.pair()?,
             capability: fields.capability()?,
-            id: act_named(fields.action_id, "action")?,
-            issuer: act_named(fields.issuer.clone(), "issuer")?,
-            expires_at: fields.expiry,
-        }),
-        code::TOOL_EXECUTED => Ok(Act::ToolExecuted {
-            pair: fields.pair()?,
-            capability: fields.capability()?,
-            name: act_named(fields.tool_name.clone(), "tool")?,
             id: act_named(fields.action_id, "action")?,
             issuer: act_named(fields.issuer.clone(), "issuer")?,
             expires_at: fields.expiry,

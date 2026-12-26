@@ -628,12 +628,6 @@ pub(crate) fn a_body_is_handed_over_as_written() -> Result<(), String> {
                 body.len()
             ));
         }
-        if one.tool.is_some() {
-            return Err(format!(
-                "the action was handed over as the tool {:?}, not a command",
-                one.tool
-            ));
-        }
         if one.peer != ready.laptop.fingerprint() {
             return Err(format!(
                 "the action is attributed to {} instead of the transport's peer",

@@ -426,7 +426,6 @@ pub(crate) fn from_inbox(error: crate::peer::inbox::InboxError) -> Refusal {
         InboxError::Transfers(error) => Refusal::from(*error),
         InboxError::Folders(error) => Refusal::from(*error),
         InboxError::Streams(error) => Refusal::from(*error),
-        InboxError::Rights(error) => Refusal::from(*error),
         InboxError::WrongPeer {
             presented: Some(presented),
             address,

@@ -12,11 +12,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mahbot_peers::peer::{
-    Account, Act, ActionAnswer, ActionId, Binding, Capability, Catalogue, Envelope, Instance,
-    Issuer, Label, Listing, Listings, MAX_ACTION_BODY_BYTES, MessageError, Opening, Outcome, Pair,
-    Peer, PersonName, Recovery, Refusal, RefusedReason, Registration, Retry, RightsError, Standing,
-    Step, Tool, Transfer, TransferFailure, TransferName, TransferOutcome, TransferState,
-    TunnelReason,
+    Account, Act, ActionAnswer, ActionId, Binding, Capability, Envelope, Instance, Issuer, Label,
+    MessageError, Opening, Outcome, Pair, Peer, PersonName, Recovery, Refusal, RefusedReason,
+    Registration, Retry, RightsError, Standing, Step, Transfer, TransferFailure, TransferName,
+    TransferOutcome, TransferState, TunnelReason,
 };
 #[cfg(unix)]
 use mahbot_peers::peer::{Confirmation, Person};
@@ -24,7 +23,6 @@ use mahbot_peers::peer::{Confirmation, Person};
 use crate::actions::Executions;
 use crate::beacon::TestBeacon;
 use crate::clock::{block_on, block_on_slow};
-use crate::folders::ListingsGate;
 use crate::link::{FaultPlan, Rates};
 use crate::machine::Machine;
 use crate::messages::{Collected, NOW};
@@ -37,9 +35,7 @@ use super::peer::Shown;
 #[cfg(unix)]
 use super::support::PAIR_RECORD_PAUSE;
 use super::support::io_error;
-use super::support::{
-    StrErr, TRANSFER_WAIT, audit_acts, moment_now, registered_at, right_standing, world,
-};
+use super::support::{StrErr, TRANSFER_WAIT, moment_now, registered_at, right_standing, world};
 
 struct SeamPair {
     sim: Sim,
@@ -54,33 +50,19 @@ struct SeamPair {
 
 impl SeamPair {
     async fn start() -> Result<Self, String> {
-        Self::start_catalogued(
-            None,
-            None,
-            Catalogue::new(Vec::new()),
-            Catalogue::new(Vec::new()),
-        )
-        .await
+        Self::start_with(None, None).await
     }
 
-    async fn start_with_tools(left: Catalogue, right: Catalogue) -> Result<Self, String> {
-        Self::start_catalogued(None, None, left, right).await
-    }
-
-    async fn start_catalogued(
+    async fn start_with(
         source: Option<Arc<dyn mahbot_peers::peer::Source>>,
         sink: Option<Arc<dyn mahbot_peers::peer::Sink>>,
-        left: Catalogue,
-        right: Catalogue,
     ) -> Result<Self, String> {
-        let this = Self::registered_with_tools(
+        let this = Self::registered_with(
             Supplies {
                 source,
-                tools: left,
                 ..Supplies::default()
             },
             sink,
-            right,
         )
         .await?;
         this.ceremony().await?;
@@ -109,57 +91,45 @@ impl SeamPair {
     }
 
     async fn registered() -> Result<Self, String> {
-        Self::registered_with_tools(Supplies::default(), None, Catalogue::new(Vec::new())).await
+        Self::registered_with(Supplies::default(), None).await
     }
 
     async fn registered_bound_sinkless() -> Result<Self, String> {
-        Self::registered_with_tools(
+        Self::registered_with(
             Supplies {
                 deliveries: None,
                 ..Supplies::default()
             },
             None,
-            Catalogue::new(Vec::new()),
         )
         .await
     }
 
-    async fn registered_with_tools(
+    async fn registered_with(
         left: Supplies,
         sink: Option<Arc<dyn mahbot_peers::peer::Sink>>,
-        right_tools: Catalogue,
     ) -> Result<Self, String> {
         Self::assemble(
             Some(binding(LEFT_ASSISTANT)?),
             left,
             Some(binding(RIGHT_ASSISTANT)?),
             sink,
-            right_tools,
         )
         .await
     }
 
     async fn registered_unbound(left: Supplies) -> Result<Self, String> {
-        Self::assemble(
-            None,
-            left,
-            Some(binding(RIGHT_ASSISTANT)?),
-            None,
-            Catalogue::new(Vec::new()),
-        )
-        .await
+        Self::assemble(None, left, Some(binding(RIGHT_ASSISTANT)?), None).await
     }
     async fn assemble(
         left_binding: Option<Binding>,
         left: Supplies,
         right_binding: Option<Binding>,
         right_sink: Option<Arc<dyn mahbot_peers::peer::Sink>>,
-        right_tools: Catalogue,
     ) -> Result<Self, String> {
         let deliveries = Collected::new();
         let right = Supplies {
             sink: right_sink,
-            tools: right_tools,
             deliveries: Some(Arc::clone(&deliveries) as Arc<dyn mahbot_peers::peer::Deliveries>),
             ..Supplies::default()
         };
@@ -1027,8 +997,9 @@ async fn a_stopping_runner_keeps_an_adopted_connection() -> Result<(), String> {
     // A request adopts a fresh connection while the left runner is frozen.
     let machine = Arc::clone(&pair.left_runner.machine);
     let peer = pair.right.fingerprint();
+    let id = ActionId::from_bytes([0x5a; 16]);
     let request = tokio::spawn(async move {
-        let _ = machine.list_tools(&peer).await;
+        let _ = machine.request(&peer, id, b"adopt").await;
     });
     poll_until(&pair.sim, SEAM_BUDGET, || {
         let left = pair.left_runner.peer_state(&pair.right);
@@ -1661,7 +1632,7 @@ pub(crate) fn an_action_runs_through_the_seam() -> Result<(), String> {
 }
 
 /// A machine with no executor serves no "work on me": the grant is refused as
-/// [`RightsError::NotSupplied`], a listing or tool call at use at the floor step.
+/// [`RightsError::NotSupplied`], an action at use at the floor step.
 pub(crate) fn a_machine_without_an_executor_refuses_work_at_grant_and_at_use() -> Result<(), String>
 {
     block_on(async {
@@ -1678,10 +1649,7 @@ pub(crate) fn a_machine_without_an_executor_refuses_work_at_grant_and_at_use() -
             &scaffold.sim,
             Some(&scaffold.beacon),
             &scaffold.right,
-            Supplies {
-                tools: Catalogue::new(vec![Tool::new("read-file", "read a file the person names")]),
-                ..Supplies::default()
-            },
+            Supplies::default(),
             Some(binding(RIGHT_ASSISTANT)?),
         )?;
         left_runner.run();
@@ -1705,44 +1673,13 @@ pub(crate) fn a_machine_without_an_executor_refuses_work_at_grant_and_at_use() -
                 ));
             }
         }
-        let listing = within(
-            &scaffold.sim,
-            SEAM_BUDGET,
-            left_runner
-                .machine
-                .list_tools(&scaffold.right.fingerprint()),
-        )
-        .await?;
-        match &listing {
-            Ok(Listing::Refused {
-                step: Step::Floor, ..
-            }) => {
-                let refusal = Refusal::NotSupplied {
-                    capability: Capability::WORK,
-                };
-                if listing.as_ref().ok().and_then(Listing::person_can_help)
-                    != Some(refusal.person_can_help())
-                {
-                    return Err(
-                        "a listing refused for a missing executor does not answer as the refusal \
-                         it came from"
-                            .to_owned(),
-                    );
-                }
-            }
-            other => {
-                return Err(format!(
-                    "a listing asked of a machine with no executor was answered {other:?}"
-                ));
-            }
-        }
         let id = ActionId::from_bytes([0x5a; 16]);
         let answer = within(
             &scaffold.sim,
             SEAM_BUDGET,
             left_runner
                 .machine
-                .invoke(&scaffold.right.fingerprint(), id, "read-file", b"body"),
+                .request(&scaffold.right.fingerprint(), id, b"body"),
         )
         .await?;
         match &answer {
@@ -1756,98 +1693,17 @@ pub(crate) fn a_machine_without_an_executor_refuses_work_at_grant_and_at_use() -
                     != Some(refusal.person_can_help())
                 {
                     return Err(
-                        "a tool call refused for a missing executor does not answer as the \
-                         refusal it came from"
+                        "an action refused for a missing executor does not answer as the refusal \
+                         it came from"
                             .to_owned(),
                     );
                 }
             }
             other => {
                 return Err(format!(
-                    "a tool call asked of a machine with no executor was answered {other:?}"
+                    "an action asked of a machine with no executor was answered {other:?}"
                 ));
             }
-        }
-        Ok(())
-    })
-}
-
-pub(crate) fn a_product_invokes_a_named_tool_and_a_repeat_is_already_executed() -> Result<(), String>
-{
-    block_on(async {
-        let catalogue =
-            Catalogue::new(vec![Tool::new("read-file", "read a file the person names")]);
-        let pair = SeamPair::start_with_tools(Catalogue::new(Vec::new()), catalogue).await?;
-        pair.connected().await?;
-        pair.executions.run("ran through the seam");
-        pair.grant_receiving(Capability::WORK, person_name("egor")?, None)?;
-        let id = ActionId::from_bytes([0x21; 16]);
-        let answer = within(&pair.sim, SEAM_BUDGET, async {
-            pair.left_runner
-                .machine
-                .invoke(&pair.right.fingerprint(), id, "read-file", b"body")
-                .await
-        })
-        .await?
-        .str_err()?;
-        match answer {
-            ActionAnswer::Ran { result } if result == b"ran through the seam" => {}
-            other => return Err(format!("the tool call answered {other:?}")),
-        }
-        let handed = pair.executions.handed();
-        let [execution] = &handed[..] else {
-            return Err(format!(
-                "the right machine's own code was handed {} actions, not one",
-                handed.len()
-            ));
-        };
-        if execution.tool != Some("read-file".to_owned()) {
-            return Err(format!(
-                "the executor was handed the tool {:?}, not `read-file`",
-                execution.tool
-            ));
-        }
-        let repeat = within(&pair.sim, SEAM_BUDGET, async {
-            pair.left_runner
-                .machine
-                .invoke(&pair.right.fingerprint(), id, "read-file", b"body")
-                .await
-        })
-        .await?
-        .str_err()?;
-        if repeat != ActionAnswer::AlreadyExecuted {
-            return Err(format!("the repeat answered {repeat:?}"));
-        }
-        if pair.executions.count() != 1 {
-            return Err(format!(
-                "the right machine's own code was handed {} actions, not one",
-                pair.executions.count()
-            ));
-        }
-        let body = vec![b'b'; MAX_ACTION_BODY_BYTES];
-        let large = ActionId::from_bytes([0x22; 16]);
-        let answer = within(&pair.sim, SEAM_BUDGET, async {
-            pair.left_runner
-                .machine
-                .invoke(&pair.right.fingerprint(), large, "read-file", &body)
-                .await
-        })
-        .await?
-        .str_err()?;
-        match &answer {
-            ActionAnswer::Ran { result } if result.as_slice() == b"ran through the seam" => {}
-            other => return Err(format!("the four-mebibyte tool call answered {other:?}")),
-        }
-        let handed = pair.executions.handed();
-        let Some(last) = handed.last() else {
-            return Err("the right machine's own code was handed no action".to_owned());
-        };
-        if last.tool.as_deref() != Some("read-file") || last.body != body {
-            return Err(format!(
-                "the four-mebibyte tool call was handed as tool {:?} and {} bytes",
-                last.tool,
-                last.body.len()
-            ));
         }
         Ok(())
     })
@@ -1865,13 +1721,7 @@ pub(crate) fn a_file_moves_through_the_seam() -> Result<(), String> {
     block_on(async {
         let source = Generated::new("seam-file", 4096);
         let sink = Store::holding();
-        let pair = SeamPair::start_catalogued(
-            Some(source.clone()),
-            Some(sink.clone()),
-            Catalogue::new(Vec::new()),
-            Catalogue::new(Vec::new()),
-        )
-        .await?;
+        let pair = SeamPair::start_with(Some(source.clone()), Some(sink.clone())).await?;
         pair.connected().await?;
         pair.grant_receiving(Capability::PUT_FILES, person_name("egor")?, None)?;
         let name = TransferName::new("seam-file").str_err()?;
@@ -1895,13 +1745,7 @@ pub(crate) fn a_file_moves_through_the_seam() -> Result<(), String> {
         // A receiver configured without a sink still answers an offer through the transfer layer:
         // the floor refusal, not the message layer's unreadable answer.
         let refused_source = Generated::new("seam-file-refused", 4096);
-        let pair = SeamPair::start_catalogued(
-            Some(refused_source.clone()),
-            None,
-            Catalogue::new(Vec::new()),
-            Catalogue::new(Vec::new()),
-        )
-        .await?;
+        let pair = SeamPair::start_with(Some(refused_source.clone()), None).await?;
         pair.connected().await?;
         let name = TransferName::new("seam-file-refused").str_err()?;
         let offering = refused_source.offering();
@@ -1961,13 +1805,7 @@ pub(crate) fn a_waiting_transfer_is_ended_by_the_machines_own_cycle() -> Result<
         let source = Generated::new("cadence-file", 4 * 64 * 1024);
         source.stall_every(1);
         let sink = Store::hashing();
-        let pair = SeamPair::start_catalogued(
-            Some(source.clone()),
-            Some(sink.clone()),
-            Catalogue::new(Vec::new()),
-            Catalogue::new(Vec::new()),
-        )
-        .await?;
+        let pair = SeamPair::start_with(Some(source.clone()), Some(sink.clone())).await?;
         pair.connected().await?;
         pair.grant_receiving(Capability::PUT_FILES, person_name("egor")?, None)?;
         let name = TransferName::new("cadence-file").str_err()?;
@@ -2431,127 +2269,6 @@ pub(crate) fn a_lapsed_term_is_ended_at_startup() -> Result<(), String> {
             .any(|right| right.capability() == Capability::WORK && right.ended_at().is_some())
         {
             return Err("the lapsed term was not ended at start-up".to_owned());
-        }
-        Ok(())
-    })
-}
-
-pub(crate) fn a_product_refuses_a_tool_listing() -> Result<(), String> {
-    block_on(async {
-        let scaffold = pairing::scaffold()?;
-        let gate = ListingsGate::new();
-        let left = Supplies::default();
-        let right = Supplies {
-            tools: Catalogue::new(vec![Tool::new("read-file", "read a file the person names")]),
-            listings: Some(Arc::clone(&gate) as Arc<dyn Listings>),
-            ..Supplies::default()
-        };
-        let (left_runner, right_runner) = pairing::paired(&scaffold, left, right).await?;
-        let bound = Pair::new(
-            scaffold.left.fingerprint(),
-            &Label::new(RIGHT_ASSISTANT).str_err()?,
-        );
-        right_runner
-            .machine
-            .rights()
-            .grant(&bound, Capability::WORK, person_name("egor")?, None)
-            .str_err()?;
-        gate.refuse_tools(scaffold.left.fingerprint());
-        let refused = within(
-            &scaffold.sim,
-            SEAM_BUDGET,
-            left_runner
-                .machine
-                .list_tools(&scaffold.right.fingerprint()),
-        )
-        .await?;
-        match &refused {
-            Ok(Listing::RefusedByProduct) => {
-                if refused.as_ref().ok().and_then(Listing::person_can_help) != Some(false) {
-                    return Err(
-                        "a product-refused listing does not answer as a product refusal".to_owned(),
-                    );
-                }
-            }
-            other => return Err(format!("a refused listing answered {other:?}")),
-        }
-        if gate.seen_tools() != vec![scaffold.left.fingerprint()] {
-            return Err("the listing refusal was not asked with the asking peer".to_owned());
-        }
-        let acts = audit_acts(right_runner.machine.audit())?;
-        if !acts.iter().any(|act| {
-            matches!(
-                act,
-                Act::ListingRefused {
-                    refusal: Refusal::Product,
-                    capability: Capability::WORK,
-                    ..
-                }
-            )
-        }) {
-            return Err("the refused tool listing left no listing refusal row".to_owned());
-        }
-        gate.allow();
-        gate.panic_refuses(true);
-        let panicked = within(
-            &scaffold.sim,
-            SEAM_BUDGET,
-            left_runner
-                .machine
-                .list_tools(&scaffold.right.fingerprint()),
-        )
-        .await?;
-        if !matches!(panicked, Ok(Listing::RefusedByProduct)) {
-            return Err(format!(
-                "a panicking listing refusal answered {panicked:?}, not the product refusal"
-            ));
-        }
-        gate.panic_refuses(false);
-        let allowed = within(
-            &scaffold.sim,
-            SEAM_BUDGET,
-            left_runner
-                .machine
-                .list_tools(&scaffold.right.fingerprint()),
-        )
-        .await?;
-        if !matches!(allowed, Ok(Listing::Catalogue(_))) {
-            return Err(format!("a listing the product allows answered {allowed:?}"));
-        }
-        gate.refuse_tools(scaffold.left.fingerprint());
-        scaffold
-            .right
-            .storage()
-            .write_audit(b"not an audit")
-            .map_err(io_error)?;
-        let unauthorised = within(
-            &scaffold.sim,
-            SEAM_BUDGET,
-            left_runner
-                .machine
-                .list_tools(&scaffold.right.fingerprint()),
-        )
-        .await?;
-        match &unauthorised {
-            Ok(Listing::Unauthorised { retry }) => {
-                if unauthorised
-                    .as_ref()
-                    .ok()
-                    .and_then(Listing::person_can_help)
-                    != Some(true)
-                    || *retry != Retry::Never
-                {
-                    return Err(
-                        "an unauthorised listing does not answer as an unauthorised refusal"
-                            .to_owned(),
-                    );
-                }
-            }
-            other => {
-                return Err(format!(
-                    "a listing whose refusal audit failed answered {other:?}, not unauthorised"
-                ));
-            }
         }
         Ok(())
     })

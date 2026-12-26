@@ -1,16 +1,15 @@
 //! Action cases about the right: the refusal that names its step, the decline, the body that
-//! chooses nothing, the unknown kind and the log.
+//! chooses nothing and the log.
 
-use mahbot_peers::internals::peer::{Act, ActionAnswer, ActionId, Capability, NoFloor, Step};
 use std::sync::Arc;
+
+use mahbot_peers::internals::peer::{Act, ActionAnswer, Capability, NoFloor, Step};
 
 use crate::clock::block_on;
 
 use super::super::rights::{empty_log, label, person};
-use super::super::support::{
-    StrErr, field, holds_bytes, io_error, pair, single_ending, wait_live, world,
-};
-use super::{PROMPT, action_field, action_frame, id, offer_bytes, ran_with, ready, request};
+use super::super::support::{StrErr, field, holds_bytes, io_error, pair, single_ending, world};
+use super::{PROMPT, id, ran_with, ready, request};
 
 pub(crate) fn a_refused_action_names_its_step_and_runs_once_the_right_is_given()
 -> Result<(), String> {
@@ -180,89 +179,6 @@ pub(crate) fn an_action_body_cannot_choose_a_right() -> Result<(), String> {
         }
         if *named_id != *id(1).as_bytes() {
             return Err("the execution was recorded under another identifier".to_owned());
-        }
-        Ok(())
-    })
-}
-
-/// The right is settled first, so an unknown kind from a peer without "work on me" is refused at
-/// that step.
-pub(crate) fn an_unknown_kind_is_refused() -> Result<(), String> {
-    block_on(async {
-        let (sim, beacon) = world()?;
-        let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
-        ready.main_messages.executions.run(b"ok");
-        ready.serve_main();
-        let connection = wait_live(
-            &sim,
-            &ready.laptop_managed.connections,
-            &ready.main.fingerprint(),
-        )
-        .await?;
-        let unknown_kind = |action: ActionId, tool: Option<&[u8]>| {
-            // Kind 3 is not a kind this build knows; a command is 1 and a tool call is 2.
-            let mut fields = vec![
-                action_field(0x01, action.as_bytes()),
-                action_field(0x02, &[3]),
-                action_field(0x03, b"cmd"),
-            ];
-            if let Some(tool) = tool {
-                fields.push(action_field(0x04, tool));
-            }
-            action_frame(&fields)
-        };
-        let pair = pair(&ready.laptop, &label("admin")?);
-        let egor = person("egor")?;
-        ready
-            .main
-            .rights()?
-            .withdraw(&pair, Capability::WORK, egor.clone())
-            .str_err()?;
-        let refused = offer_bytes(&connection, &unknown_kind(id(9), None)).await?;
-        match &refused {
-            ActionAnswer::Refused {
-                step: Step::Right, ..
-            } => {}
-            other => {
-                return Err(format!(
-                    "an unknown kind without the right was answered `{other:?}`, not a refusal \
-                     at the right"
-                ));
-            }
-        }
-        ready
-            .main
-            .rights()?
-            .grant(&pair, Capability::WORK, egor, None)
-            .str_err()?;
-        let action = id(1);
-        let answer = offer_bytes(&connection, &unknown_kind(action, None)).await?;
-        if answer != ActionAnswer::Unsupported {
-            return Err(format!(
-                "an action of an unknown kind was answered `{answer:?}`, not unsupported"
-            ));
-        }
-        let named = offer_bytes(&connection, &unknown_kind(id(2), Some(b"some-tool"))).await?;
-        if named != ActionAnswer::Unsupported {
-            return Err(format!(
-                "an unknown kind carrying a tool name was answered `{named:?}`, not unsupported"
-            ));
-        }
-        let ran = ready.main_messages.executions.count();
-        if ran != 0 {
-            return Err(format!(
-                "an action of an unknown kind was handed to the machine's code {ran} times, not none"
-            ));
-        }
-        let again = request(&ready, action, b"cmd").await?;
-        if !ran_with(&again, b"ok") {
-            return Err(format!(
-                "a command under the refused identifier was answered `{again:?}`, not a run"
-            ));
-        }
-        let ran = ready.main_messages.executions.count();
-        if ran != 1 {
-            return Err(format!("the command was run {ran} times, not once"));
         }
         Ok(())
     })

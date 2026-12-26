@@ -16,7 +16,7 @@ use crate::retry::Retry;
 
 use super::STREAM_THROTTLE_CAP;
 
-/// What the inbox tells a byte stream from a message, an action, a listing or a transfer.
+/// What the inbox tells a byte stream from a message, an action or a transfer.
 pub(crate) const REQUEST_MAGIC: &[u8] = b"mahbot-peer-byte-stream";
 
 /// The answer's magic is distinct from the request's; the requester reads it on its own stream,

@@ -39,7 +39,6 @@ use crate::peer::recovery::Recovery as Pacing;
 use crate::peer::refusal::Refusal;
 use crate::peer::rights::{Floor, Rights, RightsError, Supplies};
 use crate::peer::streams::{Stream, StreamError, StreamHandler, Streams};
-use crate::peer::tools::{Catalogue, Listing, ToolError, Tools};
 use crate::peer::transfer::{
     Digest, Offering, Sink, Source, Transfer, TransferError, TransferName, Transfers,
 };
@@ -85,7 +84,6 @@ pub struct MachineConfig {
     moment: Arc<dyn Moment>,
     deliveries: Option<Arc<dyn Deliveries>>,
     executor: Option<Arc<dyn Executor>>,
-    tools: Catalogue,
     source: Option<Arc<dyn Source>>,
     sink: Option<Arc<dyn Sink>>,
     folders: Vec<(FolderName, Arc<dyn Folder>)>,
@@ -123,7 +121,6 @@ impl MachineConfig {
             moment,
             deliveries: None,
             executor: None,
-            tools: Catalogue::new(Vec::new()),
             source: None,
             sink: None,
             folders: Vec::new(),
@@ -153,14 +150,6 @@ impl MachineConfig {
     #[must_use]
     pub fn executor(mut self, executor: Arc<dyn Executor>) -> Self {
         self.executor = Some(executor);
-        self
-    }
-
-    /// Machine-wide, fixed at `Machine::open` and in memory only, so two processes on one root may
-    /// serve different catalogues.
-    #[must_use]
-    pub fn tools(mut self, tools: Catalogue) -> Self {
-        self.tools = tools;
         self
     }
 
@@ -200,8 +189,8 @@ impl MachineConfig {
         self
     }
 
-    /// The product's refusal of a tool catalogue listing and a folder-name listing, asked per peer
-    /// after the right and the floor; without one both are accepted.
+    /// The product's refusal of a folder-name listing, asked per peer after the right and the
+    /// floor; without one it is accepted.
     #[must_use]
     pub fn listings(mut self, listings: Arc<dyn Listings>) -> Self {
         self.listings = Some(listings);
@@ -337,7 +326,6 @@ pub enum MachineError {
     Audit(AuditError),
     Messages(Box<MessageError>),
     Actions(Box<ActionError>),
-    Catalogue(ToolError),
     Rights(RightsError),
     Transport(crate::net::TransportError),
     Folders(FolderConfigError),
@@ -354,7 +342,6 @@ impl fmt::Display for MachineError {
             Self::Audit(error) => error.fmt(f),
             Self::Messages(error) => error.fmt(f),
             Self::Actions(error) => error.fmt(f),
-            Self::Catalogue(error) => error.fmt(f),
             Self::Rights(error) => error.fmt(f),
             Self::Transport(error) => error.fmt(f),
             Self::Folders(error) => error.fmt(f),
@@ -407,12 +394,6 @@ impl From<MessageError> for MachineError {
 impl From<ActionError> for MachineError {
     fn from(error: ActionError) -> Self {
         Self::Actions(Box::new(error))
-    }
-}
-
-impl From<ToolError> for MachineError {
-    fn from(error: ToolError) -> Self {
-        Self::Catalogue(error)
     }
 }
 
@@ -516,7 +497,6 @@ struct Inner {
     supplies: Supplies,
     messages: Arc<Messages>,
     actions: Arc<Actions>,
-    tools: Arc<Tools>,
     transfers: Arc<Transfers>,
     folders: Arc<Folders>,
     streams: Arc<Streams>,
@@ -641,7 +621,6 @@ fn sweep_trouble(failures: Vec<crate::private::SweepFailure>) -> Option<Refusal>
 struct Layers {
     messages: Arc<Messages>,
     actions: Arc<Actions>,
-    tools: Arc<Tools>,
     transfers: Arc<Transfers>,
     folders: Arc<Folders>,
     streams: Arc<Streams>,
@@ -680,7 +659,6 @@ fn open_layers(
     config: &MachineConfig,
     store: &RecordStore,
     audit: &AuditLog,
-    catalogue: Arc<Catalogue>,
     supplies: Supplies,
     staging: &Staging,
 ) -> Result<Layers, MachineError> {
@@ -703,21 +681,9 @@ fn open_layers(
         Arc::clone(&config.floor),
         Arc::clone(&config.moment),
         config.executor.clone(),
-        Arc::clone(&catalogue),
         Arc::clone(&config.runtime),
         Arc::clone(&budget),
         staging,
-    )?);
-    let tools = Arc::new(Tools::open(
-        store.clone(),
-        audit.clone(),
-        Arc::clone(&config.floor),
-        Arc::clone(&config.moment),
-        actions.serves_work(),
-        catalogue,
-        config.listings.clone(),
-        Arc::clone(&config.runtime),
-        Arc::clone(&budget),
     )?);
     let transfers = Arc::new(Transfers::open(
         store.clone(),
@@ -731,7 +697,6 @@ fn open_layers(
     let mut inbox = Inbox::new(
         Arc::clone(&messages),
         Arc::clone(&actions),
-        Arc::clone(&tools),
         Arc::clone(&config.runtime),
     );
     // The transfer layer is built even on a machine with no sink: the layer is what refuses an
@@ -762,7 +727,6 @@ fn open_layers(
     Ok(Layers {
         messages,
         actions,
-        tools,
         transfers,
         folders,
         streams,
@@ -812,8 +776,8 @@ fn note_state(found: &mut Vec<String>, count: usize, what: &str, path: &Path) {
 
 impl Machine {
     /// Builds the machine runner over `config` and answers the handle the product keeps: the only
-    /// way into a machine. Every check that reads nothing but the configuration — catalogue,
-    /// limits, transport, folders, root and temporary directory — comes first, so a machine
+    /// way into a machine. Every check that reads nothing but the configuration — limits,
+    /// transport, folders, root and temporary directory — comes first, so a machine
     /// refused for one leaves nothing behind. The storage root and a configured temporary
     /// directory are resolved once here and used for the machine's life.
     #[expect(
@@ -821,7 +785,6 @@ impl Machine {
         reason = "the one place the machine's startup order is written; splitting it would hide that order"
     )]
     pub fn open(mut config: MachineConfig) -> Result<Arc<Self>, MachineError> {
-        config.tools.validate()?;
         config.limits.validate()?;
         config.transport.validate()?;
         validate_folders(&config.folders, &config.fetch_sinks)?;
@@ -950,17 +913,15 @@ impl Machine {
         if let Some(reports) = reports {
             note_startup_fault(&trouble, reports);
         }
-        let catalogue = Arc::new(config.tools.clone());
         let Layers {
             messages,
             actions,
-            tools,
             transfers,
             folders,
             streams,
             budget,
             inbox,
-        } = open_layers(&config, &store, &audit, catalogue, supplies, &staging)?;
+        } = open_layers(&config, &store, &audit, supplies, &staging)?;
         sweep_failures.extend(messages.take_sweep_failures());
         sweep_failures.extend(actions.take_sweep_failures());
         if let Some(sweep) = sweep_trouble(sweep_failures) {
@@ -1006,7 +967,6 @@ impl Machine {
         for layer in [
             &messages.rights,
             &actions.rights,
-            &tools.rights,
             &transfers.rights,
             &folders.rights,
             &streams.rights,
@@ -1023,7 +983,6 @@ impl Machine {
                 supplies,
                 messages,
                 actions,
-                tools,
                 transfers,
                 folders,
                 streams,
@@ -1305,7 +1264,7 @@ impl Machine {
         self.inner.messages.send(peer, body)
     }
 
-    /// A tool call names its tool and is `Machine::invoke`.
+    /// Ask `peer` to run one action: the identifier is the caller's and the body is opaque.
     pub async fn request(
         &self,
         peer: &Fingerprint,
@@ -1319,39 +1278,6 @@ impl Machine {
                 &self.inner.endpoint,
                 peer,
                 id,
-                body,
-            )
-            .await
-    }
-
-    /// A listing is a read: it spends no action and writes no journal entry; an allowed listing
-    /// writes no audit row, and a refusal is recorded as `Act::ListingRefused`. It dials when the
-    /// pair is down. A peer this machine has no pair with fails locally with `Refusal::NotPaired`
-    /// before any request leaves this machine.
-    pub async fn list_tools(&self, peer: &Fingerprint) -> Result<Listing, Refusal> {
-        self.inner
-            .tools
-            .list(&self.inner.connections, &self.inner.endpoint, peer)
-            .await
-    }
-
-    /// A name the peer does not declare is answered `ActionAnswer::NoSuchTool` before anything runs
-    /// and is not remembered; a name that cannot name a tool at all is `ActionError::ToolName`.
-    pub async fn invoke(
-        &self,
-        peer: &Fingerprint,
-        id: ActionId,
-        name: &str,
-        body: &[u8],
-    ) -> Result<ActionAnswer, ActionError> {
-        self.inner
-            .actions
-            .invoke(
-                &self.inner.connections,
-                &self.inner.endpoint,
-                peer,
-                id,
-                name,
                 body,
             )
             .await
@@ -2005,7 +1931,6 @@ impl MachineError {
             Self::Audit(error) => error.retry(),
             Self::Messages(error) => error.retry(),
             Self::Actions(error) => error.retry(),
-            Self::Catalogue(error) => error.retry(),
             Self::Rights(error) => error.retry(),
             Self::Transport(error) => error.retry(),
             Self::Folders(error) => error.retry(),
@@ -2023,7 +1948,6 @@ impl MachineError {
             Self::Audit(error) => error.person_can_help(),
             Self::Messages(error) => error.person_can_help(),
             Self::Actions(error) => error.person_can_help(),
-            Self::Catalogue(error) => error.person_can_help(),
             Self::Rights(error) => error.person_can_help(),
             Self::Transport(error) => error.person_can_help(),
             Self::Folders(error) => error.person_can_help(),

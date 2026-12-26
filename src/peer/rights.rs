@@ -78,14 +78,6 @@ pub(crate) enum Writing {
     Untrusted,
 }
 
-/// Every question is an act except a listing of this machine's catalogue, which gets its own
-/// row.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Asked {
-    Act,
-    Listing,
-}
-
 /// The receiver's side: the same fixed order and the same record as `decide`, and the
 /// capability is the layer's, never the body's.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -340,7 +332,7 @@ impl Rights {
         floor: &dyn Floor,
         now: Timestamp,
     ) -> Result<Decision, RightsError> {
-        self.decide_asked(question, floor, now, Asked::Act, None)
+        self.decide_question(question, floor, now, None)
     }
 
     /// The peer's record, asked of the machine's one paced read: a failed read is folded into the
@@ -390,28 +382,17 @@ impl Rights {
         floor: &dyn Floor,
         now: Timestamp,
     ) -> Result<Admission, RightsError> {
-        self.admission(peer, Capability::WRITE, floor, now, Asked::Act, None)
+        self.admission(peer, Capability::WRITE, floor, now, None)
     }
 
-    /// The capability is fixed here and never comes from the action's body or its kind.
+    /// The capability is fixed here and never comes from the action's body.
     pub(crate) fn may_run_action(
         &self,
         peer: &Fingerprint,
         floor: &dyn Floor,
         now: Timestamp,
     ) -> Result<Admission, RightsError> {
-        self.admission(peer, Capability::WORK, floor, now, Asked::Act, None)
-    }
-
-    /// Listing and invoking are both covered by "work on me", so being paired is not enough to
-    /// see the catalogue.
-    pub(crate) fn may_list_tools(
-        &self,
-        peer: &Fingerprint,
-        floor: &dyn Floor,
-        now: Timestamp,
-    ) -> Result<Admission, RightsError> {
-        self.admission(peer, Capability::WORK, floor, now, Asked::Listing, None)
+        self.admission(peer, Capability::WORK, floor, now, None)
     }
 
     /// Never the default, so a pair that holds only the default learns nothing about what this
@@ -425,7 +406,7 @@ impl Rights {
         now: Timestamp,
         folder: Option<&FolderName>,
     ) -> Result<Admission, RightsError> {
-        self.admission(peer, Capability::PUT_FILES, floor, now, Asked::Act, folder)
+        self.admission(peer, Capability::PUT_FILES, floor, now, folder)
     }
 
     /// A byte stream is opened under the capability its product names; nothing else decides it.
@@ -436,7 +417,7 @@ impl Rights {
         floor: &dyn Floor,
         now: Timestamp,
     ) -> Result<Admission, RightsError> {
-        self.admission(peer, capability, floor, now, Asked::Act, None)
+        self.admission(peer, capability, floor, now, None)
     }
 
     /// Listing, reading, fetching and watching a peer's folder are all "take files from me". The
@@ -448,7 +429,7 @@ impl Rights {
         now: Timestamp,
         folder: Option<&FolderName>,
     ) -> Result<Admission, RightsError> {
-        self.admission(peer, Capability::TAKE_FILES, floor, now, Asked::Act, folder)
+        self.admission(peer, Capability::TAKE_FILES, floor, now, folder)
     }
 
     /// A watch is live, so it re-reads the right that allows it.
@@ -499,7 +480,6 @@ impl Rights {
         capability: Capability,
         floor: &dyn Floor,
         now: Timestamp,
-        asked: Asked,
         folder: Option<&FolderName>,
     ) -> Result<Admission, RightsError> {
         let Some(record) = self.reread(peer)? else {
@@ -510,7 +490,7 @@ impl Rights {
         let Some(pair) = pair else {
             return Ok(Admission::Unbound);
         };
-        match self.decide_asked(
+        match self.decide_question(
             &Question {
                 speaker: Speaker::Authenticated(*peer),
                 pair: pair.clone(),
@@ -518,7 +498,6 @@ impl Rights {
             },
             floor,
             now,
-            asked,
             folder,
         )? {
             Decision::Allowed { right } => Ok(Admission::Allowed { pair, right, since }),
@@ -526,18 +505,17 @@ impl Rights {
         }
     }
 
-    fn decide_asked(
+    fn decide_question(
         &self,
         question: &Question,
         floor: &dyn Floor,
         now: Timestamp,
-        asked: Asked,
         folder: Option<&FolderName>,
     ) -> Result<Decision, RightsError> {
         let acts = self.acts();
         let pair = &question.pair;
         let capability = question.capability;
-        let refuse = |refusal: Refusal| self.refuse(question, refusal, now, asked, folder);
+        let refuse = |refusal: Refusal| self.refuse(question, refusal, now, folder);
         let authenticated = match question.speaker {
             Speaker::Authenticated(peer) => peer == *pair.peer(),
             Speaker::Unauthenticated => false,
@@ -608,21 +586,13 @@ impl Rights {
         question: &Question,
         refusal: Refusal,
         now: Timestamp,
-        asked: Asked,
         folder: Option<&FolderName>,
     ) -> Result<Decision, RightsError> {
-        let act = match asked {
-            Asked::Act => Act::Refused {
-                pair: question.pair.clone(),
-                capability: question.capability,
-                refusal: refusal.clone(),
-                folder: folder.cloned(),
-            },
-            Asked::Listing => Act::ListingRefused {
-                pair: question.pair.clone(),
-                capability: question.capability,
-                refusal: refusal.clone(),
-            },
+        let act = Act::Refused {
+            pair: question.pair.clone(),
+            capability: question.capability,
+            refusal: refusal.clone(),
+            folder: folder.cloned(),
         };
         self.record_softly(&Entry { at: now, act })?;
         Ok(Decision::Refused { refusal })

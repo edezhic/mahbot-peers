@@ -16,15 +16,13 @@ use mahbot_peers::internals::peer::{
     MAX_DURATION, MAX_EXCHANGE_BYTES, PROTOCOL_VERSION, TRUST_POLL,
 };
 use mahbot_peers::peer::{
-    Act, ActionAnswer, ActionId, Binding, Capability, Catalogue, Deliveries, Executor, HeldRight,
-    HeldStatus, Label, Pair, PersonName, Tool,
+    Act, ActionAnswer, ActionId, Binding, Capability, Deliveries, Executor, HeldRight, HeldStatus,
+    Label, Pair, PersonName,
 };
 
 use super::peer::Shown;
 use super::seam::person_name;
 use super::support::StrErr;
-
-const RIGHT_TOOL: &str = "read-file";
 
 struct HeldPair {
     sim: Sim,
@@ -39,14 +37,13 @@ struct HeldPair {
 impl HeldPair {
     /// The two machines paired, with both machine runners active but no peer runner: a raw peer
     /// can then connect to one side with nothing pushing a projection after the exchange.
-    async fn paired(right_tools: Catalogue, left_clock: Option<MockClock>) -> Result<Self, String> {
-        Self::paired_with(right_tools, left_clock, Some(binding(LEFT_ASSISTANT)?)).await
+    async fn paired(left_clock: Option<MockClock>) -> Result<Self, String> {
+        Self::paired_with(left_clock, Some(binding(LEFT_ASSISTANT)?)).await
     }
 
     /// As [`Self::paired`], with the left machine's own binding, or none for a machine that hosts
     /// no assistant and issues no default until a claim arrives.
     async fn paired_with(
-        right_tools: Catalogue,
         left_clock: Option<MockClock>,
         left_binding: Option<Binding>,
     ) -> Result<Self, String> {
@@ -69,7 +66,6 @@ impl HeldPair {
         };
         let right_supplies = Supplies {
             deliveries: Some(Collected::new() as Arc<dyn Deliveries>),
-            tools: right_tools,
             ..Supplies::default()
         };
         let executor = Arc::clone(&executions) as Arc<dyn Executor>;
@@ -122,8 +118,8 @@ impl HeldPair {
         })
     }
 
-    async fn start(right_tools: Catalogue, left_clock: Option<MockClock>) -> Result<Self, String> {
-        let pair = Self::paired(right_tools, left_clock).await?;
+    async fn start(left_clock: Option<MockClock>) -> Result<Self, String> {
+        let pair = Self::paired(left_clock).await?;
         pair.left_runner.run_peer(&pair.right)?;
         pair.right_runner.run_peer(&pair.left)?;
         Ok(pair)
@@ -376,7 +372,7 @@ fn pushed_projection(frame: &[u8]) -> Result<&[u8], String> {
 
 pub(crate) fn the_projection_is_exchanged_on_connect() -> Result<(), String> {
     block_on(async {
-        let pair = HeldPair::start(Catalogue::new(Vec::new()), None).await?;
+        let pair = HeldPair::start(None).await?;
         pair.connected().await?;
         let left = pair
             .wait_held(Side::Left, "left sees right's grant", |rows| {
@@ -399,7 +395,7 @@ pub(crate) fn the_projection_is_exchanged_on_connect() -> Result<(), String> {
         // With no peer runner running there is no push, so both directions can only come from
         // the exchange: the raw peer reads the machine's own frame and offers a projection of its
         // own in the same frame.
-        let wire = HeldPair::paired(Catalogue::new(Vec::new()), None).await?;
+        let wire = HeldPair::paired(None).await?;
         let offered = projection_bytes(Capability::WORK, RIGHT_ASSISTANT, u64::MAX);
         let (endpoint, connection, answer) = within(
             &wire.sim,
@@ -491,7 +487,7 @@ pub(crate) fn the_projection_is_exchanged_on_connect() -> Result<(), String> {
 
 /// A right granted while the accepting side is reading the peer's frame is carried in its answer.
 async fn exchange_snapshot_is_current_after_the_round_trip() -> Result<(), String> {
-    let wire = HeldPair::paired(Catalogue::new(Vec::new()), None).await?;
+    let wire = HeldPair::paired(None).await?;
     let offered = projection_bytes(Capability::TAKE_FILES, RIGHT_ASSISTANT, 0);
     let left_runner = Arc::clone(&wire.left_runner);
     let pair = wire.granting_pair(Side::Left)?;
@@ -537,7 +533,7 @@ async fn exchange_snapshot_is_current_after_the_round_trip() -> Result<(), Strin
 /// A right granted after the dialling side wrote its exchange frame is pushed once the
 /// connection is adopted, because the frame cannot carry it without a wire change.
 async fn dialling_exchange_change_is_pushed() -> Result<(), String> {
-    let dial = HeldPair::paired(Catalogue::new(Vec::new()), None).await?;
+    let dial = HeldPair::paired(None).await?;
     let policy = Arc::new(TrustSet::default());
     policy.insert(dial.left.fingerprint());
     let server = mahbot_peers::internals::net::server_config(
@@ -622,7 +618,7 @@ async fn dialling_exchange_change_is_pushed() -> Result<(), String> {
 /// A machine with no binding issues its default only when the peer's claim arrives, after the
 /// exchange frame, so the adoption settlement pushes it.
 async fn default_after_exchange_is_pushed() -> Result<(), String> {
-    let pair = HeldPair::paired_with(Catalogue::new(Vec::new()), None, None).await?;
+    let pair = HeldPair::paired_with(None, None).await?;
     let record = pair
         .left
         .records()
@@ -657,7 +653,7 @@ async fn default_after_exchange_is_pushed() -> Result<(), String> {
 
 pub(crate) fn a_grant_and_a_withdrawal_are_pushed() -> Result<(), String> {
     block_on(async {
-        let pair = HeldPair::start(Catalogue::new(Vec::new()), None).await?;
+        let pair = HeldPair::start(None).await?;
         pair.connected().await?;
         pair.wait_held(Side::Left, "the default arrives", |rows| {
             live(rows, RIGHT_ASSISTANT, Capability::WRITE)
@@ -731,7 +727,7 @@ pub(crate) fn a_grant_and_a_withdrawal_are_pushed() -> Result<(), String> {
 pub(crate) fn the_remaining_term_is_a_relative_wait() -> Result<(), String> {
     block_on(async {
         let clock = MockClock::new();
-        let pair = HeldPair::start(Catalogue::new(Vec::new()), Some(clock.clone())).await?;
+        let pair = HeldPair::start(Some(clock.clone())).await?;
         pair.connected().await?;
         // Let the left machine's reader notice the live connection, then put its clock an hour
         // and change ahead of the granting machine's.
@@ -785,7 +781,7 @@ pub(crate) fn the_remaining_term_is_a_relative_wait() -> Result<(), String> {
 /// with only that countdown ticked opens no push.
 async fn countdown_does_not_push_on_an_unrelated_wake() -> Result<(), String> {
     let left_clock = MockClock::new();
-    let pair = HeldPair::paired(Catalogue::new(Vec::new()), Some(left_clock.clone())).await?;
+    let pair = HeldPair::paired(Some(left_clock.clone())).await?;
     pair.grant_receiving(
         Capability::WORK,
         person_name("egor")?,
@@ -835,7 +831,7 @@ async fn countdown_does_not_push_on_an_unrelated_wake() -> Result<(), String> {
 
 pub(crate) fn a_reconnect_resynchronises() -> Result<(), String> {
     block_on(async {
-        let pair = HeldPair::start(Catalogue::new(Vec::new()), None).await?;
+        let pair = HeldPair::start(None).await?;
         pair.connected().await?;
         pair.wait_held(Side::Left, "the default arrives", |rows| {
             live(rows, RIGHT_ASSISTANT, Capability::WRITE)
@@ -893,7 +889,7 @@ pub(crate) fn a_reconnect_resynchronises() -> Result<(), String> {
 
 pub(crate) fn a_restarted_machine_starts_empty() -> Result<(), String> {
     block_on(async {
-        let pair = HeldPair::start(Catalogue::new(Vec::new()), None).await?;
+        let pair = HeldPair::start(None).await?;
         pair.connected().await?;
         pair.wait_held(Side::Left, "the default arrives", |rows| {
             live(rows, RIGHT_ASSISTANT, Capability::WRITE)
@@ -941,11 +937,7 @@ pub(crate) fn a_restarted_machine_starts_empty() -> Result<(), String> {
 
 pub(crate) fn a_stale_projection_refuses_nothing() -> Result<(), String> {
     block_on(async {
-        let pair = HeldPair::start(
-            Catalogue::new(vec![Tool::new(RIGHT_TOOL, "read a file the person names")]),
-            None,
-        )
-        .await?;
+        let pair = HeldPair::start(None).await?;
         pair.connected().await?;
         pair.wait_held(Side::Left, "the default arrives", |rows| {
             live(rows, RIGHT_ASSISTANT, Capability::WRITE)
@@ -976,8 +968,7 @@ pub(crate) fn a_stale_projection_refuses_nothing() -> Result<(), String> {
         let peer = pair.right.fingerprint();
         let body = b"read it".to_vec();
         let id = ActionId::from_bytes([0x42; 16]);
-        let asking =
-            tokio::spawn(async move { machine.invoke(&peer, id, RIGHT_TOOL, &body).await });
+        let asking = tokio::spawn(async move { machine.request(&peer, id, &body).await });
         pair.sim.clock().advance(Duration::from_secs(1)).await;
         for _ in 0..32 {
             tokio::task::yield_now().await;
@@ -1025,7 +1016,7 @@ pub(crate) fn a_stale_projection_refuses_nothing() -> Result<(), String> {
 pub(crate) fn a_term_ending_is_pushed() -> Result<(), String> {
     block_on(async {
         let clock = MockClock::new();
-        let pair = HeldPair::start(Catalogue::new(Vec::new()), Some(clock.clone())).await?;
+        let pair = HeldPair::start(Some(clock.clone())).await?;
         pair.connected().await?;
         // Let the left machine's reader notice the live connection; after this its clock stays
         // put while the granting machine's clock passes the term.
@@ -1071,7 +1062,7 @@ pub(crate) fn a_term_ending_is_pushed() -> Result<(), String> {
 
 pub(crate) fn a_rebind_is_pushed() -> Result<(), String> {
     block_on(async {
-        let pair = HeldPair::start(Catalogue::new(Vec::new()), None).await?;
+        let pair = HeldPair::start(None).await?;
         pair.connected().await?;
         pair.wait_held(Side::Left, "the default arrives", |rows| {
             live(rows, RIGHT_ASSISTANT, Capability::WRITE)

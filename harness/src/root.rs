@@ -16,8 +16,8 @@ use mahbot_peers::internals::keyfile;
 use mahbot_peers::internals::peer::RecordStore;
 use mahbot_peers::peer::paths;
 use mahbot_peers::peer::{
-    Actions, AuditError, AuditLog, Catalogue, Deliveries, Executor, Floor, Limits, Messages,
-    Moment, RecordError,
+    Actions, AuditError, AuditLog, Deliveries, Executor, Floor, Limits, Messages, Moment,
+    RecordError,
 };
 use tempfile::TempDir;
 
@@ -351,10 +351,6 @@ impl Root {
         self.replace_store_dir_with_a_link(&MESSAGES_STORE)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the rig wires one supply per product surface, as the machine runner does"
-    )]
     pub(crate) fn actions(
         &self,
         records: RecordStore,
@@ -362,7 +358,6 @@ impl Root {
         floor: Arc<dyn Floor>,
         moment: Arc<dyn Moment>,
         executor: Arc<dyn Executor>,
-        catalogue: Arc<Catalogue>,
         runtime: Arc<dyn quinn::Runtime>,
     ) -> Result<Actions, String> {
         self.ensure_alive().map_err(|error| error.to_string())?;
@@ -373,7 +368,6 @@ impl Root {
             floor,
             moment,
             executor,
-            catalogue,
             runtime,
         )
         .map_err(|error| error.to_string())

@@ -8,10 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use mahbot_peers::internals::peer::{Connections, Inbox, InboxError};
+use mahbot_peers::internals::peer::{Connections, Inbox, InboxError, inbox};
 use mahbot_peers::peer::{
-    Acceptance, Actions, Catalogue, Deliveries, Delivery, Executor, Floor, Messages, Moment,
-    QueueState, Timestamp,
+    Acceptance, Actions, Deliveries, Delivery, Executor, Floor, Messages, Moment, QueueState,
+    Timestamp,
 };
 
 use crate::actions::Executions;
@@ -180,20 +180,10 @@ pub struct Messaging {
 
 impl Messaging {
     pub fn open(sim: &Sim, machine: &Machine, floor: Arc<dyn Floor>) -> Result<Self, String> {
-        Self::open_with_catalogue(sim, machine, floor, Catalogue::new(Vec::new()))
-    }
-
-    pub fn open_with_catalogue(
-        sim: &Sim,
-        machine: &Machine,
-        floor: Arc<dyn Floor>,
-        catalogue: Catalogue,
-    ) -> Result<Self, String> {
         let collected = Collected::new();
         let moment = Arc::new(SimMoment::new(sim.clock().clone(), NOW));
         let runtime = sim.clock().runtime();
         let executions = Executions::new(Arc::clone(&runtime));
-        let catalogue = Arc::new(catalogue);
         let messages = Arc::new(machine.messages(
             Arc::clone(&floor),
             Arc::clone(&moment) as Arc<dyn Moment>,
@@ -203,15 +193,12 @@ impl Messaging {
             Arc::clone(&floor),
             Arc::clone(&moment) as Arc<dyn Moment>,
             Arc::clone(&executions) as Arc<dyn Executor>,
-            Arc::clone(&catalogue),
         )?);
-        let tools = machine.tools(
-            Arc::clone(&floor),
-            Arc::clone(&moment) as Arc<dyn Moment>,
-            true,
-            Arc::clone(&catalogue),
-        )?;
-        let inbox = Arc::new(tools.inbox(Arc::clone(&messages), Arc::clone(&actions), runtime));
+        let inbox = Arc::new(inbox::open(
+            Arc::clone(&messages),
+            Arc::clone(&actions),
+            runtime,
+        ));
         Ok(Self {
             messages,
             actions,

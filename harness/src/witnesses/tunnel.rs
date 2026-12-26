@@ -17,8 +17,8 @@ use mahbot_peers::internals::peer::{
 };
 use mahbot_peers::internals::tls::PeerPolicy;
 use mahbot_peers::peer::{
-    ActionAnswer, ActionId, Capability, Catalogue, Label, Listing, MAX_IN_FLIGHT_BYTES,
-    MIN_THROTTLE_WAIT, Pair, PersonName, Recovery as StateRecovery, Refusal, StreamHandler, Tool,
+    ActionAnswer, ActionId, Capability, Folder, FolderName, Label, MAX_IN_FLIGHT_BYTES,
+    MIN_THROTTLE_WAIT, Pair, PersonName, Recovery as StateRecovery, Refusal, StreamHandler,
     TransferName, TransferState, TunnelReason,
 };
 use quinn::Connection;
@@ -27,6 +27,7 @@ use mahbot_beacon::server::TUNNEL_HOLD;
 
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
+use crate::folders::MemoryFolder;
 use crate::link::FaultPlan;
 use crate::machine::Machine;
 use crate::messages::{Collected, NOW};
@@ -1599,17 +1600,16 @@ pub(crate) fn carries_everything() -> Result<(), String> {
         let deliveries = Collected::new();
         let left = Supplies {
             source: Some(source.clone()),
-            tools: Catalogue::new(vec![Tool::new("left-tool", "the left machine's one tool")]),
             ..Supplies::default()
         };
         let right = Supplies {
             deliveries: Some(deliveries.clone()),
             sink: Some(sink.clone()),
             streams: Some(Arc::clone(&streams) as Arc<dyn StreamHandler>),
-            tools: Catalogue::new(vec![Tool::new(
-                "right-tool",
-                "the right machine's one tool",
-            )]),
+            folders: vec![(
+                FolderName::new("shared").str_err()?,
+                MemoryFolder::new() as Arc<dyn Folder>,
+            )],
             ..Supplies::default()
         };
         let (left_runner, right_runner) = pairing::runners(
@@ -1634,7 +1634,11 @@ pub(crate) fn carries_everything() -> Result<(), String> {
             &Label::new(RIGHT_ASSISTANT).str_err()?,
         );
         let person = PersonName::new("egor").str_err()?;
-        for capability in [Capability::WORK, Capability::PUT_FILES] {
+        for capability in [
+            Capability::WORK,
+            Capability::PUT_FILES,
+            Capability::TAKE_FILES,
+        ] {
             right_runner
                 .machine
                 .rights()
@@ -1699,18 +1703,17 @@ pub(crate) fn carries_everything() -> Result<(), String> {
         if sink.held_bytes(&scaffold.left.fingerprint(), &name) != 2 * 1024 * 1024 {
             return Err("the sink holds the wrong number of bytes".to_owned());
         }
-        let listing = within(
+        let names = within(
             &scaffold.sim,
             SEAM_BUDGET,
             left_runner
                 .machine
-                .list_tools(&scaffold.right.fingerprint()),
+                .list_folders(&scaffold.right.fingerprint()),
         )
         .await?
-        .map_err(|refusal| refusal.to_string())?;
-        match listing {
-            Listing::Catalogue(tools) if tools.iter().any(|tool| tool.name() == "right-tool") => {}
-            other => return Err(format!("the listing answered {other:?}")),
+        .map_err(|error| error.to_string())?;
+        if !names.iter().any(|name| name.as_str() == "shared") {
+            return Err(format!("the listing answered {names:?}"));
         }
         let opened = within(
             &scaffold.sim,

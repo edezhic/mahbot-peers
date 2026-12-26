@@ -25,7 +25,6 @@ const _: () = assert!(MAX_IN_FLIGHT_BYTES >= crate::peer::actions::MAX_ACTION_FR
 const _: () = assert!(MAX_IN_FLIGHT_BYTES >= crate::peer::actions::MAX_RESULT_BYTES);
 const _: () = assert!(MAX_IN_FLIGHT_BYTES >= crate::peer::actions::ACTION_ANSWER_BYTES);
 const _: () = assert!(MAX_IN_FLIGHT_BYTES >= crate::peer::folder::MAX_FOLDER_LISTING_BYTES);
-const _: () = assert!(MAX_IN_FLIGHT_BYTES >= crate::peer::tools::LISTING_ANSWER_BYTES);
 
 /// The wait a budget refusal names: budget is released when an operation finishes, not on a
 /// clock, so a service names its shortest retry wait.

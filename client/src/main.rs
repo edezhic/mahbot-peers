@@ -1,6 +1,6 @@
 //! The client an operator runs on two machines to exercise the library against a real beacon: it
 //! pairs, sends messages, offers files, grants and withdraws rights, and shows which route a pair
-//! takes. It is not a product: it hosts no assistant, declares no tools and runs no actions. The
+//! takes. It is not a product: it hosts no assistant and runs no actions. The
 //! storage root and the receive and send directories are the operator's to create.
 
 #![warn(clippy::pedantic)]

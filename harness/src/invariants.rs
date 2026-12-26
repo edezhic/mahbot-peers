@@ -442,15 +442,8 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "actions.no_capability_from_a_body",
-        claim: "the action layer names no `Capability` value of its own and asks no question of its own: its decisions are `Rights::may_run_action`, for an action and for a named tool call alike, whose inputs are the transport's peer, the floor and the moment, plus a lookup of the tool's name in this machine's own catalogue, which decides only whether this machine has that tool and never what is allowed; so a body cannot select a capability or reach a grant, and the capability it records is the one that decision returned",
+        claim: "the action layer names no `Capability` value of its own and asks no question of its own: its one decision is `Rights::may_run_action`, whose inputs are the transport's peer, the floor and the moment; so a body cannot select a capability or reach a grant, and the capability it records is the one that decision returned",
         scope: &["src/peer/actions.rs", "src/peer/actions/"],
-        control: r#"let capability = Capability::WORK;"#,
-        check: layer_names_no_capability,
-    },
-    Invariant {
-        id: "tools.no_capability_from_a_name",
-        claim: "the tools layer names no `Capability` value of its own and asks no question of its own: its one decision is `Rights::may_list_tools`, whose inputs are the transport's peer, the floor and the moment, so a tool's name, a description or a listing cannot select a capability or reach a grant; the catalogue is a machine-wide declaration and nothing a peer sends can change it",
-        scope: &["src/peer/tools.rs", "src/peer/tools/"],
         control: r#"let capability = Capability::WORK;"#,
         check: layer_names_no_capability,
     },
@@ -810,10 +803,7 @@ fn answers_the_person_question(name: &str) -> bool {
         || name.ends_with("Failure")
         || name.ends_with("Malformed")
         || name.ends_with("Reason")
-        || matches!(
-            name,
-            "Insecurity" | "ActionAnswer" | "Listing" | "TransferLimit"
-        )
+        || matches!(name, "Insecurity" | "ActionAnswer" | "TransferLimit")
 }
 
 /// The answer that states whether a person's act changes the refusal but not whether a retry may

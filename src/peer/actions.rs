@@ -40,7 +40,6 @@ use crate::peer::record::{RecordError, RecordStore, Timestamp};
 use crate::peer::refusal::Refusal;
 use crate::peer::rights::{Admission, Floor, Rights, RightsError, Step, Supplies};
 use crate::peer::stream;
-use crate::peer::tools::{Catalogue, ToolNameError, check_name};
 use crate::peer::window::Windows;
 use crate::private::Staging;
 use crate::retry::{Retry, io_retry};
@@ -172,73 +171,18 @@ impl fmt::Debug for ActionId {
     }
 }
 
-/// A command or a tool call; a kind this build never writes is answered unsupported.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct ActionKind(u8);
-
-impl ActionKind {
-    pub const COMMAND: Self = Self(1);
-
-    /// Run one of this machine's declared tools: a tool call names its tool beside its body.
-    pub const TOOL: Self = Self(2);
-
-    #[must_use]
-    pub(crate) const fn as_byte(self) -> u8 {
-        self.0
-    }
-
-    /// The kind a stored byte names, known or not; only a decoder uses this.
-    pub(crate) const fn from_raw(byte: u8) -> Self {
-        Self(byte)
-    }
-}
-
-impl fmt::Display for ActionKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::COMMAND => f.write_str("run a command"),
-            Self::TOOL => f.write_str("run a tool"),
-            Self(byte) => write!(f, "action kind {byte}"),
-        }
-    }
-}
-
-impl fmt::Debug for ActionKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
-    }
-}
-
-/// One action as it travels: identifier, kind, tool name and body.
+/// One action as it travels: identifier and body.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Action {
     id: ActionId,
-    kind: ActionKind,
     body: Vec<u8>,
-    tool: Option<String>,
 }
 
 impl Action {
-    pub(crate) fn command(id: ActionId, body: impl Into<Vec<u8>>) -> Result<Self, ActionError> {
+    pub(crate) fn new(id: ActionId, body: impl Into<Vec<u8>>) -> Result<Self, ActionError> {
         Ok(Self {
             id,
-            kind: ActionKind::COMMAND,
             body: checked_body(body)?,
-            tool: None,
-        })
-    }
-
-    pub(crate) fn tool(
-        id: ActionId,
-        name: &str,
-        body: impl Into<Vec<u8>>,
-    ) -> Result<Self, ActionError> {
-        check_name(name).map_err(ActionError::ToolName)?;
-        Ok(Self {
-            id,
-            kind: ActionKind::TOOL,
-            body: checked_body(body)?,
-            tool: Some(name.to_owned()),
         })
     }
 
@@ -246,17 +190,6 @@ impl Action {
     #[must_use]
     pub(crate) const fn id(&self) -> ActionId {
         self.id
-    }
-
-    #[must_use]
-    pub(crate) const fn kind(&self) -> ActionKind {
-        self.kind
-    }
-
-    /// The tool this call names, or `None` for a command; the receiver resolves the name itself.
-    #[must_use]
-    pub(crate) fn tool_name(&self) -> Option<&str> {
-        self.tool.as_deref()
     }
 
     #[must_use]
@@ -280,13 +213,11 @@ impl Action {
 }
 
 impl fmt::Debug for Action {
-    /// The identifier, the kind, the tool's name and the body's length, never the body.
+    /// The identifier and the body's length, never the body.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Action")
             .field("id", &self.id)
-            .field("kind", &self.kind)
             .field("body_len", &self.body.len())
-            .field("tool", &self.tool)
             .finish()
     }
 }
@@ -323,9 +254,6 @@ pub enum ActionAnswer {
     },
     /// The pair has no name yet: neither this machine's binding nor the far side's claim arrived.
     NotReady,
-    Unsupported,
-    /// This machine declares no tool by that name; nothing ran and the identifier is not spent.
-    NoSuchTool,
     /// The action may have run and its result did not come back within the bound.
     Unknown,
     SlowDown {
@@ -364,9 +292,7 @@ impl ActionAnswer {
             Self::Ran { .. } | Self::RanNotCarried | Self::AlreadyExecuted | Self::NotRun => None,
             Self::Refused { retry, .. } | Self::NotRecorded { retry } => Some(*retry),
             Self::NotReady | Self::MemoryFull => Some(Retry::Later),
-            Self::Unsupported | Self::NoSuchTool | Self::Unknown | Self::Unreadable => {
-                Some(Retry::Never)
-            }
+            Self::Unknown | Self::Unreadable => Some(Retry::Never),
             Self::SlowDown { retry_after } => Some(Retry::After(*retry_after)),
             Self::Busy => Some(Retry::Now),
         }
@@ -379,11 +305,7 @@ impl ActionAnswer {
             Self::Ran { .. } | Self::RanNotCarried | Self::AlreadyExecuted | Self::NotRun => None,
             Self::Refused { step, .. } => Some(step.person_can_help()),
             Self::NotReady | Self::Busy | Self::MemoryFull | Self::NotRecorded { .. } => Some(true),
-            Self::Unsupported
-            | Self::NoSuchTool
-            | Self::Unknown
-            | Self::SlowDown { .. }
-            | Self::Unreadable => Some(false),
+            Self::Unknown | Self::SlowDown { .. } | Self::Unreadable => Some(false),
         }
     }
 }
@@ -404,8 +326,6 @@ impl fmt::Debug for ActionAnswer {
                 .field("retry", retry)
                 .finish(),
             Self::NotReady => f.write_str("NotReady"),
-            Self::Unsupported => f.write_str("Unsupported"),
-            Self::NoSuchTool => f.write_str("NoSuchTool"),
             Self::Unknown => f.write_str("Unknown"),
             Self::SlowDown { retry_after } => f
                 .debug_struct("SlowDown")
@@ -427,19 +347,16 @@ pub struct Execution {
     pub pair: Pair,
     pub id: ActionId,
     pub body: Vec<u8>,
-    /// The tool this call names, or `None` for a command; the name travels beside the body.
-    pub tool: Option<String>,
 }
 
 impl fmt::Debug for Execution {
-    /// The identifiers, the pair, the tool's name and the body's length, never the body.
+    /// The identifiers, the pair and the body's length, never the body.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Execution")
             .field("peer", &self.peer)
             .field("pair", &self.pair)
             .field("id", &self.id)
             .field("body_len", &self.body.len())
-            .field("tool", &self.tool)
             .finish()
     }
 }
@@ -475,7 +392,6 @@ pub struct Actions {
     floor: Arc<dyn Floor>,
     moment: Arc<dyn Moment>,
     executor: Option<Arc<dyn Executor>>,
-    catalogue: Arc<Catalogue>,
     runtime: Arc<dyn Runtime>,
     store: store::ActionStore,
     /// The receiver's token buckets, one per peer, in memory only.
@@ -508,7 +424,6 @@ impl Actions {
         floor: Arc<dyn Floor>,
         moment: Arc<dyn Moment>,
         executor: Option<Arc<dyn Executor>>,
-        catalogue: Arc<Catalogue>,
         runtime: Arc<dyn Runtime>,
         budget: Arc<Budget>,
     ) -> Result<Self, ActionError> {
@@ -519,7 +434,6 @@ impl Actions {
             floor,
             moment,
             executor,
-            catalogue,
             runtime,
             budget,
             &Staging::sibling(),
@@ -538,7 +452,6 @@ impl Actions {
         floor: Arc<dyn Floor>,
         moment: Arc<dyn Moment>,
         executor: Option<Arc<dyn Executor>>,
-        catalogue: Arc<Catalogue>,
         runtime: Arc<dyn Runtime>,
         budget: Arc<Budget>,
         staging: &Staging,
@@ -553,7 +466,6 @@ impl Actions {
             floor,
             moment,
             executor,
-            catalogue,
             runtime,
             store,
             windows: Windows::new(),
@@ -565,12 +477,7 @@ impl Actions {
         self.store.take_sweep_failures()
     }
 
-    /// Whether this layer was handed an executor; the tools layer is opened from the same answer.
-    pub(crate) const fn serves_work(&self) -> bool {
-        self.executor.is_some()
-    }
-
-    /// Ask `peer` to run one command: the record is read first, so a forgotten, untrusted or closed
+    /// Ask `peer` to run one action: the record is read first, so a forgotten, untrusted or closed
     /// pair is refused before anything is sent; a marked-unknown identifier is not offered again.
     pub(crate) async fn request(
         &self,
@@ -580,22 +487,7 @@ impl Actions {
         id: ActionId,
         body: &[u8],
     ) -> Result<ActionAnswer, ActionError> {
-        let action = Action::command(id, body)?;
-        self.ask(connections, endpoint, peer, action).await
-    }
-
-    /// Ask `peer` to run one of its declared tools: a name that cannot name a tool is refused
-    /// before anything is sent; a name the receiver does not declare is answered `NoSuchTool`.
-    pub(crate) async fn invoke(
-        &self,
-        connections: &Connections,
-        endpoint: &Endpoint,
-        peer: &Fingerprint,
-        id: ActionId,
-        name: &str,
-        body: &[u8],
-    ) -> Result<ActionAnswer, ActionError> {
-        let action = Action::tool(id, name, body)?;
+        let action = Action::new(id, body)?;
         self.ask(connections, endpoint, peer, action).await
     }
 
@@ -813,24 +705,8 @@ impl Actions {
         send: SendStream,
         charge: Charge,
     ) -> Result<(), ActionError> {
-        // The right and the floor settled first, so a peer without "work on me" is refused there
-        // whatever kind it names; an undeclared name is its own answer, an unknown kind refused.
-        let tool = match action.kind() {
-            ActionKind::COMMAND => None,
-            ActionKind::TOOL => {
-                let name = action
-                    .tool_name()
-                    .expect("a decoded tool call carries a name");
-                let Some(tool) = self.catalogue.get(name) else {
-                    return reply(&*self.runtime, send, &ActionAnswer::NoSuchTool).await;
-                };
-                // The name the audit records is the catalogue's own, not the frame's.
-                Some(tool)
-            }
-            _ => {
-                return reply(&*self.runtime, send, &ActionAnswer::Unsupported).await;
-            }
-        };
+        // The right and the floor settled before the body was read, so a peer without "work on me"
+        // was refused there.
         let id = action.id();
         match self.remember(&peer, id, now, since) {
             Ok(Remembered::Inserted) => {}
@@ -848,22 +724,12 @@ impl Actions {
         // The identifier is remembered before its run, and the execution recorded before it runs.
         let entry = Entry {
             at: now,
-            act: match tool {
-                None => Act::ActionExecuted {
-                    pair: pair.clone(),
-                    capability: right.capability(),
-                    id: *id.as_bytes(),
-                    issuer: right.issuer().clone(),
-                    expires_at: right.expires_at(),
-                },
-                Some(tool) => Act::ToolExecuted {
-                    pair: pair.clone(),
-                    capability: right.capability(),
-                    name: tool.name().as_bytes().to_vec(),
-                    id: *id.as_bytes(),
-                    issuer: right.issuer().clone(),
-                    expires_at: right.expires_at(),
-                },
+            act: Act::ActionExecuted {
+                pair: pair.clone(),
+                capability: right.capability(),
+                id: *id.as_bytes(),
+                issuer: right.issuer().clone(),
+                expires_at: right.expires_at(),
             },
         };
         match self.rights.audit().append(&entry) {
@@ -904,7 +770,6 @@ impl Actions {
             pair,
             id,
             body: action.into_body(),
-            tool: tool.map(|tool| tool.name().to_owned()),
         };
         self.run(execution, since, send, charge).await
     }
@@ -1186,8 +1051,6 @@ pub enum ActionError {
         bytes: usize,
         limit: usize,
     },
-    /// The name cannot name a tool; refused before anything is sent.
-    ToolName(ToolNameError),
     /// The request may not have left whole; nothing ran, and the call is worth making again.
     NotSent {
         peer: Fingerprint,
@@ -1237,7 +1100,6 @@ impl ActionError {
             | Self::Malformed { .. }
             | Self::Missing { .. }
             | Self::Body { .. }
-            | Self::ToolName(..)
             | Self::Untraced { .. }
             | Self::Execution { .. }
             | Self::Frame { .. } => Retry::Never,
@@ -1260,7 +1122,6 @@ impl ActionError {
             | Self::Missing { .. }
             | Self::RootMissing { .. }
             | Self::Body { .. }
-            | Self::ToolName(..)
             | Self::NotSent { .. }
             | Self::Unprepared { .. }
             | Self::Untraced { .. }
@@ -1302,7 +1163,6 @@ impl fmt::Display for ActionError {
             Self::Body { bytes, limit } => {
                 write!(f, "the body is {bytes} bytes, more than {limit}")
             }
-            Self::ToolName(error) => error.fmt(f),
             Self::NotSent { peer } => write!(
                 f,
                 "the action for {peer} may not have left this machine: no stream could be opened, or \
@@ -1344,7 +1204,6 @@ impl std::error::Error for ActionError {
             Self::Audit(error) => Some(error),
             Self::Rights(error) => Some(error),
             Self::Untraced { source, .. } => Some(source.as_ref()),
-            Self::ToolName(error) => Some(error),
             Self::RootMissing { .. }
             | Self::Insecure { .. }
             | Self::Malformed { .. }
@@ -1391,7 +1250,6 @@ impl ActionError {
             Self::Insecure { reason, .. } => reason.person_can_help(),
             Self::Malformed { reason, .. } => reason.person_can_help(),
             Self::Missing { .. } | Self::Busy { .. } => true,
-            Self::ToolName(reason) => reason.person_can_help(),
             Self::Io { .. } => matches!(self.retry(), Retry::Never),
             Self::Frame { .. }
             | Self::NotSent { .. }

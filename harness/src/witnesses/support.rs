@@ -22,7 +22,7 @@ use mahbot_peers::internals::peer::{
 };
 use mahbot_peers::peer::Moment;
 use mahbot_peers::peer::{
-    Account, Act, AuditLog, Binding, Capability, Catalogue, Floor, Instance, Label, Pair, Refusal,
+    Account, Act, AuditLog, Binding, Capability, Floor, Instance, Label, Pair, Refusal,
     RefusedReason, Registration, Step,
 };
 use quinn::Connection;
@@ -370,15 +370,7 @@ pub(super) async fn ready_without_tunnel(
     beacon: &TestBeacon,
     floor: Arc<dyn Floor>,
 ) -> Result<Ready, String> {
-    ready_bound(
-        sim,
-        beacon,
-        false,
-        floor,
-        Catalogue::new(Vec::new()),
-        Path::DirectOnly,
-    )
-    .await
+    ready_bound(sim, beacon, false, floor, Path::DirectOnly).await
 }
 
 pub(super) async fn ready(
@@ -387,25 +379,7 @@ pub(super) async fn ready(
     bind_laptop: bool,
     floor: Arc<dyn Floor>,
 ) -> Result<Ready, String> {
-    ready_bound(
-        sim,
-        beacon,
-        bind_laptop,
-        floor,
-        Catalogue::new(Vec::new()),
-        Path::Any,
-    )
-    .await
-}
-
-/// As [`ready`], with the main machine's declared tools.
-pub(super) async fn ready_with_catalogue(
-    sim: &Sim,
-    beacon: &TestBeacon,
-    floor: Arc<dyn Floor>,
-    catalogue: Catalogue,
-) -> Result<Ready, String> {
-    ready_bound(sim, beacon, false, floor, catalogue, Path::Any).await
+    ready_bound(sim, beacon, bind_laptop, floor, Path::Any).await
 }
 
 /// As [`ready`], with direct addresses blocked so the pair comes up through the beacon tunnel.
@@ -414,15 +388,7 @@ pub(super) async fn ready_tunnelled(
     beacon: &TestBeacon,
     floor: Arc<dyn Floor>,
 ) -> Result<Ready, String> {
-    let ready = ready_bound(
-        sim,
-        beacon,
-        false,
-        floor,
-        Catalogue::new(Vec::new()),
-        Path::TunnelOnly,
-    )
-    .await?;
+    let ready = ready_bound(sim, beacon, false, floor, Path::TunnelOnly).await?;
     for (side, manager, peer) in [
         (
             "main",
@@ -450,7 +416,6 @@ async fn ready_bound(
     beacon: &TestBeacon,
     bind_laptop: bool,
     floor: Arc<dyn Floor>,
-    catalogue: Catalogue,
     path: Path,
 ) -> Result<Ready, String> {
     let (main, laptop) = paired_machines(sim)?;
@@ -470,7 +435,7 @@ async fn ready_bound(
             )
             .str_err()?;
     }
-    let ready = connect(sim, beacon, main, laptop, floor, catalogue, path).await?;
+    let ready = connect(sim, beacon, main, laptop, floor, path).await?;
     if !bind_laptop {
         wait_claim(
             sim,
@@ -489,7 +454,6 @@ async fn connect(
     main: Machine,
     laptop: Machine,
     floor: Arc<dyn Floor>,
-    main_catalogue: Catalogue,
     path: Path,
 ) -> Result<Ready, String> {
     let main_managed = Managed::start(sim, beacon, &main, &main.records())?;
@@ -502,8 +466,7 @@ async fn connect(
         sim.link().blocks(main.addr(), laptop.addr());
         sim.link().blocks(laptop.addr(), main.addr());
     }
-    let main_messages =
-        Messaging::open_with_catalogue(sim, &main, Arc::clone(&floor), main_catalogue)?;
+    let main_messages = Messaging::open(sim, &main, Arc::clone(&floor))?;
     let laptop_messages = Messaging::open(sim, &laptop, floor)?;
     let keeper = spawn_keeper(&laptop_managed, &main);
     if matches!(path, Path::TunnelOnly) {

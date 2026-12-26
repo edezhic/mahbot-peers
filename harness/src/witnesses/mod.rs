@@ -1451,11 +1451,6 @@ const WITNESSES: &[Witness] = &[
         checks::an_action_body_cannot_reach_a_capability_by_source
     ),
     witness!(
-        "an_unknown_kind_is_refused",
-        ["library.peer.actions.kind_closed"],
-        actions::rights::an_unknown_kind_is_refused
-    ),
-    witness!(
         "an_action_that_cannot_be_recorded_does_not_run",
         [
             "library.peer.actions.audit_first",
@@ -1556,11 +1551,6 @@ const WITNESSES: &[Witness] = &[
             "library.peer.rights.not_supplied_at_use"
         ],
         seam::a_machine_without_an_executor_refuses_work_at_grant_and_at_use
-    ),
-    witness!(
-        "a_product_invokes_a_named_tool_and_a_repeat_is_already_executed",
-        ["library.peer.tools.seam_invoke"],
-        seam::a_product_invokes_a_named_tool_and_a_repeat_is_already_executed
     ),
     witness!(
         "a_file_arrives_byte_exact",
@@ -2425,10 +2415,5 @@ const WITNESSES: &[Witness] = &[
         "a_product_refuses_a_transfer_offer",
         ["library.peer.transfer.product_refusal"],
         transfers::a_product_refuses_a_transfer_offer
-    ),
-    witness!(
-        "a_product_refuses_a_tool_listing",
-        ["library.peer.tools.listing_refusal"],
-        seam::a_product_refuses_a_tool_listing
     ),
 ];

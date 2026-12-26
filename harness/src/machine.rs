@@ -13,9 +13,8 @@ use std::time::Duration;
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::internals::identity::{Identity, PeerId};
 use mahbot_peers::internals::peer::RecordStore;
-use mahbot_peers::internals::peer::tools::Layer;
 use mahbot_peers::peer::{
-    Actions, AuditError, AuditLog, Catalogue, Executor, Floor, Moment, RecordError, Rights,
+    Actions, AuditError, AuditLog, Executor, Floor, Moment, RecordError, Rights,
 };
 
 use crate::connect::Unclaimed;
@@ -171,7 +170,6 @@ impl Machine {
         floor: Arc<dyn Floor>,
         moment: Arc<dyn Moment>,
         executor: Arc<dyn Executor>,
-        catalogue: Arc<Catalogue>,
     ) -> Result<Actions, String> {
         self.root.actions(
             self.records.clone(),
@@ -179,28 +177,8 @@ impl Machine {
             floor,
             moment,
             executor,
-            catalogue,
             self.clock.runtime(),
         )
-    }
-
-    pub fn tools(
-        &self,
-        floor: Arc<dyn Floor>,
-        moment: Arc<dyn Moment>,
-        work: bool,
-        catalogue: Arc<Catalogue>,
-    ) -> Result<Layer, String> {
-        Layer::open(
-            self.records.clone(),
-            self.audit()?,
-            floor,
-            moment,
-            work,
-            catalogue,
-            self.clock.runtime(),
-        )
-        .map_err(|error| error.to_string())
     }
 
     pub fn transfers(

@@ -20,11 +20,9 @@ use crate::peer::connect::{Connections, Traffic, presented};
 use crate::peer::folder::{self, FolderError, Folders};
 use crate::peer::held;
 use crate::peer::messages::{MessageError, Messages, Offering};
-use crate::peer::rights::RightsError;
 use crate::peer::stream;
 use crate::peer::streams::{self, StreamError, Streams};
 use crate::peer::sweep::Due;
-use crate::peer::tools::{LISTING_MAGIC, Tools};
 use crate::peer::transfer::{self, TransferError, Transfers};
 
 const INBOX_POLL: Duration = Duration::from_secs(1);
@@ -38,7 +36,6 @@ const RECEIVER_IDLE: Duration = Duration::from_secs(10);
 pub struct Inbox {
     messages: Arc<Messages>,
     actions: Arc<Actions>,
-    tools: Arc<Tools>,
     transfers: Option<Arc<Transfers>>,
     folders: Option<Arc<Folders>>,
     streams: Option<Arc<Streams>>,
@@ -61,13 +58,11 @@ impl Inbox {
     pub(crate) fn new(
         messages: Arc<Messages>,
         actions: Arc<Actions>,
-        tools: Arc<Tools>,
         runtime: Arc<dyn Runtime>,
     ) -> Self {
         Self {
             messages,
             actions,
-            tools,
             transfers: None,
             folders: None,
             streams: None,
@@ -218,11 +213,6 @@ impl Inbox {
                 .receive(peer, send, recv, prefix)
                 .await
                 .map_err(|error| InboxError::Actions(Box::new(error)))
-        } else if prefix.starts_with(LISTING_MAGIC) {
-            self.tools
-                .receive(peer, send, recv, prefix)
-                .await
-                .map_err(|error| InboxError::Rights(Box::new(error)))
         } else if prefix.starts_with(transfer::OFFER_MAGIC) {
             match &self.transfers {
                 Some(transfers) => transfers
@@ -394,7 +384,6 @@ fn deferrable(error: &InboxError) -> bool {
         InboxError::Transfers(error) => error.deferrable(),
         InboxError::Folders(error) => error.deferrable(),
         InboxError::Streams(error) => error.deferrable(),
-        InboxError::Rights(error) => error.deferrable(),
         InboxError::WrongPeer { .. } => false,
     }
 }
@@ -409,9 +398,6 @@ pub enum InboxError {
     Transfers(Box<TransferError>),
     Folders(Box<FolderError>),
     Streams(Box<StreamError>),
-    /// A layer whose only decision is the rights question — the tools layer answering a listing.
-    /// Its own answers are answers on its stream.
-    Rights(Box<RightsError>),
     WrongPeer {
         peer: PeerId,
         presented: Option<Fingerprint>,
@@ -427,7 +413,6 @@ impl fmt::Display for InboxError {
             Self::Transfers(error) => error.fmt(f),
             Self::Folders(error) => error.fmt(f),
             Self::Streams(error) => error.fmt(f),
-            Self::Rights(error) => error.fmt(f),
             Self::WrongPeer {
                 peer,
                 presented,
@@ -453,7 +438,6 @@ impl std::error::Error for InboxError {
             Self::Transfers(error) => Some(&**error),
             Self::Folders(error) => Some(&**error),
             Self::Streams(error) => Some(&**error),
-            Self::Rights(error) => Some(&**error),
             Self::WrongPeer { .. } => None,
         }
     }

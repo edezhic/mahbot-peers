@@ -9,11 +9,10 @@ use mahbot_peers::internals::identity::access::{symbolic_link, unreadable_access
 use mahbot_peers::internals::peer::ConnectFailure;
 use mahbot_peers::peer::{
     ActionAnswer, ActionError, ActionMalformed, AuditError, Capability, DropReason, FactError,
-    FolderError, FramingFault, Label, LabelError, Listing, MAX_FOLDER_ENTRIES, MAX_LIVE_STREAMS,
+    FolderError, FramingFault, Label, LabelError, MAX_FOLDER_ENTRIES, MAX_LIVE_STREAMS,
     MessageError, MessageMalformed, Pair, PairError, RecordError, RecordMalformed, Refusal,
     RefusedReason, Retry, RightsError, SinkError, Step, StreamError, TempDirError, Timestamp,
-    ToolNameError, TransferError, TransferFailure, TransferLimit, TransferNameError,
-    TransportError, TunnelReason,
+    TransferError, TransferFailure, TransferLimit, TransferNameError, TransportError, TunnelReason,
 };
 
 use super::support::StrErr;
@@ -187,7 +186,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
                 bytes: 5_000,
                 limit: 4_096,
             },
-            ActionError::ToolName(ToolNameError::Empty),
             ActionError::NotSent { peer },
             ActionError::Unprepared { peer },
             ActionError::Busy { peer },
@@ -364,10 +362,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
                 limit: 4 * 1024 * 1024,
             }
             .person_can_help(),
-        ),
-        (
-            "a tool name the host declared",
-            ActionError::ToolName(ToolNameError::Empty).person_can_help(),
         ),
         (
             "an access list the platform would not read",
@@ -768,39 +762,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             ));
         }
     }
-    for (what, listing, want_retry) in [
-        (
-            "a listing refused at the right",
-            Listing::Refused {
-                step: Step::Right,
-                retry: Retry::After(Duration::from_secs(2)),
-            },
-            Retry::After(Duration::from_secs(2)),
-        ),
-        (
-            "a listing slow-down",
-            Listing::SlowDown {
-                retry_after: Duration::from_secs(2),
-            },
-            Retry::After(Duration::from_secs(2)),
-        ),
-        ("a listing not ready", Listing::NotReady, Retry::Later),
-    ] {
-        if listing.retry() != Some(want_retry) {
-            return Err(format!(
-                "{what} answers retry {:?}, not {want_retry:?}",
-                listing.retry()
-            ));
-        }
-    }
-    answers(
-        "an unreadable listing answer",
-        Listing::Unreadable,
-        |listing| listing.retry().unwrap_or(Retry::Never),
-        |listing| listing.person_can_help().unwrap_or(false),
-        Retry::Never,
-        Some(false),
-    )?;
     answers(
         "a transfer refused at the right",
         TransferFailure::Refused {
@@ -827,16 +788,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
         },
         |answer| answer.retry().unwrap_or(Retry::Never),
         |answer| answer.person_can_help().unwrap_or(false),
-        Retry::After(Duration::from_secs(2)),
-        Some(true),
-    )?;
-    answers(
-        "an unauthorised listing",
-        Listing::Unauthorised {
-            retry: Retry::After(Duration::from_secs(2)),
-        },
-        |listing| listing.retry().unwrap_or(Retry::Never),
-        |listing| listing.person_can_help().unwrap_or(false),
         Retry::After(Duration::from_secs(2)),
         Some(true),
     )?;

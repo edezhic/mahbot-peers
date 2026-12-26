@@ -239,9 +239,8 @@ enum Kind {
 impl Capability {
     pub const WRITE: Self = Self(Kind::Write);
     pub const TAKE_FILES: Self = Self(Kind::TakeFiles);
-    /// One right covers acting and enumerating, so a peer that may run a tool may also see the
-    /// catalogue. The floor is asked with the pair and this capability only, so it cannot say "may
-    /// run tools but may not see the catalogue".
+    /// The right that covers acting on this machine's behalf. The floor is asked with the pair and
+    /// this capability only.
     pub const WORK: Self = Self(Kind::Work);
     pub const PUT_FILES: Self = Self(Kind::PutFiles);
 

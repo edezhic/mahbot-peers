@@ -1,6 +1,6 @@
 //! Folder fixtures: an in-memory folder the product side supplies, a fetch sink that keeps what
 //! it is handed, a `BytesSource` over fixed bytes, the shared `generated_at` bytes helper, and a
-//! `ListingsGate` refusing tool and folder listings per peer.
+//! `ListingsGate` refusing folder listings per peer.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -516,9 +516,7 @@ impl FolderSink for MemorySink {
 
 #[derive(Default)]
 pub struct ListingsGate {
-    tools: Mutex<Option<Fingerprint>>,
     folders: Mutex<Option<Fingerprint>>,
-    seen_tools: Mutex<Vec<Fingerprint>>,
     seen_folders: Mutex<Vec<Fingerprint>>,
     panic_refuses: AtomicBool,
 }
@@ -526,13 +524,6 @@ pub struct ListingsGate {
 impl ListingsGate {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
-    }
-
-    pub fn refuse_tools(&self, peer: Fingerprint) {
-        *self
-            .tools
-            .lock()
-            .expect("the listings gate is not poisoned") = Some(peer);
     }
 
     pub fn refuse_folders(&self, peer: Fingerprint) {
@@ -544,10 +535,6 @@ impl ListingsGate {
 
     pub fn allow(&self) {
         *self
-            .tools
-            .lock()
-            .expect("the listings gate is not poisoned") = None;
-        *self
             .folders
             .lock()
             .expect("the listings gate is not poisoned") = None;
@@ -555,13 +542,6 @@ impl ListingsGate {
 
     pub fn panic_refuses(&self, panic: bool) {
         self.panic_refuses.store(panic, Ordering::SeqCst);
-    }
-
-    pub fn seen_tools(&self) -> Vec<Fingerprint> {
-        self.seen_tools
-            .lock()
-            .expect("the listings gate is not poisoned")
-            .clone()
     }
 
     pub fn seen_folders(&self) -> Vec<Fingerprint> {
@@ -573,21 +553,6 @@ impl ListingsGate {
 }
 
 impl Listings for ListingsGate {
-    fn refuses_tools(&self, peer: &Fingerprint) -> bool {
-        if self.panic_refuses.load(Ordering::SeqCst) {
-            panic!("the listings gate was told to panic in refuses_tools");
-        }
-        self.seen_tools
-            .lock()
-            .expect("the listings gate is not poisoned")
-            .push(*peer);
-        *self
-            .tools
-            .lock()
-            .expect("the listings gate is not poisoned")
-            == Some(*peer)
-    }
-
     fn refuses_folders(&self, peer: &Fingerprint) -> bool {
         if self.panic_refuses.load(Ordering::SeqCst) {
             panic!("the listings gate was told to panic in refuses_folders");
