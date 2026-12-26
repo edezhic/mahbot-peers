@@ -1,8 +1,10 @@
 //! The per-peer, per-direction ceiling on bytes and operations a machine holds in flight. Every
 //! service shares one budget: a peer that fills it with one service is answered with that
 //! service's slow-down by the next operation until the bytes and places it holds are released.
-//! Durable queues and memories have their own ceilings and are not charged here. Time is never
-//! read: a charge is released when the operation holding it ends, however it ends.
+//! Bytes are charged by their actual size when they are held, never as a worst-case reservation
+//! before they exist. Durable queues and memories have their own ceilings and are not charged
+//! here. Time is never read: a charge is released when the operation holding it ends, however it
+//! ends.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -17,7 +19,7 @@ pub const MAX_IN_FLIGHT_BYTES: usize = 32 * 1024 * 1024;
 
 /// The most operations one peer may have in flight in one direction at once, so the same ceiling
 /// also bounds concurrent work whatever its size.
-const MAX_IN_FLIGHT_OPERATIONS: usize = 1024;
+pub(crate) const MAX_IN_FLIGHT_OPERATIONS: usize = 1024;
 
 // Every single frame or answer the services admit must fit inside one peer's budget.
 const _: () = assert!(MAX_IN_FLIGHT_BYTES >= crate::peer::messages::MAX_MESSAGE_BYTES);
@@ -62,8 +64,9 @@ impl Budget {
             .expect("the in-flight budget is not poisoned")
     }
 
-    /// Charge `bytes` and one operation place before they are allocated, answering `None` when
-    /// the peer's ceiling in `direction` would be crossed.
+    /// Charge `bytes` actually held and one operation place, answering `None` when the peer's
+    /// ceiling in `direction` would be crossed. A charge taken before any bytes exist starts at
+    /// zero and grows with [`Charge::resize`] as the bytes are held.
     pub(crate) fn charge(
         self: &Arc<Self>,
         peer: &PeerId,

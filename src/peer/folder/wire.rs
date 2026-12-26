@@ -500,14 +500,26 @@ pub(super) fn encode_listing_answer(entries: &[FolderEntry], size: usize) -> Res
     Ok(bytes)
 }
 
-/// Frame a listing of folder names.
-pub(super) fn encode_folders_answer(names: &[FolderName]) -> Vec<u8> {
-    let mut body = Vec::new();
+/// The frame size a folder-name listing of `names` encodes into.
+pub(super) fn folders_answer_size(names: &[FolderName]) -> usize {
+    let names_bytes = names
+        .iter()
+        .map(|name| tlv::HEADER_BYTES + name.as_bytes().len())
+        .sum::<usize>();
+    ANSWER_MAGIC.len() + FRAME_HEADER_BYTES + names_bytes + tlv::HEADER_BYTES + 1
+}
+
+/// Frame a listing of folder names in one allocation.
+pub(super) fn encode_folders_answer(names: &[FolderName], size: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(size);
+    tlv::open_frame(&mut bytes, ANSWER_MAGIC);
     for name in names {
-        tlv::put_short(&mut body, answer_tag::FOLDERS, name.as_bytes());
+        tlv::put_short(&mut bytes, answer_tag::FOLDERS, name.as_bytes());
     }
-    tlv::put_short(&mut body, answer_tag::STATUS, &[status::FOLDERS]);
-    tlv::framed(ANSWER_MAGIC, &body)
+    tlv::put_short(&mut bytes, answer_tag::STATUS, &[status::FOLDERS]);
+    tlv::close_frame(&mut bytes, ANSWER_MAGIC);
+    debug_assert_eq!(bytes.len(), size);
+    bytes
 }
 
 fn put_retry_after(body: &mut Vec<u8>, after: Duration) {

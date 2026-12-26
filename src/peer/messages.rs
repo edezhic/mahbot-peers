@@ -8,8 +8,9 @@
 //! delivered at least once: `Deliveries::deliver` runs before the identifier is recorded; only a
 //! remembered one suppresses, and a product's refusal drops it at the sender with a refusal row
 //! while a refusal a retry may pass keeps it queued. The right and the floor are settled before the
-//! budget; an offered body is then charged to the peer's shared in-flight budget before it is
-//! read, and a body the budget cannot hold is answered `Throttled` with the shortest retry wait.
+//! budget; an offered body is then charged to the peer's shared in-flight budget by its size
+//! before it is read, and a body the budget cannot hold is answered `Throttled` with the shortest
+//! retry wait.
 
 mod store;
 mod wire;

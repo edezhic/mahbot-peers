@@ -6,13 +6,15 @@ use std::time::Duration;
 
 use mahbot_peers::internals::beacon::sleep;
 use mahbot_peers::internals::net::MAX_STREAM_BYTES;
-use mahbot_peers::internals::peer::budget::{clear as clear_budget, seed_inbound, seed_outbound};
+use mahbot_peers::internals::peer::budget::{
+    MAX_IN_FLIGHT_OPERATIONS, clear as clear_budget, seed_inbound, seed_outbound,
+};
 use mahbot_peers::internals::peer::streams::{
     clear_live_streams, seed_inbound_stream, seed_outbound_stream,
 };
 use mahbot_peers::peer::{
-    Act, ActionAnswer, ActionId, Capability, Digest, Fetched, FileOutcome, FileRead, Folder,
-    FolderConfigError, FolderEntry, FolderError, FolderName, FolderNameError, FolderPath,
+    Act, ActionAnswer, ActionId, Capability, Digest, FILE_CHUNK, Fetched, FileOutcome, FileRead,
+    Folder, FolderConfigError, FolderEntry, FolderError, FolderName, FolderNameError, FolderPath,
     FolderPathError, FolderRequest, FolderSink, FolderSource, Limits, Listings,
     MAX_FETCH_DESTINATIONS, MAX_FILE_BYTES, MAX_FILE_READ_BYTES, MAX_FOLDER_COMPONENT_BYTES,
     MAX_FOLDER_ENTRIES, MAX_FOLDER_LISTING_BYTES, MAX_FOLDER_NAME_BYTES, MAX_FOLDER_PATH_BYTES,
@@ -866,11 +868,14 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
             ActionAnswer::SlowDown { retry_after } if retry_after >= MIN_THROTTLE_WAIT
         ) {
             return Err(format!(
-                "an action whose answer the local budget could not reserve answered {answer:?}, not a slow-down"
+                "an action whose answer the local budget could not carry answered {answer:?}, not a slow-down"
             ));
         }
-        if duo.executions.count() != ran {
-            return Err("an action refused by the local outbound budget ran".to_owned());
+        if duo.executions.count() != ran + 1 {
+            return Err(
+                "an action whose answer the local outbound budget could not carry did not run"
+                    .to_owned(),
+            );
         }
         let marks = duo
             .left_runner
@@ -880,7 +885,8 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
             .str_err()?;
         if marks.iter().any(|mark| mark.id == withheld) {
             return Err(
-                "an action refused by the local outbound budget left an unknown mark".to_owned(),
+                "an action whose answer the local outbound budget could not carry left an unknown mark"
+                    .to_owned(),
             );
         }
         clear_budget(&duo.left_runner.machine);
@@ -893,11 +899,177 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
         )
         .await?
         .str_err()?;
-        if !matches!(again, ActionAnswer::Ran { .. }) || duo.executions.count() != ran + 1 {
+        if again != ActionAnswer::AlreadyExecuted || duo.executions.count() != ran + 1 {
             return Err(format!(
-                "an action refused by the local outbound budget did not run once after release: {again:?}"
+                "an action whose answer the local outbound budget could not carry was not remembered: {again:?}"
             ));
         }
+
+        // A small answer occupies only its actual bytes: with all but four KiB of the outbound
+        // budget held, a one-kibibyte action result still fits and runs.
+        let tight = MAX_IN_FLIGHT_BYTES - 4096;
+        if !seed_outbound(&duo.left_runner.machine, duo.right.fingerprint(), tight) {
+            return Err("an outbound charge could not leave a small room".to_owned());
+        }
+        duo.executions.run(vec![b'r'; 1024]);
+        let small = ActionId::from_bytes([0x73; 16]);
+        let before = duo.executions.count();
+        let answer = within(
+            &duo.sim,
+            BUDGET,
+            duo.left_runner
+                .machine
+                .request(&duo.right.fingerprint(), small, b"small"),
+        )
+        .await?
+        .str_err()?;
+        if !matches!(&answer, ActionAnswer::Ran { result } if result.len() == 1024)
+            || duo.executions.count() != before + 1
+        {
+            return Err(format!(
+                "a one-kibibyte action result did not fit its actual bytes in the in-flight budget: {answer:?}"
+            ));
+        }
+        clear_budget(&duo.left_runner.machine);
+
+        // A result the receiver's remaining budget cannot hold is still answered as executed but
+        // not carried.
+        if !seed_inbound(&duo.right_runner.machine, duo.left.fingerprint(), tight) {
+            return Err("an inbound charge could not leave a small room".to_owned());
+        }
+        duo.executions.run(vec![b'r'; 8192]);
+        let before = duo.executions.count();
+        let answer = within(
+            &duo.sim,
+            BUDGET,
+            duo.left_runner.machine.request(
+                &duo.right.fingerprint(),
+                ActionId::from_bytes([0x75; 16]),
+                b"carry",
+            ),
+        )
+        .await?
+        .str_err()?;
+        if answer != ActionAnswer::RanNotCarried || duo.executions.count() != before + 1 {
+            return Err(format!(
+                "an action result the receiver's budget could not carry answered {answer:?}"
+            ));
+        }
+        clear_budget(&duo.right_runner.machine);
+
+        // A listing is charged its actual bytes too: a tiny listing fits in a nearly full inbound
+        // budget on the receiver and a nearly full outbound budget on the requester.
+        if !seed_inbound(&duo.right_runner.machine, duo.left.fingerprint(), tight) {
+            return Err("an inbound charge could not leave a small room".to_owned());
+        }
+        let listed = duo.list_folder(&folder_name()).await?.str_err()?;
+        if listed.len() != 1 {
+            return Err("a listing inside a nearly full inbound budget did not answer".to_owned());
+        }
+        clear_budget(&duo.right_runner.machine);
+        if !seed_outbound(&duo.left_runner.machine, duo.right.fingerprint(), tight) {
+            return Err("an outbound charge could not leave a small room".to_owned());
+        }
+        let listed = duo.list_folder(&folder_name()).await?.str_err()?;
+        if listed.len() != 1 {
+            return Err("a listing inside a nearly full outbound budget did not answer".to_owned());
+        }
+        clear_budget(&duo.left_runner.machine);
+
+        // A chunk buffer is charged its actual size: a one-byte write and fetch fit in nearly full
+        // budgets in both directions.
+        duo.grant(Capability::PUT_FILES)?;
+        let small_name = path("small.txt")?;
+        if !seed_outbound(&duo.left_runner.machine, duo.right.fingerprint(), tight)
+            || !seed_inbound(&duo.right_runner.machine, duo.left.fingerprint(), tight)
+        {
+            return Err("a charge could not leave a small room".to_owned());
+        }
+        let written = duo
+            .write_file(
+                &folder_name(),
+                small_name.clone(),
+                BytesSource::new(b"x".to_vec()),
+                1,
+                digest_of(b"x"),
+            )
+            .await?;
+        if written.is_err() || duo.right_folder.get("small.txt").as_deref() != Some(&b"x"[..]) {
+            return Err(format!(
+                "a one-byte write did not fit its actual chunk in the in-flight budget: {written:?}"
+            ));
+        }
+        clear_budget(&duo.left_runner.machine);
+        clear_budget(&duo.right_runner.machine);
+        if !seed_outbound(&duo.left_runner.machine, duo.right.fingerprint(), tight)
+            || !seed_inbound(&duo.right_runner.machine, duo.left.fingerprint(), tight)
+        {
+            return Err("a charge could not leave a small room".to_owned());
+        }
+        let fetched = duo
+            .fetch(&folder_name(), &small_name, &landing(), OnStale::Refuse)
+            .await?;
+        if !matches!(&fetched, Ok(done) if done.bytes == 1)
+            || duo.left_sink.get("small.txt").as_deref() != Some(&b"x"[..])
+        {
+            return Err(format!(
+                "a one-byte fetch did not fit its actual chunk in the in-flight budget: {fetched:?}"
+            ));
+        }
+        clear_budget(&duo.left_runner.machine);
+        clear_budget(&duo.right_runner.machine);
+
+        // A fetch whose receiver can hold the entry but not its chunk buffer resets with the
+        // retrying limit the opener maps that refusal to.
+        let big_name = path("big.bin")?;
+        duo.right_folder
+            .put("big.bin", &vec![b'f'; FILE_CHUNK + 1])?;
+        if !seed_inbound(&duo.right_runner.machine, duo.left.fingerprint(), tight) {
+            return Err("an inbound charge could not leave a small room".to_owned());
+        }
+        let fetched = duo
+            .fetch(&folder_name(), &big_name, &landing(), OnStale::Refuse)
+            .await?;
+        if !matches!(
+            fetched,
+            Err(FolderError::Limit {
+                retry_after: Some(wait)
+            }) if wait >= MIN_THROTTLE_WAIT
+        ) {
+            return Err(format!(
+                "a fetch whose receiver could not hold a chunk answered {fetched:?}"
+            ));
+        }
+        clear_budget(&duo.right_runner.machine);
+
+        // The operation ceiling still refuses new work when no bytes are held.
+        for _ in 0..MAX_IN_FLIGHT_OPERATIONS {
+            if !seed_outbound(&duo.left_runner.machine, duo.right.fingerprint(), 0) {
+                return Err("an outbound place could not be filled".to_owned());
+            }
+        }
+        let before = duo.executions.count();
+        let refused = within(
+            &duo.sim,
+            BUDGET,
+            duo.left_runner.machine.request(
+                &duo.right.fingerprint(),
+                ActionId::from_bytes([0x74; 16]),
+                b"place",
+            ),
+        )
+        .await?
+        .str_err()?;
+        if !matches!(
+            refused,
+            ActionAnswer::SlowDown { retry_after } if retry_after >= MIN_THROTTLE_WAIT
+        ) || duo.executions.count() != before
+        {
+            return Err(format!(
+                "an action past the operation ceiling answered {refused:?} or ran"
+            ));
+        }
+        clear_budget(&duo.left_runner.machine);
         Ok(())
     })
 }

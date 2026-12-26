@@ -8,10 +8,12 @@
 //! its file at most `MAX_ACTIONS_BYTES`; unknown marks drop the oldest at their cap and expired
 //! entries are trimmed whenever the memory is touched. The receiver admits at most
 //! `MAX_ACTIONS_PER_WINDOW` actions per peer in each `ACTION_WINDOW`, in memory only. A received
-//! frame and the answer built for it are charged to the peer's shared in-flight budget before
-//! they are held; a budget that cannot admit an action or its outgoing answer answers `SlowDown`
-//! with the shortest retry wait without sending anything. There is no queue and no retry: an
-//! action runs live.
+//! frame is charged to the peer's shared in-flight budget by its size before it is read, and the
+//! answer built for it by its actual size before it is sent: a request the budget cannot admit
+//! answers `SlowDown` with the shortest retry wait without sending anything, and a result that
+//! cannot be carried is still answered `RanNotCarried`. A requester charges an answer frame by
+//! its declared size once its head is known and before its body is read; an answer it cannot
+//! carry is answered locally `SlowDown`. There is no queue and no retry: an action runs live.
 
 mod store;
 mod wire;
@@ -909,7 +911,7 @@ impl Actions {
 
 /// What became of one offer on the wire.
 enum Offered {
-    /// Local in-flight capacity could not reserve the answer before anything was sent.
+    /// Local in-flight capacity could not admit the operation or carry its answer.
     Throttled,
     /// The request may not have left whole: no stream opened, or the write did not finish.
     NotSent,
@@ -918,8 +920,8 @@ enum Offered {
     Answer(ActionAnswer, Charge),
 }
 
-/// Offer one action over `connection` and read the answer, reserving the peer's outgoing budget
-/// for the answer frame before the request leaves.
+/// Offer one action over `connection` and read the answer, charging the answer frame to the
+/// peer's outgoing budget by its declared size before its body is read.
 async fn offer(
     runtime: &dyn Runtime,
     connection: &quinn::Connection,
@@ -928,19 +930,22 @@ async fn offer(
     budget: &Arc<Budget>,
     peer: &Fingerprint,
 ) -> Offered {
-    let Some(mut charge) = budget.charge(peer, Direction::Outbound, ACTION_ANSWER_BYTES) else {
+    let Some(mut charge) = budget.charge(peer, Direction::Outbound, 0) else {
         return Offered::Throttled;
     };
     let exchanged = stream::exchange(
         runtime,
         connection,
         &action.encode(),
+        wire::ANSWER_MAGIC,
         ACTION_ANSWER_BYTES,
         deadline,
+        &mut charge,
     )
     .await;
     let (bytes, incomplete) = match exchanged {
         stream::Exchange::NotSent => return Offered::NotSent,
+        stream::Exchange::Throttled => return Offered::Throttled,
         stream::Exchange::Sent { answer: None } => return Offered::NoAnswer,
         stream::Exchange::Answered(bytes) => (bytes, true),
         stream::Exchange::Sent {
@@ -954,7 +959,6 @@ async fn offer(
             Offered::NoAnswer
         };
     };
-    charge.resize(bytes.len());
     Offered::Answer(answer, charge)
 }
 

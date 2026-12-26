@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use quinn::{Connection, RecvStream, Runtime, SendStream, VarInt};
 
 use crate::beacon::timeout;
+use crate::peer::budget::Charge;
 use crate::peer::file::{Digest, Read, Settled, Stored};
 
 /// The longest magic is `mahbot-peer-folder-request`; a whole prefix tells a message from
@@ -264,18 +265,22 @@ pub(crate) async fn write_whole(
 
 pub(crate) enum Exchange {
     NotSent,
+    Throttled,
     Sent { answer: Option<Vec<u8>> },
     Answered(Vec<u8>),
 }
 
 /// The one shape an action's exchange uses: open, write, finish, read. A write that does not
 /// finish still gets one courtesy read, because the receiver may have answered the opening it saw.
+/// The answer frame's declared total is charged before its body is read.
 pub(crate) async fn exchange(
     runtime: &dyn Runtime,
     connection: &Connection,
     request: &[u8],
+    answer_magic: &[u8],
     answer_cap: usize,
     deadline: Instant,
+    charge: &mut Charge,
 ) -> Exchange {
     let left = || deadline.saturating_duration_since(runtime.now());
     let Some(Ok((mut send, mut recv))) = timeout(runtime, left(), connection.open_bi()).await
@@ -283,27 +288,67 @@ pub(crate) async fn exchange(
         return Exchange::NotSent;
     };
     if !write_whole(runtime, &mut send, request, left()).await {
-        return match read_answer(runtime, &mut recv, answer_cap, left().min(REQUEST_BUDGET)).await {
-            Some(answer) => Exchange::Answered(answer),
-            None => Exchange::NotSent,
+        let read_deadline = runtime.now() + left().min(REQUEST_BUDGET);
+        return match read_answer(
+            runtime,
+            &mut recv,
+            answer_magic,
+            answer_cap,
+            read_deadline,
+            charge,
+        )
+        .await
+        {
+            AnswerRead::Frame(answer) => Exchange::Answered(answer),
+            AnswerRead::Unfit => Exchange::Throttled,
+            AnswerRead::None => Exchange::NotSent,
         };
     }
     if send.finish().is_err() {
         return Exchange::Sent { answer: None };
     }
-    Exchange::Sent {
-        answer: read_answer(runtime, &mut recv, answer_cap, left()).await,
+    match read_answer(
+        runtime,
+        &mut recv,
+        answer_magic,
+        answer_cap,
+        runtime.now() + left(),
+        charge,
+    )
+    .await
+    {
+        AnswerRead::Frame(answer) => Exchange::Sent {
+            answer: Some(answer),
+        },
+        AnswerRead::Unfit => Exchange::Throttled,
+        AnswerRead::None => Exchange::Sent { answer: None },
     }
+}
+
+enum AnswerRead {
+    Frame(Vec<u8>),
+    Unfit,
+    None,
 }
 
 async fn read_answer(
     runtime: &dyn Runtime,
     recv: &mut RecvStream,
+    magic: &[u8],
     cap: usize,
-    budget: Duration,
-) -> Option<Vec<u8>> {
-    let reply = timeout(runtime, budget, recv.read_to_end(cap)).await?;
-    reply.ok()
+    deadline: Instant,
+    charge: &mut Charge,
+) -> AnswerRead {
+    let Ok(head) = read_frame_head(runtime, recv, magic, cap, Vec::new(), deadline).await else {
+        return AnswerRead::None;
+    };
+    if !charge.resize(head.total) {
+        return AnswerRead::Unfit;
+    }
+    match read_frame_body(runtime, recv, head.bytes, head.total, deadline).await {
+        Ok(bytes) => AnswerRead::Frame(bytes),
+        Err(_) => AnswerRead::None,
+    }
 }
 
 pub(crate) async fn write_reply(

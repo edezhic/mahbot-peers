@@ -623,6 +623,9 @@ pub mod peer {
         use crate::peer::budget::Direction;
         use crate::peer::runner::Machine;
 
+        /// The most operations one peer may have in flight in one direction.
+        pub const MAX_IN_FLIGHT_OPERATIONS: usize = crate::peer::budget::MAX_IN_FLIGHT_OPERATIONS;
+
         /// Hold `bytes` and one operation place in this machine's inbound in-flight budget.
         #[must_use]
         pub fn seed_inbound(machine: &Machine, peer: PeerId, bytes: usize) -> bool {

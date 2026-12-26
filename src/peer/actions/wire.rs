@@ -21,7 +21,7 @@ use crate::retry::Retry;
 
 pub(super) const ACTION_MAGIC: &[u8] = b"mahbot-peer-action";
 
-const ANSWER_MAGIC: &[u8] = b"mahbot-peer-action-answer";
+pub(super) const ANSWER_MAGIC: &[u8] = b"mahbot-peer-action-answer";
 
 mod action_tag {
     pub const ID: u8 = 0x01;

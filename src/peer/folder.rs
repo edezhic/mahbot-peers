@@ -17,12 +17,16 @@
 //! that a file name is a relative sequence of ordinary components and that a folder name is a
 //! short printable ASCII label.
 //! A listing, a read and a chunk buffer are charged to the peer's shared in-flight budget after
-//! the right and the floor are settled; a listing is charged for its entries and the answer frame
-//! they are encoded into together. An operation the budget cannot admit is answered `SlowDown`
-//! with the shortest retry wait. The request frame itself is bounded and read before the
-//! capability is known, so it is not charged; the right and the floor precede the budget. An
-//! outgoing answer frame or chunk buffer reserves its worst-case room before its request leaves,
-//! so a local budget refusal fails with a retrying `Limit` without attempting anything at the peer.
+//! the right and the floor are settled, by the bytes they actually hold: a listing for the
+//! entries the product returned and for its answer frame's exact size before it is encoded, an
+//! outgoing answer frame for its declared size once its head is known and before its body is
+//! read (a write or fetch charges its chunk buffer rather than its small reply frames), a read
+//! for the buffer it allocates, a chunk for the buffer it sends or receives. An operation the
+//! budget cannot admit is answered `SlowDown` with the shortest retry wait. The request frame
+//! itself is bounded and read before the capability is known, so it is not charged; the right and
+//! the floor precede the budget. An outgoing answer or chunk is charged before it is read or
+//! allocated whole, so a local budget refusal after a request has left fails with a retrying
+//! `Limit`.
 
 mod wire;
 
@@ -164,6 +168,9 @@ const FOLDER_FAILED_CODE: u32 = 2;
 
 /// A reset naming the source folder's product refusal on a fetch already sending bytes.
 const FOLDER_REFUSED_CODE: u32 = 3;
+
+/// A reset naming the receiver's in-flight budget refusing the bytes on a fetch already answered.
+const FOLDER_BUDGET_CODE: u32 = 4;
 
 /// A relative path inside the exposed folder: a sequence of ordinary components joined by `/`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -324,6 +331,11 @@ impl FolderName {
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
         self.0.as_bytes()
+    }
+
+    /// The bytes this name's buffer holds, for in-flight accounting.
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.0.capacity()
     }
 }
 
@@ -935,42 +947,59 @@ impl Folders {
         answer_cap: usize,
         deadline: Instant,
     ) -> Result<(wire::Reply, Charge), FolderError> {
-        // A listing reserves its worst case — the frame and the decoded entries held together —
-        // before the request leaves; another request reserves its answer's room. Either way a
-        // local budget refusal means nothing was attempted at the peer.
-        let listing = matches!(request, wire::Request::List { .. });
-        let reserve = if listing {
-            MAX_FOLDER_LISTING_PEAK_BYTES
-        } else {
-            answer_cap
-        };
-        let Some(mut charge) = self.budget.charge(peer, Direction::Outbound, reserve) else {
+        // The request leaves before its answer exists; the answer frame is charged by its declared
+        // size before its body is read, so a local budget refusal means the peer may already have
+        // acted.
+        let Some(mut charge) = self.budget.charge(peer, Direction::Outbound, 0) else {
             return Err(budget_wait());
         };
         let runtime = &*self.runtime;
         let (mut send, mut recv) = self.send_request(traffic, request, deadline).await?;
         let _ = send.finish();
-        let frame = match read_answer_frame(runtime, &mut recv, answer_cap, deadline).await {
-            Ok(frame) => frame,
-            Err(error) => {
+        let head = match stream::read_frame_head(
+            runtime,
+            &mut recv,
+            wire::ANSWER_MAGIC,
+            answer_cap,
+            Vec::new(),
+            deadline,
+        )
+        .await
+        {
+            Ok(head) => head,
+            Err(fault) => {
                 let _ = recv.stop(VarInt::from_u32(FOLDER_STOP_CODE));
-                return Err(error);
+                return Err(frame_error(fault));
             }
         };
-        if !listing {
-            charge.resize(frame.len());
+        if !charge.resize(head.total) {
+            let _ = recv.stop(VarInt::from_u32(FOLDER_STOP_CODE));
+            return Err(budget_wait());
         }
-        let reply = wire::decode_reply(&frame).ok_or(FolderError::Malformed)?;
-        if listing {
-            // The frame and its decoded entries are held together until the frame drops; the
-            // reservation already covered the worst case, so this only shrinks.
-            let held = match &reply {
-                wire::Reply::Listing(entries) => frame
-                    .len()
-                    .saturating_add(listing_held(entries, entries.capacity())),
-                _ => frame.len(),
+        let frame =
+            match stream::read_frame_body(runtime, &mut recv, head.bytes, head.total, deadline)
+                .await
+            {
+                Ok(frame) => frame,
+                Err(fault) => {
+                    let _ = recv.stop(VarInt::from_u32(FOLDER_STOP_CODE));
+                    return Err(frame_error(fault));
+                }
             };
-            charge.resize(held);
+        let reply = wire::decode_reply(&frame).ok_or(FolderError::Malformed)?;
+        if matches!(
+            request,
+            wire::Request::List { .. } | wire::Request::ListFolders
+        ) {
+            // The frame and its decoded entries or names are held together until the frame drops.
+            let decoded = match &reply {
+                wire::Reply::Listing(entries) => listing_held(entries, entries.capacity()),
+                wire::Reply::Folders(names) => names_held(names, names.capacity()),
+                wire::Reply::Answer(_) => 0,
+            };
+            if !charge.resize(frame.len().saturating_add(decoded)) {
+                return Err(budget_wait());
+            }
         }
         Ok((reply, charge))
     }
@@ -1143,7 +1172,7 @@ impl Folders {
             digest,
             replace,
         };
-        let Some(_charge) = self.budget.charge(peer, Direction::Outbound, FILE_CHUNK) else {
+        let Some(mut charge) = self.budget.charge(peer, Direction::Outbound, 0) else {
             return Err(budget_wait());
         };
         let (mut send, mut recv) = self.send_request(&traffic, &request, deadline).await?;
@@ -1172,8 +1201,13 @@ impl Folders {
         if have > length {
             return stream::abandoned(send, recv, FOLDER_STOP_CODE, FolderError::Malformed);
         }
+        let buffer_len = chunk_buffer_bytes(length - have);
+        if !charge.resize(buffer_len) {
+            stream::abandon(send, recv, FOLDER_STOP_CODE);
+            return Err(budget_wait());
+        }
         match self
-            .send_bytes(&mut send, &*source, &name, have, length)
+            .send_bytes(&mut send, &*source, &name, have, length, buffer_len)
             .await
         {
             WriteEnd::Done => {}
@@ -1201,10 +1235,11 @@ impl Folders {
         name: &FolderPath,
         from: u64,
         length: u64,
+        buffer_len: usize,
     ) -> WriteEnd {
         let runtime = &*self.runtime;
         let mut offset = from;
-        let mut buffer = vec![0u8; FILE_CHUNK];
+        let mut buffer = vec![0u8; buffer_len];
         let mut last = runtime.now();
         while offset < length {
             let room = usize::try_from(length - offset)
@@ -1332,7 +1367,7 @@ impl Folders {
             folder: folder.clone(),
             name: name.clone(),
         };
-        let Some(_charge) = self.budget.charge(peer, Direction::Outbound, FILE_CHUNK) else {
+        let Some(mut charge) = self.budget.charge(peer, Direction::Outbound, 0) else {
             return Err(budget_wait());
         };
         let (mut send, mut recv) = self.send_request(&traffic, &request, deadline).await?;
@@ -1394,6 +1429,11 @@ impl Folders {
         } else {
             held.bytes.min(length)
         };
+        let buffer_len = chunk_buffer_bytes(length - offset);
+        if !charge.resize(buffer_len) {
+            stream::abandon(send, recv, FOLDER_STOP_CODE);
+            return Err(budget_wait());
+        }
         let start = wire::encode_request(&wire::Request::FetchStart { offset });
         let left = deadline.saturating_duration_since(runtime.now());
         if !stream::write_whole(runtime, &mut send, &start, left).await {
@@ -1401,7 +1441,7 @@ impl Folders {
         }
         let _ = send.finish();
         let mut pos = offset;
-        let mut buffer = vec![0u8; FILE_CHUNK];
+        let mut buffer = vec![0u8; buffer_len];
         let mut last = runtime.now();
         let mut wrote = false;
         let settle_unfinished = |wrote: bool| {
@@ -1433,6 +1473,13 @@ impl Folders {
                                 if code == VarInt::from_u32(FOLDER_REFUSED_CODE) =>
                             {
                                 FolderError::RefusedByProduct
+                            }
+                            Some(Err(ReadError::Reset(code)))
+                                if code == VarInt::from_u32(FOLDER_BUDGET_CODE) =>
+                            {
+                                FolderError::Limit {
+                                    retry_after: Some(BUDGET_RETRY),
+                                }
                             }
                             _ => FolderError::Lost,
                         });
@@ -1566,10 +1613,7 @@ impl Folders {
         else {
             return Ok(());
         };
-        let Some(mut charge) =
-            self.budget
-                .charge(&peer, Direction::Inbound, MAX_FOLDER_LISTING_HELD_BYTES)
-        else {
+        let Some(mut charge) = self.budget.charge(&peer, Direction::Inbound, 0) else {
             return self.budget_limit(send).await;
         };
         let mut entries = match folder_listing(backing) {
@@ -1578,11 +1622,16 @@ impl Folders {
                 return self.answer(send, &answer).await;
             }
         };
+        let held = listing_held(&entries, entries.capacity());
+        if !charge.resize(held) {
+            drop(entries);
+            return self.budget_limit(send).await;
+        }
         let Ok(size) = wire::listing_answer_size(&entries) else {
             return self.answer(send, &wire::Answer::TooLarge).await;
         };
-        // Reserve the frame as well: encoding holds the entries and the answer together.
-        let peak = listing_held(&entries, entries.capacity()).saturating_add(size);
+        // Encoding holds the entries and the answer together.
+        let peak = held.saturating_add(size);
         if !charge.resize(peak) {
             drop(entries);
             return self.budget_limit(send).await;
@@ -1766,13 +1815,17 @@ impl Folders {
         if refuses(self.listings.as_ref(), &peer) {
             return self.refuse_product(&pair, &right, None, now, send).await;
         }
-        let Some(mut charge) =
-            self.budget
-                .charge(&peer, Direction::Inbound, FOLDERS_ANSWER_HELD_BYTES)
-        else {
+        let Some(mut charge) = self.budget.charge(&peer, Direction::Inbound, 0) else {
             return self.budget_limit(send).await;
         };
         let names: Vec<FolderName> = self.folders.keys().cloned().collect();
+        let answer_size = wire::folders_answer_size(&names);
+        let held = names_held(&names, names.capacity()).saturating_add(answer_size);
+        if !charge.resize(held) {
+            drop(names);
+            return self.budget_limit(send).await;
+        }
+        let answer = wire::encode_folders_answer(&names, answer_size);
         let count = u64::try_from(names.len()).unwrap_or(u64::MAX);
         let act = Act::FolderListed {
             pair,
@@ -1783,7 +1836,6 @@ impl Folders {
             expires_at: right.expires_at(),
         };
         let send = self.audit_row(now, act, send).await?;
-        let answer = wire::encode_folders_answer(&names);
         drop(names);
         charge.resize(answer.len());
         stream::write_reply(&*self.runtime, send, &answer, FOLDER_ANSWER_BUDGET).await;
@@ -1931,11 +1983,9 @@ impl Folders {
         if held.bytes > length {
             return self.answer(send, &wire::Answer::Malformed).await;
         }
-        let Some(_charge) = self.budget.charge(
-            &peer,
-            Direction::Inbound,
-            if length > 0 { FILE_CHUNK } else { 0 },
-        ) else {
+        let have = held.bytes;
+        let buffer_len = chunk_buffer_bytes(length - have);
+        let Some(_charge) = self.budget.charge(&peer, Direction::Inbound, buffer_len) else {
             return self.budget_limit(send).await;
         };
         let act = if replace {
@@ -1962,18 +2012,13 @@ impl Folders {
             }
         };
         send = self.audit_row(now, act, send).await?;
-        let have = held.bytes;
         let resume = wire::encode_answer(&wire::Answer::Resume { have });
         if !stream::write_whole(&*self.runtime, &mut send, &resume, FOLDER_ANSWER_BUDGET).await {
             return Ok(());
         }
         let mut last = self.runtime.now();
         let mut offset = have;
-        let mut buffer = if length > 0 {
-            vec![0u8; FILE_CHUNK]
-        } else {
-            Vec::new()
-        };
+        let mut buffer = vec![0u8; buffer_len];
         let mut written = false;
         // An empty file enters the loop once to store its zero-byte body.
         while (length == 0 && !written) || offset < length {
@@ -2159,10 +2204,7 @@ impl Folders {
         else {
             return Ok(());
         };
-        let Some(mut listing_charge) =
-            self.budget
-                .charge(&peer, Direction::Inbound, MAX_FOLDER_LISTING_HELD_BYTES)
-        else {
+        let Some(mut listing_charge) = self.budget.charge(&peer, Direction::Inbound, 0) else {
             return self.budget_limit(send).await;
         };
         let entries = match folder_listing(folder) {
@@ -2182,9 +2224,6 @@ impl Folders {
         if entry.size > MAX_FILE_BYTES {
             return self.answer(send, &wire::Answer::TooLarge).await;
         }
-        let Some(_chunk_charge) = self.budget.charge(&peer, Direction::Inbound, FILE_CHUNK) else {
-            return self.budget_limit(send).await;
-        };
         let act = Act::FileFetched {
             pair: pair.clone(),
             capability: right.capability(),
@@ -2223,8 +2262,13 @@ impl Folders {
         if offset > entry.size {
             return self.answer(send, &wire::Answer::Malformed).await;
         }
+        let buffer_len = chunk_buffer_bytes(entry.size - offset);
+        let Some(_chunk_charge) = self.budget.charge(&peer, Direction::Inbound, buffer_len) else {
+            let _ = send.reset(VarInt::from_u32(FOLDER_BUDGET_CODE));
+            return Ok(());
+        };
         let mut pos = offset;
-        let mut buffer = vec![0u8; FILE_CHUNK];
+        let mut buffer = vec![0u8; buffer_len];
         let mut last = self.runtime.now();
         while pos < entry.size {
             let room = usize::try_from(entry.size - pos)
@@ -2447,4 +2491,17 @@ fn listing_held(entries: &[FolderEntry], capacity: usize) -> usize {
             .iter()
             .map(|entry| entry.name.held_bytes())
             .sum::<usize>()
+}
+
+/// The memory a cloned folder-name list holds: its buffer at `capacity` and every name buffer.
+fn names_held(names: &[FolderName], capacity: usize) -> usize {
+    capacity * std::mem::size_of::<FolderName>()
+        + names.iter().map(FolderName::held_bytes).sum::<usize>()
+}
+
+/// The bytes a chunk buffer for `remaining` bytes holds: one chunk at most.
+fn chunk_buffer_bytes(remaining: u64) -> usize {
+    usize::try_from(remaining)
+        .unwrap_or(FILE_CHUNK)
+        .min(FILE_CHUNK)
 }

@@ -198,18 +198,24 @@ One shared ceiling bounds what one peer can have in flight at once in one direct
 messages, actions and their results, folder listings (with the entries they are built from and
 their encoded answer), reads and file chunk buffers — and it is a
 fixed backstop, not a `Limits` field and not a protocol field. The right and the
-floor are settled before the budget; bytes are then charged before the allocation, an outgoing
-answer or chunk reserves its worst-case room before its request leaves, and a charge is released
-when the operation completes, fails or is cancelled; a running action keeps its charge until its
-execution ends, even if the connection is lost; durable queues and action memories have
-their own ceilings and are not charged. Each direction also admits at most 1024 operations in
-flight at once, so the ceiling bounds concurrent work whatever its size. Exceeding the ceiling is
-the slow-down answer the service already carries with the shortest retry wait — `Answer::Throttled`
-for a message, `ActionAnswer::SlowDown` for an action, and `FolderError::Limit { retry_after: Some(_) }`
-for a folder operation or answer. A running operation is not cancelled when the ceiling is
-reached: new admissions are refused until its bytes are released. The ceiling is per peer and per
-direction, so one peer's in-flight bytes neither refuse another peer nor its own opposite
-direction.
+floor are settled before the budget; bytes are charged by their actual size when they exist — an
+incoming frame by its length, an outgoing answer frame by its declared length once its head is
+known and before its body is read (a write or fetch charges its chunk buffer rather than its small
+reply frames), a listing by the entries returned and its answer by its exact size before it is
+encoded, a read or a chunk by the buffer it holds — and released when they are gone, never as a
+worst-case reservation before the bytes exist. An outgoing request's body is not charged, and a
+local refusal still means the request may have run. A running action keeps its
+charge until its execution ends, even if the connection is lost; durable queues and action
+memories have their own ceilings and are not charged. Each direction also admits at most 1024
+operations in flight at once, so the ceiling bounds concurrent work whatever its size. Exceeding
+the ceiling is the slow-down answer the service already carries with the shortest retry wait —
+`Answer::Throttled` for a message, `ActionAnswer::SlowDown` for an action, and
+`FolderError::Limit { retry_after: Some(_) }` for a folder operation or answer; an action whose
+result cannot be carried is still answered `RanNotCarried`. An operation already holding its bytes
+is not cancelled when the ceiling is reached: new bytes that do not fit are refused until the held
+bytes are released, and an answer that cannot be carried is refused locally with the service's
+slow-down answer. The ceiling is per peer and per direction, so one peer's in-flight bytes neither
+refuse another peer nor its own opposite direction.
 
 One root is one machine, and two roots are two peers even on one machine. The root must already exist
 and is never created. `Machine::open` resolves the storage root once and uses that resolved path for
