@@ -8,15 +8,16 @@ use std::time::Duration;
 use mahbot_peers::identity::PeerId;
 use mahbot_peers::internals::beacon::handles_for;
 use mahbot_peers::internals::peer::pair::{
-    self, Ceremony, Opening, Outcome, PAIR_CLOCK_SKEW, PAIR_OPENING_WINDOW, PairError,
+    self, Ceremony, Opening, Outcome, PAIR_CLOCK_SKEW, PAIR_OPENING_WAIT, PAIR_OPENING_WINDOW,
+    PairError,
 };
 use mahbot_peers::internals::peer::presence::{coordination_generation, route as route_push};
 use mahbot_peers::internals::peer::{
-    COMPARISON_SYMBOLS, Capability, Confirmation, ConnectFailure, FACT_VERSION, Label, Limits,
-    LimitsError, MAX_LABEL_BYTES, MAX_PUSH_SENDERS, MAX_STRANGER_HELD, NotTrustedCause,
+    COMPARISON_SYMBOLS, Capability, Confirmation, ConnectFailure, FACT_VERSION, Issuer, Label,
+    Limits, LimitsError, MAX_LABEL_BYTES, MAX_PUSH_SENDERS, MAX_STRANGER_HELD, NotTrustedCause,
     PROTOCOL_VERSION, Pair, Person, PersonName, Presence, RecordError, RecordMalformed,
-    RecordStore, Recovery, Retry, SENDER_PUSH_BURST, STRANGER_PUSH_BURST, StopCause, Timestamp,
-    coordination_payload, held_candidates,
+    RecordStore, Recovery, Retry, RightsError, SENDER_PUSH_BURST, STRANGER_PUSH_BURST, StopCause,
+    Timestamp, coordination_payload, held_candidates,
 };
 use mahbot_peers::peer::Refusal;
 
@@ -27,7 +28,7 @@ use crate::machine::Machine;
 use crate::messages::FixedMoment;
 use crate::pairing;
 use crate::runner::Supplies;
-use crate::sim::{Sim, poll_until, within};
+use crate::sim::{Sim, poll_until, within, within_by};
 
 use super::connection::Managed;
 use super::rights::person;
@@ -1652,12 +1653,25 @@ pub(crate) fn pairing_computes_one_string() -> Result<(), String> {
         {
             return Err("both people confirmed but a side did not record the pair".to_owned());
         }
-        if left_store
-            .get(&right.fingerprint())
-            .and_then(|record| record.last_address())
-            .is_some()
-        {
-            return Err("the pairing wrote an address no connection authenticated".to_owned());
+        for (side, store, peer) in [
+            ("left", &left_store, &right),
+            ("right", &right_store, &left),
+        ] {
+            let record = store
+                .reread(&peer.fingerprint())
+                .str_err()?
+                .ok_or_else(|| format!("the {side} side recorded no pair"))?;
+            if record.last_address() != Some(peer.addr())
+                || record.learned_at(peer.addr()) != Some(NOW)
+            {
+                return Err(format!(
+                    "the {side} side kept {:?} at {:?} instead of the pairing's address hint {} \
+                     at {NOW:?}",
+                    record.last_address(),
+                    record.learned_at(peer.addr()),
+                    peer.addr()
+                ));
+            }
         }
         match &left_outcome {
             Ok(Outcome::Paired { address, .. }) if *address == Some(right.addr()) => {}
@@ -2501,6 +2515,77 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
         if !left_store.is_closed(&right.fingerprint()) {
             return Err("three dropped rejections did not close the pair".to_owned());
         }
+
+        // A binding commits with the pair: when the audit row the default needs cannot be written,
+        // nothing is recorded as paired and no record file is left; once repaired, the pair, its
+        // binding and the default right land together.
+        let left = sim.machine().map_err(io_error)?;
+        let right = sim.machine().map_err(io_error)?;
+        let left_runner =
+            crate::runner::Runner::bare(&sim, Some(&live), &left, Some(pairing::binding("left")?))?;
+        let right_runner = crate::runner::Runner::bare(
+            &sim,
+            Some(&live),
+            &right,
+            Some(pairing::binding("right")?),
+        )?;
+        left_runner.run();
+        right_runner.run();
+        pairing::registered(&sim, &left_runner, &right_runner).await?;
+        left.storage()
+            .write_audit(b"not an audit log")
+            .map_err(io_error)?;
+        let (left_outcome, _right_outcome) = within(&sim, PAIRING_BUDGET, async {
+            tokio::join!(
+                left_runner
+                    .machine
+                    .pair(Opening::Initiate(right.fingerprint()), Shown::accepting()),
+                right_runner
+                    .machine
+                    .pair(Opening::Respond, Shown::accepting()),
+            )
+        })
+        .await?;
+        if !matches!(left_outcome, Err(PairError::Rights(RightsError::Audit(_)))) {
+            return Err(format!(
+                "a failed binding commit ended {left_outcome:?}, not an audit refusal"
+            ));
+        }
+        if left.records().is_paired(&right.fingerprint())
+            || left
+                .storage()
+                .record_exists(&right.fingerprint())
+                .map_err(io_error)?
+        {
+            return Err("a failed binding commit still recorded the pair".to_owned());
+        }
+        left.storage().remove_audit().map_err(io_error)?;
+        pairing::ceremony(
+            &sim,
+            &left_runner,
+            &right_runner,
+            &right,
+            Shown::accepting(),
+            Shown::accepting(),
+        )
+        .await?;
+        let record = left
+            .records()
+            .reread(&right.fingerprint())
+            .str_err()?
+            .ok_or("the repaired pairing recorded no pair")?;
+        if !record.is_paired() || record.binding().is_none() {
+            return Err("the repaired pairing did not record the pair and its binding".to_owned());
+        }
+        let Some(pair) = record.pair() else {
+            return Err("the repaired pairing recorded no binding".to_owned());
+        };
+        if record
+            .right(&pair, Capability::WRITE)
+            .is_none_or(|right| right.issuer() != &Issuer::Default)
+        {
+            return Err("the repaired pairing did not issue the default write right".to_owned());
+        }
         Ok(())
     })
 }
@@ -3015,6 +3100,80 @@ pub(crate) fn a_replayed_opening_does_not_end_the_responders_wait() -> Result<()
         if !matches!(right_outcome, Ok(Outcome::Paired { .. })) {
             return Err(format!(
                 "the responder did not pair after a stale opening: {right_outcome:?}"
+            ));
+        }
+
+        // Waiting for an opening is bounded once for the whole wait: stale and malformed openings
+        // arriving partway do not extend it, and the refusal names the wait and a person's part.
+        let waiter = sim.machine().map_err(io_error)?;
+        let opener = sim.machine().map_err(io_error)?;
+        let waiter_presence = keep_findable(&sim, &beacon, &waiter).await?;
+        let waiter_store = waiter.records();
+        let moment = FixedMoment(NOW);
+        let start = sim.clock().elapsed();
+        let (pairing, pushed) = within_by(
+            &sim,
+            PAIR_OPENING_WAIT + Duration::from_secs(10),
+            Duration::from_secs(10),
+            async {
+                tokio::join!(
+                    pair::run(
+                        &waiter_presence,
+                        &waiter.identity,
+                        Opening::Respond,
+                        &waiter_store,
+                        &moment,
+                        Shown::accepting(),
+                        write_grants,
+                    ),
+                    async {
+                        while sim.clock().elapsed() < start + Duration::from_secs(200) {
+                            tokio::task::yield_now().await;
+                        }
+                        let stale_at =
+                            Timestamp::from_unix_seconds(NOW.unix_seconds().saturating_sub(
+                                PAIR_OPENING_WINDOW.as_secs() + PAIR_CLOCK_SKEW.as_secs() + 1,
+                            ));
+                        let stale = initiate_opening(&opener, &waiter, None, stale_at)?;
+                        route_push(
+                            &waiter_presence,
+                            signed_introduction(&opener, &waiter, stale)?,
+                        );
+                        route_push(
+                            &waiter_presence,
+                            signed_introduction(&opener, &waiter, vec![0xff])?,
+                        );
+                        Ok::<(), String>(())
+                    },
+                )
+            },
+        )
+        .await?;
+        pushed?;
+        match pairing {
+            Err(PairError::OpeningTimeout { after }) if after == PAIR_OPENING_WAIT => {}
+            other => {
+                return Err(format!(
+                    "a responder waiting for an opening ended {other:?}, not an opening timeout"
+                ));
+            }
+        }
+        let refusal = PairError::OpeningTimeout {
+            after: PAIR_OPENING_WAIT,
+        };
+        if !refusal.person_can_help() {
+            return Err("the opening timeout did not say a person can help".to_owned());
+        }
+        let said = refusal.to_string();
+        if !said.contains("opening") || !said.contains("person") {
+            return Err(format!(
+                "the opening timeout does not name the wait: {said}"
+            ));
+        }
+        let waited = sim.clock().elapsed() - start;
+        if waited < PAIR_OPENING_WAIT || waited > PAIR_OPENING_WAIT + Duration::from_secs(10) {
+            return Err(format!(
+                "the opening wait lasted {waited:?}, not one bound of {PAIR_OPENING_WAIT:?}"
             ));
         }
         Ok(())

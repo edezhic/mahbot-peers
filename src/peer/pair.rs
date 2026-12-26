@@ -16,13 +16,13 @@ use crate::address;
 use crate::beacon::{BeaconError, Introduction, sleep, timeout};
 use crate::identity::{Fingerprint, Identity, PublicKey};
 use crate::peer::PROTOCOL_VERSION;
-use crate::peer::access::Capability;
+use crate::peer::access::{Binding, Capability};
 use crate::peer::binding::version_disagreement;
 use crate::peer::moment::Moment;
 use crate::peer::presence::{Flights, Presence, TakenOpening};
 use crate::peer::record::{AttemptClaim, RecordError, Timestamp};
 use crate::peer::refusal::Refusal;
-use crate::peer::rights::RightsError;
+use crate::peer::rights::{Rights, RightsError};
 use crate::retry::Retry;
 
 pub const COMPARISON_SYMBOLS: usize = 6;
@@ -45,6 +45,10 @@ pub const PAIR_OPENING_WINDOW: Duration = PAIR_FLIGHT_TIMEOUT;
 
 /// The clock skew allowed in either direction when judging an opening's moment.
 pub const PAIR_CLOCK_SKEW: Duration = Duration::from_secs(5);
+
+/// The one bound on waiting for an incoming opening before a ceremony starts. A stale or malformed
+/// opening is retired without extending it; the human comparison keeps the attempt's own lifetime.
+pub const PAIR_OPENING_WAIT: Duration = Duration::from_secs(300);
 
 /// The ceremony's last write and the bind that follows it must not answer "run the ceremony again":
 /// the attempts are a `PAIR_RECORD_PAUSE` apart, and the last one's refusal is the answer.
@@ -882,44 +886,51 @@ async fn open(
             ))
         }
         Opening::Respond => {
-            let openings = presence.openings();
-            loop {
-                let mut taken = openings.next_opening().await;
-                let peer_id = taken.introduction().from();
-                if peer_id == me_id || store.is_closed(&peer_id) {
-                    taken.disarm();
-                    continue;
-                }
-                let already = store.is_paired(&peer_id);
-                let address = presence.observed_address().await.ok();
-                let (ceremony, turn) = match Ceremony::respond(
-                    me.public_key(),
-                    taken.introduction(),
-                    address,
-                    already,
-                    moment.now(),
-                ) {
-                    Ok(answer) => answer,
-                    // A foreign build's opening is answered as a version refusal, not silently
-                    // retired. A stale, malformed, misaddressed or own-key introduction is retired
-                    // and the wait goes on: a compromised beacon cannot end a person's pending
-                    // wait with one.
-                    Err(PairError::Version { spoken, theirs }) => {
-                        taken.disarm();
-                        return Err(PairError::Version { spoken, theirs });
-                    }
-                    Err(PairError::Entropy) => {
-                        taken.disarm();
-                        return Err(PairError::Entropy);
-                    }
-                    Err(_) => {
+            let runtime = &**presence.runtime();
+            let opened = timeout(runtime, PAIR_OPENING_WAIT, async {
+                let openings = presence.openings();
+                loop {
+                    let mut taken = openings.next_opening().await;
+                    let peer_id = taken.introduction().from();
+                    if peer_id == me_id || store.is_closed(&peer_id) {
                         taken.disarm();
                         continue;
                     }
-                };
-                let flights = presence.flights(peer_id);
-                return Ok((peer_id, ceremony, turn, flights, Some(taken)));
-            }
+                    let already = store.is_paired(&peer_id);
+                    let address = presence.observed_address().await.ok();
+                    let (ceremony, turn) = match Ceremony::respond(
+                        me.public_key(),
+                        taken.introduction(),
+                        address,
+                        already,
+                        moment.now(),
+                    ) {
+                        Ok(answer) => answer,
+                        // A foreign build's opening is answered as a version refusal, not silently
+                        // retired. A stale, malformed, misaddressed or own-key introduction is
+                        // retired and the wait goes on: a compromised beacon cannot end a person's
+                        // pending wait with one.
+                        Err(PairError::Version { spoken, theirs }) => {
+                            taken.disarm();
+                            return Err(PairError::Version { spoken, theirs });
+                        }
+                        Err(PairError::Entropy) => {
+                            taken.disarm();
+                            return Err(PairError::Entropy);
+                        }
+                        Err(_) => {
+                            taken.disarm();
+                            continue;
+                        }
+                    };
+                    let flights = presence.flights(peer_id);
+                    return Ok((peer_id, ceremony, turn, flights, Some(taken)));
+                }
+            })
+            .await;
+            opened.unwrap_or(Err(PairError::OpeningTimeout {
+                after: PAIR_OPENING_WAIT,
+            }))
         }
     }
 }
@@ -941,12 +952,36 @@ where
     P: Person,
     G: Fn(&Fingerprint) -> Option<Capability>,
 {
+    run_commit(presence, me, opening, store, moment, person, grants, None).await
+}
+
+/// As [`run`], with an optional binding committed with the paired record and its default right in
+/// one act.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per ceremony supply, as `run` has"
+)]
+pub(crate) async fn run_commit<P, G>(
+    presence: &Presence,
+    me: &Identity,
+    opening: Opening,
+    store: &crate::peer::record::RecordStore,
+    moment: &dyn Moment,
+    person: P,
+    grants: G,
+    commit: Option<(&Rights, Binding)>,
+) -> Result<Outcome, PairError>
+where
+    P: Person,
+    G: Fn(&Fingerprint) -> Option<Capability>,
+{
     let mut person = person;
     // The attempt is written once the opening flight is decided: a ceremony that cannot start at
     // all is not an attempt.
     let (peer, mut ceremony, first, flights, mut opening) =
         open(presence, me, opening, store, moment).await?;
     let grants = grants(&peer);
+    let commit = commit.as_ref().map(|(rights, binding)| (*rights, binding));
     if let Some(outcome) = first.outcome {
         if let Some(bytes) = first.send {
             send(
@@ -961,7 +996,7 @@ where
         if let Some(opening) = &mut opening {
             opening.disarm();
         }
-        return finish(presence, store, moment, &ceremony, outcome, None).await;
+        return finish(presence, store, moment, &ceremony, outcome, None, commit).await;
     }
     let claim = store
         .begin_attempt(&peer, moment.now())
@@ -975,6 +1010,7 @@ where
         decided: None,
         expires_at: claim.expires_at(),
         grants,
+        commit,
     };
     // Boxed: `drive` is a large future, kept out of line to keep this state machine small.
     let outcome = Box::pin(async {
@@ -1024,6 +1060,7 @@ struct Flight<'a> {
     decided: Option<Decided>,
     expires_at: Timestamp,
     grants: Option<Capability>,
+    commit: Option<(&'a Rights, &'a Binding)>,
 }
 
 /// An outcome the person's answer or the peer's confirmation already decided; a dropped future
@@ -1058,6 +1095,7 @@ impl Flight<'_> {
             ceremony,
             outcome,
             self.attempt,
+            self.commit,
         )
         .await;
         if result.is_ok() {
@@ -1095,6 +1133,7 @@ impl Drop for Flight<'_> {
                 &decided.outcome,
                 decided.key.as_ref(),
                 self.attempt,
+                self.commit,
             );
         } else if let Some(claim) = self.attempt.take() {
             let _ = self.store.end_attempt(&self.peer, claim);
@@ -1247,17 +1286,33 @@ async fn finish(
     ceremony: &Ceremony,
     outcome: Outcome,
     attempt: Option<AttemptClaim>,
+    commit: Option<(&Rights, &Binding)>,
 ) -> Result<Outcome, PairError> {
     let runtime = &**presence.runtime();
-    let deferrable = crate::peer::record::RecordError::deferrable;
     retry_record(
         runtime,
-        || record_outcome(store, moment, &outcome, ceremony.peer_key.as_ref(), attempt),
+        || {
+            record_outcome(
+                store,
+                moment,
+                &outcome,
+                ceremony.peer_key.as_ref(),
+                attempt,
+                commit,
+            )
+        },
         deferrable,
     )
-    .await
-    .map_err(PairError::Record)?;
+    .await?;
     Ok(outcome)
+}
+
+fn deferrable(error: &PairError) -> bool {
+    match error {
+        PairError::Record(error) => error.deferrable(),
+        PairError::Rights(error) => error.deferrable(),
+        _ => false,
+    }
 }
 
 fn record_outcome(
@@ -1266,15 +1321,32 @@ fn record_outcome(
     outcome: &Outcome,
     key: Option<&PublicKey>,
     attempt: Option<AttemptClaim>,
-) -> Result<(), RecordError> {
+    commit: Option<(&Rights, &Binding)>,
+) -> Result<(), PairError> {
     match outcome {
-        Outcome::Paired { .. } => {
+        Outcome::Paired { address, .. } => {
             let key = key.expect("a paired outcome carries the peer's key");
-            store.record_pairing(key, moment.now())
+            let now = moment.now();
+            match commit {
+                Some((rights, binding)) => {
+                    rights
+                        .commit_pairing(key, now, binding)
+                        .map_err(PairError::Rights)?;
+                }
+                None => {
+                    store.record_pairing(key, now).map_err(PairError::Record)?;
+                }
+            }
+            // The far side's address is a hint the ceremony learned; keeping it is best effort
+            // and never fails a pairing that succeeded.
+            if let Some(address) = address {
+                let _ = store.record_address(&key.fingerprint(), *address, now);
+            }
+            Ok(())
         }
-        Outcome::Rejected { peer } => store.record_failure(peer),
+        Outcome::Rejected { peer } => store.record_failure(peer).map_err(PairError::Record),
         Outcome::AlreadyPaired { peer } | Outcome::PeerRejected { peer } => match attempt {
-            Some(claim) => store.end_attempt(peer, claim),
+            Some(claim) => store.end_attempt(peer, claim).map_err(PairError::Record),
             None => Ok(()),
         },
     }
@@ -1381,6 +1453,10 @@ pub enum PairError {
     AttemptExpired {
         peer: Fingerprint,
     },
+    /// A responder waited `PAIR_OPENING_WAIT` for an incoming opening before a ceremony started.
+    OpeningTimeout {
+        after: Duration,
+    },
     WrongAddressee {
         expected: Fingerprint,
         got: Fingerprint,
@@ -1431,6 +1507,10 @@ impl fmt::Display for PairError {
             Self::AttemptExpired { peer } => write!(
                 f,
                 "the attempt with {peer} expired before the ceremony reached an outcome"
+            ),
+            Self::OpeningTimeout { after } => write!(
+                f,
+                "no pairing opening arrived within {after:?}; a person can start pairing on the other machine"
             ),
             Self::WrongAddressee { expected, got } => write!(
                 f,
@@ -1483,6 +1563,7 @@ impl PairError {
             Self::FlightTimeout { .. }
             | Self::Stale { .. }
             | Self::AttemptExpired { .. }
+            | Self::OpeningTimeout { .. }
             | Self::WrongAddressee { .. }
             | Self::WrongSender { .. }
             | Self::OutOfOrder
@@ -1499,7 +1580,11 @@ impl PairError {
             Self::Beacon(refusal) => refusal.person_can_help(),
             Self::Record(error) => error.person_can_help(),
             Self::Rights(error) => error.person_can_help(),
-            Self::NotPaired | Self::Closed { .. } | Self::Version { .. } | Self::NoBeacon => true,
+            Self::NotPaired
+            | Self::Closed { .. }
+            | Self::Version { .. }
+            | Self::NoBeacon
+            | Self::OpeningTimeout { .. } => true,
             Self::OwnIdentity
             | Self::Malformed(..)
             | Self::CommitmentMismatch

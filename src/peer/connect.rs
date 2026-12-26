@@ -1,13 +1,15 @@
 //! The per-machine connection manager: dialling, accepting, one connection per pair, and the punch.
-//! One dial tries: every address the record proved within [`ADDRESS_FRESH`] (every accepted address
-//! when there is no beacon), all at once; the beacon, asked only when nothing above worked and
+//! One dial tries: every address the record remembers within [`ADDRESS_FRESH`] — proved by a
+//! handshake or learned from a successful pairing (every accepted address when there is no
+//! beacon) — all at once; the beacon, asked only when nothing above worked and
 //! dialled beside the record's stale addresses; and last the tunnel, inside the same dial, only
 //! when every direct address failed.
 //! Freshness decides the order, never whether an address is dialled: a beacon that is down must not
 //! take a pair with it.
 //!
-//! Only an address whose handshake completed is written to the record — never a claim, and a
-//! tunnelled connection writes none; a connection is adopted only after the peer's version is read
+//! An address is written to the record only when a handshake proved it or a successful pairing
+//! reported it as the far side's hint — never any other claim, and a tunnelled connection writes
+//! none; a connection is adopted only after the peer's version is read
 //! and the pair's record still vouches for it at the adoption moment, and another build or a
 //! withdrawn trust is refused, never adopted. The tunnel is a fallback: it never
 //! outranks a live direct connection, is never converted into one, and ends with the pair's
@@ -1223,8 +1225,8 @@ impl Connections {
             local,
         );
         let mut attempt = Dialled::default();
-        // The first step of the order: every address the record proved within [`ADDRESS_FRESH`] at
-        // once — they are equally authenticated, so their order says nothing.
+        // The first step of the order: every address the record remembers within [`ADDRESS_FRESH`]
+        // at once — they are equally authenticated, so their order says nothing.
         let answer = match self
             .dial_and_adopt(
                 endpoint,
@@ -3624,10 +3626,10 @@ struct Dialled {
 
 /// One read of the record, split the way a dial's stages use it.
 struct Remembered {
-    /// The addresses a handshake proved within [`ADDRESS_FRESH`]; without a beacon every accepted
-    /// address is here, since there is no lookup to wait for.
+    /// The addresses a handshake proved or a successful pairing reported within [`ADDRESS_FRESH`];
+    /// without a beacon every accepted address is here, since there is no lookup to wait for.
     fresh: Vec<SocketAddr>,
-    /// The ones it proved longer ago, dialled after the beacon's answer; always empty without a
+    /// The ones recorded longer ago, dialled after the beacon's answer; always empty without a
     /// beacon.
     stale: Vec<SocketAddr>,
 }

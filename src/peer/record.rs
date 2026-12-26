@@ -65,7 +65,7 @@ const MAX_PENDING_PEERS: usize = 64;
 struct AddressFact {
     address: SocketAddr,
     at: Timestamp,
-    /// A completed handshake proved the address when this is set.
+    /// A completed handshake or a successful pairing proved the address when this is set.
     proved: bool,
 }
 
@@ -349,10 +349,10 @@ impl PeerRecord {
         self.addresses.first().copied()
     }
 
-    /// Written only by the source address of an accepted connection the tie-break kept, or the
-    /// address a dial completed at when that dial is the connection the pair kept — never a
-    /// hint from the network. An address leaves when a handshake there proves another key or
-    /// another build.
+    /// Written by the source address of an accepted connection the tie-break kept, the address a
+    /// dial completed at when that dial is the connection the pair kept, or the address a
+    /// successful pairing carried for the peer. A hint that turns out wrong leaves like any other
+    /// address: a handshake there that proves another key or another build disproves it.
     #[must_use]
     pub fn addresses(&self) -> &[SocketAddr] {
         &self.addresses
@@ -547,6 +547,43 @@ impl PeerRecord {
     /// earn a fresh default.
     fn default_key(&self, pair: &Pair) -> Option<Label> {
         self.binding.as_ref().map(|_| pair.assistant().clone())
+    }
+
+    /// The binding is this machine's own fact; writing the same one changes nothing.
+    pub(crate) fn set_binding(&mut self, binding: Binding) -> Change {
+        if self.binding.as_ref() == Some(&binding) {
+            return Change::Nothing;
+        }
+        self.binding = Some(binding);
+        Change::Write
+    }
+
+    /// One row per pair and capability: a grant, a widening and a restore all write the one row.
+    pub(crate) fn store_right(&mut self, right: Right) -> Change {
+        match self.rights.iter_mut().find(|stored| {
+            stored.assistant() == right.assistant() && stored.capability() == right.capability()
+        }) {
+            Some(stored) if *stored == right => Change::Nothing,
+            Some(stored) => {
+                *stored = right;
+                Change::Write
+            }
+            None => {
+                self.rights.push(right);
+                Change::Write
+            }
+        }
+    }
+
+    /// The marker is filed under the bound pair when this machine decided one, and under the peer
+    /// with no binding otherwise.
+    pub(crate) fn spend_default(&mut self, pair: &Pair, at: Timestamp) -> Change {
+        if self.default_spent(pair).is_some() {
+            return Change::Nothing;
+        }
+        let key = self.default_key(pair);
+        self.defaults.push((key, at));
+        Change::Write
     }
 
     #[must_use]
@@ -876,8 +913,23 @@ impl RecordStore {
 
     /// The peer is the key's own digest, and an existing pairing keeps the moment it was made.
     pub fn record_pairing(&self, key: &PublicKey, at: Timestamp) -> Result<(), RecordError> {
+        self.record_pairing_with(key, at, |_, _| Ok(Change::Nothing))
+    }
+
+    /// As `record_pairing`, with `extra` applied to the same record in the same publish: a refusal
+    /// from `extra` leaves nothing written, so a pairing and a binding commit together or not at
+    /// all.
+    pub(crate) fn record_pairing_with<E>(
+        &self,
+        key: &PublicKey,
+        at: Timestamp,
+        extra: impl FnOnce(&mut PeerRecord, Timestamp) -> Result<Change, E>,
+    ) -> Result<(), E>
+    where
+        E: From<RecordError>,
+    {
         let peer = key.fingerprint();
-        let mut locked = self.locked(&peer, Locking::Bounded)?;
+        let mut locked = self.locked(&peer, Locking::Bounded).map_err(E::from)?;
         let (carried, pending_attempt) = {
             let pending = self.pending();
             pending
@@ -888,9 +940,9 @@ impl RecordStore {
         locked
             .change(Absent::Create, |record, limits| {
                 if record.is_closed(limits) || carried >= limits.max_failures {
-                    return Err(RecordError::Closed { peer });
+                    return Err(E::from(RecordError::Closed { peer }));
                 }
-                let changed = record.paired_at.is_none()
+                let mut changed = record.paired_at.is_none()
                     || record.attempt.is_some()
                     || record.failures < carried;
                 if record.paired_at.is_none() {
@@ -900,6 +952,9 @@ impl RecordStore {
                 cleared = record.attempt;
                 record.attempt = None;
                 record.failures = record.failures.max(carried);
+                if matches!(extra(record, at)?, Change::Write) {
+                    changed = true;
+                }
                 Ok(if changed {
                     Change::Write
                 } else {
@@ -914,9 +969,11 @@ impl RecordStore {
         Ok(())
     }
 
-    /// An address that arrived only as a hint and did not complete is never written. A handshake
-    /// at the address already at the head still writes when its moment is newer, because that
-    /// moment is what tells a stale address from a fresh one.
+    /// An address that arrived only as a hint from the network and did not complete is never
+    /// written; the address a successful pairing carried for the peer is written and is disproved
+    /// like any other if it turns out wrong. A handshake at the address already at the head still
+    /// writes when its moment is newer, because that moment is what tells a stale address from a
+    /// fresh one.
     pub fn record_address(
         &self,
         peer: &PeerId,
@@ -1327,25 +1384,28 @@ pub(crate) struct Locked<'a> {
 }
 
 impl Locked<'_> {
-    fn change<F>(&mut self, absent: Absent, change: F) -> Result<Option<PeerRecord>, RecordError>
+    fn change<E, F>(&mut self, absent: Absent, change: F) -> Result<Option<PeerRecord>, E>
     where
-        F: FnOnce(&mut PeerRecord, &Limits) -> Result<Change, RecordError>,
+        E: From<RecordError>,
+        F: FnOnce(&mut PeerRecord, &Limits) -> Result<Change, E>,
     {
         self.commit(absent, None, change)
     }
 
-    fn commit<F>(
+    fn commit<E, F>(
         &mut self,
         absent: Absent,
         fact: Option<AddressFact>,
         change: F,
-    ) -> Result<Option<PeerRecord>, RecordError>
+    ) -> Result<Option<PeerRecord>, E>
     where
-        F: FnOnce(&mut PeerRecord, &Limits) -> Result<Change, RecordError>,
+        E: From<RecordError>,
+        F: FnOnce(&mut PeerRecord, &Limits) -> Result<Change, E>,
     {
         let peer = self.peer;
         let dir = &self.store.inner.dir;
-        let found = read_file(&store::path_in(dir, &peer, RECORD_EXTENSION), &peer)?;
+        let found =
+            read_file(&store::path_in(dir, &peer, RECORD_EXTENSION), &peer).map_err(E::from)?;
         // The write guard is taken before the held facts are read, so a fact learned in flight
         // either enters the set before this snapshot or waits until this record is
         // published.
@@ -1368,7 +1428,7 @@ impl Locked<'_> {
         if let Absent::Refuse(fact) = absent
             && !record.is_paired()
         {
-            return Err(RecordError::Unpaired { peer, fact });
+            return Err(E::from(RecordError::Unpaired { peer, fact }));
         }
         let unpublished = self.store.unpublished(&peer);
         let outcome = change(&mut record, &self.store.inner.limits)?;
@@ -1376,7 +1436,7 @@ impl Locked<'_> {
         // withdrawal another process published, and is refused rather than written. Addresses are
         // all the absorb below changes, so this asks the record that would be written.
         if record.withdrawal_disagrees() {
-            return Err(RecordError::TrustWithdrawn { peer });
+            return Err(E::from(RecordError::TrustWithdrawn { peer }));
         }
         // Held facts and the stated fact are folded in before emptiness decides removal, so a
         // failed write delays the file, never the fact: a held address fact keeps an otherwise
@@ -1384,11 +1444,11 @@ impl Locked<'_> {
         // record is removed only when it is still empty after absorbing them.
         let carried = record.absorb(fact, &unpublished);
         if record.is_empty() {
-            return self.remove(&mut map);
+            return self.remove(&mut map).map_err(E::from);
         }
         // A held fact is carried by any write, even one that changes nothing else.
         if matches!(outcome, Change::Write) || carried || !unpublished.is_empty() {
-            publish(dir, &record, &self.store.inner.staging)?;
+            publish(dir, &record, &self.store.inner.staging).map_err(E::from)?;
             map.insert(peer, record.clone());
             self.store.settle(&peer, &unpublished);
             return Ok(Some(record));
@@ -1423,14 +1483,7 @@ impl Locked<'_> {
     /// One row per pair and capability: a grant, a widening and a restore all write the one row.
     pub(crate) fn put_right(&mut self, right: Right) -> Result<(), RecordError> {
         self.change(Absent::Refuse("right"), |record, _| {
-            match record.rights.iter_mut().find(|stored| {
-                stored.assistant() == right.assistant() && stored.capability() == right.capability()
-            }) {
-                Some(stored) if *stored == right => return Ok(Change::Nothing),
-                Some(stored) => *stored = right,
-                None => record.rights.push(right),
-            }
-            Ok(Change::Write)
+            Ok(record.store_right(right))
         })
         .map(drop)
     }
@@ -1439,12 +1492,7 @@ impl Locked<'_> {
     /// with no binding otherwise.
     pub(crate) fn mark_default(&mut self, pair: &Pair, at: Timestamp) -> Result<(), RecordError> {
         self.change(Absent::Refuse("default"), |record, _| {
-            if record.default_spent(pair).is_some() {
-                return Ok(Change::Nothing);
-            }
-            let key = record.default_key(pair);
-            record.defaults.push((key, at));
-            Ok(Change::Write)
+            Ok(record.spend_default(pair, at))
         })
         .map(drop)
     }
@@ -1461,11 +1509,7 @@ impl Locked<'_> {
     /// The old pair's rights stay on file: nothing is inherited and nothing is unmade.
     pub(crate) fn set_binding(&mut self, binding: Binding) -> Result<(), RecordError> {
         self.change(Absent::Refuse("binding"), |record, _| {
-            if record.binding.as_ref() == Some(&binding) {
-                return Ok(Change::Nothing);
-            }
-            record.binding = Some(binding);
-            Ok(Change::Write)
+            Ok(record.set_binding(binding))
         })
         .map(drop)
     }
@@ -1540,7 +1584,7 @@ impl Locked<'_> {
     }
 }
 
-enum Change {
+pub(crate) enum Change {
     Write,
     Nothing,
 }

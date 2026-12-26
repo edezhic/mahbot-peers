@@ -1300,7 +1300,12 @@ impl Machine {
                 && self.inner.store.binding(peer).is_none())
             .then_some(Capability::WRITE)
         };
-        let outcome = crate::peer::pair::run(
+        let commit = self
+            .inner
+            .binding
+            .clone()
+            .map(|binding| (&*self.inner.rights, binding));
+        let outcome = crate::peer::pair::run_commit(
             presence,
             &self.inner.identity,
             opening,
@@ -1308,9 +1313,11 @@ impl Machine {
             &*self.inner.moment,
             person,
             grants,
+            commit,
         )
         .await?;
-        if let Outcome::Paired { peer, .. } | Outcome::AlreadyPaired { peer } = &outcome
+        // A fresh pairing committed its binding with the pair; an already paired record binds now.
+        if let Outcome::AlreadyPaired { peer } = &outcome
             && let Some(binding) = self.inner.binding.clone()
             && self.inner.store.binding(peer).is_none()
         {

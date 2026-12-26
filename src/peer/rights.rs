@@ -12,7 +12,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use crate::identity::Fingerprint;
+use crate::identity::{Fingerprint, PublicKey};
 use crate::peer::access::{Binding, Capability, Issuer, Pair, PersonName, Right, Standing};
 use crate::peer::audit::{Act, AuditError, AuditLog, Entry, GrantKind};
 use crate::peer::connect::{Connections, ConnectionsLink, RecordFault};
@@ -20,7 +20,7 @@ use crate::peer::folder::FolderName;
 use crate::peer::held::Projection;
 use crate::peer::moment::Moment;
 use crate::peer::record::{
-    Locked, MAX_DURATION, PeerRecord, RecordError, RecordStore, Timestamp, Untrusted,
+    Change, Locked, MAX_DURATION, PeerRecord, RecordError, RecordStore, Timestamp, Untrusted,
 };
 use crate::peer::store::Locking;
 use crate::retry::Retry;
@@ -738,50 +738,17 @@ impl Rights {
         let Some(record) = locked.current()? else {
             return Err(RightsError::Refused(Refusal::NotPaired));
         };
-        if !record.is_paired() {
-            return Err(RightsError::Refused(Refusal::NotPaired));
-        }
-        if record.is_withdrawn() {
-            return Err(RightsError::Refused(Refusal::TrustWithdrawn));
-        }
-        if record.default_spent(pair).is_some() {
+        let Some(grant) = default_grant(&record, pair, now)? else {
             return Ok(DefaultAct::Spent);
-        }
-        let (right, kind) = match record.right(pair, Capability::WRITE) {
-            Some(existing) => (existing.clone().bounded(now), GrantKind::AlreadyHeld),
-            None => (
-                Right::new(
-                    pair.assistant().clone(),
-                    Capability::WRITE,
-                    None,
-                    Issuer::Default,
-                ),
-                GrantKind::Created,
-            ),
-        };
-        let acted = match right.standing(now) {
-            Standing::Live => DefaultAct::Held(right.clone()),
-            Standing::Withdrawn(_) | Standing::Ended(_) => DefaultAct::Stopped,
         };
         // The default's one act is its right and its marker, and the entry is written before
         // either can land.
-        self.audit.append(&Entry {
-            at: now,
-            act: Act::Granted {
-                pair: pair.clone(),
-                capability: Capability::WRITE,
-                // The row's own issuer: when a person already wrote this capability, the log
-                // must not attribute that person's right to the default.
-                issuer: right.issuer().clone(),
-                expires_at: right.expires_at(),
-                kind,
-            },
-        })?;
-        if kind == GrantKind::Created {
-            locked.put_right(right.clone())?;
+        self.audit.append(&grant.entry)?;
+        if let Some(right) = grant.right {
+            locked.put_right(right)?;
         }
         locked.mark_default(pair, now)?;
-        Ok(acted)
+        Ok(grant.acted)
     }
 
     /// The runner calls this when the far side's claim arrives for a peer a person already
@@ -814,6 +781,44 @@ impl Rights {
         drop(locked);
         self.mark_if_changed(peer, before, self.projection(peer));
         Ok(issued(act?))
+    }
+
+    /// Commits a finished pairing with the binding and the default right in one record publish:
+    /// the audit row is appended before the record is written, and any failure leaves nothing
+    /// recorded as paired. A record that already holds a binding is left bound as it was.
+    pub(crate) fn commit_pairing(
+        &self,
+        key: &PublicKey,
+        at: Timestamp,
+        binding: &Binding,
+    ) -> Result<(), RightsError> {
+        let _acts = self.acts();
+        let peer = key.fingerprint();
+        let binding = binding.clone().stamped(at);
+        let pair = Pair::of_binding(peer, &binding);
+        let mut before = None;
+        self.records.record_pairing_with(key, at, |record, at| {
+            before = Some(Projection::of_record(record, at));
+            if record.binding().is_some() {
+                return Ok(Change::Nothing);
+            }
+            if record.is_withdrawn() {
+                return Err(RightsError::Refused(Refusal::TrustWithdrawn));
+            }
+            record.set_binding(binding);
+            if self.supplies.serves(Capability::WRITE)
+                && let Some(grant) = default_grant(record, &pair, at)?
+            {
+                self.audit.append(&grant.entry)?;
+                if let Some(right) = grant.right {
+                    record.store_right(right);
+                }
+                record.spend_default(&pair, at);
+            }
+            Ok(Change::Write)
+        })?;
+        self.mark_if_changed(&peer, before, self.projection(&peer));
+        Ok(())
     }
 
     /// A repeated withdrawal is not a new act: the row is answered as it stands and nothing is
@@ -1241,6 +1246,63 @@ fn issued(act: DefaultAct) -> Option<Right> {
         DefaultAct::Held(right) => Some(right),
         DefaultAct::Stopped | DefaultAct::Spent | DefaultAct::Unserved => None,
     }
+}
+
+/// The default's one act as the record reads under the caller's lock; `None` when the marker
+/// already spent it, and the right to store only when the default creates one.
+struct DefaultGrant {
+    acted: DefaultAct,
+    entry: Entry,
+    right: Option<Right>,
+}
+
+fn default_grant(
+    record: &PeerRecord,
+    pair: &Pair,
+    now: Timestamp,
+) -> Result<Option<DefaultGrant>, RightsError> {
+    if !record.is_paired() {
+        return Err(RightsError::Refused(Refusal::NotPaired));
+    }
+    if record.is_withdrawn() {
+        return Err(RightsError::Refused(Refusal::TrustWithdrawn));
+    }
+    if record.default_spent(pair).is_some() {
+        return Ok(None);
+    }
+    let (right, kind) = match record.right(pair, Capability::WRITE) {
+        Some(existing) => (existing.clone().bounded(now), GrantKind::AlreadyHeld),
+        None => (
+            Right::new(
+                pair.assistant().clone(),
+                Capability::WRITE,
+                None,
+                Issuer::Default,
+            ),
+            GrantKind::Created,
+        ),
+    };
+    let acted = match right.standing(now) {
+        Standing::Live => DefaultAct::Held(right.clone()),
+        Standing::Withdrawn(_) | Standing::Ended(_) => DefaultAct::Stopped,
+    };
+    let entry = Entry {
+        at: now,
+        act: Act::Granted {
+            pair: pair.clone(),
+            capability: Capability::WRITE,
+            // The row's own issuer: when a person already wrote this capability, the log must
+            // not attribute that person's right to the default.
+            issuer: right.issuer().clone(),
+            expires_at: right.expires_at(),
+            kind,
+        },
+    };
+    Ok(Some(DefaultGrant {
+        acted,
+        entry,
+        right: (kind == GrantKind::Created).then_some(right),
+    }))
 }
 
 #[derive(Debug)]
