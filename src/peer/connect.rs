@@ -747,7 +747,8 @@ pub struct Connections {
     projection_sends: AtomicUsize,
     /// The coarse limit on new handshakes; see [`HANDSHAKE_BURST`].
     handshake_rate: Mutex<Rate<IpAddr>>,
-    /// The seam's rights, so the binding exchange can issue the default for the pair a claim names.
+    /// The seam's rights, so the binding exchange can carry the held-rights projection and settle
+    /// a change made while the exchange was in flight.
     rights: Mutex<Option<Arc<crate::peer::rights::Rights>>>,
 }
 
@@ -820,8 +821,9 @@ impl Connections {
         self
     }
 
-    /// Hand the manager the rights a claim's default is issued through, and point those rights at
-    /// this manager so every record read they make is paced by the pair's recovery policy.
+    /// Hand the manager the rights the binding exchange reads the held-rights projection from, and
+    /// point those rights at this manager so every record read they make is paced by the pair's
+    /// recovery policy.
     pub(crate) fn attach_rights(self: &Arc<Self>, rights: Arc<Rights>) {
         rights.attach_connections(self);
         *self.rights.lock().expect("the rights slot is not poisoned") = Some(rights);
@@ -2697,25 +2699,14 @@ impl Connections {
             .and_then(|record| record.binding().map(|binding| binding.fact().clone()))
     }
 
-    /// Keep the peer's fact as its claim, and issue the default for a pair a person already made.
-    /// The connection's exchange frame is what the far side was told, so a change made here or
-    /// while the exchange was in flight is settled by comparing the current projection with it.
+    /// Keep the peer's fact as its claim. The connection's exchange frame is what the far side
+    /// was told, so a change made here or while the exchange was in flight is settled by
+    /// comparing the current projection with it.
     fn claim(&self, peer: &PeerId, fact: &[u8]) {
         let _ = self.store.record_claim(peer, fact);
-        // A pair a person already made works as soon as the other side's fact arrives.
         let Some(rights) = self.attached_rights() else {
             return;
         };
-        if let Ok(Some(record)) = self.record(peer)
-            && record.is_paired()
-            && !record.is_withdrawn()
-            && let Some(claim) = record.claim()
-        {
-            let _ = rights.on_acquaintance(
-                &crate::peer::access::Pair::of_claim(&claim),
-                self.moment.now(),
-            );
-        }
         self.settle_projection(peer, &rights, rights.projection(peer));
     }
 

@@ -1,4 +1,4 @@
-//! A peer asks for one bidirectional stream under the capability its product names, and after the
+//! A peer asks for one bidirectional stream under the right name its product needs, and after the
 //! single answer frame both sides exchange raw bytes: no framing, no meaning and nothing durable.
 //! The granting machine checks the right, the floor and the product's handler once
 //! before the allowed answer leaves, then re-reads the right every `TRUST_POLL`; a withdrawal, an
@@ -25,14 +25,16 @@ use quinn::{Connection, Endpoint, ReadError, RecvStream, Runtime, SendStream, Va
 use crate::beacon::{sleep, timeout};
 use crate::identity::{Fingerprint, PeerId};
 use crate::peer::MIN_THROTTLE_WAIT;
-use crate::peer::access::{Capability, Pair, Right};
+use crate::peer::access::{Pair, Right, RightName};
 use crate::peer::budget::Direction;
 use crate::peer::connect::{Connections, REACH_BUDGET, ReachFault, TRUST_POLL, Traffic};
 use crate::peer::event;
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp};
 use crate::peer::refusal::{Refusal, Step};
-use crate::peer::rights::{Admission, Floor, Recheck, Rights, RightsError, Supplies};
+use crate::peer::rights::{
+    Admission, Floor, Operation, Recheck, Rights, RightsConfig, RightsError, Supplies,
+};
 use crate::peer::stream;
 use crate::peer::window::Windows;
 use crate::retry::Retry;
@@ -70,15 +72,12 @@ pub(crate) const STREAM_POLL: Duration = Duration::from_millis(100);
 /// The one reset code this layer uses; zero is not ours to send.
 pub(crate) const STREAM_STOP_CODE: u32 = 1;
 
-/// The most bytes one request frame may occupy.
-const REQUEST_CAP: usize = 64;
-
 /// The product's handler for a stream a peer opened on this machine. `refuses` is asked per peer
-/// and capability after the right and the floor and before the stream is allowed; `opened` is
+/// and right after the right and the floor and before the stream is allowed; `opened` is
 /// called once, after the allowed answer is written, and owns the handle. A panic in either is
 /// caught: in `refuses` it refuses the stream, and in `opened` it stops it.
 pub trait StreamHandler: Send + Sync {
-    fn refuses(&self, _peer: &Fingerprint, _capability: Capability) -> bool {
+    fn refuses(&self, _peer: &Fingerprint, _right: &RightName) -> bool {
         false
     }
 
@@ -96,7 +95,7 @@ impl fmt::Debug for Stream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Stream")
             .field("peer", &self.inner.peer)
-            .field("capability", &self.inner.capability)
+            .field("right", &self.inner.right)
             .field("stopped", &self.inner.stopped.load(Ordering::SeqCst))
             .finish_non_exhaustive()
     }
@@ -109,8 +108,8 @@ impl Stream {
     }
 
     #[must_use]
-    pub fn capability(&self) -> Capability {
-        self.inner.capability
+    pub fn right_name(&self) -> &RightName {
+        &self.inner.right
     }
 
     /// Read the next bytes the remote wrote; `Ok(None)` is its clean end. An empty buffer answers
@@ -464,23 +463,19 @@ impl fmt::Debug for Streams {
 }
 
 impl Streams {
-    /// Build the layer over the records; a supplied handler serves the capabilities
-    /// the machine serves, and without one every open is refused at the floor step as unsupplied.
+    /// Build the layer over the records; a supplied handler serves the stream operation, and
+    /// without one every open is refused at the floor step as unsupplied.
     pub(crate) fn open(
         records: RecordStore,
         floor: Arc<dyn Floor>,
         moment: Arc<dyn Moment>,
         handler: Option<Arc<dyn StreamHandler>>,
-        supplies: Supplies,
+        config: RightsConfig,
         runtime: Arc<dyn Runtime>,
     ) -> Self {
-        let supplies = if handler.is_some() {
-            supplies
-        } else {
-            Supplies::NONE
-        };
+        let supplies = Supplies::streams(handler.is_some());
         Self {
-            rights: Rights::new(records, supplies, Arc::clone(&moment)),
+            rights: Rights::new(records, supplies, config, Arc::clone(&moment)),
             floor,
             moment,
             handler,
@@ -533,14 +528,19 @@ impl Streams {
             .clear();
     }
 
-    /// Open one stream to `peer` under `capability`, answering the handle this machine drives.
+    /// Open one stream to `peer` under the right the product mapped to opening a byte stream,
+    /// answering the handle this machine drives.
     pub(crate) async fn start(
         &self,
         connections: &Arc<Connections>,
         endpoint: &Endpoint,
         peer: &Fingerprint,
-        capability: Capability,
     ) -> Result<Stream, StreamError> {
+        let Some(right) = self.rights.right_for(Operation::OpenStream).cloned() else {
+            return Err(StreamError::Refused(Refusal::Unmapped {
+                operation: Operation::OpenStream,
+            }));
+        };
         let Some(reservation) = self.reserve(*peer, Direction::Outbound) else {
             return Err(StreamError::TooManyStreams {
                 limit: MAX_LIVE_STREAMS,
@@ -564,7 +564,7 @@ impl Streams {
         else {
             return Err(StreamError::NotReached);
         };
-        let request = wire::encode_request(capability);
+        let request = wire::encode_request(&right);
         let answer = if stream::write_whole(&*runtime, &mut send, &request, left()).await {
             match stream::read_frame(
                 &*runtime,
@@ -589,7 +589,7 @@ impl Streams {
                 traffic.took();
                 let inner = Arc::new(StreamInner::new(
                     *peer,
-                    capability,
+                    right,
                     Arc::clone(&self.runtime),
                     Arc::clone(&self.moment),
                     None,
@@ -644,7 +644,7 @@ impl Streams {
             &*self.runtime,
             &mut recv,
             wire::REQUEST_MAGIC,
-            REQUEST_CAP,
+            wire::REQUEST_CAP,
             prefix,
             deadline,
         )
@@ -660,11 +660,11 @@ impl Streams {
                 return Ok(());
             }
         };
-        let Some(capability) = wire::decode_request(&frame) else {
+        let Some(requested) = wire::decode_request(&frame) else {
             refuse(&*self.runtime, send, recv, &Answer::Malformed, left()).await;
             return Ok(());
         };
-        let (pair, right, slot) = match self.decide(&peer, capability) {
+        let (pair, right, slot) = match self.decide(&peer, &requested) {
             Opened::Allowed { pair, right, slot } => (pair, right, slot),
             Opened::Answer(answer) => {
                 refuse(&*self.runtime, send, recv, &answer, left()).await;
@@ -693,12 +693,12 @@ impl Streams {
         let guard = StreamGuard {
             rights: self.rights.clone(),
             pair: pair.clone(),
-            capability,
+            right: requested.clone(),
             checked: Mutex::new(self.runtime.now()),
         };
         let inner = Arc::new(StreamInner::new(
             peer,
-            capability,
+            requested,
             Arc::clone(&self.runtime),
             Arc::clone(&self.moment),
             Some(guard),
@@ -726,11 +726,11 @@ impl Streams {
 
     /// Decide one open, carrying the allowed right to be emitted once the handler takes the
     /// stream.
-    fn decide(&self, peer: &Fingerprint, capability: Capability) -> Opened {
+    fn decide(&self, peer: &Fingerprint, requested: &RightName) -> Opened {
         let now = self.moment.now();
         let (pair, right) = match self
             .rights
-            .may_open_stream(peer, capability, &*self.floor, now)
+            .may_open_stream(peer, requested, &*self.floor, now)
         {
             Ok(Admission::Allowed { pair, right, .. }) => (pair, right),
             Ok(Admission::Unbound) => {
@@ -750,8 +750,14 @@ impl Streams {
         let Some(reservation) = self.reserve(*peer, Direction::Inbound) else {
             return Opened::Answer(Answer::TooManyStreams);
         };
-        if self.refuses(peer, capability) {
-            event::refused(&pair, right.capability(), &Refusal::Product, None);
+        if self.refuses(peer, requested) {
+            event::refused(
+                &pair,
+                Some(requested),
+                Operation::OpenStream,
+                &Refusal::Product,
+                None,
+            );
             return Opened::Answer(Answer::RefusedByProduct);
         }
         Opened::Allowed {
@@ -796,11 +802,11 @@ enum Opened {
 }
 
 impl Streams {
-    fn refuses(&self, peer: &Fingerprint, capability: Capability) -> bool {
+    fn refuses(&self, peer: &Fingerprint, right: &RightName) -> bool {
         let Some(handler) = &self.handler else {
             return false;
         };
-        stream::caught(|| handler.refuses(peer, capability), true)
+        stream::caught(|| handler.refuses(peer, right), true)
     }
 }
 
@@ -808,7 +814,7 @@ impl Streams {
 struct StreamGuard {
     rights: Rights,
     pair: Pair,
-    capability: Capability,
+    right: RightName,
     checked: Mutex<Instant>,
 }
 
@@ -830,7 +836,7 @@ fn recheck_due(
     }
     match guard
         .rights
-        .recheck(guard.pair.peer(), &guard.pair, guard.capability, moment_now)
+        .recheck(guard.pair.peer(), &guard.pair, &guard.right, moment_now)
     {
         Ok(Recheck::Holds) => Ok(()),
         Ok(Recheck::Withdrawn { at }) => Err(StreamError::RightWithdrawn { at }),
@@ -846,7 +852,7 @@ fn recheck_due(
 
 struct StreamInner {
     peer: Fingerprint,
-    capability: Capability,
+    right: RightName,
     runtime: Arc<dyn Runtime>,
     moment: Arc<dyn Moment>,
     guard: Option<StreamGuard>,
@@ -867,7 +873,7 @@ impl StreamInner {
     )]
     fn new(
         peer: Fingerprint,
-        capability: Capability,
+        right: RightName,
         runtime: Arc<dyn Runtime>,
         moment: Arc<dyn Moment>,
         guard: Option<StreamGuard>,
@@ -878,7 +884,7 @@ impl StreamInner {
     ) -> Self {
         Self {
             peer,
-            capability,
+            right,
             runtime,
             moment,
             guard,

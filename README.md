@@ -21,15 +21,16 @@ included. Every public name has exactly one public path — there are no root re
 `MachineConfig::new(root, socket, runtime, moment, floor)` takes the five supplies a machine cannot
 run without — the storage root, the `peer::AsyncUdpSocket` and `peer::Runtime` the endpoint runs
 over, the `Moment` every layer records from and the host's `Floor` — and a named method adds each
-capability the product may add: `.beacon`, `.deliveries`, `.executor`, `.listings`,
-`.folder(name, folder)`, `.fetch_sink(name, sink)`, `.streams`, `.declared`,
+supply the product may add: `.beacon`, `.deliveries`, `.executor`, `.listings`,
+`.folder(name, folder)`, `.fetch_sink(name, sink)`, `.streams`, `.rights(config)`, `.declared`,
 `.limits`, `.transport`, `.temp_dir(path)` and `.binding`.
 Folders and fetch destinations are fixed at
 open, each under a short printable ASCII label unique per machine, at most 1024 of each; a
 duplicate name or more than the ceiling is a `MachineError::Folders` the open call refuses. The
 fields are
 private, so a field added later breaks nobody and no host can forget a mandatory supply; an absent
-method means the default, and `BeaconConfig`, `Limits` and `Transport` are built and read the same way.
+method means the default, and `BeaconConfig`, `Limits`, `Transport` and `RightsConfig` are built
+the same way with named methods.
 
 `Machine::run(self: &Arc<Self>)` is the accept loop and the 30-second cadence;
 `Machine::peer(&Fingerprint) -> Result<Arc<Peer>, Refusal>` hands out one runner per paired peer, and
@@ -77,19 +78,20 @@ the stateful layer handles are public, but the machine runner is the only way in
 `peer.state()` also carries `held_rights`: the rights the peer granted to this machine as the peer
 last reported them. The projection belongs to the live connection — it is exchanged when the
 connection is established beside the binding fact, pushed as the complete current projection only
-when the granted set changes (a capability granted or withdrawn, a term renewed, widened, shortened
-or ended, a rebind, the default on acquaintance, a restored or withdrawn trust) and never as a live
-term's remaining wait counts down, and cleared when the connection ends — so a restarted machine
-starts empty and its next connection brings the current state. Each entry names the granting
-pair's label, the capability, whether it stands live, withdrawn or ended, and for a
-live term the remaining wait the granting machine measured, counted down on this machine's clock (a
-relative wait, not an instant). Never-granted capabilities are not listed, gone rights carry no wait,
-and only the connection's pair appears. The projection is informational only: the granting machine
-still checks every request against its own record, so a stale, missing or raced projection grants
-nothing, and the library never pre-refuses a request on it. It lives in memory only, adds no event
-and no durable format, and it is pushed as a `mahbot-peer-rights` frame on the pair's
-connection. The exchange carries this projection beside the binding fact, and an exchange this
-build cannot read is not adopted.
+when the granted set changes (a right granted or withdrawn, a term renewed, widened, shortened or
+ended, a rebind, a restored or withdrawn trust) and never as a live term's remaining wait counts
+down, and cleared when the connection ends — so a restarted machine starts empty and its next
+connection brings the current state. Each entry names the granting pair's label, the right's name,
+whether it stands live, withdrawn or ended, and for a live term the remaining wait the granting
+machine measured, counted down on this machine's clock (a relative wait, not an instant).
+Never-granted rights are not listed, a stored right whose name the granting product no longer
+declares or that no supplied operation there needs is not reported as held, gone rights carry no
+wait, and only the connection's pair appears. The projection is informational only: the granting
+machine still checks every request against its own record, so a stale, missing or raced projection
+grants nothing, and the library never pre-refuses a request on it. It lives in memory only, adds
+no event and no durable format,
+and it is pushed as a `mahbot-peer-rights` frame on the pair's connection. The exchange carries
+this projection beside the binding fact, and an exchange this build cannot read is not adopted.
 
 The product supplies each folder it exposes (`.folder(name, folder)`) and each named destination
 fetched files land in (`.fetch_sink(name, sink)`); one implementation per name, and the library
@@ -98,21 +100,61 @@ and performs no filesystem access for folders; the product is responsible for wh
 land, how they are published and how they are protected. The library knows nothing about
 synchronisation, comparison or conflicts. File names are relative `FolderPath` values of ordinary
 components, and the product's folder is the boundary that keeps symbolic links inside it. Every
-folder operation names the folder it addresses; `list_folders` returns names only, under the same
-"take files from me" right as a listing, counts against the shared folder-operation start window,
-and emits a folder-listing event with no folder name. An unknown folder name is refused as
+folder operation names the folder it addresses; `list_folders` returns names only, under the right
+the product mapped to listing the folder names, counts against the shared folder-operation start
+window, and emits a folder-listing event with no folder name. An unknown folder name is refused as
 `FolderError::UnknownFolder` after the right and the floor, with a refusal event naming the folder; an
 unknown fetch destination is refused locally before the peer is reached.
 A folder write, replace or fetch uses the shared file-move primitives (`Digest`, `Read`, `Held`,
 `Stored`, `Settled`, `FileOutcome`, `MAX_FILE_BYTES`, `FILE_CHUNK`, `FILE_STALL` and `FILE_WAIT`),
 keeps the one-gibibyte ceiling and the receiver's digest check, and a plain write never overwrites.
-A byte stream is opened under one of the four existing rights named by the product; it is raw bytes
-after its answer frame, keeps nothing, is bounded by QUIC's flow control and runs at most 1024 live
-streams per peer per direction. Both sides count live streams per peer per direction: the receiving
-side refuses above the ceiling and the opening side refuses locally, each with
-`StreamError::TooManyStreams`; a stream is live until its last handle drops, it is stopped or its
-connection is lost. The stream ends when its right is withdrawn. A peer exposing
-neither a folder nor a byte-stream handler has no file-byte path.
+A byte stream is opened under the right the product mapped to opening a byte stream; its request
+carries that right's name, the receiving product checks the name is one it declared and the pair
+holds it, and after its answer frame the stream is raw bytes, keeps nothing, is bounded by QUIC's
+flow control and runs at most 1024 live streams per peer per direction. Both sides count live
+streams per peer per direction: the receiving side refuses above the ceiling and the opening side
+refuses locally, each with `StreamError::TooManyStreams`; a stream is live until its last handle
+drops, it is stopped or its connection is lost. The stream ends when its right is withdrawn. A peer
+exposing neither a folder nor a byte-stream handler has no file-byte path.
+
+## Rights
+
+The rights are the product's. The library fixes neither their names nor their number: the product
+declares the names it uses with `RightsConfig` and maps each guarded operation to one of them, and
+hands the configuration to `.rights(config)`. A right's name is a `RightName`: a bounded printable
+ASCII label of at most `MAX_RIGHT_NAME_BYTES` (64) bytes; a product declares at most `MAX_RIGHTS`
+(64) names, the backstop ceiling that fits the wire. `RightsConfig` refuses a duplicate name, a
+count over the ceiling and an operation mapped to a name it did not declare, and `Machine::open`
+returns that `RightsConfigError` before creating anything. With no configuration no name is
+declared and no operation is mapped, so every guarded operation is refused.
+
+The guarded operations are `Operation::ReceiveMessage`, `RunAction`, `ListFolderNames`,
+`ListFolder`, `ReadFile`, `FetchFile`, `WriteFile`, `ReplaceFile`, `DeleteFile`, `RenameFile` and
+`OpenStream`. The library's own supplies decide which of them a machine can carry out at all —
+deliveries for receiving a message, an executor for an action, folders for the folder operations,
+a stream handler for a stream — and that supply check is per operation and comes before the right:
+an unsupplied operation is `Refusal::NotSupplied { operation }`. An operation whose supply exists
+but which the product did not map is `Refusal::Unmapped { operation }`, never left open. A name the
+product did not declare is refused as `Refusal::UnknownRight { right }` or
+`RightsError::UnknownRight { right }` wherever it appears — in a grant, in a withdraw, or in a byte
+stream's request. A stored right whose name the product no longer declares unlocks nothing: it is
+still shown by `rights()` as the record holds it, but it is not live and is not projected as held.
+A declared right that no supplied operation needs is likewise not live and not projected as held,
+and granting it is refused as `RightsError::NotSupplied { right }`.
+
+A right belongs to a pair — the peer together with its label — so moving to another label inherits
+nothing. A person grants it, withdraws it and sets a term through `machine.rights()`; a person's
+grant records the person's name as its issuer. Trust can be withdrawn and restored; restoring trust
+grants nothing by itself. Every request is decided in one order: authenticate, supply, right, floor,
+recheck. The floor is the host's policy, asked with the pair and the right's name, and can only
+narrow what a right already gives. A live byte stream re-reads its right and ends when the right is
+withdrawn, ended, rebound or the pair is gone.
+
+Nothing is granted automatically. Pairing, binding, a claim arriving for an already-paired peer and
+restoring trust all grant no right, and the pairing confirmation speaks of no grant. A product that
+wants a default applies it itself by granting after pairing. `Machine::stream(peer)` opens a byte
+stream under the product's `OpenStream` mapping and sends that right's name in the request; the
+receiving product checks the name is one it declared and that the pair holds that right.
 
 ## What the product must obey
 
@@ -266,13 +308,14 @@ damage, reported at open with the repair of deleting that peer's whole store (jo
 included), never read as an empty queue or memory. A peer that never used the queue or action
 memory has no marker and is never reported damaged. A peer record is capped at 10 MiB: a write that
 would take it past that ceiling is refused as too large and leaves the file as it was. The numbers
-retired with removed meanings stay retired and are never reused: capability byte 4, the screen
-answer's statuses 3 and 7, the action answer's statuses 7, 11 and 14 and its request field tags 0x02
-and 0x04, the transfer wire's offer tags 0x01, 0x02 and 0x03, answer tags 0x01 through 0x05,
-statuses 1 through 14 and limit bytes 1 through 4, the folder wire's request op 8, answer status 1
-and its retired event frame (magic, tags, kinds, change kinds and end reasons), the message queue's
-record tag 0x03, and the beacon's refusal code 1. A record carrying the retired right is damaged and
-mended by that file's existing rule.
+retired with removed meanings stay retired and are never reused: the old closed capability encoding
+(including its retired byte 4), the record's default-marker tag 0x08, the screen answer's statuses 3
+and 7, the action answer's statuses 7, 11 and 14 and its request field tags 0x02 and 0x04, the
+transfer wire's offer tags 0x01, 0x02 and 0x03, answer tags 0x01 through 0x05, statuses 1 through 14
+and limit bytes 1 through 4, the folder wire's request op 8, answer status 1 and its retired event
+frame (magic, tags, kinds, change kinds and end reasons), the message queue's record tag 0x03, and
+the beacon's refusal code 1. A record of the old shape — one carrying a capability byte or a default
+marker — is damaged and mended by that file's existing rule.
 
 One damaged record file is isolated to that file: opening the machine skips it, every other peer
 keeps working, and the damaged peer is listed in `MachineState.peers` with its own trouble until a
@@ -395,20 +438,20 @@ refusal carries the precise retry. `Refusal::Floor` prints "the floor refused: �
 ## Product refusals
 
 The product may refuse any incoming request, and the caller sees the refusal. The order is
-authenticate, the library's supply check (a capability with no supply is refused as the floor
-step's answer before the right is read), right, the floor, then the product's supply decides per
-request; a product refusal is never a `Step::Floor` refusal, and the `Floor` stays the host's
-per-pair, per-capability policy. A product refusal is its own typed outcome — the sender's product
-learns a message was refused from the `message_refused` event with reason `product`,
-`StreamError::RefusedByProduct` for a raw byte stream open,
+authenticate, the library's supply check (an operation with no supply is refused as the floor
+step's answer before the right is read), the operation's right, the floor, then the product's
+supply decides per request; a product refusal is never a `Step::Floor` refusal, and the `Floor`
+stays the host's per-pair, per-right policy, asked with the right's name. A product refusal is its
+own typed outcome — the sender's product learns a message was refused from the `message_refused`
+event with reason `product`, `StreamError::RefusedByProduct` for a raw byte stream open,
 `FolderError::RefusedByProduct` for a folder request, a local fetch sink or a source it reads —
 distinct from a rights refusal, a floor refusal and a store failure;
 its `person_can_help` is false because the other machine's product decided. A product refusal is
-emitted as a `refused` event with `Refusal::Product`, naming the folder when one is named.
-A local supply refusal — the requester's own fetch sink, or a source it reads — is emitted on the
-machine where it happened with `Refusal::Product` too, wherever the product refused. Events are
-best-effort: there is no write-before-effect, their order is best-effort, and nothing fails because
-a subscriber is absent or a log cannot be written.
+emitted as a `refused` event with `Refusal::Product`, naming the right, the operation and the folder
+when one is named. A local supply refusal — the requester's own fetch sink, or a source it reads —
+is emitted on the machine where it happened with `Refusal::Product` too, wherever the product
+refused. Events are best-effort: there is no write-before-effect, their order is best-effort, and
+nothing fails because a subscriber is absent or a log cannot be written.
 
 The supplies decide: `Deliveries::deliver` answers `Acceptance::{Taken, NotNow, Refused}`, where
 `NotNow` keeps the message offer coming and `Refused` makes the sender drop the message at once and
@@ -418,8 +461,8 @@ withdrawn; `Listings::refuses_folders` refuses the folder-name listing per peer;
 `Folder::refuses(peer, folder, FolderRequest)` refuses
 a folder listing, read, write, replace, delete or rename per peer and folder, and a folder's
 `Read::Refused` or `FolderDone::Refused` and a folder's or fetch sink's `Stored::Refused` carry the
-same class when decided during the operation; `StreamHandler::refuses(peer, capability)` refuses an
-incoming byte stream before it is allowed. Fetch is covered too: the source folder may refuse the
+same class when decided during the operation; `StreamHandler::refuses(peer, right)` refuses an
+incoming byte stream before it is allowed, with the right's name the request carried. Fetch is covered too: the source folder may refuse the
 read, and the requester's own `FolderSink` may refuse locally with `Stored::Refused`. A store
 failure stays a store failure:
 `Stored::Failed`, `FolderDone::Failed`, a panicking supply, a `NotNow` that spends its bound, or a
@@ -428,12 +471,11 @@ refusal, never as a grant.
 
 A machine may name no label of its own: it calls no `.binding(...)`. A finished ceremony then
 leaves the pair unbound and invents no label, and the far side's claim is what names the pair,
-read with `machine.claim(&peer)` until you bind this machine with `machine.rights().bind`. On a machine
-with no binding the default is remembered per peer, so renaming the far side's label earns no
-fresh default, and such a machine must not be presented as paired to one until you have bound it.
-The binding is this machine's own statement and names the pair; the claim is the far side's and
-grants nothing; the pair is the peer together with that label, so moving to another label is a new
-pair that inherits nothing.
+read with `machine.claim(&peer)` until you bind this machine with `machine.rights().bind`. Binding
+grants nothing by itself, and such a machine must not be presented as paired to one until you have
+bound it. The binding is this machine's own statement and names the pair; the claim is the far
+side's and grants nothing; the pair is the peer together with that label, so moving to another
+label is a new pair that inherits nothing.
 
 `quinn`'s `AsyncUdpSocket` and `Runtime` are re-exported as `peer::AsyncUdpSocket` and `peer::Runtime`:
 name your socket and runtime through this crate, and still supply an implementation, because no runtime
@@ -463,15 +505,16 @@ and results are never carried: message bodies, action bodies and action results 
 event.
 
 Every event carries `peer`, the peer's fingerprint as 64 lowercase hex characters. Events about a
-pair also carry `label` (the pair's label) and `capability` (the capability's wording); events about
-a grant, an action, a stream or a folder operation also carry `issuer` (`the default` or the
+pair also carry `label` (the pair's label) and `right` (the right's name, empty when the refusal
+came before a right was resolved); `refused` also carries `operation` (the guarded operation's
+wording); events about a grant, an action, a stream or a folder operation also carry `issuer` (the
 person's name) and `expires_at` (unix seconds, absent when the right has no term). The table lists
 each event's own fields beyond those.
 
 | event | own fields |
 | --- | --- |
-| `granted` | `kind` (`created`, `widened`, `restored` or `already_held`) |
-| `refused` | `refusal` (the refusal's wording), `folder` (absent when none was named) |
+| `granted` | `kind` (`created`, `widened` or `restored`) |
+| `refused` | `operation`, `refusal` (the refusal's wording), `folder` (absent when none was named) |
 | `ended` | — |
 | `withdrawn` | `by` (the person's name) |
 | `trust_withdrawn` | `by`, `rights` (the count of rights cleared) |
@@ -523,16 +566,19 @@ with `--pin` is a beacon given on the command line, both or neither; with neithe
 tracing subscriber: the library's events are shown on the console and, when `--events FILE` is
 given, appended to that file; it no longer tails an audit log.
 
-`pair` shows the six symbols, the other machine's fingerprint and what accepting grants, then asks
-`do they match? [y/N]`, and three mismatches close the pair on that machine until a person runs
-`clear <fingerprint>`.
-Pairing grants `write` when the machine takes deliveries, has a binding, and has not already bound
-that peer, and grants nothing otherwise. The client exposes no folder, executor or screen, so
-`grant` answers `NotSupplied` for every capability but `write`.
-Every word a far side can write — a message body, a refusal's wording — is escaped before
-it is printed, so nothing a peer wrote can forge a line or move the cursor. A message body may be up
-to 4 MiB, so the client prints a bounded escaped preview of its first bytes and the body's size
-rather than dumping the whole body to the terminal.
+`pair` shows the six symbols and the other machine's fingerprint, then asks `do they match? [y/N]`,
+and three mismatches close the pair on that machine until a person runs `clear <fingerprint>`.
+The client declares its own right names — `write`, `take-files`, `work` and `put-files` — and maps
+the operations to them, and after a pairing it applies its own default by granting `write`; the
+library grants nothing by itself. `grant` and `withdraw` accept any declared right name; the client
+exposes no folder, executor or stream handler, so only `write` has a supply and `grant` answers
+`NotSupplied` for the other declared names. A name the client did not declare is refused as an
+unknown right. `peers` also prints the rights the peer granted to this machine, as it last reported
+them.
+Every word a far side can write — a message body, a refusal's wording, a right's name — is escaped
+before it is printed, so nothing a peer wrote can forge a line or move the cursor. A message body
+may be up to 4 MiB, so the client prints a bounded escaped preview of its first bytes and the body's
+size rather than dumping the whole body to the terminal.
 
 ## Building and testing
 
@@ -845,6 +891,7 @@ machine with its own root, address, port and the same `--label work`.
    two cannot meet.
 4. **Stop the beacon.** The carried pair ends and both recover when it returns; a direct pair is
    untouched. **Not run.**
-5. **Withdraw.** `withdraw <fingerprint> write` on B; A's messages are refused and B's status names it.
+5. **Withdraw.** `withdraw <fingerprint> write` on B (the right B granted to A as its own default);
+   A's messages are refused and B's status names it.
 6. **What the check cannot show.** Read the route from `PeerState.route` as the client prints it: a
    per-socket listing proves nothing, because both kinds of traffic share one socket.

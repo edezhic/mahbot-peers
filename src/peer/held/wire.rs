@@ -1,14 +1,14 @@
 //! The projection's bytes and the push frame that carries it.
 //!
-//! A projection is `[count u8]` then one entry per granted capability:
-//! `[capability u8][status u8][remaining secs u64][label]`, where a remaining of zero is no
-//! remaining wait and a label is `[len u16][bytes]`. The exchange appends the projection after
-//! the version placeholder and the binding fact; a push wraps it in `mahbot-peer-rights`, one form
-//! byte, the four-byte body length and the projection.
+//! A projection is `[count u8]` then one entry per declared right granted:
+//! `[right name][status u8][remaining secs u64][label]`, where a right name and a label are
+//! `[len u16][bytes]`, and a remaining of zero is no remaining wait. The exchange appends the
+//! projection after the version placeholder and the binding fact; a push wraps it in
+//! `mahbot-peer-rights`, one form byte, the four-byte body length and the projection.
 
 use std::time::Duration;
 
-use crate::peer::access::{Capability, Label};
+use crate::peer::access::{Label, MAX_RIGHTS, RightName};
 use crate::peer::held::{HeldRight, HeldStatus, Projection};
 use crate::peer::record::MAX_DURATION;
 use crate::peer::stream::{FRAME_HEADER_BYTES, PREFIX_BYTES};
@@ -26,9 +26,9 @@ pub(crate) const PUSH_FRAME_BYTES: usize =
 impl Projection {
     pub(crate) fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
-        bytes.push(u8::try_from(self.entries.len()).expect("four capabilities at most"));
+        bytes.push(u8::try_from(self.entries.len()).expect("the declared rights fit one byte"));
         for entry in &self.entries {
-            bytes.push(entry.capability.as_byte());
+            entry.right.encode_into(&mut bytes);
             bytes.push(entry.status.as_byte());
             let remaining = entry.remaining.map_or(0, |remaining| remaining.as_secs());
             bytes.extend_from_slice(&remaining.to_be_bytes());
@@ -41,14 +41,13 @@ impl Projection {
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         let (&count, mut rest) = bytes.split_first()?;
         let count = usize::from(count);
-        if count > Capability::ALL.len() {
+        if count > MAX_RIGHTS {
             return None;
         }
         let mut entries: Vec<HeldRight> = Vec::with_capacity(count);
         for _ in 0..count {
-            let (&capability, after) = rest.split_first()?;
-            let capability = Capability::from_byte(capability)?;
-            if entries.iter().any(|entry| entry.capability == capability) {
+            let (right, after) = RightName::decode_from(rest).ok()?;
+            if entries.iter().any(|entry| entry.right == right) {
                 return None;
             }
             let (&status, after) = after.split_first()?;
@@ -64,7 +63,7 @@ impl Projection {
             let (label, after) = Label::decode_from(after).ok()?;
             entries.push(HeldRight {
                 label,
-                capability,
+                right,
                 status,
                 remaining,
             });

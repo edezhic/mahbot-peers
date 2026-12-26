@@ -17,7 +17,7 @@ use crate::durable;
 use crate::identity::access::{DirectoryKind, ResolvedDirectory, RootRefusal, resolve_judged};
 use crate::identity::{Fingerprint, Identity, KeyFileError};
 use crate::net::Transport;
-use crate::peer::access::{Binding, Capability, Claim, Label, Right};
+use crate::peer::access::{Binding, Claim, Label, Right};
 use crate::peer::actions::{ActionAnswer, ActionError, ActionId, Actions, Executor};
 use crate::peer::budget::Budget;
 use crate::peer::connect::{Connections, MACHINE_GONE_CAUSE, OwnedConnection, RecordFault};
@@ -36,7 +36,7 @@ use crate::peer::presence::{Presence, Registration};
 use crate::peer::record::{Limits, LimitsError, PeerRecord, RecordError, RecordStore};
 use crate::peer::recovery::Recovery as Pacing;
 use crate::peer::refusal::Refusal;
-use crate::peer::rights::{Floor, Rights, RightsError, Supplies};
+use crate::peer::rights::{Floor, Rights, RightsConfig, RightsConfigError, RightsError, Supplies};
 use crate::peer::streams::{Stream, StreamError, StreamHandler, Streams};
 use crate::peer::wake::Gate;
 use crate::private::Staging;
@@ -85,6 +85,7 @@ pub struct MachineConfig {
     streams: Option<Arc<dyn StreamHandler>>,
     listings: Option<Arc<dyn Listings>>,
     floor: Arc<dyn Floor>,
+    rights: RightsConfig,
     declared: Vec<SocketAddr>,
     limits: Limits,
     binding: Option<Binding>,
@@ -120,6 +121,7 @@ impl MachineConfig {
             streams: None,
             listings: None,
             floor,
+            rights: RightsConfig::default(),
             declared: Vec::new(),
             limits: Limits::default(),
             binding: None,
@@ -175,6 +177,14 @@ impl MachineConfig {
     #[must_use]
     pub fn listings(mut self, listings: Arc<dyn Listings>) -> Self {
         self.listings = Some(listings);
+        self
+    }
+
+    /// The right names the product declares and which of them each guarded operation needs;
+    /// without one no right is declared and every guarded operation is refused.
+    #[must_use]
+    pub fn rights(mut self, rights: RightsConfig) -> Self {
+        self.rights = rights;
         self
     }
 
@@ -307,6 +317,7 @@ pub enum MachineError {
     Messages(Box<MessageError>),
     Actions(Box<ActionError>),
     Rights(RightsError),
+    RightsConfig(RightsConfigError),
     Transport(crate::net::TransportError),
     Folders(FolderConfigError),
 }
@@ -322,6 +333,7 @@ impl fmt::Display for MachineError {
             Self::Messages(error) => error.fmt(f),
             Self::Actions(error) => error.fmt(f),
             Self::Rights(error) => error.fmt(f),
+            Self::RightsConfig(error) => error.fmt(f),
             Self::Transport(error) => error.fmt(f),
             Self::Folders(error) => error.fmt(f),
         }
@@ -379,6 +391,12 @@ impl From<FolderConfigError> for MachineError {
 impl From<RightsError> for MachineError {
     fn from(error: RightsError) -> Self {
         Self::Rights(error)
+    }
+}
+
+impl From<RightsConfigError> for MachineError {
+    fn from(error: RightsConfigError) -> Self {
+        Self::RightsConfig(error)
     }
 }
 
@@ -466,7 +484,6 @@ struct Inner {
     endpoint: Endpoint,
     store: RecordStore,
     rights: Arc<Rights>,
-    supplies: Supplies,
     messages: Arc<Messages>,
     actions: Arc<Actions>,
     folders: Arc<Folders>,
@@ -616,13 +633,22 @@ fn validate_folders(
     Ok(())
 }
 
+/// What each guarded operation has behind it on this machine: a delivery sink, an executor,
+/// folders, or a stream handler.
+fn machine_supplies(config: &MachineConfig) -> Supplies {
+    Supplies::messages(config.deliveries.is_some())
+        .union(Supplies::actions(config.executor.is_some()))
+        .union(Supplies::folders(!config.folders.is_empty()))
+        .union(Supplies::streams(config.streams.is_some()))
+}
+
 fn open_layers(
     config: &MachineConfig,
     store: &RecordStore,
-    supplies: Supplies,
     staging: &Staging,
 ) -> Result<Layers, MachineError> {
     let budget = Arc::new(Budget::new());
+    let rights = config.rights.clone();
     let messages = Arc::new(Messages::open_staged(
         &config.root,
         store.clone(),
@@ -632,6 +658,7 @@ fn open_layers(
         Arc::clone(&config.runtime),
         Arc::clone(&budget),
         staging,
+        rights.clone(),
     )?);
     let actions = Arc::new(Actions::open_staged(
         &config.root,
@@ -642,6 +669,7 @@ fn open_layers(
         Arc::clone(&config.runtime),
         Arc::clone(&budget),
         staging,
+        rights.clone(),
     )?);
     let mut inbox = Inbox::new(
         Arc::clone(&messages),
@@ -657,13 +685,14 @@ fn open_layers(
         config.listings.clone(),
         Arc::clone(&config.runtime),
         Arc::clone(&budget),
+        rights.clone(),
     ));
     let streams = Arc::new(Streams::open(
         store.clone(),
         Arc::clone(&config.floor),
         Arc::clone(&config.moment),
         config.streams.clone(),
-        supplies,
+        rights,
         Arc::clone(&config.runtime),
     ));
     inbox = inbox.with_folders(Arc::clone(&folders));
@@ -725,6 +754,7 @@ impl Machine {
     pub fn open(mut config: MachineConfig) -> Result<Arc<Self>, MachineError> {
         config.limits.validate()?;
         config.transport.validate()?;
+        config.rights.validate()?;
         validate_folders(&config.folders, &config.fetch_sinks)?;
         let root = match resolve_judged(&config.root, DirectoryKind::StorageRoot) {
             Ok(ResolvedDirectory::Directory(root)) => root,
@@ -821,15 +851,11 @@ impl Machine {
                 return Err(error.into());
             }
         }
-        let supplies = Supplies {
-            write: config.deliveries.is_some(),
-            take_files: !config.folders.is_empty(),
-            put_files: !config.folders.is_empty(),
-            work: config.executor.is_some(),
-        };
+        let supplies = machine_supplies(&config);
         let rights = Arc::new(Rights::new(
             store.clone(),
             supplies,
+            config.rights.clone(),
             Arc::clone(&config.moment),
         ));
         // A term that passed while the machine was off is marked ended now, so a person's grant
@@ -851,7 +877,7 @@ impl Machine {
             streams,
             budget,
             inbox,
-        } = open_layers(&config, &store, supplies, &staging)?;
+        } = open_layers(&config, &store, &staging)?;
         sweep_failures.extend(messages.take_sweep_failures());
         sweep_failures.extend(actions.take_sweep_failures());
         if let Some(sweep) = sweep_trouble(sweep_failures) {
@@ -908,7 +934,6 @@ impl Machine {
                 endpoint,
                 store,
                 rights,
-                supplies,
                 messages,
                 actions,
                 folders,
@@ -1113,17 +1138,12 @@ impl Machine {
         &self.inner.rights
     }
 
-    /// On a machine with a binding the pair is bound as part of the act and the default right
-    /// issued; a ceremony does not move a pair to another label — `Rights::bind` is that act. A
-    /// machine with no binding binds nothing and issues nothing: the far side's claim names it.
+    /// On a machine with a binding the pair is bound as part of the act; a ceremony does not move
+    /// a pair to another label — `Rights::bind` is that act. A machine with no binding binds
+    /// nothing: the far side's claim names it. A ceremony grants nothing; the product grants what
+    /// it wants afterwards.
     pub async fn pair<P: Person>(&self, opening: Opening, person: P) -> Result<Outcome, PairError> {
         let presence = self.inner.presence.as_ref().ok_or(PairError::NoBeacon)?;
-        let grants = |peer: &Fingerprint| {
-            (self.inner.supplies.write
-                && self.inner.binding.is_some()
-                && self.inner.store.binding(peer).is_none())
-            .then_some(Capability::WRITE)
-        };
         let commit = self
             .inner
             .binding
@@ -1136,7 +1156,6 @@ impl Machine {
             &self.inner.store,
             &*self.inner.moment,
             person,
-            grants,
             commit,
         )
         .await?;
@@ -1188,20 +1207,12 @@ impl Machine {
             .await
     }
 
-    /// Open one bidirectional byte stream to `peer` under the capability the product names.
-    pub async fn stream(
-        &self,
-        peer: &Fingerprint,
-        capability: Capability,
-    ) -> Result<Stream, StreamError> {
+    /// Open one bidirectional byte stream to `peer` under the right the product mapped to
+    /// opening a byte stream.
+    pub async fn stream(&self, peer: &Fingerprint) -> Result<Stream, StreamError> {
         self.inner
             .streams
-            .start(
-                &self.inner.connections,
-                &self.inner.endpoint,
-                peer,
-                capability,
-            )
+            .start(&self.inner.connections, &self.inner.endpoint, peer)
             .await
     }
 
@@ -1418,7 +1429,7 @@ impl Peer {
                     .iter()
                     .map(|right| right.clone().bounded(now))
                     .collect(),
-                crate::peer::rights::live_rows(record.rights().iter(), inner.supplies, now),
+                inner.rights.live_rows(record.rights().iter(), now),
             ),
             Looked::Missing | Looked::Unreadable => (Vec::new(), Vec::new()),
         };
@@ -1789,6 +1800,7 @@ impl MachineError {
             Self::Messages(error) => error.retry(),
             Self::Actions(error) => error.retry(),
             Self::Rights(error) => error.retry(),
+            Self::RightsConfig(error) => error.retry(),
             Self::Transport(error) => error.retry(),
             Self::Folders(error) => error.retry(),
         }
@@ -1805,6 +1817,7 @@ impl MachineError {
             Self::Messages(error) => error.person_can_help(),
             Self::Actions(error) => error.person_can_help(),
             Self::Rights(error) => error.person_can_help(),
+            Self::RightsConfig(error) => error.person_can_help(),
             Self::Transport(error) => error.person_can_help(),
             Self::Folders(error) => error.person_can_help(),
         }

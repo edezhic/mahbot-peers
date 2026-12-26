@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use mahbot_peers::internals::peer::actions::{self, ANSWER_BYTES};
 use mahbot_peers::internals::peer::{
-    ACTION_ID_BYTES, ActionAnswer, ActionId, Capability, Execution, Floor, Timestamp,
+    ACTION_ID_BYTES, ActionAnswer, ActionId, Execution, Floor, Timestamp,
 };
 use quinn::Connection;
 
@@ -72,7 +72,12 @@ fn grant_work(ready: &Ready) -> Result<(), String> {
     for (machine, peer) in [(&ready.main, &ready.laptop), (&ready.laptop, &ready.main)] {
         machine
             .rights()?
-            .grant(&pair(peer, &admin), Capability::WORK, person("egor")?, None)
+            .grant(
+                &pair(peer, &admin),
+                crate::rights::work(),
+                person("egor")?,
+                None,
+            )
             .str_err()?;
     }
     Ok(())

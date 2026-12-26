@@ -40,7 +40,7 @@ use crate::peer::event;
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp};
 use crate::peer::refusal::Refusal;
-use crate::peer::rights::{Admission, Floor, Rights, RightsError, Step, Supplies};
+use crate::peer::rights::{Admission, Floor, Rights, RightsConfig, RightsError, Step, Supplies};
 use crate::peer::stream;
 use crate::peer::window::Windows;
 use crate::private::Staging;
@@ -410,6 +410,10 @@ impl Actions {
     /// must fail loudly, not answer an empty memory. `actions/` is created on the first start, and
     /// a peer whose journal is missing beside its lock marker is refused as [`ActionError::Missing`].
     #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one supply per product surface, named at the one call site that wires them"
+    )]
     pub(crate) fn open(
         root: &Path,
         records: RecordStore,
@@ -418,6 +422,7 @@ impl Actions {
         executor: Option<Arc<dyn Executor>>,
         runtime: Arc<dyn Runtime>,
         budget: Arc<Budget>,
+        config: RightsConfig,
     ) -> Result<Self, ActionError> {
         Self::open_staged(
             root,
@@ -428,9 +433,9 @@ impl Actions {
             runtime,
             budget,
             &Staging::sibling(),
+            config,
         )
     }
-
     /// The same open, sweeping and publishing through `staging`.
     #[expect(
         clippy::too_many_arguments,
@@ -445,14 +450,12 @@ impl Actions {
         runtime: Arc<dyn Runtime>,
         budget: Arc<Budget>,
         staging: &Staging,
+        config: RightsConfig,
     ) -> Result<Self, ActionError> {
         let store = store::ActionStore::open_staged(root, staging)?;
-        let supplies = Supplies {
-            work: executor.is_some(),
-            ..Supplies::NONE
-        };
+        let supplies = Supplies::actions(executor.is_some());
         Ok(Self {
-            rights: Rights::new(records, supplies, Arc::clone(&moment)),
+            rights: Rights::new(records, supplies, config, Arc::clone(&moment)),
             floor,
             moment,
             executor,
@@ -615,8 +618,8 @@ impl Actions {
             )
             .await;
         }
-        // The right is decided before the body is read: a peer without "work on me" cannot make
-        // this machine hold a four-mebibyte body.
+        // The right is decided before the body is read: a peer without the right the product mapped
+        // to an action cannot make this machine hold a four-mebibyte body.
         let allowed = match self.rights.may_run_action(&peer, &*self.floor, now)? {
             Admission::Allowed { pair, right, since } => (pair, right, since),
             Admission::Unbound => {
@@ -695,8 +698,8 @@ impl Actions {
         send: SendStream,
         charge: Charge,
     ) -> Result<(), ActionError> {
-        // The right and the floor settled before the body was read, so a peer without "work on me"
-        // was refused there.
+        // The right and the floor settled before the body was read, so a peer without the action
+        // right was refused there.
         let id = action.id();
         match self.remember(&peer, id, now, since) {
             Ok(Remembered::Inserted) => {}
@@ -739,7 +742,7 @@ impl Actions {
         let executor = self
             .executor
             .as_ref()
-            .expect("the decision refuses WORK when this machine has no executor");
+            .expect("the decision refuses an action when this machine has no executor");
         let ran = timeout(&*self.runtime, EXECUTION_BUDGET, async {
             // A panic in `execute` or its future is caught here, so neither kills the task.
             let Some(future) = stream::caught_option(|| executor.execute(execution)) else {

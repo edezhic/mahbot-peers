@@ -26,9 +26,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{
-    BeaconConfig, Binding, Capability, Confirmation, Label, Machine, MachineConfig, MachineState,
-    Moment, NoFloor, Opening, Outcome, Pair, PairError, PairedPeer, Peer, PeerState, Person,
-    PersonName, Recovery, Refusal, Timestamp,
+    BeaconConfig, Binding, Confirmation, Label, Machine, MachineConfig, MachineState, Moment,
+    NoFloor, Opening, Operation, Outcome, Pair, PairError, PairedPeer, Peer, PeerState, Person,
+    PersonName, Recovery, Refusal, RightName, RightsConfig, Timestamp,
 };
 use quinn::{Runtime, TokioRuntime};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -36,6 +36,33 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 const TICK: Duration = Duration::from_secs(2);
+
+/// The rights this client declares and the operations it maps to them. Only receiving a message
+/// has a supply here; the others are declared so the operator can name them and learn that this
+/// client supplies no operation they need.
+fn client_rights() -> Result<RightsConfig, String> {
+    let name = |text: &str| RightName::new(text).map_err(|error| format!("`{text}`: {error}"));
+    let write = name(console::RIGHT_WRITE)?;
+    let take = name(console::RIGHT_TAKE_FILES)?;
+    let work = name(console::RIGHT_WORK)?;
+    let put = name(console::RIGHT_PUT_FILES)?;
+    Ok(RightsConfig::new()
+        .right(write.clone())
+        .right(take.clone())
+        .right(work.clone())
+        .right(put.clone())
+        .operation(Operation::ReceiveMessage, write)
+        .operation(Operation::RunAction, work)
+        .operation(Operation::ListFolderNames, take.clone())
+        .operation(Operation::ListFolder, take.clone())
+        .operation(Operation::ReadFile, take.clone())
+        .operation(Operation::FetchFile, take.clone())
+        .operation(Operation::OpenStream, take)
+        .operation(Operation::WriteFile, put.clone())
+        .operation(Operation::ReplaceFile, put.clone())
+        .operation(Operation::DeleteFile, put.clone())
+        .operation(Operation::RenameFile, put))
+}
 
 const PAIR_WAIT: Duration = Duration::from_secs(300);
 
@@ -501,6 +528,7 @@ async fn run(
     )
     .beacon(beacon)
     .deliveries(Arc::new(console::Printer))
+    .rights(client_rights()?)
     .binding(binding)
     .declared(vec![invocation.listen]);
     let machine = Machine::open(config).map_err(|error| error.to_string())?;
@@ -597,8 +625,8 @@ impl Client<'_> {
             console::Command::Pair(peer) => self.pair(peer).await,
             console::Command::Wait => self.wait().await,
             console::Command::Send(peer, text) => self.send(peer, &text),
-            console::Command::Grant(peer, capability) => self.grant(peer, capability),
-            console::Command::Withdraw(peer, capability) => self.withdraw(peer, capability),
+            console::Command::Grant(peer, right) => self.grant(peer, &right),
+            console::Command::Withdraw(peer, right) => self.withdraw(peer, &right),
             console::Command::Clear(peer) => self.clear(peer),
             console::Command::Reconnect => self.reconnect(),
             console::Command::Peers => self.peers(),
@@ -614,7 +642,7 @@ impl Client<'_> {
                 .pair(Opening::Initiate(peer), &mut *self.operator),
         )
         .await;
-        report_pair(outcome);
+        self.finish_pair(outcome);
     }
 
     async fn wait(&mut self) {
@@ -626,7 +654,7 @@ impl Client<'_> {
         ))
         .await;
         if let Ok(outcome) = outcome {
-            report_pair(outcome);
+            self.finish_pair(outcome);
         } else {
             println!("no pairing completed within five minutes");
             if self.operator.prompted {
@@ -634,6 +662,47 @@ impl Client<'_> {
                     "the pairing was abandoned; this machine records an outcome only if the comparison was already answered"
                 );
             }
+        }
+    }
+
+    /// Print the outcome and, when a new pair was made, apply this client's own default right:
+    /// the library grants nothing on its own.
+    fn finish_pair(&self, outcome: Result<Outcome, PairError>) {
+        match outcome {
+            Ok(outcome) => {
+                println!("{}", console::outcome(&outcome));
+                if let Outcome::Paired { peer, .. } = outcome {
+                    self.grant_default(peer);
+                }
+            }
+            Err(error) => {
+                say(&error);
+                if let PairError::Closed { peer } = &error {
+                    println!(
+                        "three mismatches have closed this pair here; run clear {peer} to allow another attempt"
+                    );
+                }
+            }
+        }
+    }
+
+    fn grant_default(&self, peer: Fingerprint) {
+        let Ok(right) = RightName::new(console::RIGHT_WRITE) else {
+            return;
+        };
+        let Some(pair) = self.pair_of(peer) else {
+            return;
+        };
+        match self
+            .machine
+            .rights()
+            .grant(&pair, right, self.person.clone(), None)
+        {
+            Ok(_) => println!(
+                "granted {} to {peer} (this client's default)",
+                console::RIGHT_WRITE
+            ),
+            Err(error) => say(&error),
         }
     }
 
@@ -648,30 +717,30 @@ impl Client<'_> {
         }
     }
 
-    fn grant(&self, peer: Fingerprint, capability: Capability) {
+    fn grant(&self, peer: Fingerprint, right: &RightName) {
         let Some(pair) = self.pair_of(peer) else {
             return;
         };
         match self
             .machine
             .rights()
-            .grant(&pair, capability, self.person.clone(), None)
+            .grant(&pair, right.clone(), self.person.clone(), None)
         {
-            Ok(_) => println!("granted {capability} to {peer}"),
+            Ok(_) => println!("granted {right} to {peer}"),
             Err(error) => say(&error),
         }
     }
 
-    fn withdraw(&self, peer: Fingerprint, capability: Capability) {
+    fn withdraw(&self, peer: Fingerprint, right: &RightName) {
         let Some(pair) = self.pair_of(peer) else {
             return;
         };
         match self
             .machine
             .rights()
-            .withdraw(&pair, capability, self.person.clone())
+            .withdraw(&pair, right.clone(), self.person.clone())
         {
-            Ok(_) => println!("withdrew {capability} from {peer}"),
+            Ok(_) => println!("withdrew {right} from {peer}"),
             Err(error) => say(&error),
         }
     }
@@ -718,20 +787,6 @@ impl Client<'_> {
             Err(error) => {
                 say(&error);
                 None
-            }
-        }
-    }
-}
-
-fn report_pair(outcome: Result<Outcome, PairError>) {
-    match outcome {
-        Ok(outcome) => println!("{}", console::outcome(&outcome)),
-        Err(error) => {
-            say(&error);
-            if let PairError::Closed { peer } = &error {
-                println!(
-                    "three mismatches have closed this pair here; run clear {peer} to allow another attempt"
-                );
             }
         }
     }

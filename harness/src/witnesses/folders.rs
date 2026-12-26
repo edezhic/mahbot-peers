@@ -13,13 +13,14 @@ use mahbot_peers::internals::peer::streams::{
     clear_live_streams, seed_inbound_stream, seed_outbound_stream,
 };
 use mahbot_peers::peer::{
-    ActionAnswer, ActionId, Capability, Digest, FILE_CHUNK, Fetched, FileOutcome, FileRead, Folder,
+    ActionAnswer, ActionId, Digest, FILE_CHUNK, Fetched, FileOutcome, FileRead, Folder,
     FolderConfigError, FolderEntry, FolderError, FolderName, FolderNameError, FolderPath,
     FolderPathError, FolderRequest, FolderSink, FolderSource, Limits, Listings,
     MAX_FETCH_DESTINATIONS, MAX_FILE_BYTES, MAX_FILE_READ_BYTES, MAX_FOLDER_COMPONENT_BYTES,
     MAX_FOLDER_ENTRIES, MAX_FOLDER_LISTING_BYTES, MAX_FOLDER_NAME_BYTES, MAX_FOLDER_PATH_BYTES,
     MAX_FOLDERS, MAX_IN_FLIGHT_BYTES, MAX_LIVE_STREAMS, MIN_THROTTLE_WAIT, MachineError, OnStale,
-    Pair, PersonName, Read, Recovery, Retry, Step, Stream, StreamError, StreamHandler, Transport,
+    Pair, PersonName, Read, Recovery, Retry, RightName, Step, Stream, StreamError, StreamHandler,
+    Transport,
 };
 
 use crate::actions::Executions;
@@ -191,20 +192,20 @@ impl Duo {
         ))
     }
 
-    fn grant(&self, capability: Capability) -> Result<(), String> {
+    fn grant(&self, right: RightName) -> Result<(), String> {
         self.right_runner
             .machine
             .rights()
-            .grant(&self.pair_right()?, capability, person_name("egor")?, None)
+            .grant(&self.pair_right()?, right, person_name("egor")?, None)
             .map(|_| ())
             .str_err()
     }
 
-    fn withdraw(&self, capability: Capability) -> Result<(), String> {
+    fn withdraw(&self, right: RightName) -> Result<(), String> {
         self.right_runner
             .machine
             .rights()
-            .withdraw(&self.pair_right()?, capability, person_name("egor")?)
+            .withdraw(&self.pair_right()?, right, person_name("egor")?)
             .map(|_| ())
             .str_err()
     }
@@ -337,14 +338,9 @@ impl Duo {
         .await
     }
 
-    async fn stream(&self, capability: Capability) -> Result<Result<Stream, StreamError>, String> {
+    async fn stream(&self) -> Result<Result<Stream, StreamError>, String> {
         let peer = self.right.fingerprint();
-        within(
-            &self.sim,
-            BUDGET,
-            self.left_runner.machine.stream(&peer, capability),
-        )
-        .await
+        within(&self.sim, BUDGET, self.left_runner.machine.stream(&peer)).await
     }
 }
 
@@ -382,8 +378,8 @@ fn refused_by_stream_ceiling(
 
 /// Grants `TAKE_FILES`, opens a stream and returns the opened side and the right's accepted side.
 async fn granted_stream_pair(duo: &Duo) -> Result<(Stream, Stream), String> {
-    duo.grant(Capability::TAKE_FILES)?;
-    let opened = duo.stream(Capability::TAKE_FILES).await?.str_err()?;
+    duo.grant(crate::rights::take_files())?;
+    let opened = duo.stream().await?.str_err()?;
     let accepted = poll_until(&duo.sim, BUDGET, || Ok(duo.right_streams.take()))
         .await
         .str_err()?;
@@ -413,8 +409,8 @@ fn landing() -> FolderName {
 pub(crate) fn folder_lists_reads_and_writes() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, true).await?;
-        duo.grant(Capability::TAKE_FILES)?;
-        duo.grant(Capability::PUT_FILES)?;
+        duo.grant(crate::rights::take_files())?;
+        duo.grant(crate::rights::put_files())?;
         duo.right_folder.put("a.txt", b"hello")?;
         duo.right_folder.put("sub/b.bin", &[1, 2, 3, 4])?;
         let entries = duo.list_folder(&folder_name()).await?.str_err()?;
@@ -488,7 +484,7 @@ pub(crate) fn folder_lists_reads_and_writes() -> Result<(), String> {
 pub(crate) fn folder_write_never_overwrites_and_replace_does() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, true).await?;
-        duo.grant(Capability::PUT_FILES)?;
+        duo.grant(crate::rights::put_files())?;
         duo.right_folder.put("a.txt", b"old")?;
         let fresh = b"new bytes";
         let name = path("a.txt")?;
@@ -528,7 +524,7 @@ pub(crate) fn folder_write_never_overwrites_and_replace_does() -> Result<(), Str
 pub(crate) fn folder_deletes_and_renames() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, true).await?;
-        duo.grant(Capability::PUT_FILES)?;
+        duo.grant(crate::rights::put_files())?;
         duo.right_folder.put("gone.txt", b"gone")?;
         duo.right_folder.put("from.txt", b"moved")?;
         duo.right_folder.put("taken.txt", b"taken")?;
@@ -610,7 +606,8 @@ pub(crate) fn folder_ops_are_gated() -> Result<(), String> {
             return Err(format!("a fetch with no right answered {fetched:?}"));
         }
         // A full budget does not turn a right refusal into a slow-down.
-        duo.withdraw(Capability::WRITE)?;
+        duo.grant(crate::rights::write())?;
+        duo.withdraw(crate::rights::write())?;
         duo.left_runner
             .machine
             .send(&duo.right.fingerprint(), b"no-right-budgeted")
@@ -627,8 +624,8 @@ pub(crate) fn folder_ops_are_gated() -> Result<(), String> {
         })
         .await?;
         clear_budget(&duo.right_runner.machine);
-        duo.grant(Capability::WRITE)?;
-        duo.grant(Capability::TAKE_FILES)?;
+        duo.grant(crate::rights::write())?;
+        duo.grant(crate::rights::take_files())?;
         let listed = duo.list_folder(&folder_name()).await?.str_err()?;
         if listed.len() != 1 {
             return Err("a granted listing did not answer".to_owned());
@@ -644,7 +641,7 @@ pub(crate) fn folder_ops_are_gated() -> Result<(), String> {
             return Err(format!("a delete under TAKE_FILES answered {denied:?}"));
         }
         duo.executions.run(b"ok".to_vec());
-        duo.grant(Capability::WORK)?;
+        duo.grant(crate::rights::work())?;
         fill_budget(
             |bytes| seed_inbound(&duo.right_runner.machine, duo.left.fingerprint(), bytes),
             "an inbound charge",
@@ -883,7 +880,7 @@ pub(crate) fn folder_ops_are_gated() -> Result<(), String> {
 
         // A chunk buffer is charged its actual size: a one-byte write and fetch fit in nearly full
         // budgets in both directions.
-        duo.grant(Capability::PUT_FILES)?;
+        duo.grant(crate::rights::put_files())?;
         let small_name = path("small.txt")?;
         if !seed_outbound(&duo.left_runner.machine, duo.right.fingerprint(), tight)
             || !seed_inbound(&duo.right_runner.machine, duo.left.fingerprint(), tight)
@@ -981,17 +978,17 @@ pub(crate) fn folder_ops_are_gated() -> Result<(), String> {
 
 pub(crate) fn folder_without_supply_is_unsupplied() -> Result<(), String> {
     block_on(async {
-        let duo = Duo::start(false, true).await?;
+        let duo = Duo::start(false, false).await?;
         let granted = duo.right_runner.machine.rights().grant(
             &duo.pair_right()?,
-            Capability::TAKE_FILES,
+            crate::rights::take_files(),
             person_name("egor")?,
             None,
         );
         if !matches!(
-            granted,
-            Err(mahbot_peers::peer::RightsError::NotSupplied { capability })
-                if capability == Capability::TAKE_FILES
+            &granted,
+            Err(mahbot_peers::peer::RightsError::NotSupplied { right })
+                if *right == crate::rights::take_files()
         ) {
             return Err(format!(
                 "a folderless machine granted take-files: {granted:?}"
@@ -1161,8 +1158,8 @@ pub(crate) fn folder_bounds_hold() -> Result<(), String> {
             Vec::new(),
         )
         .await?;
-        duo.grant(Capability::PUT_FILES)?;
-        duo.grant(Capability::TAKE_FILES)?;
+        duo.grant(crate::rights::put_files())?;
+        duo.grant(crate::rights::take_files())?;
         let name = path("huge.bin")?;
         let too_big = MAX_FILE_BYTES + 1;
         let written = duo
@@ -1297,7 +1294,7 @@ pub(crate) fn folder_bounds_hold() -> Result<(), String> {
 pub(crate) fn fetch_resumes_from_partial() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, true).await?;
-        duo.grant(Capability::TAKE_FILES)?;
+        duo.grant(crate::rights::take_files())?;
         let bytes = generated(256 * 1024);
         let digest = digest_of(&bytes);
         duo.right_folder.put("big.bin", &bytes)?;
@@ -1337,7 +1334,7 @@ pub(crate) fn fetch_resumes_from_partial() -> Result<(), String> {
 pub(crate) fn fetch_stale_partial_refuses_or_restarts() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, true).await?;
-        duo.grant(Capability::TAKE_FILES)?;
+        duo.grant(crate::rights::take_files())?;
         let bytes = generated(64 * 1024);
         let digest = digest_of(&bytes);
         let stale = digest_of(b"an older version");
@@ -1375,7 +1372,7 @@ pub(crate) fn fetch_stale_partial_refuses_or_restarts() -> Result<(), String> {
 pub(crate) fn fetch_verifies_the_digest() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, true).await?;
-        duo.grant(Capability::TAKE_FILES)?;
+        duo.grant(crate::rights::take_files())?;
         let bytes = generated(32 * 1024);
         duo.right_folder.put("bad.bin", &bytes)?;
         duo.left_sink.wrong_digest.store(1, Ordering::SeqCst);
@@ -1451,7 +1448,7 @@ pub(crate) fn stream_moves_bytes_both_ways() -> Result<(), String> {
 pub(crate) fn stream_is_gated_and_withdrawn() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, true).await?;
-        let refused = duo.stream(Capability::TAKE_FILES).await?;
+        let refused = duo.stream().await?;
         if !matches!(
             refused,
             Err(StreamError::RefusedByPeer {
@@ -1462,7 +1459,7 @@ pub(crate) fn stream_is_gated_and_withdrawn() -> Result<(), String> {
             return Err(format!("an ungranted stream answered {refused:?}"));
         }
         let (opened, accepted) = granted_stream_pair(&duo).await?;
-        duo.withdraw(Capability::TAKE_FILES)?;
+        duo.withdraw(crate::rights::take_files())?;
         let mut buf = [0u8; 1];
         let ended = within(&duo.sim, Duration::from_secs(20), async {
             accepted.read(&mut buf).await
@@ -1484,41 +1481,35 @@ pub(crate) fn stream_is_gated_and_withdrawn() -> Result<(), String> {
             ));
         }
 
-        duo.grant(Capability::TAKE_FILES)?;
+        duo.grant(crate::rights::take_files())?;
         let left_peer = duo.left.fingerprint();
         let right_peer = duo.right.fingerprint();
         seed_streams(MAX_LIVE_STREAMS, "inbound", || {
             seed_inbound_stream(&duo.right_runner.machine, left_peer)
         })?;
-        refused_by_stream_ceiling(
-            duo.stream(Capability::TAKE_FILES).await,
-            "a stream past the inbound ceiling",
-        )?;
+        refused_by_stream_ceiling(duo.stream().await, "a stream past the inbound ceiling")?;
         clear_live_streams(&duo.right_runner.machine);
         seed_streams(MAX_LIVE_STREAMS, "outbound", || {
             seed_outbound_stream(&duo.left_runner.machine, right_peer)
         })?;
-        refused_by_stream_ceiling(
-            duo.stream(Capability::TAKE_FILES).await,
-            "a stream past the outbound ceiling",
-        )?;
+        refused_by_stream_ceiling(duo.stream().await, "a stream past the outbound ceiling")?;
         clear_live_streams(&duo.left_runner.machine);
 
         seed_streams(MAX_LIVE_STREAMS - 1, "inbound", || {
             seed_inbound_stream(&duo.right_runner.machine, left_peer)
         })?;
-        let opened = duo.stream(Capability::TAKE_FILES).await?.str_err()?;
+        let opened = duo.stream().await?.str_err()?;
         let accepted = poll_until(&duo.sim, BUDGET, || Ok(duo.right_streams.take()))
             .await
             .str_err()?;
         refused_by_stream_ceiling(
-            duo.stream(Capability::TAKE_FILES).await,
+            duo.stream().await,
             "a stream past the filled inbound ceiling",
         )?;
         opened.stop();
         drop(opened);
         drop(accepted);
-        let reopened = duo.stream(Capability::TAKE_FILES).await?.str_err()?;
+        let reopened = duo.stream().await?.str_err()?;
         let accepted = poll_until(&duo.sim, BUDGET, || Ok(duo.right_streams.take()))
             .await
             .str_err()?;
@@ -1535,7 +1526,7 @@ pub(crate) fn stream_is_gated_and_withdrawn() -> Result<(), String> {
         // A receiver whose record cannot be read answers an unauthorised refusal carrying its
         // retry over the wire.
         let hidden = duo.right.storage().remove_records_dir().map_err(io_error)?;
-        let unrecorded = duo.stream(Capability::TAKE_FILES).await?;
+        let unrecorded = duo.stream().await?;
         hidden.restore().map_err(io_error)?;
         if !matches!(unrecorded, Err(StreamError::Unauthorised { retry }) if retry == Retry::Now) {
             return Err(format!(
@@ -1550,7 +1541,7 @@ pub(crate) fn stream_is_gated_and_withdrawn() -> Result<(), String> {
 pub(crate) fn stream_without_supply_is_unsupplied() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, false).await?;
-        let refused = duo.stream(Capability::TAKE_FILES).await?;
+        let refused = duo.stream().await?;
         if !matches!(
             refused,
             Err(StreamError::RefusedByPeer {
@@ -1567,7 +1558,7 @@ pub(crate) fn stream_without_supply_is_unsupplied() -> Result<(), String> {
 pub(crate) fn folder_write_without_streams_is_served() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, false).await?;
-        duo.grant(Capability::PUT_FILES)?;
+        duo.grant(crate::rights::put_files())?;
         let bytes = b"folder only";
         let name = path("only.txt")?;
         duo.write_file(
@@ -1585,14 +1576,14 @@ pub(crate) fn folder_write_without_streams_is_served() -> Result<(), String> {
         let streams_only = Duo::start(false, true).await?;
         let refused = streams_only.right_runner.machine.rights().grant(
             &streams_only.pair_right()?,
-            Capability::PUT_FILES,
+            crate::rights::put_files(),
             person_name("egor")?,
             None,
         );
         if !matches!(
-            refused,
-            Err(mahbot_peers::peer::RightsError::NotSupplied { capability })
-                if capability == Capability::PUT_FILES
+            &refused,
+            Err(mahbot_peers::peer::RightsError::NotSupplied { right })
+                if *right == crate::rights::put_files()
         ) {
             return Err(format!(
                 "a streams-only machine granted put-files: {refused:?}"
@@ -1605,7 +1596,7 @@ pub(crate) fn folder_write_without_streams_is_served() -> Result<(), String> {
 pub(crate) fn folder_write_verifies_the_digest() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, true).await?;
-        duo.grant(Capability::PUT_FILES)?;
+        duo.grant(crate::rights::put_files())?;
         duo.right_folder.wrong_digest.store(1, Ordering::SeqCst);
         let bytes = generated(32 * 1024);
         let name = path("bad.bin")?;
@@ -1628,7 +1619,7 @@ pub(crate) fn folder_write_verifies_the_digest() -> Result<(), String> {
 pub(crate) fn fetch_without_a_sink_refuses() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start_with(true, true, false).await?;
-        duo.grant(Capability::TAKE_FILES)?;
+        duo.grant(crate::rights::take_files())?;
         duo.right_folder.put("a.txt", b"hello")?;
         let name = path("a.txt")?;
         let fetched = duo
@@ -1706,7 +1697,7 @@ pub(crate) fn stream_ends_with_the_connection() -> Result<(), String> {
         // A stream task from the old connection is still in flight when the pair replaces it: an
         // action whose executor is held. Its later failure belongs to the old connection and must
         // leave the runner and the replacement alone.
-        duo.grant(Capability::WORK)?;
+        duo.grant(crate::rights::work())?;
         let hold = Duration::from_secs(300);
         duo.executions.hold_panic_for(&duo.left.fingerprint(), hold);
         let sender = Arc::clone(&duo.left_runner.machine);
@@ -1783,8 +1774,8 @@ pub(crate) fn multiple_named_folders_are_listed_and_independent() -> Result<(), 
             ],
         )
         .await?;
-        duo.grant(Capability::TAKE_FILES)?;
-        duo.grant(Capability::PUT_FILES)?;
+        duo.grant(crate::rights::take_files())?;
+        duo.grant(crate::rights::put_files())?;
         first.put("one.txt", b"first")?;
         second.put("two.txt", b"second")?;
         let names = duo.list_folders().await?.str_err()?;
@@ -1859,7 +1850,7 @@ pub(crate) fn folder_name_listing_is_gated() -> Result<(), String> {
         ) {
             return Err(format!("list_folders with no right answered {refused:?}"));
         }
-        duo.grant(Capability::TAKE_FILES)?;
+        duo.grant(crate::rights::take_files())?;
         let listed = duo.list_folders().await?.str_err()?;
         if listed != vec![folder_name()] {
             return Err(format!("list_folders answered {listed:?}"));
@@ -1886,8 +1877,8 @@ pub(crate) fn unknown_folder_refuses() -> Result<(), String> {
                 "an unauthorised unknown-folder listing answered {unauthorised:?}"
             ));
         }
-        duo.grant(Capability::TAKE_FILES)?;
-        duo.grant(Capability::PUT_FILES)?;
+        duo.grant(crate::rights::take_files())?;
+        duo.grant(crate::rights::put_files())?;
         let listed = duo.list_folder(&missing).await?;
         if !matches!(&listed, Err(FolderError::UnknownFolder)) {
             return Err(format!("listing an unknown folder answered {listed:?}"));
@@ -1959,7 +1950,7 @@ pub(crate) fn unknown_folder_refuses() -> Result<(), String> {
 pub(crate) fn fetch_unknown_destination_refuses_locally() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, true).await?;
-        duo.grant(Capability::TAKE_FILES)?;
+        duo.grant(crate::rights::take_files())?;
         duo.right_folder.put("a.txt", b"hello")?;
         let name = path("a.txt")?;
         let unknown = named("nowhere");
@@ -1979,7 +1970,7 @@ pub(crate) fn fetch_unknown_destination_refuses_locally() -> Result<(), String> 
             return Err("an unknown fetch destination said a person can help".to_owned());
         }
         let sinkless = Duo::start_with(true, true, false).await?;
-        sinkless.grant(Capability::TAKE_FILES)?;
+        sinkless.grant(crate::rights::take_files())?;
         sinkless.right_folder.put("a.txt", b"hello")?;
         let fetched = sinkless
             .fetch(&folder_name(), &name, &landing(), OnStale::Refuse)
@@ -2129,8 +2120,8 @@ pub(crate) fn a_product_refuses_folder_requests_and_streams() -> Result<(), Stri
     block_on(async {
         let gate = ListingsGate::new();
         let duo = Duo::start_listings(Arc::clone(&gate) as Arc<dyn Listings>).await?;
-        duo.grant(Capability::TAKE_FILES)?;
-        duo.grant(Capability::PUT_FILES)?;
+        duo.grant(crate::rights::take_files())?;
+        duo.grant(crate::rights::put_files())?;
         duo.right_folder.put("a.txt", b"hello")?;
         let name = path("a.txt")?;
         let left = duo.left.fingerprint();
@@ -2341,7 +2332,7 @@ pub(crate) fn a_product_refuses_folder_requests_and_streams() -> Result<(), Stri
         gate.panic_refuses(false);
 
         duo.right_streams.panic_refuses(true);
-        let panicked_stream = duo.stream(Capability::TAKE_FILES).await?;
+        let panicked_stream = duo.stream().await?;
         if !matches!(panicked_stream, Err(StreamError::RefusedByProduct)) {
             return Err(format!(
                 "a panicking stream refusal answered {panicked_stream:?}"
@@ -2350,19 +2341,21 @@ pub(crate) fn a_product_refuses_folder_requests_and_streams() -> Result<(), Stri
         duo.right_streams.panic_refuses(false);
 
         duo.right_streams.refuse(left);
-        let stream = duo.stream(Capability::TAKE_FILES).await?;
+        let stream = duo.stream().await?;
         if !matches!(stream, Err(StreamError::RefusedByProduct)) {
             return Err(format!("a refused stream open answered {stream:?}"));
         }
         if !duo
             .right_streams
             .seen()
-            .contains(&(left, Capability::TAKE_FILES))
+            .contains(&(left, crate::rights::take_files()))
         {
-            return Err("the stream handler was not asked with the peer and capability".to_owned());
+            return Err(
+                "the stream handler was not asked with the peer and the right's name".to_owned(),
+            );
         }
         duo.right_streams.accept();
-        let opened = duo.stream(Capability::TAKE_FILES).await?;
+        let opened = duo.stream().await?;
         if opened.is_err() {
             return Err(format!(
                 "a stream the product accepts was refused: {opened:?}"
@@ -2375,8 +2368,8 @@ pub(crate) fn a_product_refuses_folder_requests_and_streams() -> Result<(), Stri
 pub(crate) fn a_panicking_folder_is_a_store_failure() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, true).await?;
-        duo.grant(Capability::PUT_FILES)?;
-        duo.grant(Capability::TAKE_FILES)?;
+        duo.grant(crate::rights::put_files())?;
+        duo.grant(crate::rights::take_files())?;
         duo.right_folder.put("a.txt", b"hello")?;
         let name = path("a.txt")?;
         let target = path("b.txt")?;
@@ -2427,7 +2420,7 @@ pub(crate) fn a_panicking_folder_is_a_store_failure() -> Result<(), String> {
 pub(crate) fn a_failing_folder_is_a_store_failure() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, true).await?;
-        duo.grant(Capability::PUT_FILES)?;
+        duo.grant(crate::rights::put_files())?;
         duo.right_folder.put("a.txt", b"hello")?;
         let name = path("a.txt")?;
         let target = path("b.txt")?;

@@ -4,12 +4,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mahbot_peers::identity::Fingerprint;
-use mahbot_peers::peer::{Capability, Stream, StreamHandler};
+use mahbot_peers::peer::{RightName, Stream, StreamHandler};
 
 #[derive(Default)]
 pub struct Accepted {
     streams: Mutex<Vec<Stream>>,
-    seen: Mutex<Vec<(Fingerprint, Capability)>>,
+    seen: Mutex<Vec<(Fingerprint, RightName)>>,
     refuse_peer: Mutex<Option<Fingerprint>>,
     panic_refuses: AtomicBool,
 }
@@ -51,7 +51,7 @@ impl Accepted {
         self.panic_refuses.store(panic, Ordering::SeqCst);
     }
 
-    pub fn seen(&self) -> Vec<(Fingerprint, Capability)> {
+    pub fn seen(&self) -> Vec<(Fingerprint, RightName)> {
         self.seen
             .lock()
             .expect("the fixture handler is not poisoned")
@@ -60,14 +60,14 @@ impl Accepted {
 }
 
 impl StreamHandler for Accepted {
-    fn refuses(&self, peer: &Fingerprint, capability: Capability) -> bool {
+    fn refuses(&self, peer: &Fingerprint, right: &RightName) -> bool {
         if self.panic_refuses.load(Ordering::SeqCst) {
             panic!("the fixture handler was told to panic in refuses");
         }
         self.seen
             .lock()
             .expect("the fixture handler is not poisoned")
-            .push((*peer, capability));
+            .push((*peer, right.clone()));
         *self
             .refuse_peer
             .lock()

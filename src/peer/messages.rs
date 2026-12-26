@@ -39,7 +39,9 @@ use crate::peer::messages::store::{MessageStore, Outcome};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp, Untrusted};
 use crate::peer::recovery::ConnectFailure;
-use crate::peer::rights::{Admission, Floor, Refusal, Rights, RightsError, Supplies, Writing};
+use crate::peer::rights::{
+    Admission, Floor, Operation, Refusal, Rights, RightsConfig, RightsError, Supplies, Writing,
+};
 use crate::peer::stream;
 use crate::peer::sweep::Due;
 use crate::peer::window::Windows;
@@ -389,6 +391,10 @@ impl Messages {
     /// must fail loudly, not answer an empty queue. `messages/` is created on the first start, and
     /// a peer whose journal is missing beside its lock marker is refused as [`MessageError::Missing`].
     #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one supply per product surface, named at the one call site that wires them"
+    )]
     pub(crate) fn open(
         root: &Path,
         records: RecordStore,
@@ -397,6 +403,7 @@ impl Messages {
         deliveries: Option<Arc<dyn Deliveries>>,
         runtime: Arc<dyn Runtime>,
         budget: Arc<Budget>,
+        config: RightsConfig,
     ) -> Result<Self, MessageError> {
         Self::open_staged(
             root,
@@ -407,6 +414,7 @@ impl Messages {
             runtime,
             budget,
             &Staging::sibling(),
+            config,
         )
     }
 
@@ -424,17 +432,13 @@ impl Messages {
         runtime: Arc<dyn Runtime>,
         budget: Arc<Budget>,
         staging: &Staging,
+        config: RightsConfig,
     ) -> Result<Self, MessageError> {
         let store = MessageStore::open_staged(root, staging)?;
-        // The sink serves "write to me"; `Rights` is built from the same field, so both agree.
-        let rights = Rights::new(
-            records,
-            Supplies {
-                write: deliveries.is_some(),
-                ..Supplies::NONE
-            },
-            Arc::clone(&moment),
-        );
+        // The sink serves receiving a message; `Rights` is built from the same field, so both
+        // agree.
+        let supplies = Supplies::messages(deliveries.is_some());
+        let rights = Rights::new(records, supplies, config, Arc::clone(&moment));
         Ok(Self {
             rights,
             floor,
@@ -779,7 +783,13 @@ impl Messages {
             Ok(Outcome::Accepted) => Ok(Some(Answer::Taken)),
             Ok(Outcome::AlreadyTaken) => Ok(Some(Answer::AlreadyTaken)),
             Ok(Outcome::Refused) => {
-                event::refused(&pair, right.capability(), &Refusal::Product, None);
+                event::refused(
+                    &pair,
+                    Some(right.name()),
+                    Operation::ReceiveMessage,
+                    &Refusal::Product,
+                    None,
+                );
                 self.store.note_refused(peer, message.envelope().count())?;
                 Ok(Some(Answer::RefusedByProduct))
             }
@@ -838,8 +848,9 @@ impl Messages {
             }
             Err(stream::FrameFault::Lost | stream::FrameFault::NotReached) => return Ok(()),
         };
-        // The right and the floor are settled before the budget, so a peer without "write to me"
-        // gets the ordinary refusal whatever the budget holds.
+        // The right and the floor are settled before the budget, so a peer without the right the
+        // product mapped to receiving a message gets the ordinary refusal whatever the budget
+        // holds.
         let allowed = match self.rights.may_take_message(&peer, &*self.floor, now) {
             Ok(Admission::Allowed { pair, right, .. }) => (pair, right),
             Ok(Admission::Refused(refusal)) => {

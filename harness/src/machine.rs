@@ -130,9 +130,19 @@ impl Machine {
 
     /// The rights handle over this machine's records, and the layer clock it reads.
     pub fn rights_with_moment(&self) -> Result<(Rights, Arc<SimMoment>), String> {
+        self.rights_with_moment_config(crate::rights::standard())
+    }
+
+    /// As [`Self::rights_with_moment`], with the product's declared rights and operation mapping
+    /// chosen by the case.
+    pub fn rights_with_moment_config(
+        &self,
+        config: mahbot_peers::peer::RightsConfig,
+    ) -> Result<(Rights, Arc<SimMoment>), String> {
         let moment = layer_moment(self.clock.clone());
         let rights = mahbot_peers::internals::peer::rights::new(
             self.records.clone(),
+            config,
             Arc::clone(&moment) as Arc<dyn Moment>,
         );
         Ok((rights, moment))
@@ -140,6 +150,15 @@ impl Machine {
 
     pub fn rights(&self) -> Result<Rights, String> {
         self.rights_with_moment().map(|(rights, _)| rights)
+    }
+
+    /// As [`Self::rights`], with a product configuration the case chooses.
+    pub fn rights_with_config(
+        &self,
+        config: mahbot_peers::peer::RightsConfig,
+    ) -> Result<Rights, String> {
+        self.rights_with_moment_config(config)
+            .map(|(rights, _)| rights)
     }
 
     pub fn messages(
@@ -154,6 +173,7 @@ impl Machine {
             moment,
             deliveries,
             self.clock.runtime(),
+            crate::rights::standard(),
         )
     }
 
@@ -169,6 +189,7 @@ impl Machine {
             moment,
             executor,
             self.clock.runtime(),
+            crate::rights::standard(),
         )
     }
 

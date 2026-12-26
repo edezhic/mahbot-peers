@@ -375,9 +375,9 @@ pub(crate) const ONE_ATTEMPT: u32 = 1;
 /// a scheduler round trip, and the number ends, which is the property it is here for.
 pub(crate) const LOCK_ATTEMPTS: u32 = 1 << 14;
 
-/// A person's act, the ceremony and the default a pair comes into being with wait for the
-/// lock; every other write takes the one attempt that is not a wait. `Files::lock` takes
-/// this process's writer before the lock file; a layer that chooses here takes it after.
+/// A person's act, the pairing ceremony and a grant wait for the lock; every other write takes the
+/// one attempt that is not a wait. `Files::lock` takes this process's writer before the lock file;
+/// a layer that chooses here takes it after.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Locking {
     Bounded,

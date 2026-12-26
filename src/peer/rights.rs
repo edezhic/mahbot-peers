@@ -1,31 +1,205 @@
-//! The decision: may this connection, under this pair's label, exercise this capability on this
+//! The decision: may this connection, under this pair's label, exercise this operation on this
 //! machine now?
 //!
-//! One order and no other: authenticate, the library's supply check (a capability this machine
+//! One order and no other: authenticate, the library's supply check (an operation this machine
 //! has no supply for is refused as the floor step's answer before the right is read), right, the
-//! floor; a product's supply may then refuse the request it was handed. Only this machine's own
-//! person or its own default writes; the record is re-read before every question and every
+//! floor; a product's supply may then refuse the request it was handed. The product declares the
+//! right names it uses and maps each guarded operation to one of them when it opens the machine.
+//! Only this machine's own person writes; the record is re-read before every question and every
 //! write. Events for the acts and refusals are best-effort, emitted outside the library's locks
 //! and only for what the record changed.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::identity::{Fingerprint, PublicKey};
-use crate::peer::access::{Binding, Capability, Issuer, Pair, PersonName, Right, Standing};
+use crate::peer::access::{Binding, MAX_RIGHTS, Pair, PersonName, Right, RightName, Standing};
 use crate::peer::connect::{Connections, ConnectionsLink, RecordFault};
 use crate::peer::event;
 use crate::peer::folder::FolderName;
 use crate::peer::held::Projection;
 use crate::peer::moment::Moment;
 use crate::peer::record::{
-    Change, Cleared, Locked, MAX_DURATION, PeerRecord, RecordError, RecordStore, Timestamp,
-    Untrusted,
+    Change, Cleared, MAX_DURATION, PeerRecord, RecordError, RecordStore, Timestamp, Untrusted,
 };
 use crate::peer::store::Locking;
 use crate::retry::Retry;
+
+/// One operation this library guards with a right the product names.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Operation {
+    ReceiveMessage,
+    RunAction,
+    ListFolderNames,
+    ListFolder,
+    ReadFile,
+    FetchFile,
+    WriteFile,
+    ReplaceFile,
+    DeleteFile,
+    RenameFile,
+    OpenStream,
+}
+
+impl Operation {
+    pub(crate) const ALL: [Self; 11] = [
+        Self::ReceiveMessage,
+        Self::RunAction,
+        Self::ListFolderNames,
+        Self::ListFolder,
+        Self::ReadFile,
+        Self::FetchFile,
+        Self::WriteFile,
+        Self::ReplaceFile,
+        Self::DeleteFile,
+        Self::RenameFile,
+        Self::OpenStream,
+    ];
+}
+
+impl fmt::Display for Operation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::ReceiveMessage => "receiving a message",
+            Self::RunAction => "an action",
+            Self::ListFolderNames => "listing the folder names",
+            Self::ListFolder => "listing a folder",
+            Self::ReadFile => "reading a file",
+            Self::FetchFile => "fetching a file",
+            Self::WriteFile => "writing a file",
+            Self::ReplaceFile => "replacing a file",
+            Self::DeleteFile => "deleting a file",
+            Self::RenameFile => "renaming a file",
+            Self::OpenStream => "a byte stream",
+        })
+    }
+}
+
+const _: () = assert!(
+    !Operation::ALL.is_empty() && Operation::ALL.len() <= u16::BITS as usize,
+    "one supply bit per guarded operation"
+);
+
+/// The rights a product declares and which of them each guarded operation needs. Built with
+/// `right` and `operation`, then handed to `MachineConfig::rights`; `Machine::open` refuses a
+/// duplicate name, a count over [`MAX_RIGHTS`], or an operation mapped to a name it did not
+/// declare.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RightsConfig {
+    rights: Vec<RightName>,
+    operations: BTreeMap<Operation, RightName>,
+}
+
+impl RightsConfig {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Declare one right name.
+    #[must_use]
+    pub fn right(mut self, right: RightName) -> Self {
+        self.rights.push(right);
+        self
+    }
+
+    /// Say which of the declared rights `operation` needs; a later mapping of the same operation
+    /// replaces the earlier one.
+    #[must_use]
+    pub fn operation(mut self, operation: Operation, right: RightName) -> Self {
+        self.operations.insert(operation, right);
+        self
+    }
+
+    pub(crate) fn right_for(&self, operation: Operation) -> Option<&RightName> {
+        self.operations.get(&operation)
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), RightsConfigError> {
+        if self.rights.len() > MAX_RIGHTS {
+            return Err(RightsConfigError::TooManyRights { limit: MAX_RIGHTS });
+        }
+        let mut seen = BTreeSet::new();
+        for right in &self.rights {
+            if !seen.insert(right) {
+                return Err(RightsConfigError::DuplicateRight {
+                    right: right.clone(),
+                });
+            }
+        }
+        for (operation, right) in &self.operations {
+            if !seen.contains(right) {
+                return Err(RightsConfigError::UndeclaredRight {
+                    operation: *operation,
+                    right: right.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn declares(&self, right: &RightName) -> bool {
+        self.rights.contains(right)
+    }
+
+    /// Whether any operation mapped to `right` has a supply on this machine.
+    pub(crate) fn supplied(&self, supplies: Supplies, right: &RightName) -> bool {
+        self.operations
+            .iter()
+            .any(|(operation, name)| name == right && supplies.serves(*operation))
+    }
+}
+
+/// A rights configuration `Machine::open` refuses.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RightsConfigError {
+    DuplicateRight {
+        right: RightName,
+    },
+    TooManyRights {
+        limit: usize,
+    },
+    UndeclaredRight {
+        operation: Operation,
+        right: RightName,
+    },
+}
+
+impl RightsConfigError {
+    /// A configuration the host passed is fixed by changing it, so a retry cannot help.
+    #[must_use]
+    pub const fn retry(&self) -> Retry {
+        Retry::Never
+    }
+
+    /// The host chose the names and the mapping; no person's act on a pair can mend it.
+    #[must_use]
+    pub const fn person_can_help(&self) -> bool {
+        false
+    }
+}
+
+impl fmt::Display for RightsConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DuplicateRight { right } => write!(f, "the right `{right}` is declared twice"),
+            Self::TooManyRights { limit } => {
+                write!(f, "more than {limit} rights are declared")
+            }
+            Self::UndeclaredRight { operation, right } => write!(
+                f,
+                "`{operation}` is mapped to `{right}`, which the product did not declare"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RightsConfigError {}
 
 pub use crate::peer::refusal::Step;
 
@@ -35,9 +209,9 @@ pub use crate::peer::refusal::Refusal;
 #[cfg_attr(not(feature = "internals"), allow(dead_code))]
 pub(crate) mod decision {
     use crate::identity::Fingerprint;
-    use crate::peer::access::{Capability, Pair, Right};
+    use crate::peer::access::{Pair, Right};
 
-    use super::Refusal;
+    use super::{Operation, Refusal};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Speaker {
@@ -49,7 +223,7 @@ pub(crate) mod decision {
     pub struct Question {
         pub speaker: Speaker,
         pub pair: Pair,
-        pub capability: Capability,
+        pub operation: Operation,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,7 +255,7 @@ pub(crate) enum Writing {
 }
 
 /// The receiver's side: the same fixed order and the same record as `decide`, and the
-/// capability is the layer's, never the body's.
+/// operation is the layer's, never the body's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Admission {
     Allowed {
@@ -105,17 +279,17 @@ pub(crate) enum Recheck {
 }
 
 /// The product supplies it; it can only refuse what a right already gives, and a refusal is
-/// not a withdrawal.
+/// not a withdrawal. It is asked with the pair and the right's name.
 pub trait Floor: Send + Sync {
-    fn refuses(&self, pair: &Pair, capability: Capability) -> Option<String>;
+    fn refuses(&self, pair: &Pair, right: &RightName) -> Option<String>;
 }
 
 impl<F> Floor for F
 where
-    F: Fn(&Pair, Capability) -> Option<String> + Send + Sync,
+    F: Fn(&Pair, &RightName) -> Option<String> + Send + Sync,
 {
-    fn refuses(&self, pair: &Pair, capability: Capability) -> Option<String> {
-        self(pair, capability)
+    fn refuses(&self, pair: &Pair, right: &RightName) -> Option<String> {
+        self(pair, right)
     }
 }
 
@@ -123,74 +297,70 @@ where
 pub struct NoFloor;
 
 impl Floor for NoFloor {
-    fn refuses(&self, _pair: &Pair, _capability: Capability) -> Option<String> {
+    fn refuses(&self, _pair: &Pair, _right: &RightName) -> Option<String> {
         None
     }
 }
 
-/// One flag per capability a product's supplies serve: a capability with no supply behind it is
-/// refused as unsupplied before any right is read.
+/// One bit per guarded operation a product's supplies serve: an operation with no supply behind
+/// it is refused as unsupplied before any right is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(
-    clippy::struct_excessive_bools,
-    reason = "one flag per capability a product supplies: the decision reads each on its own"
-)]
-pub(crate) struct Supplies {
-    pub(crate) write: bool,
-    pub(crate) take_files: bool,
-    pub(crate) put_files: bool,
-    pub(crate) work: bool,
-}
+pub(crate) struct Supplies(u16);
 
 impl Supplies {
-    // Only the internals constructor reads `ALL`; the crate builds supplies field by field.
+    // Only the internals constructor reads `ALL`; the crate builds supplies per operation.
     #[cfg_attr(not(feature = "internals"), allow(dead_code))]
-    pub(crate) const ALL: Self = Self {
-        write: true,
-        take_files: true,
-        put_files: true,
-        work: true,
-    };
+    pub(crate) const ALL: Self = Self(u16::MAX >> (u16::BITS as usize - Operation::ALL.len()));
 
-    pub(crate) const NONE: Self = Self {
-        write: false,
-        take_files: false,
-        put_files: false,
-        work: false,
-    };
+    pub(crate) const NONE: Self = Self(0);
 
     #[must_use]
-    pub(crate) const fn serves(self, capability: Capability) -> bool {
-        match capability {
-            Capability::WRITE => self.write,
-            Capability::TAKE_FILES => self.take_files,
-            Capability::PUT_FILES => self.put_files,
-            Capability::WORK => self.work,
-        }
+    pub(crate) const fn serves(self, operation: Operation) -> bool {
+        self.0 & (1 << operation as usize) != 0
     }
-}
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Restored {
-    pub default: DefaultAct,
-    /// The lock is a separate person act, so a return does not clear it; an unfinished attempt
-    /// is not reported, because it stops a ceremony and never a right.
-    pub closed: Option<Closed>,
-}
+    #[must_use]
+    pub(crate) const fn with(mut self, operation: Operation, supplied: bool) -> Self {
+        let bit = 1u16 << operation as usize;
+        if supplied {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
+        }
+        self
+    }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum DefaultAct {
-    Held(Right),
-    Stopped,
-    Spent,
-    Unserved,
-}
+    pub(crate) const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Closed {
-    pub failures: u8,
-    pub max_failures: u8,
+    /// The operations the message layer supplies.
+    pub(crate) const fn messages(deliveries: bool) -> Self {
+        Self::NONE.with(Operation::ReceiveMessage, deliveries)
+    }
+
+    /// The operations the action layer supplies.
+    pub(crate) const fn actions(executor: bool) -> Self {
+        Self::NONE.with(Operation::RunAction, executor)
+    }
+
+    /// The folder operations the folder layer supplies.
+    pub(crate) const fn folders(folders: bool) -> Self {
+        Self::NONE
+            .with(Operation::ListFolderNames, folders)
+            .with(Operation::ListFolder, folders)
+            .with(Operation::ReadFile, folders)
+            .with(Operation::FetchFile, folders)
+            .with(Operation::WriteFile, folders)
+            .with(Operation::ReplaceFile, folders)
+            .with(Operation::DeleteFile, folders)
+            .with(Operation::RenameFile, folders)
+    }
+
+    /// The operations the stream layer supplies.
+    pub(crate) const fn streams(handler: bool) -> Self {
+        Self::NONE.with(Operation::OpenStream, handler)
+    }
 }
 
 /// Cheap to clone: the record is a handle, built from one storage root.
@@ -198,6 +368,7 @@ pub struct Closed {
 pub struct Rights {
     records: RecordStore,
     supplies: Supplies,
+    config: RightsConfig,
     moment: Arc<dyn Moment>,
     /// The act lock: one act — a check and the writes it leads to — at a time for one `Rights`
     /// and its clones. Two `Rights` built separately do not share it; the record's own write
@@ -212,16 +383,34 @@ pub struct Rights {
 
 impl Rights {
     #[must_use]
-    pub(crate) fn new(records: RecordStore, supplies: Supplies, moment: Arc<dyn Moment>) -> Self {
+    pub(crate) fn new(
+        records: RecordStore,
+        supplies: Supplies,
+        config: RightsConfig,
+        moment: Arc<dyn Moment>,
+    ) -> Self {
         let changes = records.changes();
         Self {
             records,
             supplies,
+            config,
             moment,
             acts: Arc::new(Mutex::new(())),
             changes,
             connections: ConnectionsLink::default(),
         }
+    }
+
+    /// The right name the product mapped to `operation`, if any.
+    pub(crate) fn right_for(&self, operation: Operation) -> Option<&RightName> {
+        self.config.right_for(operation)
+    }
+
+    /// Whether this machine's product declared `right`. A stored right whose name is no longer
+    /// declared unlocks nothing and is not live.
+    #[must_use]
+    pub fn declares(&self, right: &RightName) -> bool {
+        self.config.declares(right)
     }
 
     /// Point this handle at the machine's connections, so every record read it makes is paced by
@@ -264,7 +453,13 @@ impl Rights {
     /// trust is withdrawn.
     pub(crate) fn projection(&self, peer: &Fingerprint) -> Option<Projection> {
         let record = self.reread(peer).ok()??;
-        crate::peer::held::Projection::of(&record, &self.records.limits(), self.moment.now())
+        crate::peer::held::Projection::of(
+            &record,
+            &self.records.limits(),
+            self.moment.now(),
+            &self.config,
+            self.supplies,
+        )
     }
 
     fn acts(&self) -> MutexGuard<'_, ()> {
@@ -332,53 +527,57 @@ impl Rights {
         floor: &dyn Floor,
         now: Timestamp,
     ) -> Result<Admission, RightsError> {
-        self.admission(peer, Capability::WRITE, floor, now, None)
+        self.admission(
+            peer,
+            Operation::ReceiveMessage,
+            Wanted::Mapped,
+            floor,
+            now,
+            None,
+        )
     }
 
-    /// The capability is fixed here and never comes from the action's body.
+    /// The operation is fixed here and never comes from the action's body.
     pub(crate) fn may_run_action(
         &self,
         peer: &Fingerprint,
         floor: &dyn Floor,
         now: Timestamp,
     ) -> Result<Admission, RightsError> {
-        self.admission(peer, Capability::WORK, floor, now, None)
+        self.admission(peer, Operation::RunAction, Wanted::Mapped, floor, now, None)
     }
 
-    /// Never the default, so a pair that holds only the default learns nothing about what this
-    /// machine holds. Asked once, when a folder write is authorised: a right withdrawn while it
-    /// runs ends the next one, not this one. The folder is named so a refusal event carries it.
-    pub(crate) fn may_put_file(
+    /// Listing the folder names, listing, reading or fetching a peer's folder, and writing,
+    /// replacing, deleting or renaming in it are guarded by the operation's right. The folder is
+    /// named so a refusal event carries it; a folder-name listing names none.
+    pub(crate) fn may_folder(
         &self,
         peer: &Fingerprint,
+        operation: Operation,
         floor: &dyn Floor,
         now: Timestamp,
         folder: Option<&FolderName>,
     ) -> Result<Admission, RightsError> {
-        self.admission(peer, Capability::PUT_FILES, floor, now, folder)
+        self.admission(peer, operation, Wanted::Mapped, floor, now, folder)
     }
 
-    /// A byte stream is opened under the capability its product names; nothing else decides it.
+    /// A byte stream's request carries the right name its opener needs; the receiver checks the
+    /// name is one it declared and the pair holds it.
     pub(crate) fn may_open_stream(
         &self,
         peer: &Fingerprint,
-        capability: Capability,
+        right: &RightName,
         floor: &dyn Floor,
         now: Timestamp,
     ) -> Result<Admission, RightsError> {
-        self.admission(peer, capability, floor, now, None)
-    }
-
-    /// Listing, reading and fetching a peer's folder are all "take files from me". The
-    /// folder is named so a refusal event carries it; a folder-name listing names none.
-    pub(crate) fn may_take_files(
-        &self,
-        peer: &Fingerprint,
-        floor: &dyn Floor,
-        now: Timestamp,
-        folder: Option<&FolderName>,
-    ) -> Result<Admission, RightsError> {
-        self.admission(peer, Capability::TAKE_FILES, floor, now, folder)
+        self.admission(
+            peer,
+            Operation::OpenStream,
+            Wanted::Named(right),
+            floor,
+            now,
+            None,
+        )
     }
 
     /// A live byte stream asks this on its `TRUST_POLL` cadence, because the right that allows it
@@ -387,7 +586,7 @@ impl Rights {
         &self,
         peer: &Fingerprint,
         pair: &Pair,
-        capability: Capability,
+        right: &RightName,
         now: Timestamp,
     ) -> Result<Recheck, RightsError> {
         let Some(record) = self.reread(peer)? else {
@@ -402,7 +601,7 @@ impl Rights {
             Some(_) => return Ok(Recheck::Rebound),
             None => return Ok(Recheck::Gone),
         }
-        let Some(right) = record.right(pair, capability) else {
+        let Some(right) = record.right(pair, right) else {
             return Ok(Recheck::Gone);
         };
         Ok(match right.standing(now) {
@@ -416,7 +615,8 @@ impl Rights {
     fn admission(
         &self,
         peer: &Fingerprint,
-        capability: Capability,
+        operation: Operation,
+        wanted: Wanted<'_>,
         floor: &dyn Floor,
         now: Timestamp,
         folder: Option<&FolderName>,
@@ -429,16 +629,16 @@ impl Rights {
         let Some(pair) = pair else {
             return Ok(Admission::Unbound);
         };
-        match self.decide_question(
-            &Question {
-                speaker: Speaker::Authenticated(*peer),
-                pair: pair.clone(),
-                capability,
-            },
+        let (decision, ended, right) = self.decide_core(
+            Speaker::Authenticated(*peer),
+            &pair,
+            operation,
+            wanted,
             floor,
             now,
-            folder,
-        )? {
+        )?;
+        Self::record_decision(&pair, operation, right.as_ref(), ended, &decision, folder);
+        match decision {
             Decision::Allowed { right } => Ok(Admission::Allowed { pair, right, since }),
             Decision::Refused { refusal } => Ok(Admission::Refused(refusal)),
         }
@@ -453,27 +653,57 @@ impl Rights {
         now: Timestamp,
         folder: Option<&FolderName>,
     ) -> Result<Decision, RightsError> {
-        let (decision, ended) = self.decide_under_acts(question, floor, now)?;
-        if ended {
-            event::ended(&question.pair, question.capability);
-        }
-        if let Decision::Refused { refusal } = &decision {
-            event::refused(&question.pair, question.capability, refusal, folder);
-        }
+        let (decision, ended, right) = self.decide_core(
+            question.speaker,
+            &question.pair,
+            question.operation,
+            Wanted::Mapped,
+            floor,
+            now,
+        )?;
+        Self::record_decision(
+            &question.pair,
+            question.operation,
+            right.as_ref(),
+            ended,
+            &decision,
+            folder,
+        );
         Ok(decision)
     }
 
-    fn decide_under_acts(
+    fn record_decision(
+        pair: &Pair,
+        operation: Operation,
+        right: Option<&RightName>,
+        ended: bool,
+        decision: &Decision,
+        folder: Option<&FolderName>,
+    ) {
+        if ended && let Some(right) = right {
+            event::ended(pair, right);
+        }
+        if let Decision::Refused { refusal } = decision {
+            event::refused(pair, right, operation, refusal, folder);
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one decision reads authenticate, supply, right, floor and recheck in one order"
+    )]
+    fn decide_core(
         &self,
-        question: &Question,
+        speaker: Speaker,
+        pair: &Pair,
+        operation: Operation,
+        wanted: Wanted<'_>,
         floor: &dyn Floor,
         now: Timestamp,
-    ) -> Result<(Decision, bool), RightsError> {
+    ) -> Result<(Decision, bool, Option<RightName>), RightsError> {
         let acts = self.acts();
-        let pair = &question.pair;
-        let capability = question.capability;
-        let refuse = |refusal: Refusal| (Decision::Refused { refusal }, false);
-        let authenticated = match question.speaker {
+        let refuse = |refusal: Refusal| (Decision::Refused { refusal }, false, None);
+        let authenticated = match speaker {
             Speaker::Authenticated(peer) => peer == *pair.peer(),
             Speaker::Unauthenticated => false,
         };
@@ -486,45 +716,112 @@ impl Rights {
         if let Some(untrusted) = record.untrusted(&self.records.limits()) {
             return Ok(refuse(untrusted.into()));
         }
+        // What this machine cannot carry out is the floor step's answer before anything the right
+        // says: no person's act gives a machine a supply it lacks.
+        if !self.supplies.serves(operation) {
+            return Ok((
+                Decision::Refused {
+                    refusal: Refusal::NotSupplied { operation },
+                },
+                false,
+                None,
+            ));
+        }
+        let name = match wanted {
+            Wanted::Mapped => match self.config.right_for(operation) {
+                Some(right) => right.clone(),
+                None => {
+                    return Ok((
+                        Decision::Refused {
+                            refusal: Refusal::Unmapped { operation },
+                        },
+                        false,
+                        None,
+                    ));
+                }
+            },
+            Wanted::Named(right) => {
+                if self.config.right_for(operation).is_none() {
+                    return Ok((
+                        Decision::Refused {
+                            refusal: Refusal::Unmapped { operation },
+                        },
+                        false,
+                        None,
+                    ));
+                }
+                right.clone()
+            }
+        };
+        if !self.config.declares(&name) {
+            return Ok((
+                Decision::Refused {
+                    refusal: Refusal::UnknownRight {
+                        right: name.clone(),
+                    },
+                },
+                false,
+                Some(name),
+            ));
+        }
         if record
             .binding()
             .is_some_and(|binding| binding.fact().label() != pair.label())
         {
-            return Ok(refuse(Refusal::NoRight { capability }));
-        }
-        // What this machine cannot carry out is the floor step's answer before anything the right
-        // says: no person's act gives a machine a supply it lacks.
-        if !self.supplies.serves(capability) {
-            return Ok(refuse(Refusal::NotSupplied { capability }));
+            return Ok((
+                Decision::Refused {
+                    refusal: Refusal::NoRight {
+                        right: name.clone(),
+                    },
+                },
+                false,
+                Some(name),
+            ));
         }
         let Some(right) = record
-            .right(pair, capability)
+            .right(pair, &name)
             .cloned()
             .map(|right| right.bounded(now))
         else {
-            return Ok(refuse(Refusal::NoRight { capability }));
+            return Ok((
+                Decision::Refused {
+                    refusal: Refusal::NoRight {
+                        right: name.clone(),
+                    },
+                },
+                false,
+                Some(name),
+            ));
         };
         match right.standing(now) {
             Standing::Live => {}
-            Standing::Withdrawn(at) => return Ok(refuse(Refusal::RightWithdrawn { at })),
+            Standing::Withdrawn(at) => {
+                return Ok((
+                    Decision::Refused {
+                        refusal: Refusal::RightWithdrawn { at },
+                    },
+                    false,
+                    Some(name),
+                ));
+            }
             Standing::Ended(at) => {
-                let ended =
-                    right.ended_at().is_none() && self.note_ending(pair, capability, now)?;
+                let ended = right.ended_at().is_none() && self.note_ending(pair, &name, now)?;
                 return Ok((
                     Decision::Refused {
                         refusal: Refusal::RightEnded { at },
                     },
                     ended,
+                    Some(name),
                 ));
             }
         }
         // The floor is asked with no act lock held: a floor that blocks delays only its own
         // caller rather than every peer's decision.
         drop(acts);
-        let answer = panic::catch_unwind(AssertUnwindSafe(|| floor.refuses(pair, capability)));
+        let answer = panic::catch_unwind(AssertUnwindSafe(|| floor.refuses(pair, &name)));
         let _acts = self.acts();
         // A change that landed while the floor was being asked wins over the floor's answer.
-        let ended = match self.recheck(pair.peer(), pair, capability, now)? {
+        let ended = match self.recheck(pair.peer(), pair, &name, now)? {
             Recheck::Holds => false,
             Recheck::Withdrawn { at } => {
                 return Ok((
@@ -532,23 +829,28 @@ impl Rights {
                         refusal: Refusal::RightWithdrawn { at },
                     },
                     false,
+                    Some(name),
                 ));
             }
             Recheck::Ended { at } => {
-                let ended = self.note_ending(pair, capability, now)?;
+                let ended = self.note_ending(pair, &name, now)?;
                 return Ok((
                     Decision::Refused {
                         refusal: Refusal::RightEnded { at },
                     },
                     ended,
+                    Some(name),
                 ));
             }
             Recheck::Rebound | Recheck::Gone => {
                 return Ok((
                     Decision::Refused {
-                        refusal: Refusal::NoRight { capability },
+                        refusal: Refusal::NoRight {
+                            right: name.clone(),
+                        },
                     },
                     false,
+                    Some(name),
                 ));
             }
         };
@@ -561,25 +863,29 @@ impl Rights {
                 refusal: Refusal::FloorBroken,
             },
         };
-        Ok((decision, ended))
+        Ok((decision, ended, Some(name)))
     }
 
     /// A grant for a pair the binding does not name is kept — a person's act is not unmade —
-    /// and `decide` refuses it while the machine is bound to another label. A capability
-    /// this machine has no supply for is refused before anything is written.
+    /// and `decide` refuses it while the machine is bound to another label. A name the product
+    /// did not declare is refused as an unknown right; a declared right no supplied operation
+    /// serves is refused as unsupplied. Nothing is granted by the library itself.
     pub fn grant(
         &self,
         pair: &Pair,
-        capability: Capability,
+        right: RightName,
         by: PersonName,
         term: Option<Duration>,
     ) -> Result<Right, RightsError> {
         let now = self.moment.now();
         let acts = self.acts();
-        if !self.supplies.serves(capability) {
-            return Err(RightsError::NotSupplied { capability });
+        if !self.config.declares(&right) {
+            return Err(RightsError::UnknownRight { right });
         }
-        let granted = self.write(pair, capability, Issuer::Person(by), term, now)?;
+        if !self.config.supplied(self.supplies, &right) {
+            return Err(RightsError::NotSupplied { right });
+        }
+        let granted = self.write(pair, right, by, term, now)?;
         drop(acts);
         event::granted(pair, &granted.right, granted.kind.as_str());
         Ok(granted.right)
@@ -588,8 +894,8 @@ impl Rights {
     fn write(
         &self,
         pair: &Pair,
-        capability: Capability,
-        issuer: Issuer,
+        right: RightName,
+        issuer: PersonName,
         term: Option<Duration>,
         now: Timestamp,
     ) -> Result<Granted, RightsError> {
@@ -600,9 +906,9 @@ impl Rights {
         }
         let record = self.paired(pair.peer())?;
         let expires_at = term.map(|term| now.plus(term));
-        let (right, kind) = match record.right(pair, capability) {
+        let (right, kind) = match record.right(pair, &right) {
             None => (
-                Right::new(pair.label().clone(), capability, expires_at, issuer),
+                Right::new(pair.label().clone(), right, expires_at, issuer),
                 GrantKind::Created,
             ),
             Some(existing) => {
@@ -622,6 +928,8 @@ impl Rights {
                 .current()?
                 .ok_or(RightsError::Refused(Refusal::NotPaired))?,
             now,
+            &self.config,
+            self.supplies,
         ));
         locked.put_right(right.clone())?;
         drop(locked);
@@ -629,76 +937,25 @@ impl Rights {
         Ok(Granted { right, kind })
     }
 
-    /// It acts once per pair, and never re-creates a right a person withdrew or a term ended. A
-    /// machine with nowhere to put a message issues nothing and does not mark its act spent.
-    fn issue_default_locked(
-        &self,
-        locked: &mut Locked<'_>,
-        pair: &Pair,
-        now: Timestamp,
-    ) -> Result<(DefaultAct, Option<Granted>), RightsError> {
-        if !self.supplies.serves(Capability::WRITE) {
-            return Ok((DefaultAct::Unserved, None));
-        }
-        let Some(record) = locked.current()? else {
-            return Err(RightsError::Refused(Refusal::NotPaired));
-        };
-        let Some((acted, granted)) = default_grant(&record, pair, now)? else {
-            return Ok((DefaultAct::Spent, None));
-        };
-        if granted.kind == GrantKind::Created {
-            locked.put_right(granted.right.clone())?;
-        }
-        locked.mark_default(pair, now)?;
-        Ok((acted, Some(granted)))
-    }
-
-    /// The runner calls this when the far side's claim arrives for a peer a person already
-    /// paired; a product has no call here.
-    pub(crate) fn on_acquaintance(
-        &self,
-        pair: &Pair,
-        now: Timestamp,
-    ) -> Result<Option<Right>, RightsError> {
-        let acts = self.acts();
-        let pair = decided_pair(&self.paired(pair.peer())?, pair);
-        let mut locked = self.records.locked(pair.peer(), Locking::Bounded)?;
-        let outcome = self.issue_default_locked(&mut locked, &pair, now);
-        drop(locked);
-        drop(acts);
-        let (acted, granted) = outcome?;
-        if let Some(granted) = granted {
-            event::granted(&pair, &granted.right, granted.kind.as_str());
-        }
-        Ok(issued(acted))
-    }
-
-    /// A new label is a new pair, which starts from the default and inherits nothing.
-    pub fn bind(&self, peer: &Fingerprint, binding: Binding) -> Result<Option<Right>, RightsError> {
+    /// A new label is a new pair, which inherits nothing; binding grants nothing by itself.
+    pub fn bind(&self, peer: &Fingerprint, binding: Binding) -> Result<(), RightsError> {
         let now = self.moment.now();
         let acts = self.acts();
         let binding = binding.stamped(now);
-        let pair = Pair::of_binding(*peer, &binding);
         let _ = self.paired(peer)?;
         let mut locked = self.records.locked(peer, Locking::Bounded)?;
         let before = locked
             .current()?
-            .map(|record| Projection::of_record(&record, now));
+            .map(|record| Projection::of_record(&record, now, &self.config, self.supplies));
         locked.set_binding(binding)?;
-        let outcome = self.issue_default_locked(&mut locked, &pair, now);
         drop(locked);
         self.mark_if_changed(peer, before, self.projection(peer));
         drop(acts);
-        let (acted, granted) = outcome?;
-        if let Some(granted) = granted {
-            event::granted(&pair, &granted.right, granted.kind.as_str());
-        }
-        Ok(issued(acted))
+        Ok(())
     }
 
-    /// Commits a finished pairing with the binding and the default right in one record publish;
-    /// any failure leaves nothing recorded as paired. A record that already holds a binding is
-    /// left bound as it was.
+    /// Commits a finished pairing with the binding in one record publish; any failure leaves
+    /// nothing recorded as paired. A record that already holds a binding is left bound as it was.
     pub(crate) fn commit_pairing(
         &self,
         key: &PublicKey,
@@ -708,11 +965,14 @@ impl Rights {
         let acts = self.acts();
         let peer = key.fingerprint();
         let binding = binding.clone().stamped(at);
-        let pair = Pair::of_binding(peer, &binding);
         let mut before = None;
-        let mut granted = None;
         self.records.record_pairing_with(key, at, |record, at| {
-            before = Some(Projection::of_record(record, at));
+            before = Some(Projection::of_record(
+                record,
+                at,
+                &self.config,
+                self.supplies,
+            ));
             if record.binding().is_some() {
                 return Ok(Change::Nothing);
             }
@@ -720,71 +980,63 @@ impl Rights {
                 return Err(RightsError::Refused(Refusal::TrustWithdrawn));
             }
             record.set_binding(binding);
-            if self.supplies.serves(Capability::WRITE)
-                && let Some((_, grant)) = default_grant(record, &pair, at)?
-            {
-                if grant.kind == GrantKind::Created {
-                    record.store_right(grant.right.clone());
-                }
-                record.spend_default(&pair, at);
-                granted = Some(grant);
-            }
             Ok(Change::Write)
         })?;
         self.mark_if_changed(&peer, before, self.projection(&peer));
         drop(acts);
-        if let Some(granted) = granted {
-            event::granted(&pair, &granted.right, granted.kind.as_str());
-        }
         Ok(())
     }
 
     /// A repeated withdrawal is not a new act: the right is answered as it stands and nothing is
-    /// emitted.
+    /// emitted. A name the product did not declare is refused as an unknown right.
     pub fn withdraw(
         &self,
         pair: &Pair,
-        capability: Capability,
+        right: RightName,
         by: PersonName,
     ) -> Result<Right, RightsError> {
         let now = self.moment.now();
         let acts = self.acts();
+        if !self.config.declares(&right) {
+            return Err(RightsError::UnknownRight { right });
+        }
         let record = self.paired(pair.peer())?;
-        let Some(right) = record
-            .right(pair, capability)
+        let Some(existing) = record
+            .right(pair, &right)
             .cloned()
             .map(|right| right.bounded(now))
         else {
             return Err(RightsError::NoSuchRight {
                 pair: pair.clone(),
-                capability,
+                right,
             });
         };
-        if right.withdrawn_at().is_some() {
-            return Ok(right);
+        if existing.withdrawn_at().is_some() {
+            return Ok(existing);
         }
-        let right = right.withdrawn(now);
+        let right = existing.withdrawn(now);
         let mut locked = self.records.locked(pair.peer(), Locking::Bounded)?;
         let before = Some(Projection::of_record(
             &locked
                 .current()?
                 .ok_or(RightsError::Refused(Refusal::NotPaired))?,
             now,
+            &self.config,
+            self.supplies,
         ));
         locked.put_right(right.clone())?;
         drop(locked);
         self.mark_if_changed(pair.peer(), before, self.projection(pair.peer()));
         drop(acts);
-        event::withdrawn(pair, capability, by);
+        event::withdrawn(pair, right.name(), by);
         Ok(right)
     }
 
-    /// The withdrawal is one record publish — the flag, the rights and the default markers
-    /// together — so there is no state in which the trust is gone and the rights still
-    /// stand. The cleared rights wake a projection push when the record had any to project. A
-    /// repeated withdrawal is a no-op: it answers zero, emits nothing and leaves the record and
-    /// its last withdrawal moment untouched. The binding stays: the key did not change, so a
-    /// return needs no new comparison.
+    /// The withdrawal is one record publish — the flag and the rights together — so there is no
+    /// state in which the trust is gone and the rights still stand. The cleared rights wake a
+    /// projection push when the record had any to project. A repeated withdrawal is a no-op: it
+    /// answers zero, emits nothing and leaves the record and its last withdrawal moment untouched.
+    /// The binding stays: the key did not change, so a return needs no new comparison.
     pub fn withdraw_trust(&self, peer: &Fingerprint, by: PersonName) -> Result<usize, RightsError> {
         let now = self.moment.now();
         let acts = self.acts();
@@ -807,6 +1059,8 @@ impl Rights {
                 .current()?
                 .ok_or(RightsError::Refused(Refusal::NotPaired))?,
             now,
+            &self.config,
+            self.supplies,
         ));
         locked.withdraw_trust(now)?;
         drop(locked);
@@ -816,11 +1070,9 @@ impl Rights {
         Ok(rights)
     }
 
-    /// The pair is the binding's whenever this machine decided one, so a claim-derived pair after
-    /// a rebind cannot issue the default. The act is over only when the default has acted: a
-    /// call that finds the trust restored and the default still owed issues it. The attempt
-    /// lock is a separate person act and is not cleared.
-    pub fn restore_trust(&self, pair: &Pair, by: PersonName) -> Result<Restored, RightsError> {
+    /// The pair is the binding's whenever this machine decided one. A return restores the trust
+    /// and grants nothing: the attempt lock is a separate person act and is not cleared.
+    pub fn restore_trust(&self, pair: &Pair, by: PersonName) -> Result<(), RightsError> {
         let now = self.moment.now();
         let acts = self.acts();
         let record = self.existing(pair.peer())?;
@@ -835,34 +1087,21 @@ impl Rights {
         if !current.is_paired() {
             return Err(RightsError::Refused(Refusal::NotPaired));
         }
-        let before = Some(Projection::of_record(&current, now));
-        let restored = current.is_withdrawn();
-        if restored {
-            locked.restore_trust()?;
-        } else if current.default_spent(&pair).is_some() {
+        if !current.is_withdrawn() {
             return Err(RightsError::NotWithdrawn { peer: *pair.peer() });
         }
-        let outcome = self.issue_default_locked(&mut locked, &pair, now);
+        let before = Some(Projection::of_record(
+            &current,
+            now,
+            &self.config,
+            self.supplies,
+        ));
+        locked.restore_trust()?;
         drop(locked);
         self.mark_if_changed(pair.peer(), before, self.projection(pair.peer()));
         drop(acts);
-        if restored {
-            event::trust_restored(pair.peer(), by);
-        }
-        let (acted, granted) = outcome?;
-        if let Some(granted) = granted {
-            event::granted(&pair, &granted.right, granted.kind.as_str());
-        }
-        let record = self.existing(pair.peer())?;
-        let limits = self.records.limits();
-        let closed = record.is_closed(&limits).then_some(Closed {
-            failures: record.failures(),
-            max_failures: limits.max_failures(),
-        });
-        Ok(Restored {
-            default: acted,
-            closed,
-        })
+        event::trust_restored(pair.peer(), by);
+        Ok(())
     }
 
     /// An act that changed nothing is not an act and emits nothing.
@@ -944,10 +1183,10 @@ impl Rights {
                     continue;
                 }
                 let pair = Pair::from_parts(peer, right.label().clone());
-                match self.note_ending(&pair, right.capability(), now) {
+                match self.note_ending(&pair, right.name(), now) {
                     Ok(true) => {
                         ended += 1;
-                        endings.push((pair, right.capability()));
+                        endings.push((pair, right.name().clone()));
                     }
                     Ok(false) => {}
                     Err(error) if error.is_file_fault() => {}
@@ -960,8 +1199,8 @@ impl Rights {
             }
         }
         drop(acts);
-        for (pair, capability) in &endings {
-            event::ended(pair, *capability);
+        for (pair, right) in &endings {
+            event::ended(pair, right);
         }
         match first_error {
             Some(error) => Err(error),
@@ -989,8 +1228,23 @@ impl Rights {
         let now = self.moment.now();
         Ok(self
             .reread(pair.peer())?
-            .map(|record| live_rows(record.rights_of(pair), self.supplies, now))
+            .map(|record| self.live_rows(record.rights_of(pair), now))
             .unwrap_or_default())
+    }
+
+    /// The one rule behind `Rights::live` and `PeerState::live_rights`, so the two surfaces cannot
+    /// answer differently about one record: only a declared right a supplied operation needs can
+    /// be live.
+    pub(crate) fn live_rows<'a>(
+        &self,
+        rows: impl Iterator<Item = &'a Right>,
+        now: Timestamp,
+    ) -> Vec<Right> {
+        rows.map(|right| right.clone().bounded(now))
+            .filter(|right| self.config.declares(right.name()))
+            .filter(|right| self.config.supplied(self.supplies, right.name()))
+            .filter(|right| matches!(right.standing(now), Standing::Live))
+            .collect()
     }
 
     #[must_use]
@@ -998,33 +1252,13 @@ impl Rights {
         right.standing(self.moment.now())
     }
 
-    /// Emit a refusal this machine's own product decided for an outgoing put under the pair's
-    /// putting capability.
-    pub(crate) fn note_local_put_refusal(
+    /// Emit a refusal this machine's own product decided for an outgoing operation; the record's
+    /// own pair names it, and no record means no event. A record that cannot be read is the
+    /// caller's error.
+    pub(crate) fn note_local_refusal(
         &self,
         peer: &Fingerprint,
-        folder: Option<&FolderName>,
-    ) -> Result<(), RightsError> {
-        self.note_local_refusal(peer, Capability::PUT_FILES, folder)
-    }
-
-    /// Emit a refusal this machine's own product decided for an outgoing take under the pair's
-    /// taking capability.
-    pub(crate) fn note_local_take_refusal(
-        &self,
-        peer: &Fingerprint,
-        folder: Option<&FolderName>,
-    ) -> Result<(), RightsError> {
-        self.note_local_refusal(peer, Capability::TAKE_FILES, folder)
-    }
-
-    /// Emit a refusal this machine's own product decided for an outgoing operation under the
-    /// pair's capability; the record's own pair names it, and no record means no event. A record
-    /// that cannot be read is the caller's error.
-    fn note_local_refusal(
-        &self,
-        peer: &Fingerprint,
-        capability: Capability,
+        operation: Operation,
         folder: Option<&FolderName>,
     ) -> Result<(), RightsError> {
         let Some(record) = self.reread(peer)? else {
@@ -1033,7 +1267,13 @@ impl Rights {
         let Some(pair) = record.pair() else {
             return Ok(());
         };
-        event::refused(&pair, capability, &Refusal::Product, folder);
+        event::refused(
+            &pair,
+            self.config.right_for(operation),
+            operation,
+            &Refusal::Product,
+            folder,
+        );
         Ok(())
     }
 
@@ -1051,7 +1291,7 @@ impl Rights {
     fn note_ending(
         &self,
         pair: &Pair,
-        capability: Capability,
+        right: &RightName,
         now: Timestamp,
     ) -> Result<bool, RightsError> {
         let mut locked = match self.records.locked(pair.peer(), Locking::Try) {
@@ -1064,10 +1304,10 @@ impl Rights {
         let Some(record) = locked.current()? else {
             return Ok(false);
         };
-        if !record.ends(pair, capability, now) {
+        if !record.ends(pair, right, now) {
             return Ok(false);
         }
-        Ok(locked.mark_ended(pair, capability, now)?)
+        Ok(locked.mark_ended(pair, right, now)?)
     }
 
     fn paired(&self, peer: &Fingerprint) -> Result<PeerRecord, RightsError> {
@@ -1097,33 +1337,12 @@ fn decided_pair(record: &PeerRecord, pair: &Pair) -> Pair {
     )
 }
 
-/// The one rule behind `Rights::live` and `PeerState::live_rights`, so the two surfaces cannot
-/// answer differently about one record.
-pub(crate) fn live_rows<'a>(
-    rows: impl Iterator<Item = &'a Right>,
-    supplies: Supplies,
-    now: Timestamp,
-) -> Vec<Right> {
-    rows.map(|right| right.clone().bounded(now))
-        .filter(|right| supplies.serves(right.capability()))
-        .filter(|right| matches!(right.standing(now), Standing::Live))
-        .collect()
-}
-
-fn issued(act: DefaultAct) -> Option<Right> {
-    match act {
-        DefaultAct::Held(right) => Some(right),
-        DefaultAct::Stopped | DefaultAct::Spent | DefaultAct::Unserved => None,
-    }
-}
-
 /// How a grant changed the record: a new right, a widened live one, or a restored one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GrantKind {
     Created,
     Widened,
     Restored,
-    AlreadyHeld,
 }
 
 impl GrantKind {
@@ -1132,7 +1351,6 @@ impl GrantKind {
             Self::Created => "created",
             Self::Widened => "widened",
             Self::Restored => "restored",
-            Self::AlreadyHeld => "already_held",
         }
     }
 }
@@ -1143,37 +1361,11 @@ struct Granted {
     kind: GrantKind,
 }
 
-fn default_grant(
-    record: &PeerRecord,
-    pair: &Pair,
-    now: Timestamp,
-) -> Result<Option<(DefaultAct, Granted)>, RightsError> {
-    if !record.is_paired() {
-        return Err(RightsError::Refused(Refusal::NotPaired));
-    }
-    if record.is_withdrawn() {
-        return Err(RightsError::Refused(Refusal::TrustWithdrawn));
-    }
-    if record.default_spent(pair).is_some() {
-        return Ok(None);
-    }
-    let (right, kind) = match record.right(pair, Capability::WRITE) {
-        Some(existing) => (existing.clone().bounded(now), GrantKind::AlreadyHeld),
-        None => (
-            Right::new(
-                pair.label().clone(),
-                Capability::WRITE,
-                None,
-                Issuer::Default,
-            ),
-            GrantKind::Created,
-        ),
-    };
-    let acted = match right.standing(now) {
-        Standing::Live => DefaultAct::Held(right.clone()),
-        Standing::Withdrawn(_) | Standing::Ended(_) => DefaultAct::Stopped,
-    };
-    Ok(Some((acted, Granted { right, kind })))
+/// The operation a decision resolves its right name from.
+#[derive(Clone, Copy, Debug)]
+enum Wanted<'a> {
+    Mapped,
+    Named(&'a RightName),
 }
 
 #[derive(Debug)]
@@ -1189,11 +1381,15 @@ pub enum RightsError {
     },
     NoSuchRight {
         pair: Pair,
-        capability: Capability,
+        right: RightName,
+    },
+    /// The name is not one this machine's product declared.
+    UnknownRight {
+        right: RightName,
     },
     /// Nothing was written: this is a fact about this machine's own configuration.
     NotSupplied {
-        capability: Capability,
+        right: RightName,
     },
     TermTooLong {
         term: Duration,
@@ -1219,6 +1415,7 @@ impl RightsError {
             Self::Refused(refusal) | Self::Paced(refusal) => refusal.retry(),
             Self::NotWithdrawn { .. }
             | Self::NoSuchRight { .. }
+            | Self::UnknownRight { .. }
             | Self::NotSupplied { .. }
             | Self::TermTooLong { .. } => Retry::Never,
         }
@@ -1234,6 +1431,7 @@ impl RightsError {
             Self::Refused(refusal) => refusal.retry().possible(),
             Self::NotWithdrawn { .. }
             | Self::NoSuchRight { .. }
+            | Self::UnknownRight { .. }
             | Self::NotSupplied { .. }
             | Self::TermTooLong { .. } => false,
         }
@@ -1246,19 +1444,23 @@ impl fmt::Display for RightsError {
             Self::Record(error) => write!(f, "{error}"),
             Self::Paced(refusal) => write!(f, "{refusal}"),
             Self::Refused(refusal) => refusal.fmt(f),
-            Self::NotWithdrawn { peer } => write!(
+            Self::NotWithdrawn { peer } => {
+                write!(f, "this machine's trust in {peer:?} is not withdrawn")
+            }
+            Self::NoSuchRight { pair, right } => write!(
                 f,
-                "this machine's trust in {peer:?} is not withdrawn, and the return's default already acted for the pair"
-            ),
-            Self::NoSuchRight { pair, capability } => write!(
-                f,
-                "{:?} holds no `{capability}` right for `{}`",
+                "{:?} holds no `{right}` right for `{}`",
                 pair.peer(),
                 pair.label()
             ),
-            Self::NotSupplied { capability } => write!(
+            Self::UnknownRight { right } => write!(
                 f,
-                "the machine has no supply for {capability}: a person's act cannot change it"
+                "the product declared no right named `{right}`: a person's act cannot declare one"
+            ),
+            Self::NotSupplied { right } => write!(
+                f,
+                "the machine supplies no operation the right `{right}` needs: a person's act \
+                 cannot change it"
             ),
             Self::TermTooLong { term } => {
                 write!(f, "the term {term:?} is longer than the crate can wait")
@@ -1275,6 +1477,7 @@ impl std::error::Error for RightsError {
             | Self::Paced(_)
             | Self::NotWithdrawn { .. }
             | Self::NoSuchRight { .. }
+            | Self::UnknownRight { .. }
             | Self::NotSupplied { .. }
             | Self::TermTooLong { .. } => None,
         }
@@ -1292,6 +1495,7 @@ impl fmt::Debug for Rights {
         f.debug_struct("Rights")
             .field("records", &self.records)
             .field("supplies", &self.supplies)
+            .field("config", &self.config)
             .finish_non_exhaustive()
     }
 }
@@ -1304,7 +1508,9 @@ impl RightsError {
         match self {
             Self::Refused(refusal) | Self::Paced(refusal) => refusal.person_can_help(),
             Self::Record(error) => error.person_can_help(),
-            Self::NotWithdrawn { .. } | Self::NotSupplied { .. } => false,
+            Self::NotWithdrawn { .. } | Self::UnknownRight { .. } | Self::NotSupplied { .. } => {
+                false
+            }
             Self::NoSuchRight { .. } | Self::TermTooLong { .. } => true,
         }
     }

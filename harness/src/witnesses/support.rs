@@ -13,13 +13,12 @@ use mahbot_peers::internals::identity::PeerId;
 #[cfg(unix)]
 pub(crate) use mahbot_peers::internals::peer::pair::PAIR_RECORD_PAUSE;
 use mahbot_peers::internals::peer::presence::open as open_presence;
-pub(crate) use mahbot_peers::internals::peer::rights::right_standing;
 use mahbot_peers::internals::peer::{
     ConnectFailure, Connections, MAX_EXCHANGE_BYTES, NoFloor, Presence, RecordStore, Recovery,
     Route, StopCause,
 };
 use mahbot_peers::peer::Moment;
-use mahbot_peers::peer::{Binding, Floor, Label, Pair, Registration};
+use mahbot_peers::peer::{Binding, Floor, Label, Pair, PersonName, Registration};
 use quinn::Connection;
 
 use crate::beacon::TestBeacon;
@@ -470,14 +469,20 @@ async fn ready_bound(
     floor: Arc<dyn Floor>,
     path: Path,
 ) -> Result<Ready, String> {
+    let admin = label("admin")?;
+    let laptop_label = if bind_laptop {
+        label("laptop-label")?
+    } else {
+        admin.clone()
+    };
     let (main, laptop) = paired_machines(sim)?;
     main.rights()?
-        .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?)
+        .bind(&laptop.fingerprint(), main_binding(&admin)?)
         .str_err()?;
     if bind_laptop {
         laptop
             .rights()?
-            .bind(&main.fingerprint(), binding(&label("laptop-label")?)?)
+            .bind(&main.fingerprint(), binding(&laptop_label)?)
             .str_err()?;
     }
     let ready = connect(sim, beacon, main, laptop, floor, path).await?;
@@ -490,6 +495,29 @@ async fn ready_bound(
         )
         .await?;
     }
+    // The product grants the right its default used to carry; the library grants nothing by
+    // itself.
+    let egor = PersonName::new("egor").str_err()?;
+    ready
+        .main
+        .rights()?
+        .grant(
+            &pair(&ready.laptop, &admin),
+            crate::rights::write(),
+            egor.clone(),
+            None,
+        )
+        .str_err()?;
+    ready
+        .laptop
+        .rights()?
+        .grant(
+            &pair(&ready.main, &laptop_label),
+            crate::rights::write(),
+            egor,
+            None,
+        )
+        .str_err()?;
     Ok(ready)
 }
 

@@ -9,7 +9,7 @@ use std::time::Duration;
 use mahbot_peers::internals::peer::ActionError;
 use mahbot_peers::internals::peer::actions;
 use mahbot_peers::internals::peer::{
-    ACTION_BUDGET, ACTION_MEMORY_RETENTION, ActionAnswer, ActionId, Capability, EXECUTION_BUDGET,
+    ACTION_BUDGET, ACTION_MEMORY_RETENTION, ActionAnswer, ActionId, EXECUTION_BUDGET,
     MAX_ACTION_BODY_BYTES, MAX_RESULT_BYTES, NoFloor, Timestamp,
 };
 use mahbot_peers::internals::peer::{MAX_ACTIONS_BYTES, MAX_EXECUTED, MAX_UNKNOWN, Remembered};
@@ -726,7 +726,7 @@ pub(crate) fn a_withdrawn_trust_clears_the_action_memory() -> Result<(), String>
         ready
             .main
             .rights()?
-            .grant(&pair, Capability::WORK, egor, None)
+            .grant(&pair, crate::rights::work(), egor, None)
             .str_err()?;
         // A read trims the view without writing; the sweep still records the cut on disk.
         let before = ready

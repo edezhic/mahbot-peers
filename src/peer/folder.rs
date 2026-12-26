@@ -1,13 +1,11 @@
 //! The named folders one machine exposes to a peer, and the files in them: one bidirectional
 //! stream per operation, told from a message, an action or a byte stream by the frame's magic.
 //! The receiver decides every operation on its own machine, in one order: authenticate, the
-//! library's supply check (a capability with no supply is refused before the right is read),
-//! right, the floor, then the product's folder supply, which may refuse the request. A refusal
-//! emits one refusal event; an operation's success event is emitted only after the product's effect
-//! succeeded, and names the folder it concerns (except `list_names_op`, which names none). Listing,
-//! reading and
-//! fetching are "take files from me"; writing, replacing, deleting and renaming are "put files on
-//! me"; listing folder names is a "take files" listing of the machine. The library knows nothing
+//! library's supply check (an operation with no supply is refused before the right is read),
+//! right, the floor, then the product's folder supply, which may refuse the request. Each
+//! operation asks for the right the product mapped to it. A refusal emits one refusal event; an
+//! operation's success event is emitted only after the product's effect succeeded, and names the
+//! folder it concerns (except `list_names_op`, which names none). The library knows nothing
 //! about sync policy: it moves the bytes a product's folder answers for and sorts a listing by
 //! name and bounds it. The product's folder is the security boundary — the library proves only
 //! that a file name is a relative sequence of ordinary components and that a folder name is a
@@ -19,7 +17,7 @@
 //! read (a write or fetch charges its chunk buffer rather than its small reply frames), a read
 //! for the buffer it allocates, a chunk for the buffer it sends or receives. An operation the
 //! budget cannot admit is answered `SlowDown` with the shortest retry wait. The request frame
-//! itself is bounded and read before the capability is known, so it is not charged; the right and
+//! itself is bounded and read before the operation is known, so it is not charged; the right and
 //! the floor precede the budget. An outgoing answer or chunk is charged before it is read or
 //! allocated whole, so a local budget refusal after a request has left fails with a retrying
 //! `Limit`.
@@ -50,7 +48,9 @@ use crate::peer::listings::{Listings, refuses};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp};
 use crate::peer::refusal::{Refusal, Step};
-use crate::peer::rights::{Admission, Floor, Rights, RightsError, Supplies};
+use crate::peer::rights::{
+    Admission, Floor, Operation, Rights, RightsConfig, RightsError, Supplies,
+};
 use crate::peer::stream;
 use crate::peer::window::Windows;
 use crate::retry::Retry;
@@ -759,6 +759,14 @@ fn answer_error(answer: &wire::Answer) -> FolderError {
     }
 }
 
+fn write_operation(replace: bool) -> Operation {
+    if replace {
+        Operation::ReplaceFile
+    } else {
+        Operation::WriteFile
+    }
+}
+
 /// The refusal and failure answers a listing shares; a names-only listing names no folder, so
 /// `UnknownFolder` is malformed there. `limit` is the listing's byte bound, or `None` for a
 /// names-only answer with no byte limit.
@@ -819,15 +827,11 @@ impl Folders {
         listings: Option<Arc<dyn Listings>>,
         runtime: Arc<dyn Runtime>,
         budget: Arc<Budget>,
+        config: RightsConfig,
     ) -> Self {
-        let has_folders = !folders.is_empty();
-        let supplies = Supplies {
-            take_files: has_folders,
-            put_files: has_folders,
-            ..Supplies::NONE
-        };
+        let supplies = Supplies::folders(!folders.is_empty());
         Self {
-            rights: Rights::new(records, supplies, Arc::clone(&moment)),
+            rights: Rights::new(records, supplies, config, Arc::clone(&moment)),
             floor,
             moment,
             folders: folders.into_iter().collect(),
@@ -1188,8 +1192,9 @@ impl Folders {
             WriteEnd::Failed(error) => {
                 stream::abandon(send, recv, FOLDER_STOP_CODE);
                 if matches!(error, FolderError::RefusedByProduct) {
+                    let operation = write_operation(replace);
                     self.rights
-                        .note_local_put_refusal(peer, Some(folder))
+                        .note_local_refusal(peer, operation, Some(folder))
                         .map_err(FolderError::Rights)?;
                 }
                 return Err(error);
@@ -1464,7 +1469,7 @@ impl Folders {
                         settle_unfinished(wrote);
                         let refusal = self
                             .rights
-                            .note_local_take_refusal(peer, Some(folder))
+                            .note_local_refusal(peer, Operation::FetchFile, Some(folder))
                             .map_err(FolderError::Rights);
                         let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
                         refusal?;
@@ -1579,7 +1584,14 @@ impl Folders {
         send: SendStream,
     ) -> Result<(), FolderError> {
         let Some((pair, right, backing, send)) = self
-            .admit_take(&peer, &folder, FolderRequest::Listing, now, send)
+            .admit_named_folder(
+                &peer,
+                Operation::ListFolder,
+                &folder,
+                FolderRequest::Listing,
+                now,
+                send,
+            )
             .await?
         else {
             return Ok(());
@@ -1654,6 +1666,7 @@ impl Folders {
     async fn admit_folder<'a>(
         &'a self,
         admission: Result<Admission, RightsError>,
+        operation: Operation,
         folder: &FolderName,
         request: FolderRequest,
         send: SendStream,
@@ -1662,22 +1675,23 @@ impl Folders {
             return Ok(None);
         };
         let Some(implementation) = self.folders.get(folder) else {
-            self.refuse_unknown_folder(&pair, &right, folder, send)
+            self.refuse_unknown_folder(&pair, &right, operation, folder, send)
                 .await?;
             return Ok(None);
         };
         if Self::folder_refuses(implementation.as_ref(), pair.peer(), folder, request) {
-            self.refuse_product(&pair, &right, Some(folder), send)
+            self.refuse_product(&pair, &right, operation, Some(folder), send)
                 .await?;
             return Ok(None);
         }
         Ok(Some((pair, right, implementation.as_ref(), send)))
     }
 
-    /// Admit a "take files from me" operation and resolve the named folder.
-    async fn admit_take<'a>(
+    /// Admit one folder operation and resolve the named folder.
+    async fn admit_named_folder<'a>(
         &'a self,
         peer: &Fingerprint,
+        operation: Operation,
         folder: &FolderName,
         request: FolderRequest,
         now: Timestamp,
@@ -1685,23 +1699,9 @@ impl Folders {
     ) -> Result<Option<(Pair, Right, &'a dyn Folder, SendStream)>, FolderError> {
         let admission = self
             .rights
-            .may_take_files(peer, &*self.floor, now, Some(folder));
-        self.admit_folder(admission, folder, request, send).await
-    }
-
-    /// Admit a "put files on me" operation and resolve the named folder.
-    async fn admit_put<'a>(
-        &'a self,
-        peer: &Fingerprint,
-        folder: &FolderName,
-        request: FolderRequest,
-        now: Timestamp,
-        send: SendStream,
-    ) -> Result<Option<(Pair, Right, &'a dyn Folder, SendStream)>, FolderError> {
-        let admission = self
-            .rights
-            .may_put_file(peer, &*self.floor, now, Some(folder));
-        self.admit_folder(admission, folder, request, send).await
+            .may_folder(peer, operation, &*self.floor, now, Some(folder));
+        self.admit_folder(admission, operation, folder, request, send)
+            .await
     }
 
     fn folder_refuses(
@@ -1718,10 +1718,17 @@ impl Folders {
         &self,
         pair: &Pair,
         right: &Right,
+        operation: Operation,
         folder: Option<&FolderName>,
         send: SendStream,
     ) -> Result<(), FolderError> {
-        event::refused(pair, right.capability(), &Refusal::Product, folder);
+        event::refused(
+            pair,
+            Some(right.name()),
+            operation,
+            &Refusal::Product,
+            folder,
+        );
         self.answer(send, &wire::Answer::RefusedByProduct).await
     }
 
@@ -1730,12 +1737,14 @@ impl Folders {
         &self,
         pair: &Pair,
         right: &Right,
+        operation: Operation,
         folder: &FolderName,
         send: SendStream,
     ) -> Result<(), FolderError> {
         event::refused(
             pair,
-            right.capability(),
+            Some(right.name()),
+            operation,
             &Refusal::UnknownFolder,
             Some(folder),
         );
@@ -1749,9 +1758,11 @@ impl Folders {
         now: Timestamp,
         send: SendStream,
     ) -> Result<(), FolderError> {
+        let operation = Operation::ListFolderNames;
         let Some((pair, right, send)) = self
             .admit_request(
-                self.rights.may_take_files(&peer, &*self.floor, now, None),
+                self.rights
+                    .may_folder(&peer, operation, &*self.floor, now, None),
                 send,
             )
             .await?
@@ -1759,7 +1770,9 @@ impl Folders {
             return Ok(());
         };
         if refuses(self.listings.as_ref(), &peer) {
-            return self.refuse_product(&pair, &right, None, send).await;
+            return self
+                .refuse_product(&pair, &right, operation, None, send)
+                .await;
         }
         let Some(mut charge) = self.budget.charge(&peer, Direction::Inbound, 0) else {
             return self.budget_limit(send).await;
@@ -1797,7 +1810,14 @@ impl Folders {
         send: SendStream,
     ) -> Result<(), FolderError> {
         let Some((pair, right, folder, send)) = self
-            .admit_take(&peer, &folder_name, FolderRequest::Read, now, send)
+            .admit_named_folder(
+                &peer,
+                Operation::ReadFile,
+                &folder_name,
+                FolderRequest::Read,
+                now,
+                send,
+            )
             .await?
         else {
             return Ok(());
@@ -1841,7 +1861,13 @@ impl Folders {
                 }
                 Read::Refused => {
                     return self
-                        .refuse_product(&pair, &right, Some(&folder_name), send)
+                        .refuse_product(
+                            &pair,
+                            &right,
+                            Operation::ReadFile,
+                            Some(&folder_name),
+                            send,
+                        )
                         .await;
                 }
                 Read::Bytes(_) | Read::Failed => {
@@ -1894,8 +1920,9 @@ impl Folders {
         } else {
             FolderRequest::Write
         };
+        let operation = write_operation(replace);
         let Some((pair, right, folder, mut send)) = self
-            .admit_put(&peer, &folder_name, request, now, send)
+            .admit_named_folder(&peer, operation, &folder_name, request, now, send)
             .await?
         else {
             return Ok(());
@@ -1963,7 +1990,7 @@ impl Folders {
                     Stored::Refused => {
                         let _ = settle_folder(folder, &name, FileOutcome::Unfinished);
                         return self
-                            .refuse_product(&pair, &right, Some(&folder_name), send)
+                            .refuse_product(&pair, &right, operation, Some(&folder_name), send)
                             .await;
                     }
                     Stored::Failed => {
@@ -2012,7 +2039,14 @@ impl Folders {
         send: SendStream,
     ) -> Result<(), FolderError> {
         let Some((pair, right, folder, send)) = self
-            .admit_put(&peer, &folder_name, FolderRequest::Delete, now, send)
+            .admit_named_folder(
+                &peer,
+                Operation::DeleteFile,
+                &folder_name,
+                FolderRequest::Delete,
+                now,
+                send,
+            )
             .await?
         else {
             return Ok(());
@@ -2029,7 +2063,13 @@ impl Folders {
         let answer = match done {
             FolderDone::Refused => {
                 return self
-                    .refuse_product(&pair, &right, Some(&folder_name), send)
+                    .refuse_product(
+                        &pair,
+                        &right,
+                        Operation::DeleteFile,
+                        Some(&folder_name),
+                        send,
+                    )
                     .await;
             }
             FolderDone::Done => wire::Answer::Complete,
@@ -2054,7 +2094,14 @@ impl Folders {
         send: SendStream,
     ) -> Result<(), FolderError> {
         let Some((pair, right, folder, send)) = self
-            .admit_put(&peer, &folder_name, FolderRequest::Rename, now, send)
+            .admit_named_folder(
+                &peer,
+                Operation::RenameFile,
+                &folder_name,
+                FolderRequest::Rename,
+                now,
+                send,
+            )
             .await?
         else {
             return Ok(());
@@ -2076,7 +2123,13 @@ impl Folders {
         let answer = match done {
             FolderDone::Refused => {
                 return self
-                    .refuse_product(&pair, &right, Some(&folder_name), send)
+                    .refuse_product(
+                        &pair,
+                        &right,
+                        Operation::RenameFile,
+                        Some(&folder_name),
+                        send,
+                    )
                     .await;
             }
             FolderDone::Done => wire::Answer::Complete,
@@ -2106,7 +2159,14 @@ impl Folders {
         mut recv: RecvStream,
     ) -> Result<(), FolderError> {
         let Some((pair, right, folder, mut send)) = self
-            .admit_take(&peer, &folder_name, FolderRequest::Read, now, send)
+            .admit_named_folder(
+                &peer,
+                Operation::FetchFile,
+                &folder_name,
+                FolderRequest::Read,
+                now,
+                send,
+            )
             .await?
         else {
             return Ok(());
@@ -2190,7 +2250,8 @@ impl Folders {
                 Read::Refused => {
                     event::refused(
                         &pair,
-                        right.capability(),
+                        Some(right.name()),
+                        Operation::FetchFile,
                         &Refusal::Product,
                         Some(&folder_name),
                     );

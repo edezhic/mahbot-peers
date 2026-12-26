@@ -71,8 +71,8 @@ pub(crate) const SWEEP_EVERY: Duration = Duration::from_secs(30);
 pub use crate::net::{TlsError, Transport, TransportError};
 pub use crate::retry::Retry;
 pub use access::{
-    Binding, Capability, Claim, Fact, FactError, Issuer, Label, LabelError, MAX_LABEL_BYTES, Pair,
-    PersonName, Right, Standing,
+    Binding, Claim, Fact, FactError, Label, LabelError, MAX_LABEL_BYTES, MAX_RIGHT_NAME_BYTES,
+    MAX_RIGHTS, Pair, PersonName, Right, RightName, RightNameError, Standing,
 };
 pub use actions::{
     ACTION_ID_BYTES, ActionAnswer, ActionError, ActionId, ActionMalformed, ActionMark, Actions,
@@ -105,7 +105,7 @@ pub use record::{
     Limits, LimitsError, MIN_ATTEMPT_LIFETIME, RecordError, RecordMalformed, Timestamp,
 };
 pub use refusal::{Refusal, Step, TunnelReason};
-pub use rights::{Closed, DefaultAct, Floor, NoFloor, Restored, Rights, RightsError};
+pub use rights::{Floor, NoFloor, Operation, Rights, RightsConfig, RightsConfigError, RightsError};
 pub use runner::{
     BeaconConfig, Machine, MachineConfig, MachineError, MachineState, PairedPeer, Peer, PeerState,
     Recovery, Route, TempDirError,

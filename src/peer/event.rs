@@ -9,13 +9,14 @@
 //! action results stay out of every event.
 
 use crate::identity::Fingerprint;
-use crate::peer::access::{Capability, Pair, PersonName, Right};
+use crate::peer::access::{Pair, PersonName, Right, RightName};
 use crate::peer::actions::ActionId;
 use crate::peer::file::Digest;
 use crate::peer::folder::{FolderName, FolderPath};
 use crate::peer::messages::EnvelopeId;
 use crate::peer::record::Timestamp;
 use crate::peer::refusal::Refusal;
+use crate::peer::rights::Operation;
 
 /// The target every event this crate emits carries.
 const TARGET: &str = "mahbot_peers";
@@ -33,15 +34,15 @@ macro_rules! peer_event {
     };
 }
 
-/// Emit one event about a pair and a capability, followed by the caller's own fields.
+/// Emit one event about a pair and the right it concerns, followed by the caller's own fields.
 macro_rules! pair_event {
-    ($level:ident, $name:literal, $pair:expr, $capability:expr, $($fields:tt)*) => {
+    ($level:ident, $name:literal, $pair:expr, $right:expr, $($fields:tt)*) => {
         peer_event!(
             $level,
             $name,
             $pair.peer(),
             label = %$pair.label(),
-            capability = %$capability,
+            right = %$right,
             $($fields)*
         );
     };
@@ -55,7 +56,7 @@ macro_rules! right_event {
             $level,
             $name,
             $pair,
-            $right.capability(),
+            $right.name().as_str(),
             $($fields)*
             issuer = %$right.issuer(),
             expires_at = $right.expires_at().map(Timestamp::unix_seconds),
@@ -80,15 +81,16 @@ macro_rules! file_content_event {
     };
 }
 
-/// A person or the default granted a capability on a pair.
+/// A person granted a right on a pair.
 pub(crate) fn granted(pair: &Pair, right: &Right, kind: &str) {
     right_event!(info, "granted", pair, right, kind = kind,);
 }
 
-/// A decision refused a pair a capability, naming the folder when the operation named one.
+/// A decision refused a pair a right, naming the operation and the folder when one was named.
 pub(crate) fn refused(
     pair: &Pair,
-    capability: Capability,
+    right: Option<&RightName>,
+    operation: Operation,
     refusal: &Refusal,
     folder: Option<&FolderName>,
 ) {
@@ -96,21 +98,22 @@ pub(crate) fn refused(
         warn,
         "refused",
         pair,
-        capability,
+        right.map_or("", RightName::as_str),
+        operation = %operation,
         refusal = %refusal,
         folder = folder.map(FolderName::as_str),
     );
 }
 
 /// A term ended by its expiry.
-pub(crate) fn ended(pair: &Pair, capability: Capability) {
-    pair_event!(info, "ended", pair, capability,);
+pub(crate) fn ended(pair: &Pair, right: &RightName) {
+    pair_event!(info, "ended", pair, right.as_str(),);
 }
 
 /// A person withdrew a right.
-pub(crate) fn withdrawn(pair: &Pair, capability: Capability, by: PersonName) {
+pub(crate) fn withdrawn(pair: &Pair, right: &RightName, by: PersonName) {
     let by = by.into_label();
-    pair_event!(info, "withdrawn", pair, capability, by = %by,);
+    pair_event!(info, "withdrawn", pair, right.as_str(), by = %by,);
 }
 
 /// A person withdrew trust, clearing the rights named by the count.

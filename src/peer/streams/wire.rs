@@ -1,15 +1,15 @@
 //! Request `mahbot-peer-byte-stream`, answer `mahbot-peer-stream-answer`.
 //! Layout: magic, one form byte, body length u32 big-endian, then `[tag][len u16][body]`.
-//! Request tag `0x01` capability (one byte); answer tags `0x01` status (1 allowed, 2 refused,
-//! 3 slow down, 4 malformed, 5 unauthorised, 6 refused by the product, 7 too many live streams),
-//! `0x02` step, `0x03` retry seconds, `0x04` retry (a refusal carries both `0x02` step and
-//! `0x04` retry, and an unauthorised answer carries `0x04`).
+//! Request tag `0x01` right name (`[len u16][bytes]`); answer tags `0x01` status (1 allowed,
+//! 2 refused, 3 slow down, 4 malformed, 5 unauthorised, 6 refused by the product, 7 too many live
+//! streams), `0x02` step, `0x03` retry seconds, `0x04` retry (a refusal carries both `0x02` step
+//! and `0x04` retry, and an unauthorised answer carries `0x04`).
 //! Only the request opens a stream; a tag or status this build does not write is refused.
 
 use std::time::Duration;
 
 use crate::peer::MIN_THROTTLE_WAIT;
-use crate::peer::access::Capability;
+use crate::peer::access::{MAX_RIGHT_NAME_BYTES, RightName};
 use crate::peer::refusal::Step;
 use crate::peer::tlv;
 use crate::retry::Retry;
@@ -26,19 +26,28 @@ pub(super) const ANSWER_MAGIC: &[u8] = b"mahbot-peer-stream-answer";
 /// The most bytes one request or answer frame may have: a handful of small fields and tags.
 pub(super) const FRAME_CAP: usize = 128;
 
-// A request's magic must fit whole in the `stream::PREFIX_BYTES` prefix the inbox reads; an
-// answer's magic fits that bound too.
+/// The most bytes a whole request may occupy: its magic and header, the field, and one bounded
+/// right name.
+pub(super) const REQUEST_CAP: usize = REQUEST_MAGIC.len()
+    + crate::peer::stream::FRAME_HEADER_BYTES
+    + tlv::HEADER_BYTES
+    + 2
+    + MAX_RIGHT_NAME_BYTES;
+
 const _: () = assert!(REQUEST_MAGIC.len() < crate::peer::stream::PREFIX_BYTES);
 const _: () = assert!(ANSWER_MAGIC.len() < crate::peer::stream::PREFIX_BYTES);
-// A whole request with one capability is exactly the prefix the inbox reads, so the inbox never
-// waits for the stream to end to decide whose frame it is.
 const _: () = assert!(
-    REQUEST_MAGIC.len() + crate::peer::stream::FRAME_HEADER_BYTES + tlv::HEADER_BYTES + 1
-        == crate::peer::stream::PREFIX_BYTES
+    REQUEST_CAP - REQUEST_MAGIC.len() - crate::peer::stream::FRAME_HEADER_BYTES <= FRAME_CAP
+);
+// A request is at least as long as the prefix the inbox reads, so the inbox never waits for the
+// stream to end to decide whose frame it is.
+const _: () = assert!(
+    REQUEST_MAGIC.len() + crate::peer::stream::FRAME_HEADER_BYTES + tlv::HEADER_BYTES + 2 + 1
+        >= crate::peer::stream::PREFIX_BYTES
 );
 
 mod request_tag {
-    pub const CAPABILITY: u8 = 0x01;
+    pub const RIGHT: u8 = 0x01;
 }
 
 mod answer_tag {
@@ -70,28 +79,34 @@ pub(super) enum Answer {
     TooManyStreams,
 }
 
-pub(super) fn encode_request(capability: Capability) -> Vec<u8> {
+pub(super) fn encode_request(right: &RightName) -> Vec<u8> {
+    let mut name = Vec::new();
+    right.encode_into(&mut name);
     let mut body = Vec::new();
-    tlv::put_short(&mut body, request_tag::CAPABILITY, &[capability.as_byte()]);
+    tlv::put_short(&mut body, request_tag::RIGHT, &name);
     tlv::framed(REQUEST_MAGIC, &body)
 }
 
 /// One request from the whole frame bytes, or `None` when the frame is not one this build reads.
-pub(super) fn decode_request(bytes: &[u8]) -> Option<Capability> {
+pub(super) fn decode_request(bytes: &[u8]) -> Option<RightName> {
     let body = frame_body(bytes, REQUEST_MAGIC)?;
-    let mut capability = None;
+    let mut right = None;
     let mut seen = tlv::Seen::default();
     for field in tlv::Fields::new(body) {
         let (tag, value) = field.ok()?;
         seen.once(tag)?;
         match tag {
-            request_tag::CAPABILITY => {
-                capability = Some(Capability::from_byte(tlv::one_byte(value)?)?);
+            request_tag::RIGHT => {
+                let (name, rest) = RightName::decode_from(value).ok()?;
+                if !rest.is_empty() {
+                    return None;
+                }
+                right = Some(name);
             }
             _ => return None,
         }
     }
-    capability
+    right
 }
 
 pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {

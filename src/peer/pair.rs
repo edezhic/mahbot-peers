@@ -16,7 +16,7 @@ use crate::address;
 use crate::beacon::{BeaconError, Introduction, sleep, timeout};
 use crate::identity::{Fingerprint, Identity, PublicKey};
 use crate::peer::PROTOCOL_VERSION;
-use crate::peer::access::{Binding, Capability};
+use crate::peer::access::Binding;
 use crate::peer::moment::Moment;
 use crate::peer::presence::{Flights, Presence, TakenOpening};
 use crate::peer::record::{AttemptClaim, RecordError, Timestamp};
@@ -102,28 +102,20 @@ impl fmt::Debug for Comparison {
     }
 }
 
-/// What a person is shown before accepting: the six symbols, the fingerprint of the other machine,
-/// and what accepting grants on this machine. It describes this machine's own state and never
-/// claims what the far side grants.
+/// What a person is shown before accepting: the six symbols and the fingerprint of the other
+/// machine. Accepting grants nothing by itself; the product grants whatever it wants afterwards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Confirmation {
     comparison: Comparison,
     other: Fingerprint,
-    grants: Option<Capability>,
     role: Role,
 }
 
 impl Confirmation {
-    const fn new(
-        comparison: Comparison,
-        other: Fingerprint,
-        grants: Option<Capability>,
-        role: Role,
-    ) -> Self {
+    const fn new(comparison: Comparison, other: Fingerprint, role: Role) -> Self {
         Self {
             comparison,
             other,
-            grants,
             role,
         }
     }
@@ -139,12 +131,6 @@ impl Confirmation {
     pub const fn other(&self) -> Fingerprint {
         self.other
     }
-
-    /// The one right accepting grants on this machine, or `None` when it grants nothing.
-    #[must_use]
-    pub const fn grants(&self) -> Option<Capability> {
-        self.grants
-    }
 }
 
 impl fmt::Display for Confirmation {
@@ -155,13 +141,9 @@ impl fmt::Display for Confirmation {
         };
         write!(
             f,
-            "compare these six symbols with the other operator: {}; {relation}: {}; accepting ",
+            "compare these six symbols with the other operator: {}; {relation}: {}",
             self.comparison, self.other
-        )?;
-        match self.grants {
-            Some(capability) => write!(f, "grants {capability} and no other right is granted"),
-            None => f.write_str("grants nothing on this machine; no other right is granted"),
-        }
+        )
     }
 }
 
@@ -908,48 +890,38 @@ async fn open(
 /// registers none, because a second registration would displace the machine's. `store` is the
 /// runner's one record store and `moment` supplies every moment, because the library never reads a
 /// clock. A responder never names a cause about the peer.
-pub async fn run<P, G>(
+pub async fn run<P>(
     presence: &Presence,
     me: &Identity,
     opening: Opening,
     store: &crate::peer::record::RecordStore,
     moment: &dyn Moment,
     person: P,
-    grants: G,
 ) -> Result<Outcome, PairError>
 where
     P: Person,
-    G: Fn(&Fingerprint) -> Option<Capability>,
 {
-    run_commit(presence, me, opening, store, moment, person, grants, None).await
+    run_commit(presence, me, opening, store, moment, person, None).await
 }
 
-/// As [`run`], with an optional binding committed with the paired record and its default right in
-/// one act.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one argument per ceremony supply, as `run` has"
-)]
-pub(crate) async fn run_commit<P, G>(
+/// As [`run`], with an optional binding committed with the paired record in one act.
+pub(crate) async fn run_commit<P>(
     presence: &Presence,
     me: &Identity,
     opening: Opening,
     store: &crate::peer::record::RecordStore,
     moment: &dyn Moment,
     person: P,
-    grants: G,
     commit: Option<(&Rights, Binding)>,
 ) -> Result<Outcome, PairError>
 where
     P: Person,
-    G: Fn(&Fingerprint) -> Option<Capability>,
 {
     let mut person = person;
     // The attempt is written once the opening flight is decided: a ceremony that cannot start at
     // all is not an attempt.
     let (peer, mut ceremony, first, flights, mut opening) =
         open(presence, me, opening, store, moment).await?;
-    let grants = grants(&peer);
     let commit = commit.as_ref().map(|(rights, binding)| (*rights, binding));
     if let Some(outcome) = first.outcome {
         if let Some(bytes) = first.send {
@@ -978,7 +950,6 @@ where
         attempt: Some(claim),
         decided: None,
         expires_at: claim.expires_at(),
-        grants,
         commit,
     };
     // Boxed: `drive` is a large future, kept out of line to keep this state machine small.
@@ -1028,7 +999,6 @@ struct Flight<'a> {
     attempt: Option<AttemptClaim>,
     decided: Option<Decided>,
     expires_at: Timestamp,
-    grants: Option<Capability>,
     commit: Option<(&'a Rights, &'a Binding)>,
 }
 
@@ -1214,7 +1184,7 @@ where
         if remaining.is_zero() {
             return Err(PairError::AttemptExpired { peer: flight.peer });
         }
-        let confirmation = Confirmation::new(comparison, flight.peer, flight.grants, ceremony.role);
+        let confirmation = Confirmation::new(comparison, flight.peer, ceremony.role);
         let Some(accepted) = timeout(
             &**flight.presence.runtime(),
             remaining,

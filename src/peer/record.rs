@@ -2,7 +2,7 @@
 //! `mahbot-peer-record`, the version placeholder byte, then `[tag][len u16 big-endian][body]`.
 //! Tags: `0x01` name (32-byte digest, the file's 64-hex name), `0x02` pairing moment, `0x03`
 //! failures, `0x04` attempt (8 expiry, 4 lifetime), `0x05` withdrawal, `0x06` binding, `0x07`
-//! claim, `0x08` default marker, `0x09` right, `0x0a` last withdrawal, `0x0b` addresses,
+//! claim, `0x08` retired, `0x09` right, `0x0a` last withdrawal, `0x0b` addresses,
 //! `0x0c` moments, `0x0d` disproved, `0x0e` composite public key (whose own first byte is
 //! `PUBLIC_KEY_TAG` `0x01`). A publish flushes the file before the rename, then `peers/` after it
 //! and, when the temporary was staged in the configured temporary directory, that directory too; a
@@ -26,7 +26,7 @@ use crate::durable;
 use crate::identity::access::Insecurity;
 use crate::identity::{FINGERPRINT_LEN, Fingerprint, PeerId, PublicKey};
 use crate::peer::access::{
-    Binding, Capability, Claim, Fact, FactError, Label, Pair, Right, Standing,
+    Binding, Claim, Fact, FactError, Label, Pair, Right, RightName, Standing,
 };
 use crate::peer::store::{self, Fault, LOCK_ATTEMPTS, Lock, Locking, ONE_ATTEMPT};
 use crate::peer::tlv;
@@ -69,9 +69,9 @@ struct AddressFact {
     proved: bool,
 }
 
-/// The record ceiling: 10 MiB, room for a machine bound to very many labels, since a pair's
-/// rights and markers take under 2 KiB. A write that would cross it is refused as too large. A
-/// hostile file is not read into memory.
+/// The record ceiling: 10 MiB, room for a machine bound to very many labels: a pair holds at most
+/// 64 rights of names up to 64 bytes, about 13 KiB of right rows. A write that would cross it is
+/// refused as too large. A hostile file is not read into memory.
 pub const MAX_RECORD_BYTES: u64 = 10 * 1024 * 1024;
 
 mod tag {
@@ -82,7 +82,6 @@ mod tag {
     pub const WITHDRAWN: u8 = 0x05;
     pub const BINDING: u8 = 0x06;
     pub const CLAIM: u8 = 0x07;
-    pub const DEFAULT: u8 = 0x08;
     pub const RIGHT: u8 = 0x09;
     /// The moment of the fresh withdrawal that withdrew trust; kept after a return.
     pub const LAST_WITHDRAWN: u8 = 0x0a;
@@ -296,9 +295,6 @@ pub struct PeerRecord {
     last_withdrawn_at: Option<Timestamp>,
     binding: Option<Binding>,
     claim: Option<Vec<u8>>,
-    /// The marker makes "the default never acts again" structural: a withdrawn right stays on
-    /// file and its marker with it. `None` is this peer while this machine has bound nothing.
-    defaults: Vec<(Option<Label>, Timestamp)>,
     rights: Vec<Right>,
 }
 
@@ -317,7 +313,6 @@ impl PeerRecord {
             last_withdrawn_at: None,
             binding: None,
             claim: None,
-            defaults: Vec::new(),
             rights: Vec::new(),
         }
     }
@@ -520,33 +515,16 @@ impl PeerRecord {
     }
 
     #[must_use]
-    pub fn right(&self, pair: &Pair, capability: Capability) -> Option<&Right> {
+    pub fn right(&self, pair: &Pair, right: &RightName) -> Option<&Right> {
         self.rights
             .iter()
-            .find(|right| right.label() == pair.label() && right.capability() == capability)
+            .find(|stored| stored.label() == pair.label() && stored.name() == right)
     }
 
     #[must_use]
-    pub(crate) fn ends(&self, pair: &Pair, capability: Capability, at: Timestamp) -> bool {
-        self.right(pair, capability)
+    pub(crate) fn ends(&self, pair: &Pair, right: &RightName, at: Timestamp) -> bool {
+        self.right(pair, right)
             .is_some_and(|right| ends_now(right, at))
-    }
-
-    /// Absence means the default's one act is still owed: a machine that serves no "write to me"
-    /// marks nothing when it is asked.
-    #[must_use]
-    pub fn default_spent(&self, pair: &Pair) -> Option<Timestamp> {
-        let key = self.default_key(pair);
-        self.defaults
-            .iter()
-            .find(|(stored, _)| *stored == key)
-            .map(|(_, at)| *at)
-    }
-
-    /// The peer itself when this machine bound nothing: a claim that renames itself must not
-    /// earn a fresh default.
-    fn default_key(&self, pair: &Pair) -> Option<Label> {
-        self.binding.as_ref().map(|_| pair.label().clone())
     }
 
     /// The binding is this machine's own fact; writing the same one changes nothing.
@@ -558,11 +536,13 @@ impl PeerRecord {
         Change::Write
     }
 
-    /// One row per pair and capability: a grant, a widening and a restore all write the one row.
+    /// One row per pair and right name: a grant, a widening and a restore all write the one row.
     pub(crate) fn store_right(&mut self, right: Right) -> Change {
-        match self.rights.iter_mut().find(|stored| {
-            stored.label() == right.label() && stored.capability() == right.capability()
-        }) {
+        match self
+            .rights
+            .iter_mut()
+            .find(|stored| stored.label() == right.label() && stored.name() == right.name())
+        {
             Some(stored) if *stored == right => Change::Nothing,
             Some(stored) => {
                 *stored = right;
@@ -573,17 +553,6 @@ impl PeerRecord {
                 Change::Write
             }
         }
-    }
-
-    /// The marker is filed under the bound pair when this machine decided one, and under the peer
-    /// with no binding otherwise.
-    pub(crate) fn spend_default(&mut self, pair: &Pair, at: Timestamp) -> Change {
-        if self.default_spent(pair).is_some() {
-            return Change::Nothing;
-        }
-        let key = self.default_key(pair);
-        self.defaults.push((key, at));
-        Change::Write
     }
 
     #[must_use]
@@ -617,18 +586,15 @@ impl PeerRecord {
             && (self.public.is_some()
                 || self.binding.is_some()
                 || !self.rights.is_empty()
-                || !self.defaults.is_empty()
                 || self.withdrawn_at.is_some()
                 || self.last_withdrawn_at.is_some())
     }
 
     /// This build writes a withdrawal with a last moment at least as late and removes every right
-    /// and default in the same publish.
+    /// in the same publish.
     fn withdrawal_disagrees(&self) -> bool {
         self.withdrawn_at.is_some_and(|withdrawn| {
-            self.last_withdrawn_at.is_none_or(|last| last < withdrawn)
-                || !self.rights.is_empty()
-                || !self.defaults.is_empty()
+            self.last_withdrawn_at.is_none_or(|last| last < withdrawn) || !self.rights.is_empty()
         })
     }
 
@@ -640,7 +606,6 @@ impl PeerRecord {
             && self.withdrawn_at.is_none()
             && self.binding.is_none()
             && self.claim.is_none()
-            && self.defaults.is_empty()
             && self.rights.is_empty()
     }
 }
@@ -1427,8 +1392,8 @@ impl Locked<'_> {
         }
         let unpublished = self.store.unpublished(&peer);
         let outcome = change(&mut record, &self.store.inner.limits)?;
-        // A write that would publish a right or a default beside the flag lost the race with a
-        // withdrawal another process published, and is refused rather than written. Addresses are
+        // A write that would publish a right beside the flag lost the race with a withdrawal
+        // another process published, and is refused rather than written. Addresses are
         // all the absorb below changes, so this asks the record that would be written.
         if record.withdrawal_disagrees() {
             return Err(E::from(RecordError::TrustWithdrawn { peer }));
@@ -1475,19 +1440,10 @@ impl Locked<'_> {
         Ok(None)
     }
 
-    /// One row per pair and capability: a grant, a widening and a restore all write the one row.
+    /// One row per pair and right name: a grant, a widening and a restore all write the one row.
     pub(crate) fn put_right(&mut self, right: Right) -> Result<(), RecordError> {
         self.change(Absent::Refuse("right"), |record, _| {
             Ok(record.store_right(right))
-        })
-        .map(drop)
-    }
-
-    /// The marker is filed under the bound pair when this machine decided one, and under the peer
-    /// with no binding otherwise.
-    pub(crate) fn mark_default(&mut self, pair: &Pair, at: Timestamp) -> Result<(), RecordError> {
-        self.change(Absent::Refuse("default"), |record, _| {
-            Ok(record.spend_default(pair, at))
         })
         .map(drop)
     }
@@ -1514,22 +1470,22 @@ impl Locked<'_> {
     pub(crate) fn mark_ended(
         &mut self,
         pair: &Pair,
-        capability: Capability,
+        right: &RightName,
         at: Timestamp,
     ) -> Result<bool, RecordError> {
         let mut marked = false;
         self.change(Absent::Skip, |record, _| {
-            let Some(right) = record
+            let Some(stored) = record
                 .rights
                 .iter_mut()
-                .find(|right| right.label() == pair.label() && right.capability() == capability)
+                .find(|stored| stored.label() == pair.label() && stored.name() == right)
             else {
                 return Ok(Change::Nothing);
             };
-            if !ends_now(right, at) {
+            if !ends_now(stored, at) {
                 return Ok(Change::Nothing);
             }
-            *right = right.clone().ended(at);
+            *stored = stored.clone().ended(at);
             marked = true;
             Ok(Change::Write)
         })?;
@@ -1537,9 +1493,7 @@ impl Locked<'_> {
     }
 
     /// One publish is what makes the withdrawal one act: the flag without the removal would be a
-    /// withdrawal whose rights still stand, and a return would find the default already spent.
-    /// A right a person withdrew stays on file, because its presence is what stops the default
-    /// re-creating it. A repeat while already withdrawn changes nothing.
+    /// withdrawal whose rights still stand. A repeat while already withdrawn changes nothing.
     pub(crate) fn withdraw_trust(&mut self, at: Timestamp) -> Result<(), RecordError> {
         self.change(Absent::Refuse("withdrawal"), |record, _| {
             if record.withdrawn_at.is_some() {
@@ -1548,7 +1502,6 @@ impl Locked<'_> {
             record.withdrawn_at = Some(at);
             record.last_withdrawn_at = Some(record.last_withdrawn_at.map_or(at, |old| old.max(at)));
             record.rights.clear();
-            record.defaults.clear();
             Ok(Change::Write)
         })
         .map(drop)
@@ -1671,8 +1624,8 @@ pub enum RecordError {
     Binding {
         detail: String,
     },
-    /// The withdrawal removes every right and default in its own publish, and the two cannot
-    /// stand together.
+    /// The withdrawal removes every right in its own publish, and the two cannot stand
+    /// together.
     TrustWithdrawn {
         peer: Fingerprint,
     },
@@ -1829,7 +1782,7 @@ impl fmt::Display for RecordError {
             Self::TrustWithdrawn { peer } => write!(
                 f,
                 "the pair with {peer} had its trust withdrawn while this write was in flight, so \
-                 the record was not written; a right or a default cannot stand beside a withdrawal"
+                 the record was not written; a right cannot stand beside a withdrawal"
             ),
             Self::Unpaired { peer, fact } => write!(
                 f,
@@ -2136,15 +2089,6 @@ fn encode(record: &PeerRecord, path: &Path) -> Result<Vec<u8>, RecordError> {
     if let Some(claim) = &record.claim {
         field(&mut bytes, tag::CLAIM, claim, path)?;
     }
-    for (label, at) in &record.defaults {
-        let mut body = Vec::with_capacity(12);
-        match label {
-            Some(label) => label.encode_into(&mut body),
-            None => body.extend_from_slice(&[0, 0]),
-        }
-        body.extend_from_slice(&at.unix_seconds().to_be_bytes());
-        field(&mut bytes, tag::DEFAULT, &body, path)?;
-    }
     for right in &record.rights {
         field(&mut bytes, tag::RIGHT, &right.encode_body(), path)?;
     }
@@ -2179,12 +2123,11 @@ fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, RecordMalformed
     let mut record = PeerRecord::empty(*expected);
     let mut seen = tlv::Seen::default();
     let mut listed: Vec<SocketAddr> = Vec::new();
-    let mut seen_defaults = BTreeSet::new();
     let mut seen_rights = BTreeSet::new();
     for field in tlv::Fields::new(rest) {
         let (tag, body) = field.map_err(|error| malformed(error.tag, error.detail))?;
-        // Only `DEFAULT` and `RIGHT` are lists; every other known tag is written at most once.
-        if !matches!(tag, tag::DEFAULT | tag::RIGHT) && !seen.first(tag) {
+        // Only `RIGHT` is a list; every other known tag is written at most once.
+        if !matches!(tag, tag::RIGHT) && !seen.first(tag) {
             return Err(RecordMalformed::Duplicate { tag });
         }
         match tag {
@@ -2233,7 +2176,6 @@ fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, RecordMalformed
                 Fact::decode_stored(body).map_err(|detail| malformed(tag, detail))?;
                 record.claim = Some(body.to_vec());
             }
-            tag::DEFAULT => read_default(&mut record, tag, body, &mut seen_defaults)?,
             tag::RIGHT => read_right(&mut record, tag, body, &mut seen_rights)?,
             _ => return Err(malformed(tag, "is not a field this build reads")),
         }
@@ -2278,7 +2220,7 @@ fn compose(
     if record.withdrawal_disagrees() {
         return Err(malformed(
             tag::WITHDRAWN,
-            "stands without a last moment at least as late, or beside a right or a default",
+            "stands without a last moment at least as late, or beside a right",
         ));
     }
     // Every record this build writes carries the failure count.
@@ -2409,48 +2351,17 @@ fn read_attempt(tag: u8, body: &[u8]) -> Result<Attempt, RecordMalformed> {
     })
 }
 
-/// A body that starts with a zero length is this peer while this machine has bound nothing: a
-/// label is never empty, so the two shapes cannot be confused.
-fn read_default(
-    record: &mut PeerRecord,
-    tag: u8,
-    body: &[u8],
-    seen: &mut BTreeSet<Option<Label>>,
-) -> Result<(), RecordMalformed> {
-    let (label, rest) = if body.starts_with(&[0, 0]) {
-        (None, &body[2..])
-    } else {
-        let (label, rest) = Label::decode_from(body).map_err(|detail| malformed(tag, detail))?;
-        (Some(label), rest)
-    };
-    let seconds: [u8; 8] = rest
-        .try_into()
-        .map_err(|_| malformed(tag, "does not end in a moment"))?;
-    if !seen.insert(label.clone()) {
-        let which = label.as_ref().map_or_else(
-            || "this peer with no binding".to_owned(),
-            |label| format!("the pair with `{label}`"),
-        );
-        return Err(malformed(tag, format!("repeats {which}")));
-    }
-    record.defaults.push((
-        label,
-        Timestamp::from_unix_seconds(u64::from_be_bytes(seconds)),
-    ));
-    Ok(())
-}
-
 fn read_right(
     record: &mut PeerRecord,
     tag: u8,
     body: &[u8],
-    seen: &mut BTreeSet<(Label, Capability)>,
+    seen: &mut BTreeSet<(Label, RightName)>,
 ) -> Result<(), RecordMalformed> {
     let right = Right::decode_body(body).map_err(|detail| malformed(tag, detail))?;
-    if !seen.insert((right.label().clone(), right.capability())) {
+    if !seen.insert((right.label().clone(), right.name().clone())) {
         return Err(malformed(
             tag,
-            format!("repeats `{}` for `{}`", right.capability(), right.label()),
+            format!("repeats `{}` for `{}`", right.name(), right.label()),
         ));
     }
     record.rights.push(right);

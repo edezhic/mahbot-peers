@@ -302,6 +302,7 @@ pub mod peer {
             moment: Arc<dyn Moment>,
             executor: Arc<dyn Executor>,
             runtime: Arc<dyn Runtime>,
+            config: crate::peer::rights::RightsConfig,
         ) -> Result<Actions, ActionError> {
             Actions::open(
                 root,
@@ -311,6 +312,7 @@ pub mod peer {
                 Some(executor),
                 runtime,
                 Arc::new(crate::peer::budget::Budget::new()),
+                config,
             )
         }
 
@@ -387,7 +389,8 @@ pub mod peer {
         }
     }
 
-    /// Attach the rights the manager issues the default through, as the machine does.
+    /// Attach the rights the binding exchange reads the held-rights projection from, as the machine
+    /// does.
     pub mod connect {
         use crate::peer::connect::{Connections, Traffic};
 
@@ -433,6 +436,7 @@ pub mod peer {
             moment: Arc<dyn Moment>,
             deliveries: Option<Arc<dyn Deliveries>>,
             runtime: Arc<dyn Runtime>,
+            config: crate::peer::rights::RightsConfig,
         ) -> Result<Messages, MessageError> {
             Messages::open(
                 root,
@@ -442,6 +446,7 @@ pub mod peer {
                 deliveries,
                 runtime,
                 Arc::new(crate::peer::budget::Budget::new()),
+                config,
             )
         }
 
@@ -513,14 +518,6 @@ pub mod peer {
             rights.decide(question, floor, now)
         }
 
-        pub fn on_acquaintance(
-            rights: &Rights,
-            pair: &crate::peer::access::Pair,
-            now: crate::peer::record::Timestamp,
-        ) -> Result<Option<crate::peer::access::Right>, crate::peer::rights::RightsError> {
-            rights.on_acquaintance(pair, now)
-        }
-
         pub fn end_expired(
             rights: &Rights,
             now: crate::peer::record::Timestamp,
@@ -531,9 +528,10 @@ pub mod peer {
         #[must_use]
         pub fn new(
             records: RecordStore,
+            config: crate::peer::rights::RightsConfig,
             moment: std::sync::Arc<dyn crate::peer::moment::Moment>,
         ) -> Rights {
-            Rights::new(records, Supplies::ALL, moment)
+            Rights::new(records, Supplies::ALL, config, moment)
         }
 
         #[must_use]

@@ -1,5 +1,5 @@
-//! The connection level and the rights: the binding, the claim, the four capabilities, the
-//! default, the host's floor, withdrawal and return.
+//! The connection level and the rights: the binding, the claim, the product's right names, the
+//! host's floor, withdrawal and return.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,11 +7,13 @@ use std::time::Duration;
 use mahbot_peers::identity::PeerId;
 use mahbot_peers::internals::peer::refusal_step;
 use mahbot_peers::internals::peer::{
-    Capability, Claim, Decision, Issuer, Label, NoFloor, Pair, PersonName, Question, RecordError,
-    RecordMalformed, Refusal, Rights, RightsError, Speaker, Standing, Step,
+    Claim, Decision, Label, NoFloor, Operation, Pair, PersonName, Question, RecordError, Refusal,
+    Rights, RightsConfig, RightsConfigError, RightsError, Speaker, Standing, Step,
 };
 use mahbot_peers::peer::{
-    DefaultAct, Floor, Folder, FolderError, FolderName, FolderPath, Restored,
+    ActionAnswer, ActionId, Floor, Folder, FolderError, FolderName, FolderPath,
+    MAX_RIGHT_NAME_BYTES, MAX_RIGHTS, MachineError, Retry, RightName, RightNameError, StreamError,
+    StreamHandler,
 };
 
 use crate::clock::block_on;
@@ -22,10 +24,8 @@ use crate::pairing;
 use crate::runner::Supplies;
 use crate::sim::{Sim, poll_until, within};
 
-use super::peer::NOW;
-use super::support::{
-    StrErr, binding, field, io_error, main_binding, pair, pair_both, record_pair,
-};
+use super::peer::{NOW, Shown};
+use super::support::{Captured, StrErr, binding, io_error, main_binding, named, pair, pair_both};
 
 /// The product's guest declaration changes no decision the crate makes, so the crate keeps the
 /// name alone.
@@ -37,12 +37,12 @@ pub(super) fn person(name: &str) -> Result<PersonName, String> {
     PersonName::new(name).str_err()
 }
 
-fn question(peer: &Machine, label: &Label, capability: Capability) -> Question {
-    Question {
+fn question(peer: &Machine, label: &Label, right: RightName) -> Result<Question, String> {
+    Ok(Question {
         speaker: Speaker::Authenticated(peer.fingerprint()),
         pair: pair(peer, label),
-        capability,
-    }
+        operation: crate::rights::operation_for(&right)?,
+    })
 }
 
 pub(super) fn refused(decision: Decision) -> Result<Refusal, String> {
@@ -50,7 +50,7 @@ pub(super) fn refused(decision: Decision) -> Result<Refusal, String> {
         Decision::Refused { refusal } => Ok(refusal),
         Decision::Allowed { right } => Err(format!(
             "the decision allowed `{}` instead of refusing",
-            right.capability()
+            right.name()
         )),
     }
 }
@@ -62,24 +62,15 @@ fn rights_on_file(
     rights.rights(pair).str_err()
 }
 
-fn default_right(returned: &Restored) -> Result<mahbot_peers::internals::peer::Right, String> {
-    match &returned.default {
-        DefaultAct::Held(right) => Ok(right.clone()),
-        other => Err(format!(
-            "the return did `{other:?}` instead of leaving the pair a right"
-        )),
-    }
-}
-
 fn only_right(
     rights: &Rights,
     pair: &Pair,
-    capability: Capability,
+    right: RightName,
 ) -> Result<mahbot_peers::internals::peer::Right, String> {
     rights_on_file(rights, pair)?
         .into_iter()
-        .find(|right| right.capability() == capability)
-        .ok_or_else(|| format!("no `{capability}` right is on file"))
+        .find(|stored| stored.name() == &right)
+        .ok_or_else(|| format!("no `{right}` right is on file"))
 }
 
 pub(super) fn paired_to(sim: &Sim, label: &Label) -> Result<(Machine, Machine), String> {
@@ -121,79 +112,247 @@ pub(crate) fn default_issues_write_to_me_and_nothing_else() -> Result<(), String
         let guest = label("guest")?;
         let rights = main.rights()?;
         let pair = pair(&laptop, &guest);
-        let issued = mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair, NOW)
+        // Pairing grants nothing.
+        if !rights_on_file(&rights, &pair)?.is_empty() {
+            return Err("pairing issued a right by itself".to_owned());
+        }
+        // Binding grants nothing.
+        rights
+            .bind(&laptop.fingerprint(), main_binding(&guest)?)
+            .str_err()?;
+        if !rights_on_file(&rights, &pair)?.is_empty() {
+            return Err("binding issued a right by itself".to_owned());
+        }
+        // A claim grants nothing.
+        let (claimer, bound) = paired_machines(&sim)?;
+        bound
+            .rights()?
+            .bind(&claimer.fingerprint(), binding(&guest)?)
+            .str_err()?;
+        let fact = bound
+            .reopen_records()?
+            .reread(&claimer.fingerprint())
             .str_err()?
-            .ok_or("the default issued nothing for a new pair")?;
-        if issued.capability() != Capability::WRITE {
+            .and_then(|record| record.binding().map(|binding| binding.fact().encode()))
+            .ok_or("the bound machine holds no binding fact")?
+            .str_err()?;
+        claimer
+            .records()
+            .record_claim(&bound.fingerprint(), &fact)
+            .str_err()?;
+        let claim_pair = super::support::pair(&bound, &guest);
+        if !rights_on_file(&claimer.rights()?, &claim_pair)?.is_empty() {
+            return Err("the claim issued a right by itself".to_owned());
+        }
+        // An explicit person grant creates exactly the named right, and nothing else.
+        let egor = person("egor")?;
+        let issued = rights
+            .grant(&pair, crate::rights::write(), egor.clone(), None)
+            .str_err()?;
+        if issued.name() != &crate::rights::write() {
             return Err(format!(
-                "the default issued `{}`, not `write to me`",
-                issued.capability()
+                "the person's grant issued `{}`, not `write to me`",
+                issued.name()
             ));
         }
-        if issued.issuer() != &Issuer::Default {
-            return Err(format!("the default issued by `{}`", issued.issuer()));
+        if issued.issuer() != &egor {
+            return Err(format!(
+                "the person's grant is issued by `{}`",
+                issued.issuer()
+            ));
         }
         let file = rights_on_file(&rights, &pair)?;
         if file.len() != 1 {
             return Err(format!(
-                "the default left {} rights on file, not one",
+                "the explicit grant left {} rights on file, not one",
                 file.len()
             ));
         }
-        if file[0].capability() != Capability::WRITE {
+        if file[0].name() != &crate::rights::write() {
             return Err(format!(
-                "the default's one right is `{}`, not `write to me`",
-                file[0].capability()
+                "the explicit grant's one right is `{}`, not `write to me`",
+                file[0].name()
             ));
         }
-        // Every capability this build knows, not a list a fifth would slip past.
-        for capability in Capability::ALL {
-            if capability == Capability::WRITE {
-                continue;
+        for other in [
+            crate::rights::take_files(),
+            crate::rights::work(),
+            crate::rights::put_files(),
+        ] {
+            if file.iter().any(|right| right.name() == &other) {
+                return Err(format!("the grant issued `{other}` as well"));
             }
-            if file.iter().any(|right| right.capability() == capability) {
-                return Err(format!("the default issued `{capability}` as well"));
-            }
+        }
+        // Withdrawing trust and restoring it grants nothing either.
+        rights
+            .withdraw_trust(&laptop.fingerprint(), egor.clone())
+            .str_err()?;
+        rights.restore_trust(&pair, egor).str_err()?;
+        if !rights_on_file(&rights, &pair)?.is_empty() {
+            return Err("restoring trust reissued a right by itself".to_owned());
         }
         Ok(())
     })
 }
 
-/// The byte a record carries is five for file ingress; four, six and nine are no capability at all.
+/// The two file rights are distinct names, each guarding its own folder operations, and a right
+/// name is a bounded printable ASCII label.
 pub(crate) fn the_two_file_permissions_are_distinct() -> Result<(), String> {
     block_on(async {
-        if Capability::PUT_FILES.as_byte() != 5 {
+        if MAX_RIGHT_NAME_BYTES != 64 || MAX_RIGHTS != 64 {
             return Err(format!(
-                "`put files on me` is byte {}, not five",
-                Capability::PUT_FILES.as_byte()
+                "the right bounds are {MAX_RIGHT_NAME_BYTES} bytes and {MAX_RIGHTS} names, not 64 \
+                 and 64"
             ));
         }
-        if Capability::from_byte(5) != Some(Capability::PUT_FILES) {
+        match RightName::new("") {
+            Err(RightNameError::Empty) => {}
+            other => return Err(format!("an empty right name answered {other:?}")),
+        }
+        match RightName::new("   ") {
+            Err(RightNameError::Empty) => {}
+            other => return Err(format!("a blank right name answered {other:?}")),
+        }
+        let too_long = "a".repeat(MAX_RIGHT_NAME_BYTES + 1);
+        match RightName::new(&too_long) {
+            Err(RightNameError::TooLong { bytes }) if bytes == too_long.len() => {}
+            other => return Err(format!("an oversized right name answered {other:?}")),
+        }
+        match RightName::new("a\nb") {
+            Err(RightNameError::Character { character: '\n' }) => {}
+            other => return Err(format!("a right name with a newline answered {other:?}")),
+        }
+        match RightName::new("caf\u{e9}") {
+            Err(RightNameError::Character {
+                character: '\u{e9}',
+            }) => {}
+            other => return Err(format!("a non-ASCII right name answered {other:?}")),
+        }
+        let exact = RightName::new(&"b".repeat(MAX_RIGHT_NAME_BYTES)).str_err()?;
+        if exact.as_str().len() != MAX_RIGHT_NAME_BYTES {
+            return Err("a name at the byte bound did not keep its bytes".to_owned());
+        }
+        let put = crate::rights::put_files();
+        let take = crate::rights::take_files();
+        if put == take {
+            return Err("the two file rights have the same name".to_owned());
+        }
+        if put.to_string() != "put files on me" || take.to_string() != "take files from me" {
+            return Err(format!("the file rights read as `{put}` and `{take}`"));
+        }
+
+        // The standard mapping guards taking with one name and putting with the other.
+        let sim = Sim::new().map_err(io_error)?;
+        let guest = label("guest")?;
+        let (main, laptop) = paired_to(&sim, &guest)?;
+        let rights = main.rights()?;
+        let pair = pair(&laptop, &guest);
+        let egor = person("egor")?;
+        rights
+            .grant(&pair, take.clone(), egor.clone(), None)
+            .str_err()?;
+        let taken = mahbot_peers::internals::peer::rights::decide(
+            &rights,
+            &question(&laptop, &guest, take.clone())?,
+            &NoFloor,
+            NOW,
+        )
+        .str_err()?;
+        if taken.allowed().is_none() {
             return Err(format!(
-                "byte five reads as `{:?}`, not `put files on me`",
-                Capability::from_byte(5)
+                "a granted take right did not allow taking: {taken:?}"
             ));
         }
-        for unknown in [4u8, 6u8, 9u8] {
-            if let Some(capability) = Capability::from_byte(unknown) {
-                return Err(format!(
-                    "byte {unknown} reads as `{capability}`, a capability this build has"
-                ));
+        let put_refused = refused(
+            mahbot_peers::internals::peer::rights::decide(
+                &rights,
+                &question(&laptop, &guest, put.clone())?,
+                &NoFloor,
+                NOW,
+            )
+            .str_err()?,
+        )?;
+        if put_refused != (Refusal::NoRight { right: put.clone() }) {
+            return Err(format!(
+                "a put operation under only the take right refused as {put_refused}"
+            ));
+        }
+        rights.grant(&pair, put.clone(), egor, None).str_err()?;
+        let put_allowed = mahbot_peers::internals::peer::rights::decide(
+            &rights,
+            &question(&laptop, &guest, put.clone())?,
+            &NoFloor,
+            NOW,
+        )
+        .str_err()?;
+        if put_allowed.allowed().is_none() {
+            return Err(format!(
+                "a granted put right did not allow putting: {put_allowed:?}"
+            ));
+        }
+        // A take operation still needs the take right, which is a distinct row.
+        let take_row = only_right(&rights, &pair, take)?;
+        if take_row.name() != &crate::rights::take_files() {
+            return Err("the take right on file is another name".to_owned());
+        }
+        if only_right(&rights, &pair, put)?.name() != &crate::rights::put_files() {
+            return Err("the put right on file is another name".to_owned());
+        }
+
+        // The configuration refuses a duplicate name, more than MAX_RIGHTS names, and an
+        // operation mapped to a name it did not declare.
+        let open_error = |config: RightsConfig| -> Result<MachineError, String> {
+            let machine = sim.machine().map_err(io_error)?;
+            let built = crate::runner::Runner::config(
+                &sim,
+                None,
+                &machine,
+                machine.root.path().to_owned(),
+                Supplies {
+                    rights: Some(config),
+                    ..Supplies::default()
+                },
+                None,
+                None,
+                mahbot_peers::peer::Limits::default(),
+                mahbot_peers::peer::Transport::default(),
+                sim.clock().runtime(),
+            );
+            match mahbot_peers::peer::Machine::open(built) {
+                Err(error) => Ok(error),
+                Ok(_) => Err("a machine opened with an invalid rights configuration".to_owned()),
             }
+        };
+        let duplicate = RightsConfig::new()
+            .right(crate::rights::write())
+            .right(crate::rights::write());
+        match open_error(duplicate)? {
+            MachineError::RightsConfig(RightsConfigError::DuplicateRight { right })
+                if right == crate::rights::write() => {}
+            other => return Err(format!("a duplicate right name answered {other:?}")),
         }
-        let put = Capability::PUT_FILES.to_string();
-        let take = Capability::TAKE_FILES.to_string();
-        if put != "put files on me" {
-            return Err(format!("`put files on me` reads as `{put}`"));
+        let mut many = RightsConfig::new();
+        for index in 0..=MAX_RIGHTS {
+            many = many.right(RightName::new(&format!("right-{index}")).str_err()?);
         }
-        if take != "take files from me" {
-            return Err(format!("`take files from me` reads as `{take}`"));
+        match open_error(many)? {
+            MachineError::RightsConfig(RightsConfigError::TooManyRights { limit })
+                if limit == MAX_RIGHTS => {}
+            other => return Err(format!("more than {MAX_RIGHTS} rights answered {other:?}")),
+        }
+        let undeclared =
+            RightsConfig::new().operation(Operation::ReceiveMessage, crate::rights::write());
+        match open_error(undeclared)? {
+            MachineError::RightsConfig(RightsConfigError::UndeclaredRight { operation, right })
+                if operation == Operation::ReceiveMessage && right == crate::rights::write() => {}
+            other => return Err(format!("an undeclared mapping answered {other:?}")),
         }
         Ok(())
     })
 }
 
-/// The default is issued when a pair comes into being and never re-created for that pair.
+/// Repeated pairing, binding, claim arrival and trust restore never add a right, and no
+/// automatic path re-creates one after a withdrawal or a term expiry.
 pub(crate) fn the_default_never_acts_again() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -203,27 +362,25 @@ pub(crate) fn the_default_never_acts_again() -> Result<(), String> {
         let pair = pair(&laptop, &guest);
         rights
             .bind(&laptop.fingerprint(), main_binding(&guest)?)
-            .str_err()?
-            .ok_or("the default did not act for a new pair")?;
-        if mahbot_peers::internals::peer::rights::on_acquaintance(
-            &rights,
-            &pair,
-            NOW.plus(Duration::from_secs(1)),
-        )
-        .str_err()?
-        .is_some()
-        {
-            return Err("the default acted a second time for the same pair".to_owned());
+            .str_err()?;
+        if !rights_on_file(&rights, &pair)?.is_empty() {
+            return Err("binding issued a right by itself".to_owned());
         }
-        if rights_on_file(&rights, &pair)?.len() != 1 {
-            return Err("the second acquaintance changed the rights on file".to_owned());
+        rights
+            .bind(&laptop.fingerprint(), main_binding(&guest)?)
+            .str_err()?;
+        if !rights_on_file(&rights, &pair)?.is_empty() {
+            return Err("a repeated binding issued a right".to_owned());
         }
         let at = NOW.plus(Duration::from_secs(2));
         let (later, later_moment) = main.rights_with_moment()?;
         later_moment.shift(Duration::from_secs(2));
         let egor = person("egor")?;
+        later
+            .grant(&pair, crate::rights::write(), egor.clone(), None)
+            .str_err()?;
         let withdrawn = later
-            .withdraw(&pair, Capability::WRITE, egor.clone())
+            .withdraw(&pair, crate::rights::write(), egor.clone())
             .str_err()?;
         if withdrawn.withdrawn_at() != Some(at) {
             return Err(format!(
@@ -231,41 +388,42 @@ pub(crate) fn the_default_never_acts_again() -> Result<(), String> {
                 withdrawn.withdrawn_at()
             ));
         }
-        if mahbot_peers::internals::peer::rights::on_acquaintance(
-            &rights,
-            &pair,
-            NOW.plus(Duration::from_secs(3)),
-        )
-        .str_err()?
-        .is_some()
-        {
-            return Err("the default re-created a right a person withdrew".to_owned());
-        }
-        let file = rights_on_file(&rights, &pair)?;
+        later
+            .bind(&laptop.fingerprint(), main_binding(&guest)?)
+            .str_err()?;
+        let file = rights_on_file(&later, &pair)?;
         if file.len() != 1 || file[0].withdrawn_at() != Some(at) {
-            return Err("the withdrawn right did not stay on file as withdrawn".to_owned());
+            return Err("a repeated binding re-created a right a person withdrew".to_owned());
         }
+        // Restoring trust re-creates nothing either.
+        later
+            .withdraw_trust(&laptop.fingerprint(), egor.clone())
+            .str_err()?;
+        later.restore_trust(&pair, egor.clone()).str_err()?;
+        if !rights_on_file(&later, &pair)?.is_empty() {
+            return Err("restoring trust re-created a right a person withdrew".to_owned());
+        }
+        // A term that passed is not re-created by another binding.
         let other = label("other")?;
         let other_pair = Pair::new(laptop.fingerprint(), &other);
         rights
             .bind(&laptop.fingerprint(), main_binding(&other)?)
-            .str_err()?
-            .ok_or("the default did not act for a second new pair")?;
+            .str_err()?;
+        if !rights_on_file(&rights, &other_pair)?.is_empty() {
+            return Err("a new binding issued a right by itself".to_owned());
+        }
         rights
             .grant(
                 &other_pair,
-                Capability::WRITE,
+                crate::rights::write(),
                 egor.clone(),
                 Some(Duration::from_secs(10)),
             )
             .str_err()?;
         let after = NOW.plus(Duration::from_secs(11));
-        if mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &other_pair, after)
-            .str_err()?
-            .is_some()
-        {
-            return Err("the default re-created a right whose term passed".to_owned());
-        }
+        rights
+            .bind(&laptop.fingerprint(), main_binding(&other)?)
+            .str_err()?;
         let file = rights_on_file(&rights, &other_pair)?;
         if file.len() != 1
             || !matches!(
@@ -273,9 +431,7 @@ pub(crate) fn the_default_never_acts_again() -> Result<(), String> {
                 Standing::Ended(_)
             )
         {
-            return Err(format!(
-                "the ended default right is {file:?}, not one ended row"
-            ));
+            return Err(format!("the ended right is {file:?}, not one ended row"));
         }
         Ok(())
     })
@@ -290,19 +446,19 @@ pub(crate) fn a_right_withdrawn_refuses_the_next_question() -> Result<(), String
         let pair = pair(&laptop, &guest);
         let egor = person("egor")?;
         rights
-            .grant(&pair, Capability::WORK, egor.clone(), None)
+            .grant(&pair, crate::rights::work(), egor.clone(), None)
             .str_err()?;
         let first = mahbot_peers::internals::peer::rights::decide(
             &rights,
-            &question(&laptop, &guest, Capability::WORK),
+            &question(&laptop, &guest, crate::rights::work())?,
             &NoFloor,
             NOW,
         )
         .str_err()?;
         match first.allowed() {
             Some(right)
-                if right.capability() == Capability::WORK
-                    && right.issuer() == &Issuer::Person(egor.clone())
+                if right.name() == &crate::rights::work()
+                    && right.issuer() == &egor
                     && right.withdrawn_at().is_none() => {}
             _ => {
                 return Err(format!(
@@ -314,12 +470,12 @@ pub(crate) fn a_right_withdrawn_refuses_the_next_question() -> Result<(), String
         let at = NOW.plus(Duration::from_secs(5));
         moment.shift(Duration::from_secs(5));
         rights
-            .withdraw(&pair, Capability::WORK, egor.clone())
+            .withdraw(&pair, crate::rights::work(), egor.clone())
             .str_err()?;
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(
                 &rights,
-                &question(&laptop, &guest, Capability::WORK),
+                &question(&laptop, &guest, crate::rights::work())?,
                 &NoFloor,
                 at,
             )
@@ -336,7 +492,7 @@ pub(crate) fn a_right_withdrawn_refuses_the_next_question() -> Result<(), String
                 refusal_step(&refusal)
             ));
         }
-        let right = only_right(&rights, &pair, Capability::WORK)?;
+        let right = only_right(&rights, &pair, crate::rights::work())?;
         if right.withdrawn_at() != Some(at) {
             return Err(format!(
                 "the right is withdrawn at {:?}, not {at}",
@@ -358,14 +514,14 @@ pub(crate) fn a_right_that_ends_refuses_and_is_recorded_once() -> Result<(), Str
         rights
             .grant(
                 &pair,
-                Capability::WORK,
+                crate::rights::work(),
                 egor.clone(),
                 Some(Duration::from_secs(60)),
             )
             .str_err()?;
         let live = mahbot_peers::internals::peer::rights::decide(
             &rights,
-            &question(&laptop, &guest, Capability::WORK),
+            &question(&laptop, &guest, crate::rights::work())?,
             &NoFloor,
             NOW,
         )
@@ -379,7 +535,7 @@ pub(crate) fn a_right_that_ends_refuses_and_is_recorded_once() -> Result<(), Str
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(
                 &rights,
-                &question(&laptop, &guest, Capability::WORK),
+                &question(&laptop, &guest, crate::rights::work())?,
                 &NoFloor,
                 after,
             )
@@ -400,7 +556,7 @@ pub(crate) fn a_right_that_ends_refuses_and_is_recorded_once() -> Result<(), Str
         let again = refused(
             mahbot_peers::internals::peer::rights::decide(
                 &rights,
-                &question(&laptop, &guest, Capability::WORK),
+                &question(&laptop, &guest, crate::rights::work())?,
                 &NoFloor,
                 after,
             )
@@ -421,7 +577,7 @@ pub(crate) fn a_right_that_ends_refuses_and_is_recorded_once() -> Result<(), Str
                 "the sweep recorded {swept} endings the question already recorded"
             ));
         }
-        let right = only_right(&rights, &pair, Capability::WORK)?;
+        let right = only_right(&rights, &pair, crate::rights::work())?;
         if !matches!(
             mahbot_peers::internals::peer::rights::right_standing(&right, after),
             Standing::Ended(_)
@@ -433,7 +589,7 @@ pub(crate) fn a_right_that_ends_refuses_and_is_recorded_once() -> Result<(), Str
         }
         let later = NOW.plus(Duration::from_secs(120));
         let restored = rights
-            .grant(&pair, Capability::WORK, egor.clone(), None)
+            .grant(&pair, crate::rights::work(), egor.clone(), None)
             .str_err()?;
         if mahbot_peers::internals::peer::rights::right_standing(&restored, later) != Standing::Live
         {
@@ -445,7 +601,7 @@ pub(crate) fn a_right_that_ends_refuses_and_is_recorded_once() -> Result<(), Str
         rights
             .grant(
                 &pair,
-                Capability::TAKE_FILES,
+                crate::rights::take_files(),
                 egor,
                 Some(Duration::from_secs(60)),
             )
@@ -460,7 +616,7 @@ pub(crate) fn a_right_that_ends_refuses_and_is_recorded_once() -> Result<(), Str
                 "the sweep recorded {swept} endings for the one term that passed"
             ));
         }
-        let row = only_right(&rights, &pair, Capability::TAKE_FILES)?;
+        let row = only_right(&rights, &pair, crate::rights::take_files())?;
         if row.ended_at().is_none() {
             return Err("the sweep wrote the ending but did not mark the row".to_owned());
         }
@@ -477,7 +633,7 @@ pub(crate) fn a_right_that_ends_refuses_and_is_recorded_once() -> Result<(), Str
         let oversized = person("egor")?;
         match rights.grant(
             &pair,
-            Capability::WORK,
+            crate::rights::work(),
             oversized.clone(),
             Some(Duration::MAX),
         ) {
@@ -488,7 +644,7 @@ pub(crate) fn a_right_that_ends_refuses_and_is_recorded_once() -> Result<(), Str
                 ));
             }
         }
-        let unchanged = only_right(&rights, &pair, Capability::WORK)?;
+        let unchanged = only_right(&rights, &pair, crate::rights::work())?;
         if unchanged.expires_at().is_some()
             || mahbot_peers::internals::peer::rights::right_standing(&unchanged, NOW)
                 != Standing::Live
@@ -501,7 +657,7 @@ pub(crate) fn a_right_that_ends_refuses_and_is_recorded_once() -> Result<(), Str
         let granted = rights
             .grant(
                 &pair,
-                Capability::WORK,
+                crate::rights::work(),
                 oversized,
                 Some(Duration::from_secs(61)),
             )
@@ -529,7 +685,7 @@ pub(crate) fn a_right_that_ends_refuses_and_is_recorded_once() -> Result<(), Str
             .write_record(&laptop.fingerprint(), &bytes)
             .str_err()?;
         let reopened = main.rights()?;
-        let stored = only_right(&reopened, &pair, Capability::WORK)?;
+        let stored = only_right(&reopened, &pair, crate::rights::work())?;
         if stored.expires_at().is_some()
             || mahbot_peers::internals::peer::rights::right_standing(&stored, NOW) != Standing::Live
         {
@@ -541,7 +697,7 @@ pub(crate) fn a_right_that_ends_refuses_and_is_recorded_once() -> Result<(), Str
             .live(&pair)
             .str_err()?
             .iter()
-            .any(|right| right.capability() == Capability::WORK)
+            .any(|right| right.name() == &crate::rights::work())
         {
             return Err("a stored out-of-range term did not read as live".to_owned());
         }
@@ -574,17 +730,19 @@ pub(crate) fn the_hosts_floor_refuses_a_granted_right_and_the_grant_stays() -> R
         let rights = main.rights()?;
         let pair = pair(&laptop, &guest);
         let egor = person("egor")?;
-        mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair, NOW).str_err()?;
         rights
-            .grant(&pair, Capability::WORK, egor, None)
+            .grant(&pair, crate::rights::work(), egor.clone(), None)
             .str_err()?;
-        let floor = |_: &Pair, capability: Capability| {
-            (capability == Capability::WORK).then(|| "not on this host".to_owned())
+        rights
+            .grant(&pair, crate::rights::write(), egor, None)
+            .str_err()?;
+        let floor = |_: &Pair, right: &RightName| {
+            (right == &crate::rights::work()).then(|| "not on this host".to_owned())
         };
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(
                 &rights,
-                &question(&laptop, &guest, Capability::WORK),
+                &question(&laptop, &guest, crate::rights::work())?,
                 &floor,
                 NOW,
             )
@@ -603,7 +761,7 @@ pub(crate) fn the_hosts_floor_refuses_a_granted_right_and_the_grant_stays() -> R
                 refusal_step(&refusal)
             ));
         }
-        let right = only_right(&rights, &pair, Capability::WORK)?;
+        let right = only_right(&rights, &pair, crate::rights::work())?;
         if mahbot_peers::internals::peer::rights::right_standing(&right, NOW) != Standing::Live {
             return Err(format!(
                 "the floor left the right {:?} instead of live",
@@ -612,7 +770,7 @@ pub(crate) fn the_hosts_floor_refuses_a_granted_right_and_the_grant_stays() -> R
         }
         let write = mahbot_peers::internals::peer::rights::decide(
             &rights,
-            &question(&laptop, &guest, Capability::WRITE),
+            &question(&laptop, &guest, crate::rights::write())?,
             &floor,
             NOW,
         )
@@ -625,7 +783,7 @@ pub(crate) fn the_hosts_floor_refuses_a_granted_right_and_the_grant_stays() -> R
         let no_right = refused(
             mahbot_peers::internals::peer::rights::decide(
                 &rights,
-                &question(&laptop, &guest, Capability::PUT_FILES),
+                &question(&laptop, &guest, crate::rights::put_files())?,
                 &floor,
                 NOW,
             )
@@ -633,20 +791,20 @@ pub(crate) fn the_hosts_floor_refuses_a_granted_right_and_the_grant_stays() -> R
         )?;
         if no_right
             != (Refusal::NoRight {
-                capability: Capability::PUT_FILES,
+                right: crate::rights::put_files(),
             })
         {
             return Err(format!(
-                "a capability with no right refused as {no_right}, not for want of a right"
+                "an ungranted right refused as {no_right}, not as a missing right"
             ));
         }
-        // The floor is asked which permission is at stake: it allows messages and refuses files.
+        // The floor is asked which right is at stake: it allows messages and refuses files.
         let scaffold = pairing::scaffold()?;
         let folder = MemoryFolder::new();
         let deliveries = Collected::new();
         let words = "this machine takes no files";
-        let floor: Arc<dyn Floor> = Arc::new(|_: &Pair, capability: Capability| {
-            (capability == Capability::PUT_FILES).then(|| words.to_owned())
+        let floor: Arc<dyn Floor> = Arc::new(|_: &Pair, right: &RightName| {
+            (right == &crate::rights::put_files()).then(|| words.to_owned())
         });
         let right_supplies = Supplies {
             floor,
@@ -663,10 +821,16 @@ pub(crate) fn the_hosts_floor_refuses_a_granted_right_and_the_grant_stays() -> R
             scaffold.left.fingerprint(),
             &Label::new(pairing::RIGHT_LABEL).str_err()?,
         );
+        let egor = person("egor")?;
         right_runner
             .machine
             .rights()
-            .grant(&right_pair, Capability::PUT_FILES, person("egor")?, None)
+            .grant(&right_pair, crate::rights::write(), egor.clone(), None)
+            .str_err()?;
+        right_runner
+            .machine
+            .rights()
+            .grant(&right_pair, crate::rights::put_files(), egor, None)
             .str_err()?;
         left_runner
             .machine
@@ -716,7 +880,7 @@ pub(crate) fn an_untrusted_machine_is_refused_before_any_right() -> Result<(), S
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(
                 &rights,
-                &question(&stranger, &guest, Capability::WORK),
+                &question(&stranger, &guest, crate::rights::work())?,
                 &NoFloor,
                 NOW,
             )
@@ -737,7 +901,7 @@ pub(crate) fn an_untrusted_machine_is_refused_before_any_right() -> Result<(), S
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(
                 &rights,
-                &question(&laptop, &guest, Capability::WORK),
+                &question(&laptop, &guest, crate::rights::work())?,
                 &NoFloor,
                 NOW,
             )
@@ -776,7 +940,7 @@ pub(crate) fn an_unauthenticated_question_is_refused() -> Result<(), String> {
         let nobody = Question {
             speaker: Speaker::Unauthenticated,
             pair: pair.clone(),
-            capability: Capability::WORK,
+            operation: Operation::RunAction,
         };
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(&rights, &nobody, &NoFloor, NOW)
@@ -794,7 +958,7 @@ pub(crate) fn an_unauthenticated_question_is_refused() -> Result<(), String> {
         let impostor = Question {
             speaker: Speaker::Authenticated(stranger.fingerprint()),
             pair,
-            capability: Capability::WORK,
+            operation: Operation::RunAction,
         };
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(&rights, &impostor, &NoFloor, NOW)
@@ -829,32 +993,30 @@ pub(crate) fn rights_survive_a_restart_of_both_machines() -> Result<(), String> 
         let pair_laptop = pair(&main, &guest);
         {
             let rights = main.rights()?;
-            mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair_main, NOW)
-                .str_err()?;
             rights
-                .grant(&pair_main, Capability::WORK, egor.clone(), None)
+                .grant(&pair_main, crate::rights::work(), egor.clone(), None)
                 .str_err()?;
         }
         {
             let rights = laptop.rights()?;
-            mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair_laptop, NOW)
-                .str_err()?;
             rights
-                .grant(&pair_laptop, Capability::WORK, egor, None)
+                .grant(&pair_laptop, crate::rights::work(), egor, None)
                 .str_err()?;
         }
         let reopened_main = mahbot_peers::internals::peer::rights::new(
             main.reopen_records()?,
+            crate::rights::standard(),
             crate::messages::layer_moment(main.clock.clone()),
         );
         let reopened_laptop = mahbot_peers::internals::peer::rights::new(
             laptop.reopen_records()?,
+            crate::rights::standard(),
             crate::messages::layer_moment(laptop.clock.clone()),
         );
         let after = NOW.plus(Duration::from_secs(1));
         let main_answer = mahbot_peers::internals::peer::rights::decide(
             &reopened_main,
-            &question(&laptop, &guest, Capability::WORK),
+            &question(&laptop, &guest, crate::rights::work())?,
             &NoFloor,
             after,
         )
@@ -866,7 +1028,7 @@ pub(crate) fn rights_survive_a_restart_of_both_machines() -> Result<(), String> 
         }
         let laptop_answer = mahbot_peers::internals::peer::rights::decide(
             &reopened_laptop,
-            &question(&main, &guest, Capability::WORK),
+            &question(&main, &guest, crate::rights::work())?,
             &NoFloor,
             after,
         )
@@ -888,9 +1050,11 @@ pub(crate) fn withdrawing_trust_removes_the_rights() -> Result<(), String> {
         let rights = main.rights()?;
         let pair = pair(&laptop, &guest);
         let egor = person("egor")?;
-        mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair, NOW).str_err()?;
         rights
-            .grant(&pair, Capability::WORK, egor.clone(), None)
+            .grant(&pair, crate::rights::work(), egor.clone(), None)
+            .str_err()?;
+        rights
+            .grant(&pair, crate::rights::write(), egor.clone(), None)
             .str_err()?;
         let removed = rights
             .withdraw_trust(&laptop.fingerprint(), egor.clone())
@@ -903,7 +1067,7 @@ pub(crate) fn withdrawing_trust_removes_the_rights() -> Result<(), String> {
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(
                 &rights,
-                &question(&laptop, &guest, Capability::WORK),
+                &question(&laptop, &guest, crate::rights::work())?,
                 &NoFloor,
                 NOW,
             )
@@ -924,9 +1088,6 @@ pub(crate) fn withdrawing_trust_removes_the_rights() -> Result<(), String> {
                 "the withdrawal left {} rights on file",
                 record.rights().len()
             ));
-        }
-        if record.default_spent(&pair).is_some() {
-            return Err("the withdrawal left the default's marker behind".to_owned());
         }
         if record.last_withdrawn_at() != Some(NOW) {
             return Err(format!(
@@ -971,53 +1132,51 @@ pub(crate) fn withdrawing_trust_removes_the_rights() -> Result<(), String> {
 pub(crate) fn restoring_trust_reissues_only_the_default() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
         let guest = label("guest")?;
+        let (main, laptop) = paired_to(&sim, &guest)?;
         let (rights, moment) = main.rights_with_moment()?;
         let pair = pair(&laptop, &guest);
         let egor = person("egor")?;
-        mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair, NOW).str_err()?;
         rights
-            .grant(&pair, Capability::WORK, egor.clone(), None)
+            .grant(&pair, crate::rights::work(), egor.clone(), None)
             .str_err()?;
         rights
             .withdraw_trust(&laptop.fingerprint(), egor.clone())
             .str_err()?;
         let at = NOW.plus(Duration::from_secs(1));
         moment.shift(Duration::from_secs(1));
-        let returned = rights.restore_trust(&pair, egor.clone()).str_err()?;
-        let issued = default_right(&returned)?;
-        if issued.capability() != Capability::WRITE || issued.issuer() != &Issuer::Default {
-            return Err(format!(
-                "the return reissued `{}` by `{}`, not `write to me` by the default",
-                issued.capability(),
-                issued.issuer()
-            ));
-        }
+        rights.restore_trust(&pair, egor.clone()).str_err()?;
         let file = rights_on_file(&rights, &pair)?;
-        if file.len() != 1 || file[0].capability() != Capability::WRITE {
-            return Err(format!(
-                "the return left {} rights, not only the default",
-                file.len()
-            ));
+        if !file.is_empty() {
+            return Err(format!("the return left {} rights, not none", file.len()));
         }
-        let refusal = refused(
-            mahbot_peers::internals::peer::rights::decide(
-                &rights,
-                &question(&laptop, &guest, Capability::WORK),
-                &NoFloor,
-                at,
-            )
-            .str_err()?,
-        )?;
-        if refusal
-            != (Refusal::NoRight {
-                capability: Capability::WORK,
-            })
-        {
-            return Err(format!(
-                "the restored machine's old right refused as {refusal}, not for want of a right"
-            ));
+        for right in [crate::rights::work(), crate::rights::write()] {
+            let refusal = refused(
+                mahbot_peers::internals::peer::rights::decide(
+                    &rights,
+                    &question(&laptop, &guest, right.clone())?,
+                    &NoFloor,
+                    at,
+                )
+                .str_err()?,
+            )?;
+            if refusal
+                != (Refusal::NoRight {
+                    right: right.clone(),
+                })
+            {
+                return Err(format!(
+                    "the restored machine's `{right}` refused as {refusal}, not for want of a right"
+                ));
+            }
+        }
+        match rights.restore_trust(&pair, egor) {
+            Err(RightsError::NotWithdrawn { peer }) if peer == laptop.fingerprint() => {}
+            other => {
+                return Err(format!(
+                    "a second return answered `{other:?}`, not that the trust was not withdrawn"
+                ));
+            }
         }
         Ok(())
     })
@@ -1027,57 +1186,54 @@ pub(crate) fn a_withdrawal_removes_the_file_grant_and_a_return_does_not_reissue_
 -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
         let guest = label("guest")?;
+        let (main, laptop) = paired_to(&sim, &guest)?;
         let (rights, moment) = main.rights_with_moment()?;
         let pair = pair(&laptop, &guest);
         let egor = person("egor")?;
-        mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair, NOW).str_err()?;
         rights
-            .grant(&pair, Capability::PUT_FILES, egor.clone(), None)
+            .grant(&pair, crate::rights::put_files(), egor.clone(), None)
             .str_err()?;
         let granted = rights_on_file(&rights, &pair)?;
-        if granted.len() != 2
-            || !granted
-                .iter()
-                .any(|right| right.capability() == Capability::PUT_FILES)
-        {
+        if granted.len() != 1 || granted[0].name() != &crate::rights::put_files() {
             return Err(format!(
-                "the pair holds {} rights after the file grant, not the default and the file \
-                 permission",
-                granted.len()
+                "the pair holds {granted:?} after the file grant, not one file right"
             ));
         }
         let removed = rights
             .withdraw_trust(&laptop.fingerprint(), egor.clone())
             .str_err()?;
-        if removed != 2 {
+        if removed != 1 {
             return Err(format!(
-                "the withdrawal removed {removed} rights, not the two on file"
+                "the withdrawal removed {removed} rights, not the one on file"
             ));
         }
         moment.shift(Duration::from_secs(1));
-        let returned = rights.restore_trust(&pair, egor.clone()).str_err()?;
-        let issued = default_right(&returned)?;
-        if issued.capability() != Capability::WRITE || issued.issuer() != &Issuer::Default {
-            return Err(format!(
-                "the return reissued `{}` by `{}`, not `write to me` by the default",
-                issued.capability(),
-                issued.issuer()
-            ));
-        }
+        let at = NOW.plus(Duration::from_secs(1));
+        rights.restore_trust(&pair, egor.clone()).str_err()?;
         let file = rights_on_file(&rights, &pair)?;
-        if file.len() != 1 || file[0].capability() != Capability::WRITE {
-            return Err(format!(
-                "the return left {} rights, not only the default",
-                file.len()
-            ));
+        if !file.is_empty() {
+            return Err(format!("the return left {} rights, not none", file.len()));
         }
-        if file
-            .iter()
-            .any(|right| right.capability() == Capability::PUT_FILES)
-        {
-            return Err("the return gave the file permission back".to_owned());
+        for right in [crate::rights::put_files(), crate::rights::write()] {
+            let refusal = refused(
+                mahbot_peers::internals::peer::rights::decide(
+                    &rights,
+                    &question(&laptop, &guest, right.clone())?,
+                    &NoFloor,
+                    at,
+                )
+                .str_err()?,
+            )?;
+            if refusal
+                != (Refusal::NoRight {
+                    right: right.clone(),
+                })
+            {
+                return Err(format!(
+                    "the returned pair's `{right}` refused as {refusal}, not for want of a right"
+                ));
+            }
         }
         match rights.restore_trust(&pair, egor.clone()) {
             Err(RightsError::NotWithdrawn { peer }) if peer == laptop.fingerprint() => {}
@@ -1108,7 +1264,7 @@ pub(crate) fn every_refusal_names_its_own_step() -> Result<(), String> {
                 &Question {
                     speaker: Speaker::Unauthenticated,
                     pair: pair.clone(),
-                    capability: Capability::WORK,
+                    operation: Operation::RunAction,
                 },
                 &NoFloor,
                 NOW,
@@ -1118,7 +1274,7 @@ pub(crate) fn every_refusal_names_its_own_step() -> Result<(), String> {
         refusals.push(refused(
             mahbot_peers::internals::peer::rights::decide(
                 &rights,
-                &question(&stranger, &guest, Capability::WORK),
+                &question(&stranger, &guest, crate::rights::work())?,
                 &NoFloor,
                 NOW,
             )
@@ -1127,22 +1283,22 @@ pub(crate) fn every_refusal_names_its_own_step() -> Result<(), String> {
         refusals.push(refused(
             mahbot_peers::internals::peer::rights::decide(
                 &rights,
-                &question(&laptop, &guest, Capability::PUT_FILES),
+                &question(&laptop, &guest, crate::rights::put_files())?,
                 &NoFloor,
                 NOW,
             )
             .str_err()?,
         )?);
         rights
-            .grant(&pair, Capability::TAKE_FILES, egor.clone(), None)
+            .grant(&pair, crate::rights::take_files(), egor.clone(), None)
             .str_err()?;
         rights
-            .withdraw(&pair, Capability::TAKE_FILES, egor.clone())
+            .withdraw(&pair, crate::rights::take_files(), egor.clone())
             .str_err()?;
         refusals.push(refused(
             mahbot_peers::internals::peer::rights::decide(
                 &rights,
-                &question(&laptop, &guest, Capability::TAKE_FILES),
+                &question(&laptop, &guest, crate::rights::take_files())?,
                 &NoFloor,
                 NOW.plus(Duration::from_secs(2)),
             )
@@ -1151,7 +1307,7 @@ pub(crate) fn every_refusal_names_its_own_step() -> Result<(), String> {
         rights
             .grant(
                 &pair,
-                Capability::WORK,
+                crate::rights::work(),
                 egor.clone(),
                 Some(Duration::from_secs(10)),
             )
@@ -1159,22 +1315,22 @@ pub(crate) fn every_refusal_names_its_own_step() -> Result<(), String> {
         refusals.push(refused(
             mahbot_peers::internals::peer::rights::decide(
                 &rights,
-                &question(&laptop, &guest, Capability::WORK),
+                &question(&laptop, &guest, crate::rights::work())?,
                 &NoFloor,
                 NOW.plus(Duration::from_secs(14)),
             )
             .str_err()?,
         )?);
         rights
-            .grant(&pair, Capability::WRITE, egor, None)
+            .grant(&pair, crate::rights::write(), egor, None)
             .str_err()?;
-        let floor = |_: &Pair, capability: Capability| {
-            (capability == Capability::WRITE).then(|| "no writing today".to_owned())
+        let floor = |_: &Pair, right: &RightName| {
+            (right == &crate::rights::write()).then(|| "no writing today".to_owned())
         };
         refusals.push(refused(
             mahbot_peers::internals::peer::rights::decide(
                 &rights,
-                &question(&laptop, &guest, Capability::WRITE),
+                &question(&laptop, &guest, crate::rights::write())?,
                 &floor,
                 NOW.plus(Duration::from_secs(16)),
             )
@@ -1214,88 +1370,201 @@ pub(crate) fn every_refusal_names_its_own_step() -> Result<(), String> {
     })
 }
 
-fn craft_unknown_capability(
-    machine: &Machine,
-    peer: &PeerId,
-    label: &Label,
-) -> Result<Vec<u8>, String> {
-    let name = label.as_str().as_bytes();
-    let mut body = vec![9u8];
-    body.extend_from_slice(
-        &u16::try_from(name.len())
-            .map_err(|_| "the pair's label is too long".to_owned())?
-            .to_be_bytes(),
-    );
-    body.extend_from_slice(name);
-    body.extend_from_slice(&[0, 1, 0, 1]); // no term, the default issuer, no withdrawal
-    body.extend_from_slice(&NOW.unix_seconds().to_be_bytes()); // the ending
-
-    let crafted = field(0x09, &body);
-    let storage = machine.storage();
-    let mut bytes = storage.read_record(peer).map_err(io_error)?;
-    bytes.extend_from_slice(&crafted);
-    storage.write_record(peer, &bytes).map_err(io_error)?;
-    Ok(crafted)
-}
-
 pub(crate) fn a_right_for_an_unknown_capability_is_refused() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
-        let main = sim.machine().map_err(io_error)?;
-        let peer = sim.machine().map_err(io_error)?;
         let guest = label("guest")?;
-        let store = main.records();
-        record_pair(&store, &peer)?;
-        let pair = pair(&peer, &guest);
+        let (main, laptop) = paired_to(&sim, &guest)?;
+        let pair = pair(&laptop, &guest);
         let rights = main.rights()?;
-        mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair, NOW).str_err()?;
-        let crafted = craft_unknown_capability(&main, &peer.fingerprint(), &guest)?;
-        drop(rights);
-        drop(store);
-
-        let storage = main.storage();
-        let path = mahbot_peers::peer::paths::record(main.root.path(), &peer.fingerprint());
-        let planted = storage.read_record(&peer.fingerprint()).map_err(io_error)?;
-        let store = main.root.records_typed().str_err()?;
-        if store.get(&peer.fingerprint()).is_some() {
-            return Err("the malformed record was loaded into the store".to_owned());
-        }
-        match store.reread(&peer.fingerprint()) {
-            Err(RecordError::Malformed {
-                path: refused,
-                reason: RecordMalformed::Field { tag: 0x09, detail },
-            }) => {
-                if !detail.contains("capability this build does not know") {
-                    return Err(format!(
-                        "the right for byte nine was refused as `{detail}`, not as a capability \
-                         this build does not know"
-                    ));
-                }
-                if refused != path {
-                    return Err(format!(
-                        "the right for byte nine was refused naming {}, not {}",
-                        refused.display(),
-                        path.display()
-                    ));
-                }
-            }
-            Err(error) => {
+        let egor = person("egor")?;
+        let unknown = RightName::new("retired right").str_err()?;
+        match rights.grant(&pair, unknown.clone(), egor.clone(), None) {
+            Err(RightsError::UnknownRight { right }) if right == unknown => {}
+            other => {
                 return Err(format!(
-                    "the right for byte nine was refused as `{error}`, not as its field"
+                    "a grant of an undeclared right answered {other:?}, not an unknown right"
                 ));
             }
-            Ok(_) => {
-                return Err("a record holding the right for byte nine was read".to_owned());
+        }
+        match rights.withdraw(&pair, unknown.clone(), egor.clone()) {
+            Err(RightsError::UnknownRight { right }) if right == unknown => {}
+            other => {
+                return Err(format!(
+                    "a withdrawal of an undeclared right answered {other:?}, not an unknown right"
+                ));
             }
         }
-        if storage.read_record(&peer.fingerprint()).map_err(io_error)? != planted {
-            return Err("the refusal rewrote the record".to_owned());
+
+        // A stored right whose name the standard configuration no longer declares is shown on
+        // file, is not live, and unlocks nothing: it is excluded from live and the projection.
+        let planting = crate::rights::standard()
+            .right(unknown.clone())
+            .operation(Operation::ReceiveMessage, unknown.clone());
+        let planter = main.rights_with_config(planting.clone())?;
+        planter
+            .grant(&pair, unknown.clone(), egor.clone(), None)
+            .str_err()?;
+        let file = rights_on_file(&rights, &pair)?;
+        if file.len() != 1 || file[0].name() != &unknown {
+            return Err(format!(
+                "the stored undeclared right is {file:?}, not the one planted row"
+            ));
         }
-        if !planted
-            .windows(crafted.len())
-            .any(|window| window == crafted.as_slice())
+        if !rights.live(&pair).str_err()?.is_empty() {
+            return Err("an undeclared stored right read as live".to_owned());
+        }
+
+        // The projection the granting machine sends excludes the undeclared stored right, and a
+        // declared right no supplied operation needs: the left machine declares `write` but has
+        // no deliveries, so receiving a message is unsupplied there.
+        let scaffold = pairing::scaffold()?;
+        let (left_runner, right_runner) = pairing::runners(
+            &scaffold,
+            Supplies {
+                deliveries: None,
+                ..Supplies::default()
+            },
+            Supplies::default(),
+            Some(binding(&Label::new(pairing::LEFT_LABEL).str_err()?)?),
+            Some(binding(&Label::new(pairing::RIGHT_LABEL).str_err()?)?),
+        )?;
+        pairing::registered(&scaffold.sim, &left_runner, &right_runner).await?;
+        pairing::ceremony(
+            &scaffold.sim,
+            &left_runner,
+            &right_runner,
+            &scaffold.right,
+            Shown::accepting(),
+            Shown::accepting(),
+        )
+        .await?;
+        let left_pair = Pair::new(
+            scaffold.right.fingerprint(),
+            &Label::new(pairing::LEFT_LABEL).str_err()?,
+        );
+        let planter = scaffold.left.rights_with_config(planting)?;
+        planter
+            .grant(&left_pair, unknown.clone(), egor.clone(), None)
+            .str_err()?;
+        scaffold
+            .left
+            .rights()?
+            .grant(&left_pair, crate::rights::write(), egor.clone(), None)
+            .str_err()?;
+        left_runner.run_peer(&scaffold.right)?;
+        right_runner.run_peer(&scaffold.left)?;
+        pairing::connected(
+            &scaffold.sim,
+            &left_runner,
+            &right_runner,
+            &scaffold.left,
+            &scaffold.right,
+        )
+        .await?;
+        let right_state = right_runner
+            .peer_state(&scaffold.left)
+            .ok_or("the right runner keeps no state for the left")?;
+        if right_state
+            .held_rights
+            .iter()
+            .any(|row| row.right == unknown)
         {
-            return Err("the crafted field is not in the file it was written to".to_owned());
+            return Err("the projection carried an undeclared stored right".to_owned());
+        }
+        if right_state
+            .held_rights
+            .iter()
+            .any(|row| row.right == crate::rights::write())
+        {
+            return Err(
+                "the projection carried a declared right no supplied operation needs".to_owned(),
+            );
+        }
+
+        // A stream request naming a right the receiver did not declare is refused as an unknown
+        // right naming it.
+        let streamed = RightName::new("stream right").str_err()?;
+        let sender_rights = crate::rights::standard()
+            .right(streamed.clone())
+            .operation(Operation::OpenStream, streamed.clone());
+        let streams = Arc::new(crate::streams::Accepted::new());
+        let receiver_supplies = Supplies {
+            streams: Some(Arc::clone(&streams) as Arc<dyn StreamHandler>),
+            ..Supplies::default()
+        };
+        let scaffold = pairing::scaffold()?;
+        let (left_runner, _right_runner) = pairing::paired(
+            &scaffold,
+            Supplies {
+                rights: Some(sender_rights),
+                ..Supplies::default()
+            },
+            receiver_supplies,
+        )
+        .await?;
+        let captured = Captured::default();
+        let _guard = tracing::subscriber::set_default(captured.clone());
+        let opened = within(
+            &scaffold.sim,
+            Duration::from_secs(60),
+            left_runner.machine.stream(&scaffold.right.fingerprint()),
+        )
+        .await?;
+        if !matches!(
+            opened,
+            Err(StreamError::RefusedByPeer {
+                step: Step::Floor,
+                ..
+            })
+        ) {
+            return Err(format!(
+                "a stream under an undeclared right answered {opened:?}"
+            ));
+        }
+        let events = captured.events();
+        let expected = format!("this machine's product declared no right named `{streamed}`");
+        let refusals = named(&events, "refused");
+        if !refusals.iter().any(|fields| {
+            fields.contains(&format!("right={streamed}")) && fields.contains(&expected)
+        }) {
+            return Err(format!(
+                "the receiver's refusal did not name the undeclared stream right: {refusals:?}"
+            ));
+        }
+
+        // An operation the product supplies but did not map is refused as unmapped, never left
+        // open: an executor is present, yet no right is mapped to running an action.
+        let scaffold = pairing::scaffold()?;
+        let (left_runner, _right_runner) = pairing::paired(
+            &scaffold,
+            Supplies::default(),
+            Supplies {
+                rights: Some(RightsConfig::new().right(crate::rights::work())),
+                ..Supplies::default()
+            },
+        )
+        .await?;
+        let answer = within(
+            &scaffold.sim,
+            Duration::from_secs(60),
+            left_runner.machine.request(
+                &scaffold.right.fingerprint(),
+                ActionId::from_bytes([0x77; 16]),
+                b"body",
+            ),
+        )
+        .await?;
+        match answer {
+            Ok(ActionAnswer::Refused {
+                step: Step::Floor,
+                retry: Retry::Never,
+            }) => {}
+            other => {
+                return Err(format!(
+                    "an action on a supplied but unmapped operation answered {other:?}"
+                ));
+            }
         }
         Ok(())
     })
@@ -1310,7 +1579,7 @@ pub(crate) fn a_person_write_that_cannot_have_the_lock_writes_nothing() -> Resul
         let pair = pair(&laptop, &guest);
         let egor = person("egor")?;
         let held = main.storage().lock_record().map_err(io_error)?;
-        let refused = rights.grant(&pair, Capability::WORK, egor.clone(), None);
+        let refused = rights.grant(&pair, crate::rights::work(), egor.clone(), None);
         drop(held);
         match refused {
             Err(RightsError::Record(RecordError::Busy { .. })) => {}
@@ -1322,16 +1591,16 @@ pub(crate) fn a_person_write_that_cannot_have_the_lock_writes_nothing() -> Resul
         }
         if rights_on_file(&rights, &pair)?
             .iter()
-            .any(|right| right.capability() == Capability::WORK)
+            .any(|right| right.name() == &crate::rights::work())
         {
             return Err("a grant that could not have the lock left the right on file".to_owned());
         }
         rights
-            .grant(&pair, Capability::WORK, egor, None)
+            .grant(&pair, crate::rights::work(), egor, None)
             .str_err()?;
         if !rights_on_file(&rights, &pair)?
             .iter()
-            .any(|right| right.capability() == Capability::WORK)
+            .any(|right| right.name() == &crate::rights::work())
         {
             return Err("the same grant did not land once the lock was released".to_owned());
         }
@@ -1350,20 +1619,22 @@ pub(crate) fn a_question_for_a_pair_the_machine_left_is_refused() -> Result<(), 
         let pair_alpha = pair(&laptop, &alpha);
         rights
             .bind(&laptop.fingerprint(), main_binding(&alpha)?)
-            .str_err()?
-            .ok_or("the first binding did not issue the default")?;
+            .str_err()?;
         rights
-            .grant(&pair_alpha, Capability::WORK, egor, None)
+            .grant(&pair_alpha, crate::rights::work(), egor, None)
             .str_err()?;
         let at = NOW.plus(Duration::from_secs(1));
         rights
             .bind(&laptop.fingerprint(), main_binding(&beta)?)
-            .str_err()?
-            .ok_or("the new binding did not issue the default")?;
+            .str_err()?;
+        let pair_beta = pair(&laptop, &beta);
+        if !rights_on_file(&rights, &pair_beta)?.is_empty() {
+            return Err("the new binding issued a right by itself".to_owned());
+        }
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(
                 &rights,
-                &question(&laptop, &alpha, Capability::WORK),
+                &question(&laptop, &alpha, crate::rights::work())?,
                 &NoFloor,
                 at,
             )
@@ -1371,26 +1642,33 @@ pub(crate) fn a_question_for_a_pair_the_machine_left_is_refused() -> Result<(), 
         )?;
         if refusal
             != (Refusal::NoRight {
-                capability: Capability::WORK,
+                right: crate::rights::work(),
             })
         {
             return Err(format!(
                 "the pair the machine left refused as {refusal}, not for want of a right"
             ));
         }
-        let allowed = mahbot_peers::internals::peer::rights::decide(
-            &rights,
-            &question(&laptop, &beta, Capability::WRITE),
-            &NoFloor,
-            at,
-        )
-        .str_err()?;
-        if allowed.allowed().is_none() {
+        let refused_write = refused(
+            mahbot_peers::internals::peer::rights::decide(
+                &rights,
+                &question(&laptop, &beta, crate::rights::write())?,
+                &NoFloor,
+                at,
+            )
+            .str_err()?,
+        )?;
+        if refused_write
+            != (Refusal::NoRight {
+                right: crate::rights::write(),
+            })
+        {
             return Err(format!(
-                "the new pair's default did not allow `write to me`: {allowed:?}"
+                "the new pair's message operation refused as {refused_write}, not for want of a \
+                 right"
             ));
         }
-        let work = only_right(&rights, &pair_alpha, Capability::WORK)?;
+        let work = only_right(&rights, &pair_alpha, crate::rights::work())?;
         if mahbot_peers::internals::peer::rights::right_standing(&work, at) != Standing::Live {
             return Err(format!(
                 "the old pair's `work on me` is {:?}, not live",

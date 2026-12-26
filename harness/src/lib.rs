@@ -14,6 +14,7 @@ pub mod messages;
 pub mod pairing;
 pub mod raw;
 pub mod report;
+pub mod rights;
 mod root;
 pub mod runner;
 pub mod sim;

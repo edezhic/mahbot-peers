@@ -8,10 +8,10 @@ use mahbot_peers::internals::beacon::{BeaconError, Refusal as BeaconRefusal};
 use mahbot_peers::internals::identity::access::{symbolic_link, unreadable_access};
 use mahbot_peers::internals::peer::ConnectFailure;
 use mahbot_peers::peer::{
-    ActionAnswer, ActionError, ActionMalformed, Capability, FactError, FolderError, FramingFault,
-    Label, LabelError, MAX_FOLDER_ENTRIES, MAX_LIVE_STREAMS, MessageError, MessageMalformed, Pair,
-    PairError, RecordError, RecordMalformed, Refusal, Retry, RightsError, Step, StreamError,
-    TempDirError, Timestamp, TransportError, TunnelReason,
+    ActionAnswer, ActionError, ActionMalformed, FactError, FolderError, FramingFault, Label,
+    LabelError, MAX_FOLDER_ENTRIES, MAX_LIVE_STREAMS, MessageError, MessageMalformed, Pair,
+    PairError, RecordError, RecordMalformed, Refusal, Retry, RightName, RightsError, Step,
+    StreamError, TempDirError, Timestamp, TransportError, TunnelReason,
 };
 
 use super::support::StrErr;
@@ -31,7 +31,7 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
 
     let record = || RecordError::RootMissing { path: path() };
     let rights = || RightsError::NotSupplied {
-        capability: Capability::WORK,
+        right: RightName::new("work on me").expect("a valid right name"),
     };
 
     agrees(
@@ -293,10 +293,13 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             RightsError::NotWithdrawn { peer },
             RightsError::NoSuchRight {
                 pair,
-                capability: Capability::WRITE,
+                right: RightName::new("write to me").expect("a valid right name"),
+            },
+            RightsError::UnknownRight {
+                right: RightName::new("x").expect("a valid right name"),
             },
             RightsError::NotSupplied {
-                capability: Capability::WORK,
+                right: RightName::new("work on me").expect("a valid right name"),
             },
             RightsError::TermTooLong {
                 term: Duration::from_secs(60),

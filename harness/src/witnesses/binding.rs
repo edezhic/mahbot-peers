@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use mahbot_peers::identity::PeerId;
 use mahbot_peers::internals::peer::{
-    Binding, Capability, ConnectFailure, Connections, FACT_VERSION, Fact, FactError, Label,
-    MAX_EXCHANGE_BYTES, NoFloor, NotTrustedCause, Pair, Question, RECOVERY_DIALS, RecordError,
-    Recovery, Refusal, Speaker, StopCause, Timestamp, fact_decided_at,
+    Binding, ConnectFailure, Connections, FACT_VERSION, Fact, FactError, Label, MAX_EXCHANGE_BYTES,
+    NoFloor, NotTrustedCause, Operation, Pair, Question, RECOVERY_DIALS, RecordError, Recovery,
+    Refusal, Speaker, StopCause, Timestamp, fact_decided_at,
 };
 use mahbot_peers::internals::tls::PeerPolicy;
 
@@ -127,6 +127,7 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
         let moment = Arc::new(crate::messages::SimMoment::new(main.clock.clone(), older));
         let rights = mahbot_peers::internals::peer::rights::new(
             main.records(),
+            crate::rights::standard(),
             Arc::clone(&moment) as Arc<dyn mahbot_peers::peer::Moment>,
         );
         let decided = |label: &Label| -> Result<Vec<u8>, String> {
@@ -957,7 +958,7 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
                 &Question {
                     speaker: Speaker::Authenticated(main.fingerprint()),
                     pair: Pair::of_claim(&claim),
-                    capability: Capability::WORK,
+                    operation: Operation::RunAction,
                 },
                 &NoFloor,
                 at,
@@ -966,7 +967,7 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
         )?;
         if refusal
             != (Refusal::NoRight {
-                capability: Capability::WORK,
+                right: crate::rights::work(),
             })
         {
             return Err(format!(
@@ -1002,12 +1003,12 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
         let egor = person("egor")?;
         let term = NOW.plus(Duration::from_secs(60));
         rights
-            .grant(&pair, Capability::WORK, egor.clone(), None)
+            .grant(&pair, crate::rights::work(), egor.clone(), None)
             .str_err()?;
         rights
             .grant(
                 &pair,
-                Capability::PUT_FILES,
+                crate::rights::put_files(),
                 egor.clone(),
                 Some(Duration::from_secs(60)),
             )
@@ -1024,33 +1025,35 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
         {
             return Err("the pair holds no live connection to decide against".to_owned());
         }
-        let ask = |capability: Capability| Question {
+        let ask = |operation: Operation| Question {
             speaker: Speaker::Authenticated(laptop.fingerprint()),
             pair: pair.clone(),
-            capability,
+            operation,
         };
-        for capability in [Capability::WORK, Capability::PUT_FILES] {
+        for operation in [Operation::RunAction, Operation::WriteFile] {
             let decision = mahbot_peers::internals::peer::rights::decide(
                 &rights,
-                &ask(capability),
+                &ask(operation),
                 &NoFloor,
                 NOW,
             )
             .str_err()?;
             if decision.allowed().is_none() {
                 return Err(format!(
-                    "`{capability}` was not allowed before it stopped: {decision:?}"
+                    "`{operation}` was not allowed before it stopped: {decision:?}"
                 ));
             }
         }
         let withdrawn_at = NOW.plus(Duration::from_secs(1));
         sim.clock()
             .advance_to(sim.clock().now() + Duration::from_secs(1));
-        rights.withdraw(&pair, Capability::WORK, egor).str_err()?;
+        rights
+            .withdraw(&pair, crate::rights::work(), egor)
+            .str_err()?;
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(
                 &rights,
-                &ask(Capability::WORK),
+                &ask(Operation::RunAction),
                 &NoFloor,
                 withdrawn_at,
             )
@@ -1065,7 +1068,7 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(
                 &rights,
-                &ask(Capability::PUT_FILES),
+                &ask(Operation::WriteFile),
                 &NoFloor,
                 after,
             )
@@ -1096,16 +1099,17 @@ pub(crate) fn a_withdrawal_by_another_store_refuses_the_next_question() -> Resul
         let ask = Question {
             speaker: Speaker::Authenticated(laptop.fingerprint()),
             pair: pair.clone(),
-            capability: Capability::WORK,
+            operation: Operation::RunAction,
         };
         let first = main.rights()?;
         let second = mahbot_peers::internals::peer::rights::new(
             main.reopen_records()?,
+            crate::rights::standard(),
             crate::messages::layer_moment(main.clock.clone()),
         );
         let egor = person("egor")?;
         first
-            .grant(&pair, Capability::WORK, egor.clone(), None)
+            .grant(&pair, crate::rights::work(), egor.clone(), None)
             .str_err()?;
         let allowed = mahbot_peers::internals::peer::rights::decide(&second, &ask, &NoFloor, NOW)
             .str_err()?;
@@ -1117,7 +1121,9 @@ pub(crate) fn a_withdrawal_by_another_store_refuses_the_next_question() -> Resul
         let at = NOW.plus(Duration::from_secs(1));
         let (later, later_moment) = main.rights_with_moment()?;
         later_moment.shift(Duration::from_secs(1));
-        later.withdraw(&pair, Capability::WORK, egor).str_err()?;
+        later
+            .withdraw(&pair, crate::rights::work(), egor)
+            .str_err()?;
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(&second, &ask, &NoFloor, at).str_err()?,
         )?;

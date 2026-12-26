@@ -10,9 +10,10 @@ use mahbot_peers::internals::peer::MAX_MESSAGES_BYTES;
 use mahbot_peers::internals::peer::messages;
 use mahbot_peers::internals::peer::refusal_step;
 use mahbot_peers::internals::peer::{
-    Answer, Capability, Decision, Envelope, Floor, Gap, MAX_BODY_BYTES, MAX_EXCHANGE_BYTES,
+    Answer, Decision, Envelope, Floor, Gap, MAX_BODY_BYTES, MAX_EXCHANGE_BYTES,
     MAX_OFFERS_PER_WINDOW, MAX_QUEUE, MESSAGE_WINDOW, Message, MessageError, MessageMalformed,
-    NoFloor, Pair, Question, QueueState, RECOVERY_DIALS, Refusal, Speaker, Timestamp,
+    NoFloor, Operation, Pair, Question, QueueState, RECOVERY_DIALS, Refusal, RightName, Speaker,
+    Timestamp,
 };
 use mahbot_peers::peer::{Folder, FolderName, MAX_TAKEN, MIN_THROTTLE_WAIT, TAKEN_RETENTION};
 use quinn::Connection;
@@ -748,6 +749,14 @@ pub(crate) fn the_same_envelope_reaches_the_caller_once() -> Result<(), String> 
         main.rights()?
             .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?)
             .str_err()?;
+        main.rights()?
+            .grant(
+                &pair(&laptop, &label("admin")?),
+                crate::rights::write(),
+                person("egor")?,
+                None,
+            )
+            .str_err()?;
         let main_managed = Managed::start(&sim, &beacon, &main, &main.records())?;
         let laptop_managed = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
         let main_messages = Messaging::open(&sim, &main, Arc::new(NoFloor))?;
@@ -843,6 +852,14 @@ pub(crate) fn the_receivers_memory_survives_its_restart() -> Result<(), String> 
         let (mut main, laptop) = paired_machines(&sim)?;
         main.rights()?
             .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?)
+            .str_err()?;
+        main.rights()?
+            .grant(
+                &pair(&laptop, &label("admin")?),
+                crate::rights::write(),
+                person("egor")?,
+                None,
+            )
             .str_err()?;
         let mut main_managed = Managed::start(&sim, &beacon, &main, &main.records())?;
         let laptop_managed = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
@@ -1104,6 +1121,14 @@ pub(crate) fn the_queue_waits_for_the_pair_and_a_message_composed_while_away_arr
         main.rights()?
             .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?)
             .str_err()?;
+        main.rights()?
+            .grant(
+                &pair(&laptop, &label("admin")?),
+                crate::rights::write(),
+                person("egor")?,
+                None,
+            )
+            .str_err()?;
         let main_managed = Managed::start(&sim, &beacon, &main, &main.records())?;
         let laptop_managed = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
         let main_messages = Messaging::open(&sim, &main, Arc::new(NoFloor))?;
@@ -1164,6 +1189,15 @@ pub(crate) fn order_is_kept_within_a_pair_and_two_peers_do_not_share_it() -> Res
             receiver
                 .rights()?
                 .bind(&sender.fingerprint(), main_binding(&label("admin")?)?)
+                .str_err()?;
+            receiver
+                .rights()?
+                .grant(
+                    &pair(sender, &label("admin")?),
+                    crate::rights::write(),
+                    person("egor")?,
+                    None,
+                )
                 .str_err()?;
         }
         let receiver_managed = Managed::start(&sim, &beacon, &receiver, &receiver.records())?;
@@ -1228,6 +1262,14 @@ pub(crate) fn a_dropped_message_is_declared_as_a_gap() -> Result<(), String> {
         let (main, laptop) = paired_machines(&sim)?;
         main.rights()?
             .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?)
+            .str_err()?;
+        main.rights()?
+            .grant(
+                &pair(&laptop, &label("admin")?),
+                crate::rights::write(),
+                person("egor")?,
+                None,
+            )
             .str_err()?;
         let main_managed = Managed::start(&sim, &beacon, &main, &main.records())?;
         let laptop_managed = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
@@ -1565,7 +1607,7 @@ pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
         connected
             .main
             .rights()?
-            .withdraw(&bound, Capability::WRITE, owner.clone())
+            .withdraw(&bound, crate::rights::write(), owner.clone())
             .str_err()?;
         let captured = Captured::default();
         let _guard = tracing::subscriber::set_default(captured.clone());
@@ -1725,7 +1767,7 @@ pub(crate) fn a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot
         right_runner
             .machine
             .rights()
-            .grant(&right_pair, Capability::TAKE_FILES, egor, None)
+            .grant(&right_pair, crate::rights::take_files(), egor, None)
             .str_err()?;
         let hidden = scaffold
             .right
@@ -1795,8 +1837,8 @@ pub(crate) fn the_hosts_floor_refuses_a_message_and_its_words_stay_local() -> Re
     block_on(async {
         let (sim, beacon) = world()?;
         let words = "the host does not take messages";
-        let floor: Arc<dyn Floor> = Arc::new(|_pair: &Pair, capability: Capability| {
-            (capability == Capability::WRITE).then(|| words.to_owned())
+        let floor: Arc<dyn Floor> = Arc::new(|_pair: &Pair, right: &RightName| {
+            (right == &crate::rights::write()).then(|| words.to_owned())
         });
         let connected = ready(&sim, &beacon, false, floor).await?;
         let captured = Captured::default();
@@ -1840,7 +1882,7 @@ pub(crate) fn the_hosts_floor_refuses_a_message_and_its_words_stay_local() -> Re
         let floors = named(&events, "refused");
         if !floors
             .iter()
-            .any(|fields| fields.contains("capability=write") && fields.contains(&expected))
+            .any(|fields| fields.contains("right=write") && fields.contains(&expected))
         {
             return Err(format!(
                 "the receiver's refusal event did not name the host's own floor wording: {floors:?}"
@@ -1850,7 +1892,7 @@ pub(crate) fn the_hosts_floor_refuses_a_message_and_its_words_stay_local() -> Re
         let question = Question {
             speaker: Speaker::Authenticated(connected.laptop.fingerprint()),
             pair: pair(&connected.laptop, &admin),
-            capability: Capability::WRITE,
+            operation: Operation::ReceiveMessage,
         };
         match mahbot_peers::internals::peer::rights::decide(
             &connected.main.rights()?,
@@ -1879,7 +1921,7 @@ pub(crate) fn a_refusal_is_final_and_the_queue_moves_on() -> Result<(), String> 
         connected
             .main
             .rights()?
-            .withdraw(&pair, Capability::WRITE, owner.clone())
+            .withdraw(&pair, crate::rights::write(), owner.clone())
             .str_err()?;
         let bodies: [&[u8]; 2] = [b"refused one", b"refused two"];
         let mut envelopes = Vec::new();
@@ -1914,7 +1956,7 @@ pub(crate) fn a_refusal_is_final_and_the_queue_moves_on() -> Result<(), String> 
         connected
             .main
             .rights()?
-            .grant(&pair, Capability::WRITE, owner, None)
+            .grant(&pair, crate::rights::write(), owner, None)
             .str_err()?;
         messages::send(
             &connected.laptop_messages.messages,

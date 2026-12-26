@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use mahbot_peers::internals::peer::{ActionAnswer, Capability, NoFloor, Step};
+use mahbot_peers::internals::peer::{ActionAnswer, NoFloor, Step};
 
 use crate::clock::block_on;
 
@@ -23,7 +23,7 @@ pub(crate) fn a_refused_action_names_its_step_and_runs_once_the_right_is_given()
         ready
             .main
             .rights()?
-            .withdraw(&pair, Capability::WORK, egor.clone())
+            .withdraw(&pair, crate::rights::work(), egor.clone())
             .str_err()?;
         let refused = request(&ready, id(1), b"echo").await?;
         let step = match &refused {
@@ -48,7 +48,7 @@ pub(crate) fn a_refused_action_names_its_step_and_runs_once_the_right_is_given()
         ready
             .main
             .rights()?
-            .grant(&pair, Capability::WORK, egor, None)
+            .grant(&pair, crate::rights::work(), egor, None)
             .str_err()?;
         let again = request(&ready, id(1), b"echo").await?;
         if !ran_with(&again, b"ok") {

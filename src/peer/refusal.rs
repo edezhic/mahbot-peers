@@ -7,8 +7,9 @@ use std::fmt;
 use std::net::SocketAddr;
 
 use crate::identity::Fingerprint;
-use crate::peer::access::Capability;
+use crate::peer::access::RightName;
 use crate::peer::record::Timestamp;
+use crate::peer::rights::Operation;
 use crate::retry::Retry;
 
 /// A refusal is a fact about this machine, about what a connection or an address answered, or about
@@ -32,7 +33,11 @@ pub enum Refusal {
         at: Timestamp,
     },
     NoRight {
-        capability: Capability,
+        right: RightName,
+    },
+    /// The name is not one this machine's product declared.
+    UnknownRight {
+        right: RightName,
     },
     /// The floor is one of the machine's supplies, so the host reconfigures it: this refusal is not
     /// a person's to mend.
@@ -40,7 +45,11 @@ pub enum Refusal {
         reason: String,
     },
     NotSupplied {
-        capability: Capability,
+        operation: Operation,
+    },
+    /// The product mapped no right to the operation.
+    Unmapped {
+        operation: Operation,
     },
     FloorBroken,
     WrongKey {
@@ -187,16 +196,22 @@ impl fmt::Display for Step {
 }
 
 impl Refusal {
-    /// A rights refusal is answered as the right step, a floor, folder or product decision as its
-    /// own, and every other refusal — a connection reason, because no pair was reached to ask a
-    /// right about — reads as the authenticate step.
+    /// A right the pair does not hold is answered as the right step; a fact about this machine's
+    /// product configuration — an unsupplied, unmapped or undeclared right, or the host's floor —
+    /// as the floor step; a folder or product decision as its own; and every other refusal — a
+    /// connection reason, because no pair was reached to ask a right about — reads as the
+    /// authenticate step.
     #[must_use]
     pub(crate) const fn wire_step(&self) -> Step {
         match self {
             Self::NoRight { .. } | Self::RightWithdrawn { .. } | Self::RightEnded { .. } => {
                 Step::Right
             }
-            Self::Floor { .. } | Self::NotSupplied { .. } | Self::FloorBroken => Step::Floor,
+            Self::Floor { .. }
+            | Self::NotSupplied { .. }
+            | Self::Unmapped { .. }
+            | Self::UnknownRight { .. }
+            | Self::FloorBroken => Step::Floor,
             Self::UnknownFolder => Step::Folder,
             Self::Product => Step::Product,
             _ => Step::Authenticate,
@@ -231,6 +246,8 @@ impl Refusal {
             | Self::Momentary { .. }
             | Self::Floor { .. }
             | Self::NotSupplied { .. }
+            | Self::Unmapped { .. }
+            | Self::UnknownRight { .. }
             | Self::FloorBroken
             | Self::Failed { .. }
             | Self::UnknownFolder
@@ -259,8 +276,10 @@ impl Refusal {
             | Self::RightWithdrawn { .. }
             | Self::RightEnded { .. }
             | Self::NoRight { .. }
+            | Self::UnknownRight { .. }
             | Self::Floor { .. }
             | Self::NotSupplied { .. }
+            | Self::Unmapped { .. }
             | Self::FloorBroken
             | Self::Failed { .. }
             | Self::Nowhere
@@ -296,10 +315,19 @@ impl fmt::Display for Refusal {
             Self::RightEnded { at } => {
                 write!(f, "the right ended at unix second {}", at.unix_seconds())
             }
-            Self::NoRight { capability } => write!(f, "the pair holds no right to {capability}"),
+            Self::NoRight { right } => write!(f, "the pair holds no `{right}` right"),
+            Self::UnknownRight { right } => {
+                write!(
+                    f,
+                    "this machine's product declared no right named `{right}`"
+                )
+            }
             Self::Floor { reason } => write!(f, "the floor refused: {reason}"),
-            Self::NotSupplied { capability } => {
-                write!(f, "this machine has no supply for {capability}")
+            Self::NotSupplied { operation } => {
+                write!(f, "this machine has no supply for {operation}")
+            }
+            Self::Unmapped { operation } => {
+                write!(f, "the product mapped no right to {operation}")
             }
             Self::FloorBroken => f.write_str("the floor panicked while it was asked"),
             Self::WrongKey { answered } => {
@@ -513,7 +541,10 @@ impl From<crate::peer::rights::RightsError> for Refusal {
         match error {
             RightsError::Refused(refusal) | RightsError::Paced(refusal) => refusal,
             RightsError::Record(error) => error.into(),
-            RightsError::NotSupplied { capability } => Self::NotSupplied { capability },
+            RightsError::UnknownRight { right } => Self::UnknownRight { right },
+            RightsError::NoSuchRight { right, .. } => Self::NoRight { right },
+            // A grant error names a right while `Refusal::NotSupplied` names an operation, so
+            // the generic split carries its own words instead of losing the right.
             other => split(other.retry(), other.person_can_help(), &other),
         }
     }

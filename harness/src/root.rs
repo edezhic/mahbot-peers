@@ -207,6 +207,7 @@ impl Root {
         moment: Arc<dyn Moment>,
         deliveries: Arc<dyn Deliveries>,
         runtime: Arc<dyn quinn::Runtime>,
+        rights: mahbot_peers::peer::RightsConfig,
     ) -> Result<Messages, String> {
         self.ensure_alive().map_err(|error| error.to_string())?;
         mahbot_peers::internals::peer::messages::open(
@@ -216,6 +217,7 @@ impl Root {
             moment,
             Some(deliveries),
             runtime,
+            rights,
         )
         .map_err(|error| error.to_string())
     }
@@ -344,6 +346,7 @@ impl Root {
         moment: Arc<dyn Moment>,
         executor: Arc<dyn Executor>,
         runtime: Arc<dyn quinn::Runtime>,
+        rights: mahbot_peers::peer::RightsConfig,
     ) -> Result<Actions, String> {
         self.ensure_alive().map_err(|error| error.to_string())?;
         mahbot_peers::internals::peer::actions::open(
@@ -353,6 +356,7 @@ impl Root {
             moment,
             executor,
             runtime,
+            rights,
         )
         .map_err(|error| error.to_string())
     }

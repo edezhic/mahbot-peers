@@ -3,9 +3,10 @@
 //! It is held in memory on the live connection that carried it and is informational only: the
 //! granting machine still decides every request against its own record, so a stale, missing or
 //! raced projection grants nothing. The projection is the granting machine's current pair, one
-//! entry per capability that was granted, never the capabilities it never granted and never a row
-//! left under an earlier label. A live right with a term carries the remaining wait the granting
-//! machine measured, counted down here on this machine's own clock.
+//! entry per declared right that was granted and that a supplied operation needs, never the rights
+//! it never granted, a stored name it no longer declares, a right no supplied operation needs, or a
+//! row left under an earlier label. A live right with a term carries the remaining wait the
+//! granting machine measured, counted down here on this machine's own clock.
 
 mod wire;
 
@@ -14,17 +15,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::identity::PeerId;
-use crate::peer::access::{Capability, Label, Standing};
+use crate::peer::access::{
+    Label, MAX_LABEL_BYTES, MAX_RIGHT_NAME_BYTES, MAX_RIGHTS, RightName, Standing,
+};
 use crate::peer::record::{Limits, PeerRecord, Timestamp};
+use crate::peer::rights::{RightsConfig, Supplies};
 use crate::peer::wake::Signal;
 
 pub(crate) use wire::{PUSH_FRAME_BYTES, PUSH_MAGIC, decode_push, encode_push};
 
-/// The widest projection body: the count and one full entry per capability.
+/// The widest projection body: the count and one full entry per declared right.
 pub(crate) const MAX_PROJECTION_BYTES: usize =
-    1 + Capability::ALL.len() * (1 + 1 + 8 + 2 + crate::peer::access::MAX_LABEL_BYTES);
+    1 + MAX_RIGHTS * (2 + MAX_RIGHT_NAME_BYTES + 1 + 8 + 2 + MAX_LABEL_BYTES);
 
-/// How a capability granted to this machine stands, as the granting machine reported it.
+/// How a right granted to this machine stands, as the granting machine reported it.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeldStatus {
@@ -52,13 +56,13 @@ impl HeldStatus {
     }
 }
 
-/// One capability the peer granted to this machine, as the peer last reported it.
+/// One right the peer granted to this machine, as the peer last reported it.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeldRight {
     /// The label of the granting machine's pair.
     pub label: Label,
-    pub capability: Capability,
+    pub right: RightName,
     pub status: HeldStatus,
     /// For a live right with a term, the wait the granting machine measured, counted down on this
     /// machine's clock; `None` when the right has no term or is gone.
@@ -78,7 +82,7 @@ pub(crate) struct Projection {
 #[derive(PartialEq, Eq)]
 struct Grant {
     label: Label,
-    capability: Capability,
+    right: RightName,
     status: HeldStatus,
     end: Option<u64>,
 }
@@ -91,14 +95,22 @@ impl Projection {
         }
     }
 
-    /// The record's current pair and the rights granted under it. Rows left under an earlier
-    /// label are not this pair's and never appear.
-    pub(crate) fn of_record(record: &PeerRecord, now: Timestamp) -> Self {
+    /// The record's current pair and the declared rights granted under it that a supplied
+    /// operation needs. Rows left under an earlier label, stored names the product no longer
+    /// declares, and rights no supplied operation needs are not this pair's and never appear.
+    pub(crate) fn of_record(
+        record: &PeerRecord,
+        now: Timestamp,
+        config: &RightsConfig,
+        supplies: Supplies,
+    ) -> Self {
         let Some(pair) = record.pair() else {
             return Self::empty();
         };
         let mut entries: Vec<HeldRight> = record
             .rights_of(&pair)
+            .filter(|right| config.declares(right.name()))
+            .filter(|right| config.supplied(supplies, right.name()))
             .map(|right| {
                 let right = right.clone().bounded(now);
                 let (status, remaining) = match right.standing(now) {
@@ -111,13 +123,13 @@ impl Projection {
                 };
                 HeldRight {
                     label: right.label().clone(),
-                    capability: right.capability(),
+                    right: right.name().clone(),
                     status,
                     remaining,
                 }
             })
             .collect();
-        entries.sort_by_key(|entry| entry.capability.as_byte());
+        entries.sort_by(|a, b| a.right.cmp(&b.right));
         Self {
             entries,
             at: Some(now),
@@ -126,14 +138,20 @@ impl Projection {
 
     /// `None` when the record does not vouch for the pair; a withdrawn record grants nothing and
     /// projects as empty, as does a paired record with no rights under its pair.
-    pub(crate) fn of(record: &PeerRecord, limits: &Limits, now: Timestamp) -> Option<Self> {
+    pub(crate) fn of(
+        record: &PeerRecord,
+        limits: &Limits,
+        now: Timestamp,
+        config: &RightsConfig,
+        supplies: Supplies,
+    ) -> Option<Self> {
         if record.is_withdrawn() {
             return Some(Self::empty());
         }
         if record.untrusted(limits).is_some() {
             return None;
         }
-        Some(Self::of_record(record, now))
+        Some(Self::of_record(record, now, config, supplies))
     }
 
     /// The wait until the earliest live term ends.
@@ -147,7 +165,7 @@ impl Projection {
 
     /// Whether two snapshots describe the same granted set. A live term is compared by the
     /// absolute second it ends, so a countdown ticked between snapshots is not a change while a
-    /// renewed, widened or shortened term is; the capability, standing and label are compared as
+    /// renewed, widened or shortened term is; the right's name, standing and label are compared as
     /// they stand. A snapshot without a local read time (an empty or wire-decoded
     /// projection) has no absolute end to compare, so such a pair falls back to exact entry
     /// equality.
@@ -165,7 +183,7 @@ impl Projection {
             .iter()
             .map(|entry| Grant {
                 label: entry.label.clone(),
-                capability: entry.capability,
+                right: entry.right.clone(),
                 status: entry.status,
                 end: match (entry.status, entry.remaining, at) {
                     (HeldStatus::Live, Some(remaining), Some(at)) => {
@@ -175,7 +193,7 @@ impl Projection {
                 },
             })
             .collect();
-        grants.sort_by_key(|grant| grant.capability.as_byte());
+        grants.sort_by(|a, b| a.right.cmp(&b.right));
         grants
     }
 }

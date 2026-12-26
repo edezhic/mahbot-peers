@@ -8,9 +8,9 @@ use mahbot_peers::internals::net::MAX_STREAMS;
 use mahbot_peers::internals::peer::actions;
 use mahbot_peers::internals::peer::messages;
 use mahbot_peers::internals::peer::{
-    ACTION_BUDGET, ACTION_WINDOW, ActionAnswer, ActionError, Capability, ConnectFailure,
-    EXECUTION_BUDGET, MAX_ACTION_BODY_BYTES, MAX_ACTIONS_PER_WINDOW, MAX_RESULT_BYTES, NoFloor,
-    Recovery, Refusal, Route, Step,
+    ACTION_BUDGET, ACTION_WINDOW, ActionAnswer, ActionError, ConnectFailure, EXECUTION_BUDGET,
+    MAX_ACTION_BODY_BYTES, MAX_ACTIONS_PER_WINDOW, MAX_RESULT_BYTES, NoFloor, Recovery, Refusal,
+    Route, Step,
 };
 #[cfg(unix)]
 use mahbot_peers::internals::peer::{ActionId, REQUEST_RECORD_READ, TRUST_POLL};
@@ -45,7 +45,7 @@ pub(crate) fn a_message_and_an_action_share_one_connection() -> Result<(), Strin
             .rights()?
             .grant(
                 &pair(&ready.main, &label("admin")?),
-                Capability::WRITE,
+                crate::rights::write(),
                 person("egor")?,
                 None,
             )
@@ -386,7 +386,7 @@ pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Re
             .rights()?
             .grant(
                 &pair(&third, &admin),
-                Capability::WORK,
+                crate::rights::work(),
                 person("egor")?,
                 None,
             )
@@ -1120,7 +1120,7 @@ pub(crate) fn an_unpermitted_peer_is_refused_before_its_body_is_read() -> Result
         ready
             .main
             .rights()?
-            .withdraw(&pair, Capability::WORK, person("egor")?)
+            .withdraw(&pair, crate::rights::work(), person("egor")?)
             .str_err()?;
         let connection = wait_live(
             &sim,

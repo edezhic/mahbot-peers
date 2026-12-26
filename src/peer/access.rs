@@ -1,8 +1,7 @@
 //! The second level of the peer record: the connection, the pair and the rights. A right belongs to
 //! one pair — a machine together with the label naming it — so a machine moved to another label
-//! never inherits the previous pair's rights. The four capabilities are a closed list, and the two
-//! file capabilities are distinct rights: "take files from me" is byte 2 and "put files on me" is
-//! byte 5. Byte 4 is retired and never given another meaning.
+//! never inherits the previous pair's rights. A right's name is the product's: a bounded printable
+//! label the product declares when it opens the machine, and no list of names is fixed here.
 
 use std::fmt;
 
@@ -201,73 +200,109 @@ impl Pair {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Capability(Kind);
+/// The most bytes one right's name may occupy; it fits the held-rights projection and a byte
+/// stream's request.
+pub const MAX_RIGHT_NAME_BYTES: usize = 64;
 
-/// Each capability's byte, so a value outside the four cannot be held: the discriminants are the
-/// encoding, and byte 4 stays retired.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u8)]
-enum Kind {
-    Write = 1,
-    TakeFiles = 2,
-    Work = 3,
-    PutFiles = 5,
-}
+/// The backstop ceiling on the rights a product may declare; it fits what the wire carries.
+pub const MAX_RIGHTS: usize = 64;
 
-impl Capability {
-    pub const WRITE: Self = Self(Kind::Write);
-    pub const TAKE_FILES: Self = Self(Kind::TakeFiles);
-    /// The right that covers acting on this machine's behalf. The floor is asked with the pair and
-    /// this capability only.
-    pub const WORK: Self = Self(Kind::Work);
-    pub const PUT_FILES: Self = Self(Kind::PutFiles);
+const _: () = assert!(
+    MAX_RIGHTS <= u8::MAX as usize,
+    "the projection's entry count is one byte"
+);
 
-    pub const ALL: [Self; 4] = [Self::WRITE, Self::TAKE_FILES, Self::WORK, Self::PUT_FILES];
-
-    #[must_use]
-    pub const fn from_byte(byte: u8) -> Option<Self> {
-        let mut index = 0;
-        while index < Self::ALL.len() {
-            let capability = Self::ALL[index];
-            if capability.as_byte() == byte {
-                return Some(capability);
-            }
-            index += 1;
-        }
-        None
-    }
-
-    #[must_use]
-    pub const fn as_byte(self) -> u8 {
-        self.0 as u8
-    }
-}
-
-impl fmt::Display for Capability {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self.0 {
-            Kind::Write => "write to me",
-            Kind::TakeFiles => "take files from me",
-            Kind::Work => "work on me",
-            Kind::PutFiles => "put files on me",
-        })
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Issuer {
-    Default,
-    Person(PersonName),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RightNameError {
+    Empty,
+    TooLong { bytes: usize },
+    Character { character: char },
 }
 
-impl fmt::Display for Issuer {
+impl RightNameError {
+    /// The host chose the name, so a retry cannot help.
+    #[must_use]
+    pub const fn retry(&self) -> Retry {
+        Retry::Never
+    }
+
+    /// The host chose the name; no person's act on a pair can mend it.
+    #[must_use]
+    pub const fn person_can_help(&self) -> bool {
+        false
+    }
+}
+
+impl fmt::Display for RightNameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Default => f.write_str("the default"),
-            Self::Person(person) => write!(f, "{person}"),
+            Self::Empty => f.write_str("a right name cannot be empty"),
+            Self::TooLong { bytes } => write!(
+                f,
+                "a right name of {bytes} bytes is longer than {MAX_RIGHT_NAME_BYTES}"
+            ),
+            Self::Character { character } => {
+                write!(f, "a right name cannot hold {character:?}")
+            }
         }
+    }
+}
+
+impl std::error::Error for RightNameError {}
+
+/// One name a product gives a right: a short printable ASCII label, bounded so a record, a
+/// projection and a stream request all carry it whole.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RightName(String);
+
+impl RightName {
+    /// Refuse an empty or all-space name, one over [`MAX_RIGHT_NAME_BYTES`], and anything that is
+    /// not printable ASCII.
+    pub fn new(text: &str) -> Result<Self, RightNameError> {
+        if text.trim().is_empty() {
+            return Err(RightNameError::Empty);
+        }
+        if text.len() > MAX_RIGHT_NAME_BYTES {
+            return Err(RightNameError::TooLong { bytes: text.len() });
+        }
+        if let Some(character) = text
+            .chars()
+            .find(|character| !character.is_ascii_graphic() && *character != ' ')
+        {
+            return Err(RightNameError::Character { character });
+        }
+        Ok(Self(text.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub(crate) fn encode_into(&self, bytes: &mut Vec<u8>) {
+        let length = u16::try_from(self.0.len()).expect("a right name is at most 64 bytes");
+        bytes.extend_from_slice(&length.to_be_bytes());
+        bytes.extend_from_slice(self.0.as_bytes());
+    }
+
+    pub(crate) fn decode_from(bytes: &[u8]) -> Result<(Self, &[u8]), String> {
+        let (length, rest) = bytes
+            .split_first_chunk::<2>()
+            .ok_or_else(|| "has no right name length".to_owned())?;
+        let length = usize::from(u16::from_be_bytes(*length));
+        let (text, rest) = rest
+            .split_at_checked(length)
+            .ok_or_else(|| "a right name runs past the end".to_owned())?;
+        let text = std::str::from_utf8(text).map_err(|_| "a right name is not UTF-8".to_owned())?;
+        let name = Self::new(text).map_err(|error| error.to_string())?;
+        Ok((name, rest))
+    }
+}
+
+impl fmt::Display for RightName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
@@ -290,22 +325,22 @@ struct Term {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Right {
     label: Label,
-    capability: Capability,
+    name: RightName,
     term: Option<Term>,
-    issuer: Issuer,
+    issuer: PersonName,
     withdrawn_at: Option<Timestamp>,
 }
 
 impl Right {
     pub(crate) fn new(
         label: Label,
-        capability: Capability,
+        name: RightName,
         expires_at: Option<Timestamp>,
-        issuer: Issuer,
+        issuer: PersonName,
     ) -> Self {
         Self {
             label,
-            capability,
+            name,
             term: expires_at.map(|end| Term {
                 end,
                 ended_at: None,
@@ -321,8 +356,8 @@ impl Right {
     }
 
     #[must_use]
-    pub const fn capability(&self) -> Capability {
-        self.capability
+    pub const fn name(&self) -> &RightName {
+        &self.name
     }
 
     #[must_use]
@@ -334,7 +369,7 @@ impl Right {
     }
 
     #[must_use]
-    pub const fn issuer(&self) -> &Issuer {
+    pub const fn issuer(&self) -> &PersonName {
         &self.issuer
     }
 
@@ -390,7 +425,7 @@ impl Right {
         self
     }
 
-    pub(crate) fn regranted(mut self, expires_at: Option<Timestamp>, issuer: Issuer) -> Self {
+    pub(crate) fn regranted(mut self, expires_at: Option<Timestamp>, issuer: PersonName) -> Self {
         self.term = expires_at.map(|end| Term {
             end,
             ended_at: None,
@@ -402,47 +437,27 @@ impl Right {
 
     pub(crate) fn encode_body(&self) -> Vec<u8> {
         let mut body = Vec::with_capacity(32);
-        body.push(self.capability.as_byte());
+        self.name.encode_into(&mut body);
         self.label.encode_into(&mut body);
         put_moment(&mut body, self.expires_at());
-        match &self.issuer {
-            Issuer::Default => body.push(1),
-            Issuer::Person(person) => {
-                body.push(2);
-                person.label().encode_into(&mut body);
-            }
-        }
+        self.issuer.label().encode_into(&mut body);
         put_moment(&mut body, self.withdrawn_at);
         put_moment(&mut body, self.ended_at());
         body
     }
 
-    /// Refusing a capability this build does not know: the record reads exactly the shape it
-    /// writes.
+    /// The record reads exactly the shape it writes: a right name, the pair's label, the term,
+    /// the person who granted it, and its withdrawal and ending moments.
     pub(crate) fn decode_body(body: &[u8]) -> Result<Self, String> {
-        let (capability, rest) = body
-            .split_first()
-            .ok_or_else(|| "names no capability".to_owned())?;
+        let (name, rest) = RightName::decode_from(body)?;
         let (label, rest) = Label::decode_from(rest)?;
         let (expires_at, rest) = take_moment(rest)?;
-        let (&kind, rest) = rest
-            .split_first()
-            .ok_or_else(|| "names no issuer".to_owned())?;
-        let (issuer, rest) = match kind {
-            1 => (Issuer::Default, rest),
-            2 => {
-                let (name, rest) = Label::decode_from(rest)?;
-                (Issuer::Person(PersonName::from_label(name)), rest)
-            }
-            other => return Err(format!("has issuer kind {other}")),
-        };
+        let (issuer, rest) = Label::decode_from(rest)?;
         let (withdrawn_at, rest) = take_moment(rest)?;
         let (ended_at, rest) = take_moment(rest)?;
         if !rest.is_empty() {
             return Err("has bytes after the right".to_owned());
         }
-        let capability = Capability::from_byte(*capability)
-            .ok_or_else(|| "names a capability this build does not know".to_owned())?;
         let term = match expires_at {
             Some(end) => Some(Term { end, ended_at }),
             None if ended_at.is_none() => None,
@@ -450,9 +465,9 @@ impl Right {
         };
         Ok(Self {
             label,
-            capability,
+            name,
             term,
-            issuer,
+            issuer: PersonName::from_label(issuer),
             withdrawn_at,
         })
     }

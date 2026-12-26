@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use mahbot_peers::peer::{Capability, Label, Opening, Outcome, Pair, Recovery, Refusal, Retry};
+use mahbot_peers::peer::{Label, Opening, Outcome, Pair, Recovery, Refusal, Retry};
 
 use crate::clock::block_on;
 use crate::messages::NOW;
@@ -64,7 +64,7 @@ pub(crate) fn a_cadence_fault_does_not_stop_another_peer() -> Result<(), String>
             .rights()?
             .grant(
                 &pair,
-                Capability::WORK,
+                crate::rights::work(),
                 person_name("egor")?,
                 Some(Duration::from_secs(1)),
             )
@@ -87,7 +87,7 @@ pub(crate) fn a_cadence_fault_does_not_stop_another_peer() -> Result<(), String>
             .rights(&pair)
             .str_err()?
             .into_iter()
-            .any(|right| right.capability() == Capability::WORK && right.ended_at().is_some());
+            .any(|right| right.name() == &crate::rights::work() && right.ended_at().is_some());
         if !ended {
             return Err("one peer's unreadable record stopped another peer's expiry".to_owned());
         }

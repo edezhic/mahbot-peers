@@ -13,11 +13,10 @@ use mahbot_peers::internals::peer::pair::{
 };
 use mahbot_peers::internals::peer::presence::{coordination_generation, route as route_push};
 use mahbot_peers::internals::peer::{
-    COMPARISON_SYMBOLS, Capability, Confirmation, ConnectFailure, Label, Limits, LimitsError,
-    MAX_LABEL_BYTES, MAX_PUSH_SENDERS, MAX_STRANGER_HELD, NotTrustedCause, PROTOCOL_VERSION, Pair,
-    Person, PersonName, Presence, RecordError, RecordMalformed, RecordStore, Recovery, Retry,
-    SENDER_PUSH_BURST, STRANGER_PUSH_BURST, StopCause, Timestamp, coordination_payload,
-    held_candidates,
+    COMPARISON_SYMBOLS, Confirmation, ConnectFailure, Label, Limits, LimitsError, MAX_PUSH_SENDERS,
+    MAX_RIGHT_NAME_BYTES, MAX_STRANGER_HELD, NotTrustedCause, PROTOCOL_VERSION, Pair, Person,
+    Presence, RecordError, RecordMalformed, RecordStore, Recovery, Retry, SENDER_PUSH_BURST,
+    STRANGER_PUSH_BURST, StopCause, Timestamp, coordination_payload, held_candidates,
 };
 use mahbot_peers::peer::Refusal;
 
@@ -38,10 +37,6 @@ use super::support::{
 };
 
 pub(super) use crate::messages::NOW;
-
-fn write_grants(_: &PeerId) -> Option<Capability> {
-    Some(Capability::WRITE)
-}
 
 /// Small enough that the session's own keep-alive runs between the steps.
 const STEP: Duration = Duration::from_secs(5);
@@ -204,7 +199,6 @@ pub(super) async fn pair_together(
                 &left_store,
                 &moment,
                 left_person,
-                write_grants,
             ),
             pair::run(
                 right_presence,
@@ -213,7 +207,6 @@ pub(super) async fn pair_together(
                 &right_store,
                 &moment,
                 right_person,
-                write_grants,
             ),
         )
     })
@@ -254,7 +247,6 @@ pub(super) async fn run_one(
             &store,
             &moment,
             Shown::accepting(),
-            write_grants,
         ),
     )
     .await
@@ -1196,19 +1188,37 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 |reason| matches!(reason, RecordMalformed::Field { tag: 0x05, .. }),
             ),
             (
-                "a withdrawal beside a default",
+                "a retired default field",
                 {
                     record_of(&[
                         (0x01, peer.as_bytes()),
                         (0x02, &NOW.unix_seconds().to_be_bytes()),
                         (0x03, &[0]),
                         (0x0e, machine.identity.public_key().as_bytes()),
-                        (0x05, &NOW.unix_seconds().to_be_bytes()),
-                        (0x0a, &NOW.unix_seconds().to_be_bytes()),
                         (0x08, &[0; 10]),
                     ])
                 },
-                |reason| matches!(reason, RecordMalformed::Field { tag: 0x05, .. }),
+                |reason| matches!(reason, RecordMalformed::Field { tag: 0x08, .. }),
+            ),
+            (
+                "an old-shape capability-byte right",
+                {
+                    let mut right = vec![1u8];
+                    right.extend_from_slice(&5u16.to_be_bytes());
+                    right.extend_from_slice(b"admin");
+                    right.push(0);
+                    right.push(1);
+                    right.push(0);
+                    right.push(0);
+                    record_of(&[
+                        (0x01, peer.as_bytes()),
+                        (0x02, &NOW.unix_seconds().to_be_bytes()),
+                        (0x03, &[0]),
+                        (0x0e, machine.identity.public_key().as_bytes()),
+                        (0x09, right.as_slice()),
+                    ])
+                },
+                |reason| matches!(reason, RecordMalformed::Field { tag: 0x09, .. }),
             ),
             (
                 "a withdrawal beside a right",
@@ -1221,10 +1231,31 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                     record_field(&mut bytes, 0x0e, machine.identity.public_key().as_bytes());
                     record_field(&mut bytes, 0x05, &NOW.unix_seconds().to_be_bytes());
                     record_field(&mut bytes, 0x0a, &NOW.unix_seconds().to_be_bytes());
-                    let mut right = vec![1];
-                    right.extend_from_slice(&5u16.to_be_bytes());
-                    right.extend_from_slice(b"admin");
-                    right.extend_from_slice(&[0, 1, 0, 0]);
+                    let mut right = Vec::new();
+                    let name = b"work on me";
+                    right.extend_from_slice(
+                        &u16::try_from(name.len())
+                            .expect("a name fits")
+                            .to_be_bytes(),
+                    );
+                    right.extend_from_slice(name);
+                    let label = b"admin";
+                    right.extend_from_slice(
+                        &u16::try_from(label.len())
+                            .expect("a label fits")
+                            .to_be_bytes(),
+                    );
+                    right.extend_from_slice(label);
+                    right.push(0);
+                    let issuer = b"egor";
+                    right.extend_from_slice(
+                        &u16::try_from(issuer.len())
+                            .expect("a name fits")
+                            .to_be_bytes(),
+                    );
+                    right.extend_from_slice(issuer);
+                    right.push(0);
+                    right.push(0);
                     record_field(&mut bytes, 0x09, &right);
                     bytes
                 },
@@ -1865,7 +1896,6 @@ pub(crate) fn pairing_closes_after_three_rejections() -> Result<(), String> {
             &left_store,
             &*moment,
             Shown::accepting(),
-            write_grants,
         )
         .await
         {
@@ -1909,6 +1939,7 @@ pub(crate) fn pairing_closes_after_three_rejections() -> Result<(), String> {
         drop(managed);
         mahbot_peers::internals::peer::rights::new(
             left_store.clone(),
+            crate::rights::standard(),
             crate::messages::layer_moment(left.clock.clone()),
         )
         .clear_attempt_lock(&right.fingerprint(), person("egor")?)
@@ -2236,7 +2267,6 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
             &left_store,
             &moment,
             left_person,
-            write_grants,
         ));
         let mut right_pair = Box::pin(pair::run(
             &right_presence,
@@ -2245,7 +2275,6 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
             &right_store,
             &moment,
             right_person,
-            write_grants,
         ));
         within(&sim, PAIRING_BUDGET, async {
             tokio::select! {
@@ -2339,7 +2368,6 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
             &responder_store,
             &moment,
             Shown::accepting(),
-            write_grants,
         ));
         within(&sim, Duration::from_secs(60), async {
             tokio::select! {
@@ -2441,7 +2469,6 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
                 &left_store,
                 &moment,
                 left_person,
-                write_grants,
             ));
             let mut right_pair = Box::pin(pair::run(
                 &right_presence,
@@ -2450,7 +2477,6 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
                 &right_store,
                 &moment,
                 Shown::accepting(),
-                write_grants,
             ));
             let right_outcome = within(&sim, PAIRING_BUDGET, async {
                 tokio::select! {
@@ -2541,7 +2567,7 @@ pub(crate) fn peer_record_refuses_an_oversized_write() -> Result<(), String> {
             .map_err(io_error)?;
         let cap = usize::try_from(mahbot_peers::internals::peer::MAX_RECORD_BYTES)
             .expect("the cap fits usize");
-        pad_with_defaults(&mut bytes, cap - 6)?;
+        pad_with_rights(&mut bytes, cap - 6)?;
         machine
             .storage()
             .write_record(&peer.fingerprint(), &bytes)
@@ -2574,15 +2600,26 @@ pub(crate) fn peer_record_refuses_an_oversized_write() -> Result<(), String> {
     })
 }
 
-/// A record refuses a repeated label, so every marker names a distinct one.
-fn pad_with_defaults(bytes: &mut Vec<u8>, room: usize) -> Result<(), String> {
+/// A record refuses a repeated right name, so every marker names a distinct one.
+fn pad_with_rights(bytes: &mut Vec<u8>, room: usize) -> Result<(), String> {
     let mut index = 0u32;
     while bytes.len() < room {
-        // `[tag][len u16]`, the label's own `[len u16]`, and the marker's moment.
-        let width = (room - bytes.len()).saturating_sub(13).min(MAX_LABEL_BYTES);
-        if width == 0 {
-            return Err("the record cannot be padded to the cap with markers".to_owned());
+        let left = room - bytes.len();
+        if left < 19 {
+            return Err(format!(
+                "{left} bytes remain before the padding room and no right row fits"
+            ));
         }
+        // `[tag][len u16]`, the right name, its label, three moments and its issuer: 18 + width.
+        // Keep the remainder either zero or large enough for another row, so the loop lands on
+        // `room` exactly.
+        let width = if left <= 82 {
+            left - 18
+        } else if left - 82 >= 19 {
+            MAX_RIGHT_NAME_BYTES
+        } else {
+            left - 18 - 19
+        };
         let name = {
             let digits = index.to_string();
             if digits.len() < width {
@@ -2596,17 +2633,23 @@ fn pad_with_defaults(bytes: &mut Vec<u8>, room: usize) -> Result<(), String> {
             }
         };
         if name.len() != width {
-            return Err("the padding's label did not fit its width".to_owned());
+            return Err("the padding's right name did not fit its width".to_owned());
         }
-        let mut body = Vec::with_capacity(width + 10);
+        let mut body = Vec::with_capacity(width + 15);
         body.extend_from_slice(
             &u16::try_from(width)
-                .map_err(|_| "a label is at most 128 bytes".to_owned())?
+                .map_err(|_| "a right name is at most 64 bytes".to_owned())?
                 .to_be_bytes(),
         );
         body.extend_from_slice(name.as_bytes());
-        body.extend_from_slice(&NOW.unix_seconds().to_be_bytes());
-        record_field(bytes, 0x08, &body);
+        body.extend_from_slice(&3u16.to_be_bytes());
+        body.extend_from_slice(b"pad");
+        body.push(0);
+        body.extend_from_slice(&3u16.to_be_bytes());
+        body.extend_from_slice(b"pad");
+        body.push(0);
+        body.push(0);
+        record_field(bytes, 0x09, &body);
         index += 1;
     }
     Ok(())
@@ -3029,7 +3072,6 @@ pub(crate) fn a_replayed_opening_does_not_end_the_responders_wait() -> Result<()
                         &waiter_store,
                         &moment,
                         Shown::accepting(),
-                        write_grants,
                     ),
                     async {
                         while sim.clock().elapsed() < start + Duration::from_secs(200) {
@@ -3085,117 +3127,74 @@ pub(crate) fn a_replayed_opening_does_not_end_the_responders_wait() -> Result<()
     })
 }
 
-/// The confirmation names the other machine's fingerprint and what accepting grants on this machine.
+/// The confirmation names the other machine's fingerprint and promises no grant: accepting grants
+/// nothing.
 pub(crate) fn the_confirmation_names_the_asker_and_its_grant() -> Result<(), String> {
     block_on(async {
-        let scenarios = [
-            (
-                Some(pairing::binding("left")?),
-                Some(pairing::binding("right")?),
-                true,
-            ),
-            (None, Some(pairing::binding("right")?), true),
-            (
-                Some(pairing::binding("left")?),
-                Some(pairing::binding("right")?),
-                false,
-            ),
-        ];
-        for (left_binding, right_binding, deliveries) in scenarios {
-            let scaffold = pairing::scaffold()?;
-            let left_supplies = if deliveries {
-                Supplies::default()
-            } else {
-                Supplies {
-                    deliveries: None,
-                    ..Supplies::default()
-                }
-            };
-            let (left_runner, right_runner) = pairing::runners(
-                &scaffold,
-                left_supplies,
-                Supplies::default(),
-                left_binding.clone(),
-                right_binding.clone(),
-            )?;
-            pairing::registered(&scaffold.sim, &left_runner, &right_runner).await?;
-            let left_shown = Shown::accepting();
-            let right_shown = Shown::accepting();
-            let left_capture = left_shown.clone();
-            let right_capture = right_shown.clone();
-            pairing::ceremony(
-                &scaffold.sim,
-                &left_runner,
-                &right_runner,
-                &scaffold.right,
-                left_shown,
-                right_shown,
-            )
-            .await?;
-            let left = left_capture
-                .confirmations()
-                .pop()
-                .ok_or("the initiator saw no confirmation")?;
-            let right = right_capture
-                .confirmations()
-                .pop()
-                .ok_or("the responder saw no confirmation")?;
-            if left.other() != scaffold.right.fingerprint()
-                || right.other() != scaffold.left.fingerprint()
-            {
-                return Err(format!(
-                    "the confirmation named {} and {}, not the other machine",
-                    left.other(),
-                    right.other()
-                ));
-            }
-            let left_expected = (deliveries && left_binding.is_some()).then_some(Capability::WRITE);
-            let right_expected = right_binding.is_some().then_some(Capability::WRITE);
-            if left.grants() != left_expected || right.grants() != right_expected {
-                return Err(format!(
-                    "accepting grants read {:?} and {:?}, not {left_expected:?} and \
-                     {right_expected:?}",
-                    left.grants(),
-                    right.grants()
-                ));
-            }
-            let shown = left.to_string();
-            if !shown.contains(&scaffold.right.fingerprint().to_string())
-                || !shown.contains("pairing with")
-            {
-                return Err(format!(
-                    "the initiator's confirmation does not name the other machine: {shown}"
-                ));
-            }
-            let right_shown = right.to_string();
-            if !right_shown.contains(&scaffold.left.fingerprint().to_string())
-                || !right_shown.contains("asking")
-            {
-                return Err(format!(
-                    "the responder's confirmation does not name the asker: {right_shown}"
-                ));
-            }
-            match left_expected {
-                Some(capability) => {
-                    if !shown.contains(&capability.to_string()) || !shown.contains("no other right")
-                    {
-                        return Err(format!(
-                            "the confirmation does not say what accepting grants: {shown}"
-                        ));
-                    }
-                }
-                None => {
-                    if !shown.contains("grants nothing") || !shown.contains("no other right") {
-                        return Err(format!(
-                            "the confirmation does not say accepting grants nothing: {shown}"
-                        ));
-                    }
-                }
-            }
+        let scaffold = pairing::scaffold()?;
+        let (left_runner, right_runner) = pairing::runners(
+            &scaffold,
+            Supplies::default(),
+            Supplies::default(),
+            Some(pairing::binding("left")?),
+            Some(pairing::binding("right")?),
+        )?;
+        pairing::registered(&scaffold.sim, &left_runner, &right_runner).await?;
+        let left_shown = Shown::accepting();
+        let right_shown = Shown::accepting();
+        let left_capture = left_shown.clone();
+        let right_capture = right_shown.clone();
+        pairing::ceremony(
+            &scaffold.sim,
+            &left_runner,
+            &right_runner,
+            &scaffold.right,
+            left_shown,
+            right_shown,
+        )
+        .await?;
+        let left = left_capture
+            .confirmations()
+            .pop()
+            .ok_or("the initiator saw no confirmation")?;
+        let right = right_capture
+            .confirmations()
+            .pop()
+            .ok_or("the responder saw no confirmation")?;
+        if left.other() != scaffold.right.fingerprint()
+            || right.other() != scaffold.left.fingerprint()
+        {
+            return Err(format!(
+                "the confirmation named {} and {}, not the other machine",
+                left.other(),
+                right.other()
+            ));
+        }
+        let shown = left.to_string();
+        if !shown.contains(&scaffold.right.fingerprint().to_string())
+            || !shown.contains("pairing with")
+        {
+            return Err(format!(
+                "the initiator's confirmation does not name the other machine: {shown}"
+            ));
+        }
+        let right_shown = right.to_string();
+        if !right_shown.contains(&scaffold.left.fingerprint().to_string())
+            || !right_shown.contains("asking")
+        {
+            return Err(format!(
+                "the responder's confirmation does not name the asker: {right_shown}"
+            ));
+        }
+        if shown.contains("grant") || right_shown.contains("grant") {
+            return Err(format!(
+                "a confirmation mentions a grant though accepting grants nothing: {shown} \
+                 / {right_shown}"
+            ));
         }
 
-        // An existing binding and a withdrawn write mean accepting changes no right: the
-        // confirmation must not promise a grant the bind will skip.
+        // An existing binding means accepting changes no right, and the library grants nothing
+        // by itself: the pair is still rightless after the ceremony.
         let scaffold = pairing::scaffold()?;
         let left_binding = pairing::binding("left")?;
         let (left_runner, right_runner) = pairing::runners(
@@ -3214,11 +3213,6 @@ pub(crate) fn the_confirmation_names_the_asker_and_its_grant() -> Result<(), Str
             .bind(&right_id, left_binding)
             .str_err()?;
         let pair = Pair::new(right_id, &Label::new("left").str_err()?);
-        left_runner
-            .machine
-            .rights()
-            .withdraw(&pair, Capability::WRITE, PersonName::new("egor").str_err()?)
-            .str_err()?;
         let left_shown = Shown::accepting();
         let left_capture = left_shown.clone();
         pairing::ceremony(
@@ -3234,10 +3228,16 @@ pub(crate) fn the_confirmation_names_the_asker_and_its_grant() -> Result<(), Str
             .confirmations()
             .pop()
             .ok_or("the initiator saw no confirmation")?;
-        if left.grants().is_some() {
+        if left.to_string().contains("grant") {
             return Err(format!(
-                "the confirmation promised {:?} though accepting grants nothing",
-                left.grants()
+                "the confirmation promised a grant though accepting grants nothing: {left}"
+            ));
+        }
+        let on_file = left_runner.machine.rights().rights(&pair).str_err()?;
+        if !on_file.is_empty() {
+            return Err(format!(
+                "accepting a ceremony issued {} rights, not none",
+                on_file.len()
             ));
         }
         Ok(())
@@ -3316,7 +3316,6 @@ pub(crate) fn a_flight_this_build_cannot_parse_is_not_an_opening() -> Result<(),
                 &store,
                 &moment,
                 Shown::accepting(),
-                write_grants,
             ),
         )
         .await?;

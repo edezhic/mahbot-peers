@@ -17,9 +17,9 @@ use mahbot_peers::internals::peer::{
 };
 use mahbot_peers::internals::tls::PeerPolicy;
 use mahbot_peers::peer::{
-    ActionAnswer, ActionId, Capability, Folder, FolderError, FolderName, FolderPath, Label,
+    ActionAnswer, ActionId, Folder, FolderError, FolderName, FolderPath, Label,
     MAX_IN_FLIGHT_BYTES, MIN_THROTTLE_WAIT, Pair, PersonName, Recovery as StateRecovery, Refusal,
-    StreamHandler, TunnelReason,
+    RightName, StreamHandler, TunnelReason,
 };
 use quinn::Connection;
 
@@ -1547,8 +1547,8 @@ pub(crate) fn a_floor_holds_over_the_tunnel() -> Result<(), String> {
         let scaffold = pairing::scaffold()?;
         let words = "the host does not take messages";
         let floor: Arc<dyn mahbot_peers::peer::Floor> =
-            Arc::new(|_pair: &Pair, capability: Capability| {
-                (capability == Capability::WRITE).then(|| words.to_owned())
+            Arc::new(|_pair: &Pair, right: &RightName| {
+                (right == &crate::rights::write()).then(|| words.to_owned())
             });
         let delivered = Collected::new();
         let (left_runner, right_runner) = pairing::runners(
@@ -1572,6 +1572,20 @@ pub(crate) fn a_floor_holds_over_the_tunnel() -> Result<(), String> {
             .link()
             .blocks(scaffold.right.addr(), scaffold.left.addr());
         pairing::joined_over(&scaffold, &left_runner, &right_runner, Route::Beacon).await?;
+        let pair = Pair::new(
+            scaffold.left.fingerprint(),
+            &Label::new(RIGHT_LABEL).str_err()?,
+        );
+        right_runner
+            .machine
+            .rights()
+            .grant(
+                &pair,
+                crate::rights::write(),
+                PersonName::new("egor").str_err()?,
+                None,
+            )
+            .str_err()?;
         let captured = Captured::default();
         let _guard = tracing::subscriber::set_default(captured.clone());
         left_runner
@@ -1606,7 +1620,7 @@ pub(crate) fn a_floor_holds_over_the_tunnel() -> Result<(), String> {
         let floors = named(&events, "refused");
         if !floors
             .iter()
-            .any(|fields| fields.contains("capability=write") && fields.contains(&expected))
+            .any(|fields| fields.contains("right=write") && fields.contains(&expected))
         {
             return Err(format!(
                 "the receiver's refusal event did not name the host's own floor wording: {floors:?}"
@@ -1623,11 +1637,16 @@ pub(crate) fn carries_everything() -> Result<(), String> {
         let deliveries = Collected::new();
         let right_folder = MemoryFolder::new();
         let folder = FolderName::new("shared").str_err()?;
-        let left = Supplies::default();
+        let stream_rights = || crate::rights::with_open_stream(crate::rights::put_files());
+        let left = Supplies {
+            rights: Some(stream_rights()),
+            ..Supplies::default()
+        };
         let right = Supplies {
             deliveries: Some(deliveries.clone()),
             streams: Some(Arc::clone(&streams) as Arc<dyn StreamHandler>),
             folders: vec![(folder.clone(), Arc::clone(&right_folder) as Arc<dyn Folder>)],
+            rights: Some(stream_rights()),
             ..Supplies::default()
         };
         let (left_runner, right_runner) = pairing::runners(
@@ -1652,15 +1671,16 @@ pub(crate) fn carries_everything() -> Result<(), String> {
             &Label::new(RIGHT_LABEL).str_err()?,
         );
         let person = PersonName::new("egor").str_err()?;
-        for capability in [
-            Capability::WORK,
-            Capability::PUT_FILES,
-            Capability::TAKE_FILES,
+        for right in [
+            crate::rights::write(),
+            crate::rights::work(),
+            crate::rights::put_files(),
+            crate::rights::take_files(),
         ] {
             right_runner
                 .machine
                 .rights()
-                .grant(&pair, capability, person.clone(), None)
+                .grant(&pair, right, person.clone(), None)
                 .str_err()?;
         }
         let body = b"carried by the beacon";
@@ -1740,9 +1760,7 @@ pub(crate) fn carries_everything() -> Result<(), String> {
         let opened = within(
             &scaffold.sim,
             SEAM_BUDGET,
-            left_runner
-                .machine
-                .stream(&scaffold.right.fingerprint(), Capability::PUT_FILES),
+            left_runner.machine.stream(&scaffold.right.fingerprint()),
         )
         .await?
         .str_err()?;

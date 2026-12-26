@@ -5,19 +5,27 @@
 
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{
-    Acceptance, Capability, Deliveries, Delivery, Label, Outcome, PairedPeer, PeerState, Recovery,
-    Refusal, Registration, Right, Rights, Route, Standing,
+    Acceptance, Deliveries, Delivery, HeldStatus, Label, Outcome, PairedPeer, PeerState, Recovery,
+    Refusal, Registration, Right, RightName, Rights, Route, Standing,
 };
 
-const CAPABILITIES: &str = "write, take-files, work, put-files";
+/// The right names this client declares and `client_rights` maps operations to.
+pub const RIGHT_WRITE: &str = "write";
+pub const RIGHT_TAKE_FILES: &str = "take-files";
+pub const RIGHT_WORK: &str = "work";
+pub const RIGHT_PUT_FILES: &str = "put-files";
+
+fn rights_list() -> String {
+    [RIGHT_WRITE, RIGHT_TAKE_FILES, RIGHT_WORK, RIGHT_PUT_FILES].join(", ")
+}
 
 pub enum Command {
     Help,
     Pair(Fingerprint),
     Wait,
     Send(Fingerprint, String),
-    Grant(Fingerprint, Capability),
-    Withdraw(Fingerprint, Capability),
+    Grant(Fingerprint, RightName),
+    Withdraw(Fingerprint, RightName),
     Clear(Fingerprint),
     Reconnect,
     Peers,
@@ -48,11 +56,11 @@ pub fn parse(line: &str) -> Result<Option<Command>, String> {
         }
         "grant" => {
             let (peer, rest) = split_fingerprint(verb, rest)?;
-            Command::Grant(peer, capability(verb, rest)?)
+            Command::Grant(peer, right_name(verb, rest)?)
         }
         "withdraw" => {
             let (peer, rest) = split_fingerprint(verb, rest)?;
-            Command::Withdraw(peer, capability(verb, rest)?)
+            Command::Withdraw(peer, right_name(verb, rest)?)
         }
         "clear" => Command::Clear(fingerprint(verb, rest)?),
         "reconnect" => {
@@ -83,14 +91,15 @@ help                                  show this list
 pair <FINGERPRINT>                    start a pairing with that machine
 wait                                  answer a pairing another machine starts, for five minutes
 send <FINGERPRINT> <TEXT>             queue a text message
-grant <FINGERPRINT> <CAPABILITY>      grant a capability to that machine
-withdraw <FINGERPRINT> <CAPABILITY>   withdraw a capability from that machine
+grant <FINGERPRINT> <RIGHT>           grant a right to that machine
+withdraw <FINGERPRINT> <RIGHT>        withdraw a right from that machine
 clear <FINGERPRINT>                   clear the pairing attempt lock and its failures
 reconnect                             report a network change: end every live connection and dial again
 peers                                 print every peer and every right still held
 quit                                  leave
-capabilities this client can grant: write
-"
+rights this client declares: {}
+",
+        rights_list()
     );
 }
 
@@ -135,19 +144,11 @@ fn split_fingerprint<'a>(verb: &str, rest: &'a str) -> Result<(Fingerprint, &'a 
     Ok((read_fingerprint(verb, word)?, rest))
 }
 
-fn capability(verb: &str, rest: &str) -> Result<Capability, String> {
+fn right_name(verb: &str, rest: &str) -> Result<RightName, String> {
     let (word, rest) = take_word(rest)
-        .ok_or_else(|| format!("`{verb}` needs a capability, one of {CAPABILITIES}"))?;
+        .ok_or_else(|| format!("`{verb}` needs a right name, one of {}", rights_list()))?;
     nothing_more(verb, rest)?;
-    match word {
-        "write" => Ok(Capability::WRITE),
-        "take-files" => Ok(Capability::TAKE_FILES),
-        "work" => Ok(Capability::WORK),
-        "put-files" => Ok(Capability::PUT_FILES),
-        other => Err(format!(
-            "`{other}` is not a capability: one of {CAPABILITIES}"
-        )),
-    }
+    RightName::new(word).map_err(|error| format!("`{word}` is not a right name: {error}"))
 }
 
 /// Every character that could break or reorder the line, or reach the terminal as a control
@@ -196,7 +197,7 @@ fn message_line(sender: &Fingerprint, body: &[u8]) -> String {
 pub fn outcome(outcome: &Outcome) -> String {
     match outcome {
         Outcome::Paired { peer, .. } => {
-            format!("paired with {peer}: the message right is granted, the file right is not")
+            format!("paired with {peer}: the symbols matched; this client grants its default right")
         }
         Outcome::AlreadyPaired { peer } => {
             format!("already paired with {peer}: nothing was compared")
@@ -256,15 +257,25 @@ fn label(label: Option<&Label>) -> String {
 }
 
 #[must_use]
-fn capabilities(rights: &[Right]) -> String {
+fn rights(rights: &[Right]) -> String {
     if rights.is_empty() {
         return "none".to_owned();
     }
     rights
         .iter()
-        .map(|right| right.capability().to_string())
+        .map(|right| right.name().to_string())
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+#[must_use]
+fn held_status(status: HeldStatus) -> &'static str {
+    match status {
+        HeldStatus::Live => "live",
+        HeldStatus::Withdrawn => "withdrawn",
+        HeldStatus::Ended => "ended",
+        _ => "a status this client does not know",
+    }
 }
 
 #[must_use]
@@ -288,10 +299,7 @@ pub fn peer_line(peer: &PairedPeer, state: Option<&PeerState>) -> String {
         route(state.and_then(|state| state.route)),
         recovery(state.map_or(&Recovery::Idle, |state| &state.recovery)),
         state.map_or(0, |state| state.waiting),
-        state.map_or_else(
-            || "none".to_owned(),
-            |state| capabilities(&state.live_rights)
-        ),
+        state.map_or_else(|| "none".to_owned(), |state| rights(&state.live_rights)),
     )
 }
 
@@ -323,10 +331,26 @@ pub fn peer_detail(
     }
     if let Some(state) = state {
         for right in &state.rights {
+            let record = rights.standing(right);
+            let live = state
+                .live_rights
+                .iter()
+                .any(|live| live.label() == right.label() && live.name() == right.name());
+            let status = if !rights.declares(right.name()) {
+                "not declared".to_owned()
+            } else if matches!(record, Standing::Live) && !live {
+                "not supplied".to_owned()
+            } else {
+                standing(record)
+            };
+            lines.push(format!("  right {status}: {}", right.name()));
+        }
+        for held in &state.held_rights {
             lines.push(format!(
-                "  right {}: {}",
-                standing(rights.standing(right)),
-                right.capability()
+                "  held {} (label \"{}\"): {}",
+                held_status(held.status),
+                held.label,
+                held.right
             ));
         }
         if let Some(last) = &state.last {

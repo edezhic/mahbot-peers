@@ -16,8 +16,8 @@ use mahbot_peers::internals::peer::{
     MAX_DURATION, MAX_EXCHANGE_BYTES, PROTOCOL_VERSION, TRUST_POLL,
 };
 use mahbot_peers::peer::{
-    ActionAnswer, ActionId, Binding, Capability, Deliveries, Executor, HeldRight, HeldStatus,
-    Label, Pair, PersonName,
+    ActionAnswer, ActionId, Binding, Deliveries, Executor, HeldRight, HeldStatus, Label, Pair,
+    PersonName, RightName,
 };
 
 use super::peer::Shown;
@@ -42,7 +42,7 @@ impl HeldPair {
     }
 
     /// As [`Self::paired`], with the left machine's own binding, or none for a machine that hosts
-    /// no label and issues no default until a claim arrives.
+    /// no label and grants no right of its own.
     async fn paired_with(
         left_clock: Option<MockClock>,
         left_binding: Option<Binding>,
@@ -107,6 +107,31 @@ impl HeldPair {
             Shown::accepting(),
         )
         .await?;
+        // The product grants the write right on each side that names a pair; the library grants
+        // nothing by itself.
+        let egor = person_name("egor")?;
+        if let Some(binding) = &left_binding {
+            left_runner
+                .machine
+                .rights()
+                .grant(
+                    &Pair::new(right.fingerprint(), binding.fact().label()),
+                    crate::rights::write(),
+                    egor.clone(),
+                    None,
+                )
+                .str_err()?;
+        }
+        right_runner
+            .machine
+            .rights()
+            .grant(
+                &Pair::new(left.fingerprint(), &Label::new(RIGHT_LABEL).str_err()?),
+                crate::rights::write(),
+                egor,
+                None,
+            )
+            .str_err()?;
         Ok(Self {
             sim,
             beacon,
@@ -142,14 +167,14 @@ impl HeldPair {
 
     fn grant_receiving(
         &self,
-        capability: Capability,
+        right: RightName,
         person: PersonName,
         term: Option<Duration>,
     ) -> Result<(), String> {
         self.right_runner
             .machine
             .rights()
-            .grant(&self.receiving_pair()?, capability, person, term)
+            .grant(&self.receiving_pair()?, right, person, term)
             .map(drop)
             .str_err()
     }
@@ -193,21 +218,27 @@ enum Side {
     Right,
 }
 
-fn entry<'a>(rows: &'a [HeldRight], label: &str, capability: Capability) -> Option<&'a HeldRight> {
+fn entry<'a>(rows: &'a [HeldRight], label: &str, right: RightName) -> Option<&'a HeldRight> {
     rows.iter()
-        .find(|row| row.label.as_str() == label && row.capability == capability)
+        .find(|row| row.label.as_str() == label && row.right == right)
 }
 
-fn live(rows: &[HeldRight], label: &str, capability: Capability) -> bool {
-    entry(rows, label, capability)
+fn live(rows: &[HeldRight], label: &str, right: RightName) -> bool {
+    entry(rows, label, right)
         .is_some_and(|row| row.status == HeldStatus::Live && row.remaining.is_none())
 }
 
-/// One projection's bytes: one live entry with its label.
-fn projection_bytes(capability: Capability, label: &str, remaining: u64) -> Vec<u8> {
+/// One projection's bytes: one live entry with its right name and label.
+fn projection_bytes(right: RightName, label: &str, remaining: u64) -> Vec<u8> {
     let mut bytes = Vec::new();
     bytes.push(1);
-    bytes.push(capability.as_byte());
+    let name = right.as_str().as_bytes();
+    bytes.extend_from_slice(
+        &u16::try_from(name.len())
+            .expect("a test right name fits a u16")
+            .to_be_bytes(),
+    );
+    bytes.extend_from_slice(name);
     bytes.push(1);
     bytes.extend_from_slice(&remaining.to_be_bytes());
     let raw = label.as_bytes();
@@ -247,7 +278,7 @@ fn answered_projection(answer: &[u8]) -> Result<&[u8], String> {
 
 #[derive(Debug)]
 struct DecodedEntry {
-    capability: Capability,
+    right: RightName,
     status: HeldStatus,
     remaining: Option<u64>,
     label: String,
@@ -259,11 +290,17 @@ fn decode_projection(bytes: &[u8]) -> Result<Vec<DecodedEntry>, String> {
     };
     let mut entries = Vec::with_capacity(usize::from(count));
     for _ in 0..count {
-        let Some((&capability, after)) = rest.split_first() else {
-            return Err("a projection entry has no capability".to_owned());
+        let Some((length, after)) = rest.split_first_chunk::<2>() else {
+            return Err("a projection entry has no right name length".to_owned());
         };
-        let capability = Capability::from_byte(capability)
-            .ok_or_else(|| format!("unknown capability byte {capability}"))?;
+        let length = usize::from(u16::from_be_bytes(*length));
+        let Some((name, after)) = after.split_at_checked(length) else {
+            return Err("a projection entry's right name runs past its end".to_owned());
+        };
+        let name = std::str::from_utf8(name)
+            .map_err(|_| "a projection entry's right name is not utf-8".to_owned())?;
+        let right = RightName::new(name)
+            .map_err(|error| format!("a projection entry's right name is invalid: {error}"))?;
         let Some((&status, after)) = after.split_first() else {
             return Err("a projection entry has no status".to_owned());
         };
@@ -288,7 +325,7 @@ fn decode_projection(bytes: &[u8]) -> Result<Vec<DecodedEntry>, String> {
         let label = String::from_utf8(label.to_vec())
             .map_err(|_| "a projection entry's label is not utf-8".to_owned())?;
         entries.push(DecodedEntry {
-            capability,
+            right,
             status,
             remaining,
             label,
@@ -307,15 +344,15 @@ fn decode_projection(bytes: &[u8]) -> Result<Vec<DecodedEntry>, String> {
 fn decoded_entry<'a>(
     entries: &'a [DecodedEntry],
     label: &str,
-    capability: Capability,
+    right: RightName,
 ) -> Option<&'a DecodedEntry> {
     entries
         .iter()
-        .find(|entry| entry.label == label && entry.capability == capability)
+        .find(|entry| entry.label == label && entry.right == right)
 }
 
-fn decoded_live(entries: &[DecodedEntry], label: &str, capability: Capability) -> bool {
-    decoded_entry(entries, label, capability)
+fn decoded_live(entries: &[DecodedEntry], label: &str, right: RightName) -> bool {
+    decoded_entry(entries, label, right)
         .is_some_and(|entry| entry.status == HeldStatus::Live && entry.remaining.is_none())
 }
 
@@ -372,17 +409,17 @@ pub(crate) fn the_projection_is_exchanged_on_connect() -> Result<(), String> {
         pair.connected().await?;
         let left = pair
             .wait_held(Side::Left, "left sees right's grant", |rows| {
-                live(rows, RIGHT_LABEL, Capability::WRITE)
+                live(rows, RIGHT_LABEL, crate::rights::write())
             })
             .await?;
         let right = pair
             .wait_held(Side::Right, "right sees left's grant", |rows| {
-                live(rows, LEFT_LABEL, Capability::WRITE)
+                live(rows, LEFT_LABEL, crate::rights::write())
             })
             .await?;
         if left.len() != 1 || right.len() != 1 {
             return Err(format!(
-                "the exchange carried {} entries to the left and {} to the right, not one default each",
+                "the exchange carried {} entries to the left and {} to the right, not one write right each",
                 left.len(),
                 right.len()
             ));
@@ -392,7 +429,7 @@ pub(crate) fn the_projection_is_exchanged_on_connect() -> Result<(), String> {
         // the exchange: the raw peer reads the machine's own frame and offers a projection of its
         // own in the same frame.
         let wire = HeldPair::paired(None).await?;
-        let offered = projection_bytes(Capability::WORK, RIGHT_LABEL, u64::MAX);
+        let offered = projection_bytes(crate::rights::work(), RIGHT_LABEL, u64::MAX);
         let (endpoint, connection, answer) = within(
             &wire.sim,
             SEAM_BUDGET,
@@ -405,7 +442,7 @@ pub(crate) fn the_projection_is_exchanged_on_connect() -> Result<(), String> {
             ),
         )
         .await??;
-        let expected = projection_bytes(Capability::WRITE, LEFT_LABEL, 0);
+        let expected = projection_bytes(crate::rights::write(), LEFT_LABEL, 0);
         let carried = answered_projection(&answer)?;
         if carried != expected.as_slice() {
             return Err(format!(
@@ -419,7 +456,7 @@ pub(crate) fn the_projection_is_exchanged_on_connect() -> Result<(), String> {
                 "the exchange installs the peer's projection",
                 |rows| {
                     rows.len() == 1
-                        && entry(rows, RIGHT_LABEL, Capability::WORK).is_some_and(|row| {
+                        && entry(rows, RIGHT_LABEL, crate::rights::work()).is_some_and(|row| {
                             row.status == HeldStatus::Live
                                 && row
                                     .remaining
@@ -437,7 +474,7 @@ pub(crate) fn the_projection_is_exchanged_on_connect() -> Result<(), String> {
         wire.left_runner.run_peer(&wire.right)?;
         raw_push(
             &connection,
-            projection_bytes(Capability::WORK, RIGHT_LABEL, 0),
+            projection_bytes(crate::rights::work(), RIGHT_LABEL, 0),
         )
         .await?;
         wire.wait_held(
@@ -445,7 +482,7 @@ pub(crate) fn the_projection_is_exchanged_on_connect() -> Result<(), String> {
             "a push replaces the exchange projection",
             |rows| {
                 rows.len() == 1
-                    && entry(rows, RIGHT_LABEL, Capability::WORK).is_some_and(|row| {
+                    && entry(rows, RIGHT_LABEL, crate::rights::work()).is_some_and(|row| {
                         row.status == HeldStatus::Live && row.remaining.is_none()
                     })
             },
@@ -453,7 +490,7 @@ pub(crate) fn the_projection_is_exchanged_on_connect() -> Result<(), String> {
         .await?;
         raw_push(
             &connection,
-            projection_bytes(Capability::WRITE, RIGHT_LABEL, 0),
+            projection_bytes(crate::rights::write(), RIGHT_LABEL, 0),
         )
         .await?;
         let latest = wire
@@ -462,8 +499,8 @@ pub(crate) fn the_projection_is_exchanged_on_connect() -> Result<(), String> {
                 "the latest push replaces the one before",
                 |rows| {
                     rows.len() == 1
-                        && live(rows, RIGHT_LABEL, Capability::WRITE)
-                        && entry(rows, RIGHT_LABEL, Capability::WORK).is_none()
+                        && live(rows, RIGHT_LABEL, crate::rights::write())
+                        && entry(rows, RIGHT_LABEL, crate::rights::work()).is_none()
                 },
             )
             .await?;
@@ -484,7 +521,7 @@ pub(crate) fn the_projection_is_exchanged_on_connect() -> Result<(), String> {
 /// A right granted while the accepting side is reading the peer's frame is carried in its answer.
 async fn exchange_snapshot_is_current_after_the_round_trip() -> Result<(), String> {
     let wire = HeldPair::paired(None).await?;
-    let offered = projection_bytes(Capability::TAKE_FILES, RIGHT_LABEL, 0);
+    let offered = projection_bytes(crate::rights::take_files(), RIGHT_LABEL, 0);
     let left_runner = Arc::clone(&wire.left_runner);
     let pair = wire.granting_pair(Side::Left)?;
     let egor = person_name("egor")?;
@@ -504,7 +541,7 @@ async fn exchange_snapshot_is_current_after_the_round_trip() -> Result<(), Strin
                 }
                 machine
                     .rights()
-                    .grant(&pair, Capability::WORK, egor, None)
+                    .grant(&pair, crate::rights::work(), egor, None)
                     .str_err()?;
                 Ok(())
             },
@@ -513,8 +550,8 @@ async fn exchange_snapshot_is_current_after_the_round_trip() -> Result<(), Strin
     .await??;
     let carried = answered_projection(&answer)?;
     let entries = decode_projection(carried)?;
-    if !decoded_live(&entries, LEFT_LABEL, Capability::WORK)
-        || !decoded_live(&entries, LEFT_LABEL, Capability::WRITE)
+    if !decoded_live(&entries, LEFT_LABEL, crate::rights::work())
+        || !decoded_live(&entries, LEFT_LABEL, crate::rights::write())
     {
         return Err(format!(
             "the accepting exchange frame carried {entries:?}, not the right granted while the \
@@ -575,7 +612,7 @@ async fn dialling_exchange_change_is_pushed() -> Result<(), String> {
         let frame = recv.read_to_end(MAX_EXCHANGE_BYTES).await.str_err()?;
         let carried = answered_projection(&frame)?;
         let before = decode_projection(carried)?;
-        if decoded_entry(&before, LEFT_LABEL, Capability::WORK).is_some() {
+        if decoded_entry(&before, LEFT_LABEL, crate::rights::work()).is_some() {
             return Err(
                 "the dialling exchange carried the right granted after it was written".to_owned(),
             );
@@ -583,7 +620,7 @@ async fn dialling_exchange_change_is_pushed() -> Result<(), String> {
         left_runner
             .machine
             .rights()
-            .grant(&pair, Capability::WORK, egor, None)
+            .grant(&pair, crate::rights::work(), egor, None)
             .str_err()?;
         let mut answer = vec![PROTOCOL_VERSION, 0, 0];
         answer.extend_from_slice(&[0u8; 1]);
@@ -597,8 +634,8 @@ async fn dialling_exchange_change_is_pushed() -> Result<(), String> {
         let _ = push_send.finish();
         let body = pushed_projection(&pushed)?;
         let entries = decode_projection(body)?;
-        if !decoded_live(&entries, LEFT_LABEL, Capability::WORK)
-            || !decoded_live(&entries, LEFT_LABEL, Capability::WRITE)
+        if !decoded_live(&entries, LEFT_LABEL, crate::rights::work())
+            || !decoded_live(&entries, LEFT_LABEL, crate::rights::write())
         {
             return Err(format!(
                 "the dialling machine pushed {entries:?}, not the right granted during the exchange"
@@ -611,8 +648,8 @@ async fn dialling_exchange_change_is_pushed() -> Result<(), String> {
     Ok(())
 }
 
-/// A machine with no binding issues its default only when the peer's claim arrives, after the
-/// exchange frame, so the adoption settlement pushes it.
+/// A machine with no binding gains its right only when the product grants after the peer's claim
+/// arrives, after the exchange frame, so the adoption settlement pushes it.
 async fn default_after_exchange_is_pushed() -> Result<(), String> {
     let pair = HeldPair::paired_with(None, None).await?;
     let record = pair
@@ -631,16 +668,43 @@ async fn default_after_exchange_is_pushed() -> Result<(), String> {
     pair.left_runner.run_peer(&pair.right)?;
     pair.right_runner.run_peer(&pair.left)?;
     pair.connected().await?;
+    // The product binds from the claim that arrived with the connection and grants write; the
+    // adoption settlement pushes the change made after the exchange frame.
+    let claim = poll_until(&pair.sim, SEAM_BUDGET, || {
+        Ok(pair
+            .left
+            .reopen_records()?
+            .reread(&pair.right.fingerprint())
+            .str_err()?
+            .and_then(|record| record.claim()))
+    })
+    .await?;
+    let label = claim.fact().label().clone();
+    pair.left_runner
+        .machine
+        .rights()
+        .bind(&pair.right.fingerprint(), Binding::new(label.clone()))
+        .str_err()?;
+    pair.left_runner
+        .machine
+        .rights()
+        .grant(
+            &Pair::new(pair.right.fingerprint(), &label),
+            crate::rights::write(),
+            person_name("egor")?,
+            None,
+        )
+        .str_err()?;
     let rows = pair
         .wait_held(
             Side::Right,
-            "the default issued after the exchange is pushed",
-            |rows| live(rows, RIGHT_LABEL, Capability::WRITE),
+            "the grant made after the exchange is pushed",
+            |rows| live(rows, RIGHT_LABEL, crate::rights::write()),
         )
         .await?;
     if rows.len() != 1 {
         return Err(format!(
-            "the right machine held {} entries, not the one default issued after the exchange",
+            "the right machine held {} entries, not the one write right the product granted after the exchange",
             rows.len()
         ));
     }
@@ -651,34 +715,34 @@ pub(crate) fn a_grant_and_a_withdrawal_are_pushed() -> Result<(), String> {
     block_on(async {
         let pair = HeldPair::start(None).await?;
         pair.connected().await?;
-        pair.wait_held(Side::Left, "the default arrives", |rows| {
-            live(rows, RIGHT_LABEL, Capability::WRITE)
+        pair.wait_held(Side::Left, "the product's write grant arrives", |rows| {
+            live(rows, RIGHT_LABEL, crate::rights::write())
         })
         .await?;
         let receiving = pair.receiving_pair()?;
         let egor = person_name("egor")?;
-        pair.grant_receiving(Capability::WORK, egor.clone(), None)?;
+        pair.grant_receiving(crate::rights::work(), egor.clone(), None)?;
         let granted = pair
             .wait_held(Side::Left, "the grant is pushed", |rows| {
-                live(rows, RIGHT_LABEL, Capability::WORK)
+                live(rows, RIGHT_LABEL, crate::rights::work())
             })
             .await?;
-        if !live(&granted, RIGHT_LABEL, Capability::WRITE) {
-            return Err("the pushed grant lost the default write".to_owned());
+        if !live(&granted, RIGHT_LABEL, crate::rights::write()) {
+            return Err("the pushed grant lost the write right".to_owned());
         }
         pair.right_runner
             .machine
             .rights()
-            .withdraw(&receiving, Capability::WORK, egor.clone())
+            .withdraw(&receiving, crate::rights::work(), egor.clone())
             .str_err()?;
         let withdrawn = pair
             .wait_held(Side::Left, "the withdrawal is pushed", |rows| {
-                entry(rows, RIGHT_LABEL, Capability::WORK)
+                entry(rows, RIGHT_LABEL, crate::rights::work())
                     .is_some_and(|row| row.status == HeldStatus::Withdrawn)
             })
             .await?;
-        if !live(&withdrawn, RIGHT_LABEL, Capability::WRITE) {
-            return Err("the pushed withdrawal lost the default write".to_owned());
+        if !live(&withdrawn, RIGHT_LABEL, crate::rights::write()) {
+            return Err("the pushed withdrawal lost the write right".to_owned());
         }
         // Withdrawing trust clears the record's rights, and the push itself must clear the far
         // side's projection while the connection is still live. The wait stays inside the
@@ -730,17 +794,17 @@ pub(crate) fn the_remaining_term_is_a_relative_wait() -> Result<(), String> {
         clock.advance(Duration::from_secs(2)).await;
         clock.advance(Duration::from_secs(120)).await;
         pair.grant_receiving(
-            Capability::WORK,
+            crate::rights::work(),
             person_name("egor")?,
             Some(Duration::from_secs(60)),
         )?;
         let granted = pair
             .wait_held(Side::Left, "the term arrives", |rows| {
-                entry(rows, RIGHT_LABEL, Capability::WORK)
+                entry(rows, RIGHT_LABEL, crate::rights::work())
                     .is_some_and(|row| row.status == HeldStatus::Live && row.remaining.is_some())
             })
             .await?;
-        let first = entry(&granted, RIGHT_LABEL, Capability::WORK)
+        let first = entry(&granted, RIGHT_LABEL, crate::rights::work())
             .and_then(|row| row.remaining)
             .ok_or("the granted term carried no remaining wait")?;
         if first != Duration::from_secs(60) {
@@ -750,7 +814,7 @@ pub(crate) fn the_remaining_term_is_a_relative_wait() -> Result<(), String> {
         }
         clock.advance(Duration::from_secs(20)).await;
         let later = pair.rows(Side::Left)?;
-        let second = entry(&later, RIGHT_LABEL, Capability::WORK)
+        let second = entry(&later, RIGHT_LABEL, crate::rights::work())
             .and_then(|row| row.remaining)
             .ok_or("the term lost its remaining wait as it counted down")?;
         if second != Duration::from_secs(40) {
@@ -760,7 +824,7 @@ pub(crate) fn the_remaining_term_is_a_relative_wait() -> Result<(), String> {
         }
         clock.advance(Duration::from_secs(45)).await;
         let ended = pair.rows(Side::Left)?;
-        let row = entry(&ended, RIGHT_LABEL, Capability::WORK)
+        let row = entry(&ended, RIGHT_LABEL, crate::rights::work())
             .ok_or("the ended term left the projection")?;
         if row.status != HeldStatus::Ended || row.remaining.is_some() {
             return Err(format!(
@@ -779,7 +843,7 @@ async fn countdown_does_not_push_on_an_unrelated_wake() -> Result<(), String> {
     let left_clock = MockClock::new();
     let pair = HeldPair::paired(Some(left_clock.clone())).await?;
     pair.grant_receiving(
-        Capability::WORK,
+        crate::rights::work(),
         person_name("egor")?,
         Some(Duration::from_secs(120)),
     )?;
@@ -791,7 +855,7 @@ async fn countdown_does_not_push_on_an_unrelated_wake() -> Result<(), String> {
         loop {
             left_clock.advance(Duration::from_secs(1)).await;
             let rows = pair.rows(Side::Left)?;
-            if entry(&rows, RIGHT_LABEL, Capability::WORK)
+            if entry(&rows, RIGHT_LABEL, crate::rights::work())
                 .is_some_and(|row| row.status == HeldStatus::Live && row.remaining.is_some())
             {
                 return Ok::<_, String>(rows);
@@ -800,7 +864,7 @@ async fn countdown_does_not_push_on_an_unrelated_wake() -> Result<(), String> {
         }
     })
     .await??;
-    let baseline = entry(&arrived, RIGHT_LABEL, Capability::WORK)
+    let baseline = entry(&arrived, RIGHT_LABEL, crate::rights::work())
         .and_then(|row| row.remaining)
         .ok_or("the term carried no remaining wait")?;
     // The granting machine's clock moves twenty seconds into the term while the left clock stays
@@ -813,8 +877,8 @@ async fn countdown_does_not_push_on_an_unrelated_wake() -> Result<(), String> {
         return Err("a countdown-only wake prepared a projection push".to_owned());
     }
     let rows = pair.rows(Side::Left)?;
-    let row =
-        entry(&rows, RIGHT_LABEL, Capability::WORK).ok_or("the live term left the projection")?;
+    let row = entry(&rows, RIGHT_LABEL, crate::rights::work())
+        .ok_or("the live term left the projection")?;
     if row.status != HeldStatus::Live || row.remaining != Some(baseline) {
         return Err(format!(
             "a countdown-only wake pushed the term as {:?} with {:?} remaining, not the \
@@ -829,15 +893,15 @@ pub(crate) fn a_reconnect_resynchronises() -> Result<(), String> {
     block_on(async {
         let pair = HeldPair::start(None).await?;
         pair.connected().await?;
-        pair.wait_held(Side::Left, "the default arrives", |rows| {
-            live(rows, RIGHT_LABEL, Capability::WRITE)
+        pair.wait_held(Side::Left, "the product's write grant arrives", |rows| {
+            live(rows, RIGHT_LABEL, crate::rights::write())
         })
         .await?;
         let receiving = pair.receiving_pair()?;
         let egor = person_name("egor")?;
-        pair.grant_receiving(Capability::WORK, egor.clone(), None)?;
+        pair.grant_receiving(crate::rights::work(), egor.clone(), None)?;
         pair.wait_held(Side::Left, "the grant is pushed", |rows| {
-            live(rows, RIGHT_LABEL, Capability::WORK)
+            live(rows, RIGHT_LABEL, crate::rights::work())
         })
         .await?;
         pair.left_runner.cancel_peer();
@@ -854,23 +918,23 @@ pub(crate) fn a_reconnect_resynchronises() -> Result<(), String> {
         pair.right_runner
             .machine
             .rights()
-            .withdraw(&receiving, Capability::WORK, egor)
+            .withdraw(&receiving, crate::rights::work(), egor)
             .str_err()?;
         pair.left_runner.run_peer(&pair.right)?;
         pair.right_runner.run_peer(&pair.left)?;
         pair.connected().await?;
         let left = pair
             .wait_held(Side::Left, "the reconnect resynchronises", |rows| {
-                entry(rows, RIGHT_LABEL, Capability::WORK)
+                entry(rows, RIGHT_LABEL, crate::rights::work())
                     .is_some_and(|row| row.status == HeldStatus::Withdrawn)
             })
             .await?;
-        if !live(&left, RIGHT_LABEL, Capability::WRITE) {
-            return Err("the reconnect lost the default write".to_owned());
+        if !live(&left, RIGHT_LABEL, crate::rights::write()) {
+            return Err("the reconnect lost the write right".to_owned());
         }
         let right = pair
             .wait_held(Side::Right, "the other side resynchronises", |rows| {
-                live(rows, LEFT_LABEL, Capability::WRITE)
+                live(rows, LEFT_LABEL, crate::rights::write())
             })
             .await?;
         if right.len() != 1 {
@@ -887,8 +951,8 @@ pub(crate) fn a_restarted_machine_starts_empty() -> Result<(), String> {
     block_on(async {
         let pair = HeldPair::start(None).await?;
         pair.connected().await?;
-        pair.wait_held(Side::Left, "the default arrives", |rows| {
-            live(rows, RIGHT_LABEL, Capability::WRITE)
+        pair.wait_held(Side::Left, "the product's write grant arrives", |rows| {
+            live(rows, RIGHT_LABEL, crate::rights::write())
         })
         .await?;
         let HeldPair {
@@ -935,15 +999,15 @@ pub(crate) fn a_stale_projection_refuses_nothing() -> Result<(), String> {
     block_on(async {
         let pair = HeldPair::start(None).await?;
         pair.connected().await?;
-        pair.wait_held(Side::Left, "the default arrives", |rows| {
-            live(rows, RIGHT_LABEL, Capability::WRITE)
+        pair.wait_held(Side::Left, "the product's write grant arrives", |rows| {
+            live(rows, RIGHT_LABEL, crate::rights::write())
         })
         .await?;
         let receiving = pair.receiving_pair()?;
         let egor = person_name("egor")?;
-        pair.grant_receiving(Capability::WORK, egor.clone(), None)?;
+        pair.grant_receiving(crate::rights::work(), egor.clone(), None)?;
         pair.wait_held(Side::Left, "the grant is pushed", |rows| {
-            live(rows, RIGHT_LABEL, Capability::WORK)
+            live(rows, RIGHT_LABEL, crate::rights::work())
         })
         .await?;
         // Lose the withdrawal's push while the far side keeps its stale live projection.
@@ -951,13 +1015,13 @@ pub(crate) fn a_stale_projection_refuses_nothing() -> Result<(), String> {
         pair.right_runner
             .machine
             .rights()
-            .withdraw(&receiving, Capability::WORK, egor)
+            .withdraw(&receiving, crate::rights::work(), egor)
             .str_err()?;
         for _ in 0..32 {
             tokio::task::yield_now().await;
         }
         let stale = pair.rows(Side::Left)?;
-        if !live(&stale, RIGHT_LABEL, Capability::WORK) {
+        if !live(&stale, RIGHT_LABEL, crate::rights::work()) {
             return Err("the lost push still moved the far side's projection".to_owned());
         }
         let machine = Arc::clone(&pair.left_runner.machine);
@@ -998,36 +1062,36 @@ pub(crate) fn a_term_ending_is_pushed() -> Result<(), String> {
         clock.advance(Duration::from_secs(2)).await;
         let egor = person_name("egor")?;
         pair.grant_receiving(
-            Capability::WORK,
+            crate::rights::work(),
             egor.clone(),
             Some(Duration::from_secs(60)),
         )?;
         pair.wait_held(Side::Left, "the term arrives", |rows| {
-            entry(rows, RIGHT_LABEL, Capability::WORK)
+            entry(rows, RIGHT_LABEL, crate::rights::work())
                 .is_some_and(|row| row.status == HeldStatus::Live && row.remaining.is_some())
         })
         .await?;
         pair.grant_receiving(
-            Capability::WORK,
+            crate::rights::work(),
             egor.clone(),
             Some(Duration::from_secs(120)),
         )?;
         pair.wait_held(Side::Left, "the renewed term is pushed", |rows| {
-            entry(rows, RIGHT_LABEL, Capability::WORK).is_some_and(|row| {
+            entry(rows, RIGHT_LABEL, crate::rights::work()).is_some_and(|row| {
                 row.status == HeldStatus::Live && row.remaining == Some(Duration::from_secs(120))
             })
         })
         .await?;
-        pair.grant_receiving(Capability::WORK, egor, Some(Duration::from_secs(30)))?;
+        pair.grant_receiving(crate::rights::work(), egor, Some(Duration::from_secs(30)))?;
         pair.wait_held(Side::Left, "the shortened term is pushed", |rows| {
-            entry(rows, RIGHT_LABEL, Capability::WORK).is_some_and(|row| {
+            entry(rows, RIGHT_LABEL, crate::rights::work()).is_some_and(|row| {
                 row.status == HeldStatus::Live && row.remaining == Some(Duration::from_secs(30))
             })
         })
         .await?;
         pair.sim.clock().advance(Duration::from_secs(31)).await;
         pair.wait_held(Side::Left, "the ending is pushed", |rows| {
-            entry(rows, RIGHT_LABEL, Capability::WORK)
+            entry(rows, RIGHT_LABEL, crate::rights::work())
                 .is_some_and(|row| row.status == HeldStatus::Ended && row.remaining.is_none())
         })
         .await?;
@@ -1039,8 +1103,8 @@ pub(crate) fn a_rebind_is_pushed() -> Result<(), String> {
     block_on(async {
         let pair = HeldPair::start(None).await?;
         pair.connected().await?;
-        pair.wait_held(Side::Left, "the default arrives", |rows| {
-            live(rows, RIGHT_LABEL, Capability::WRITE)
+        pair.wait_held(Side::Left, "the product's write grant arrives", |rows| {
+            live(rows, RIGHT_LABEL, crate::rights::write())
         })
         .await?;
         pair.right_runner
@@ -1048,12 +1112,25 @@ pub(crate) fn a_rebind_is_pushed() -> Result<(), String> {
             .rights()
             .bind(&pair.left.fingerprint(), binding("new-right-label")?)
             .str_err()?;
+        pair.right_runner
+            .machine
+            .rights()
+            .grant(
+                &Pair::new(
+                    pair.left.fingerprint(),
+                    &Label::new("new-right-label").str_err()?,
+                ),
+                crate::rights::write(),
+                person_name("egor")?,
+                None,
+            )
+            .str_err()?;
         let rows = pair
             .wait_held(Side::Left, "the rebind is pushed", |rows| {
-                live(rows, "new-right-label", Capability::WRITE)
+                live(rows, "new-right-label", crate::rights::write())
             })
             .await?;
-        if entry(&rows, RIGHT_LABEL, Capability::WRITE).is_some() {
+        if entry(&rows, RIGHT_LABEL, crate::rights::write()).is_some() {
             return Err("the rebind left the old label's right in the projection".to_owned());
         }
         Ok(())

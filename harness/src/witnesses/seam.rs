@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mahbot_peers::peer::{
-    ActionAnswer, ActionId, Binding, Capability, Envelope, Issuer, Label, MessageError, Opening,
-    Outcome, Pair, Peer, PersonName, Recovery, Refusal, Registration, Retry, RightsError, Standing,
-    Step, TunnelReason,
+    ActionAnswer, ActionId, Binding, Envelope, Label, MessageError, Opening, Operation, Outcome,
+    Pair, Peer, PersonName, Recovery, Refusal, Registration, Retry, RightName, RightsError, Step,
+    TunnelReason,
 };
 #[cfg(unix)]
 use mahbot_peers::peer::{Confirmation, Person};
@@ -33,7 +33,7 @@ use super::peer::Shown;
 #[cfg(unix)]
 use super::support::PAIR_RECORD_PAUSE;
 use super::support::io_error;
-use super::support::{Captured, StrErr, moment_now, named, registered_at, right_standing, world};
+use super::support::{Captured, StrErr, moment_now, named, registered_at, world};
 
 struct SeamPair {
     sim: Sim,
@@ -124,7 +124,7 @@ impl SeamPair {
         })
     }
 
-    /// A claim arrives with the pair's connection, and the default follows it.
+    /// A claim arrives with the pair's connection; the library grants nothing on it.
     async fn claim(&self) -> Result<mahbot_peers::peer::Claim, String> {
         poll_until(&self.sim, SEAM_BUDGET, || {
             self.left_runner
@@ -137,23 +137,54 @@ impl SeamPair {
 
     async fn claimed(&self) -> Result<mahbot_peers::peer::Claim, String> {
         let claim = self.claim().await?;
-        poll_until(&self.sim, SEAM_BUDGET, || {
-            let held = self
-                .left_runner
-                .peer_state(&self.right)
-                .ok_or("the machine keeps no runner for the peer")?;
-            Ok(held
-                .rights
-                .iter()
-                .any(|right| {
-                    right.label() == claim.fact().label()
-                        && right.capability() == Capability::WRITE
-                        && *right.issuer() == Issuer::Default
-                        && right_standing(right, NOW) == Standing::Live
-                })
-                .then_some(claim.clone()))
-        })
-        .await
+        let held = self
+            .left_runner
+            .peer_state(&self.right)
+            .ok_or("the machine keeps no runner for the peer")?;
+        if !held.rights.is_empty() {
+            return Err(format!(
+                "the library issued {} rights when the claim landed, not none",
+                held.rights.len()
+            ));
+        }
+        Ok(claim)
+    }
+
+    /// The product grants `write to me` on the receiving machine for the pair the connection
+    /// serves.
+    fn grant_write_receiving(&self) -> Result<(), String> {
+        self.right_runner
+            .machine
+            .rights()
+            .grant(
+                &Pair::new(self.left.fingerprint(), &Label::new(RIGHT_LABEL).str_err()?),
+                crate::rights::write(),
+                person_name("egor")?,
+                None,
+            )
+            .map(drop)
+            .str_err()
+    }
+
+    /// The product grants `write to me` on the sending machine for the pair the connection
+    /// serves.
+    fn grant_write_sending(&self) -> Result<(), String> {
+        self.left_runner
+            .machine
+            .rights()
+            .grant(
+                &Pair::new(self.right.fingerprint(), &Label::new(LEFT_LABEL).str_err()?),
+                crate::rights::write(),
+                person_name("egor")?,
+                None,
+            )
+            .map(drop)
+            .str_err()
+    }
+
+    fn grant_write_both(&self) -> Result<(), String> {
+        self.grant_write_receiving()?;
+        self.grant_write_sending()
     }
 
     async fn receives(
@@ -218,7 +249,7 @@ impl SeamPair {
         if held
             .live_rights
             .iter()
-            .any(|right| right.capability() == Capability::WRITE)
+            .any(|right| right.name() == &crate::rights::write())
         {
             return Err(
                 "the refusing machine holds a live write-to-me right for the sender".to_owned(),
@@ -227,7 +258,7 @@ impl SeamPair {
         let events = captured.events();
         let refusals: Vec<&str> = named(&events, "refused")
             .into_iter()
-            .filter(|fields| fields.contains("capability=write"))
+            .filter(|fields| fields.contains("operation=receiving a message"))
             .collect();
         match refusals.as_slice() {
             [fields] if expected(fields) => Ok(()),
@@ -249,9 +280,9 @@ impl SeamPair {
             .await;
     }
 
-    /// The claim lands and no default is issued, so the pair stays named and rightless: the far
+    /// The claim lands and no right is issued, so the pair stays named and rightless: the far
     /// side's fact is filed as the claim first, and the records lock is held while the connection
-    /// arrives so the default's own write cannot land.
+    /// arrives so the product's grant cannot land yet.
     async fn named_by_claim_alone(&self) -> Result<(), String> {
         let fact = self
             .right
@@ -284,7 +315,7 @@ impl SeamPair {
             .ok_or("the machine keeps no runner for the peer")?;
         if !held.rights.is_empty() {
             return Err(format!(
-                "the pair holds {} rights while its default could not be issued",
+                "the pair holds {} rights while the product granted none",
                 held.rights.len()
             ));
         }
@@ -323,14 +354,14 @@ impl SeamPair {
 
     fn grant_receiving(
         &self,
-        capability: Capability,
+        right: RightName,
         person: PersonName,
         term: Option<Duration>,
     ) -> Result<(), String> {
         self.right_runner
             .machine
             .rights()
-            .grant(&self.receiving_pair()?, capability, person, term)
+            .grant(&self.receiving_pair()?, right, person, term)
             .map(drop)
             .str_err()
     }
@@ -351,6 +382,7 @@ pub(crate) fn a_machine_runner_pairs_and_speaks() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::start().await?;
         pair.connected().await?;
+        pair.grant_write_both()?;
         let body = b"the seam carries this";
         pair.left_runner
             .machine
@@ -373,16 +405,23 @@ pub(crate) fn the_ceremony_leaves_a_working_pair() -> Result<(), String> {
             .left_runner
             .peer_state(&pair.right)
             .ok_or("the machine keeps no runner for the peer")?;
-        if left.rights.is_empty() {
-            return Err("the pair holds no right after the ceremony".to_owned());
+        if !left.rights.is_empty() {
+            return Err(format!(
+                "the ceremony issued {} rights by itself, not none",
+                left.rights.len()
+            ));
         }
         let right = pair
             .right_runner
             .peer_state(&pair.left)
             .ok_or("the machine keeps no runner for the peer")?;
-        if right.rights.is_empty() {
-            return Err("the other side holds no right after the ceremony".to_owned());
+        if !right.rights.is_empty() {
+            return Err(format!(
+                "the other side holds {} rights the ceremony issued by itself, not none",
+                right.rights.len()
+            ));
         }
+        pair.grant_write_both()?;
         let body = b"the ceremony leaves a pair that speaks";
         pair.left_runner
             .machine
@@ -426,6 +465,7 @@ pub(crate) fn the_ceremony_leaves_a_working_pair() -> Result<(), String> {
         pair.left_runner.run_peer(&pair.right)?;
         pair.right_runner.run_peer(&pair.left)?;
         pair.connected().await?;
+        pair.grant_write_receiving()?;
         let body = b"a pair whose record was hidden still speaks";
         pair.left_runner
             .machine
@@ -489,8 +529,8 @@ pub(crate) fn an_unbound_machine_pairs_reads_the_claim_and_speaks() -> Result<()
         pair.left_runner.run_peer(&pair.right)?;
         pair.right_runner.run_peer(&pair.left)?;
         pair.connected().await?;
-        // The claim is one write and the default it selects the next, so a read between them sees a
-        // pair with a name and no right.
+        // The claim is one write and grants nothing, so a read after it sees a pair with a name
+        // and no right.
         let claim = pair.claimed().await?;
         let claimed = Label::new(RIGHT_LABEL).str_err()?;
         if claim.fact().label() != &claimed {
@@ -503,7 +543,31 @@ pub(crate) fn an_unbound_machine_pairs_reads_the_claim_and_speaks() -> Result<()
         if listed.len() != 1 || listed[0].label.is_some() {
             return Err("the claim was merged into the pair this machine reports".to_owned());
         }
-        let body = b"an unbound machine speaks under the default";
+        // The library issued no right on the claim; the product grants both directions under the
+        // label the claim named.
+        let claimed = Label::new(RIGHT_LABEL).str_err()?;
+        let egor = person_name("egor")?;
+        pair.right_runner
+            .machine
+            .rights()
+            .grant(
+                &Pair::new(pair.left.fingerprint(), &claimed),
+                crate::rights::write(),
+                egor.clone(),
+                None,
+            )
+            .str_err()?;
+        pair.left_runner
+            .machine
+            .rights()
+            .grant(
+                &Pair::new(pair.right.fingerprint(), &claimed),
+                crate::rights::write(),
+                egor,
+                None,
+            )
+            .str_err()?;
+        let body = b"an unbound machine speaks under the product's grant";
         pair.left_runner.machine.send(&peer, body).str_err()?;
         pair.receives(&pair.right_deliveries, &pair.left, body)
             .await?;
@@ -573,14 +637,24 @@ pub(crate) fn a_product_binds_from_the_claim_without_a_second_ceremony() -> Resu
                 listed.first().and_then(|peer| peer.label.as_ref())
             ));
         }
+        if !pair
+            .left_runner
+            .machine
+            .rights()
+            .rights(&bound)
+            .str_err()?
+            .is_empty()
+        {
+            return Err("the product's bind issued a right by itself".to_owned());
+        }
         let granted = pair
             .left_runner
             .machine
             .rights()
-            .grant(&bound, Capability::WORK, person_name("egor")?, None)
+            .grant(&bound, crate::rights::work(), person_name("egor")?, None)
             .str_err()?;
-        if granted.capability() != Capability::WORK {
-            return Err("a person's grant beyond the default was not kept".to_owned());
+        if granted.name() != &crate::rights::work() {
+            return Err("a person's grant was not kept".to_owned());
         }
         let held = pair
             .left_runner
@@ -589,12 +663,11 @@ pub(crate) fn a_product_binds_from_the_claim_without_a_second_ceremony() -> Resu
         if !held
             .rights
             .iter()
-            .any(|right| right.label() == bound.label() && right.capability() == Capability::WORK)
+            .any(|right| right.label() == bound.label() && right.name() == &crate::rights::work())
         {
-            return Err(
-                "the pair bound from the claim holds no right beyond the default".to_owned(),
-            );
+            return Err("the pair bound from the claim holds no granted work right".to_owned());
         }
+        pair.grant_write_receiving()?;
         let body = b"the bound pair still speaks";
         pair.left_runner.machine.send(&peer, body).str_err()?;
         pair.receives(&pair.right_deliveries, &pair.left, body)
@@ -603,8 +676,8 @@ pub(crate) fn a_product_binds_from_the_claim_without_a_second_ceremony() -> Resu
     })
 }
 
-/// A machine with a binding and no sink issues no default; the refusal is
-/// [`Refusal::NotSupplied`], asked before any row's standing.
+/// A machine with a binding and no sink takes no message; the refusal is
+/// [`Refusal::NotSupplied`], asked before any right's standing.
 pub(crate) fn a_bound_machine_with_no_delivery_sink_refuses_a_message_once() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::registered_bound_sinkless().await?;
@@ -623,7 +696,7 @@ pub(crate) fn a_bound_machine_with_no_delivery_sink_refuses_a_message_once() -> 
         pair.rounds().await;
         pair.refused_once(
             &envelope,
-            |fields| fields.contains("this machine has no supply for write"),
+            |fields| fields.contains("this machine has no supply for receiving a message"),
             &captured,
         )
     })
@@ -638,6 +711,7 @@ pub(crate) fn a_sinkless_machine_refuses_at_use_and_still_sends() -> Result<(), 
         pair.left_runner.run_peer(&pair.right)?;
         pair.right_runner.run_peer(&pair.left)?;
         pair.connected().await?;
+        pair.grant_write_receiving()?;
         let early = b"no row, and it still speaks";
         pair.left_runner
             .machine
@@ -652,7 +726,7 @@ pub(crate) fn a_sinkless_machine_refuses_at_use_and_still_sends() -> Result<(), 
         let owner = PersonName::new("owner").str_err()?;
         pair.left
             .rights()?
-            .grant(&left_pair, Capability::WRITE, owner, None)
+            .grant(&left_pair, crate::rights::write(), owner, None)
             .str_err()?;
         let envelope = pair
             .right_runner
@@ -665,7 +739,7 @@ pub(crate) fn a_sinkless_machine_refuses_at_use_and_still_sends() -> Result<(), 
         pair.rounds().await;
         pair.refused_once(
             &envelope,
-            |fields| fields.contains("this machine has no supply for write"),
+            |fields| fields.contains("this machine has no supply for receiving a message"),
             &captured,
         )?;
         let on_file = pair.left.rights()?.rights(&left_pair).str_err()?;
@@ -751,8 +825,8 @@ pub(crate) fn a_claim_a_held_record_kept_out_is_carried_by_the_next_connection()
     })
 }
 
-/// A pair named by the far side's claim before this machine issued its default refuses a message
-/// once, rather than waiting for a default that may never come.
+/// A pair named by the far side's claim before the product granted a right refuses a message once,
+/// rather than waiting for a grant that may never come.
 pub(crate) fn a_pair_named_before_its_default_is_issued_refuses_a_message() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::registered_unbound(Supplies::default()).await?;
@@ -769,7 +843,7 @@ pub(crate) fn a_pair_named_before_its_default_is_issued_refuses_a_message() -> R
         pair.drained(&pair.right_runner, &pair.left).await?;
         pair.refused_once(
             &envelope,
-            |fields| fields.contains("the pair holds no right to write"),
+            |fields| fields.contains("the pair holds no `write to me` right"),
             &captured,
         )
     })
@@ -886,6 +960,7 @@ pub(crate) fn a_second_peer_runner_starts_nothing() -> Result<(), String> {
         )
         .await?;
         pair.connected().await?;
+        pair.grant_write_both()?;
         let body = b"the waiting runner takes over";
         pair.left_runner
             .machine
@@ -1062,6 +1137,7 @@ pub(crate) fn a_runner_restarts_after_a_decision() -> Result<(), String> {
             .str_err()?;
         pair.left_runner.run_peer(&pair.right)?;
         pair.connected().await?;
+        pair.grant_write_receiving()?;
         let body = b"after the decision";
         pair.left_runner
             .machine
@@ -1167,7 +1243,7 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
         Refusal::RightWithdrawn { at: NOW },
         Refusal::RightEnded { at: NOW },
         Refusal::NoRight {
-            capability: Capability::WORK,
+            right: crate::rights::work(),
         },
         Refusal::Layer {
             detail: "a layer decision a person repairs".to_owned(),
@@ -1234,7 +1310,13 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
             reason: "the host's own policy".to_owned(),
         },
         Refusal::NotSupplied {
-            capability: Capability::WORK,
+            operation: Operation::RunAction,
+        },
+        Refusal::UnknownRight {
+            right: crate::rights::write(),
+        },
+        Refusal::Unmapped {
+            operation: Operation::RunAction,
         },
         Refusal::FloorBroken,
     ];
@@ -1250,6 +1332,8 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
             Refusal::Failed { .. }
             | Refusal::Floor { .. }
             | Refusal::NotSupplied { .. }
+            | Refusal::UnknownRight { .. }
+            | Refusal::Unmapped { .. }
             | Refusal::FloorBroken => Retry::Never,
             _ => Retry::Now,
         };
@@ -1504,7 +1588,7 @@ pub(crate) fn the_persons_acts_through_the_seam() -> Result<(), String> {
         let egor = person_name("egor")?;
         let pair_right = pair.receiving_pair()?;
         pair.grant_receiving(
-            Capability::WORK,
+            crate::rights::work(),
             egor.clone(),
             Some(Duration::from_secs(60)),
         )?;
@@ -1515,14 +1599,14 @@ pub(crate) fn the_persons_acts_through_the_seam() -> Result<(), String> {
         if !state
             .rights
             .iter()
-            .any(|right| right.capability() == Capability::WORK)
+            .any(|right| right.name() == &crate::rights::work())
         {
             return Err("the grant is not in the state".to_owned());
         }
         pair.right_runner
             .machine
             .rights()
-            .withdraw(&pair_right, Capability::WORK, egor.clone())
+            .withdraw(&pair_right, crate::rights::work(), egor.clone())
             .str_err()?;
         let state = pair
             .right_runner
@@ -1531,7 +1615,7 @@ pub(crate) fn the_persons_acts_through_the_seam() -> Result<(), String> {
         if !state
             .rights
             .iter()
-            .any(|right| right.capability() == Capability::WORK && right.withdrawn_at().is_some())
+            .any(|right| right.name() == &crate::rights::work() && right.withdrawn_at().is_some())
         {
             return Err("the withdrawal is not in the state".to_owned());
         }
@@ -1593,7 +1677,7 @@ pub(crate) fn an_action_runs_through_the_seam() -> Result<(), String> {
         let pair = SeamPair::start().await?;
         pair.connected().await?;
         pair.executions.run("ran through the seam");
-        pair.grant_receiving(Capability::WORK, person_name("egor")?, None)?;
+        pair.grant_receiving(crate::rights::work(), person_name("egor")?, None)?;
         let answer = within(&pair.sim, SEAM_BUDGET, async {
             pair.left_runner
                 .machine
@@ -1644,11 +1728,11 @@ pub(crate) fn a_machine_without_an_executor_refuses_work_at_grant_and_at_use() -
         );
         match right_runner.machine.rights().grant(
             &pair,
-            Capability::WORK,
+            crate::rights::work(),
             person_name("egor")?,
             None,
         ) {
-            Err(RightsError::NotSupplied { capability }) if capability == Capability::WORK => {}
+            Err(RightsError::NotSupplied { right }) if right == crate::rights::work() => {}
             other => {
                 return Err(format!(
                     "a grant of `work on me` on a machine with no executor was answered {other:?}"
@@ -1669,7 +1753,7 @@ pub(crate) fn a_machine_without_an_executor_refuses_work_at_grant_and_at_use() -
                 step: Step::Floor, ..
             }) => {
                 let refusal = Refusal::NotSupplied {
-                    capability: Capability::WORK,
+                    operation: Operation::RunAction,
                 };
                 if answer.as_ref().ok().and_then(ActionAnswer::person_can_help)
                     != Some(refusal.person_can_help())
@@ -1695,7 +1779,7 @@ pub(crate) fn a_right_lapses_on_time() -> Result<(), String> {
         let pair = SeamPair::start().await?;
         pair.connected().await?;
         pair.grant_receiving(
-            Capability::WORK,
+            crate::rights::work(),
             person_name("egor")?,
             Some(Duration::from_secs(2)),
         )?;
@@ -1706,7 +1790,7 @@ pub(crate) fn a_right_lapses_on_time() -> Result<(), String> {
                     .peer_state(&pair.left)
                     .ok_or("the machine keeps no runner for the peer")?;
                 if state.rights.iter().any(|right| {
-                    right.capability() == Capability::WORK && right.ended_at().is_some()
+                    right.name() == &crate::rights::work() && right.ended_at().is_some()
                 }) {
                     return Ok::<(), String>(());
                 }
@@ -1762,6 +1846,7 @@ pub(crate) fn a_momentary_fault_does_not_end_the_runner() -> Result<(), String> 
     block_on(async {
         let pair = SeamPair::start().await?;
         pair.connected().await?;
+        pair.grant_write_receiving()?;
         let hidden = pair.right.storage().hide_records_dir().map_err(io_error)?;
         // A message offered to the machine whose record the OS refuses meets the fault on its
         // admission path, which defers it: a record fault is no decision to end the reading
@@ -2028,7 +2113,7 @@ pub(crate) fn a_lapsed_term_is_ended_at_startup() -> Result<(), String> {
         let pair = SeamPair::start().await?;
         pair.connected().await?;
         pair.grant_receiving(
-            Capability::WORK,
+            crate::rights::work(),
             person_name("egor")?,
             Some(Duration::from_secs(1)),
         )?;
@@ -2062,7 +2147,7 @@ pub(crate) fn a_lapsed_term_is_ended_at_startup() -> Result<(), String> {
         if !state
             .rights
             .iter()
-            .any(|right| right.capability() == Capability::WORK && right.ended_at().is_some())
+            .any(|right| right.name() == &crate::rights::work() && right.ended_at().is_some())
         {
             return Err("the lapsed term was not ended at start-up".to_owned());
         }
