@@ -404,10 +404,16 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
                         root: got_root,
                         temporary,
                     }) if got_root == resolved_root && temporary == resolved_other => {}
-                    other => {
+                    Err(other) => {
                         return Err(format!(
-                            "a temporary directory on another filesystem was answered {other:?}"
+                            "a temporary directory on another filesystem was refused as \
+                             {other:?}"
                         ));
+                    }
+                    Ok(_) => {
+                        return Err(
+                            "a temporary directory on another filesystem was accepted".to_owned()
+                        );
                     }
                 }
                 if paths::identity(root.path()).exists()
