@@ -700,6 +700,7 @@ actions — and is macOS and Linux only.
 cargo build -p mahbot-peers-client   # add --release for a real path
 
 mahbot-peers-client --root DIR --label LABEL --listen ADDR:PORT
+                    [--attachments DIR]
                     [--beacon ADDR:PORT --pin FINGERPRINT] [--events FILE]
 ```
 
@@ -710,28 +711,44 @@ CMake, because `aws-lc-rs` builds AWS-LC from source: the Xcode command line too
 The root directory is the operator's to create: a missing one is reported as a fact, with the
 command that creates it, and the process exits 1. `--root` must already exist, be owned by the
 account that runs the client, and not be writable by group or others — `0700` and `0755` pass,
-`0777` is refused. `--label` names the pair, and both machines must be given the same label: each
-side shows its own and it is not echoed from the far side. `--listen` is the address and port the
-client binds and declares; a port of zero asks the system for one, and a wildcard address is refused
-because it declares nothing. `--beacon` with `--pin` is a beacon given on the command line, both or
-neither; with neither, the client fetches `https://mahbot.com/beacon.json` over HTTPS and takes both
-facts from it. The client installs a tracing subscriber: the library's events are shown on the
-console and, when `--events FILE` is given, appended to that file; it no longer tails an audit log.
+`0777` is refused. `--attachments DIR` is where received message attachments land; it is optional,
+must already exist like the root (the client refuses a missing one with the command that creates
+it), and is judged by the same ownership and permission rule when the machine opens. Without it the
+client configures no attachments folder and refuses messages that carry attachments. Sending
+attachments does not need `--attachments`; only receiving them does. `--label` names the pair, and
+both machines must be given the same label: each side shows its own and it is not echoed from the
+far side. `--listen` is the address and port the client binds and declares; a port of zero asks the
+system for one, and a wildcard address is refused because it declares nothing. `--beacon` with
+`--pin` is a beacon given on the command line, both or neither; with neither, the client fetches
+`https://mahbot.com/beacon.json` over HTTPS and takes both facts from it. The client installs a
+tracing subscriber: the library's events are shown on the console and, when `--events FILE` is
+given, appended to that file; it no longer tails an audit log.
 
 `pair` shows the six symbols and the other machine's fingerprint, then asks `do they match? [y/N]`,
 and three mismatches close the pair on that machine until a person runs `clear <fingerprint>`.
 The client declares its own right names — `write`, `take-files`, `work` and `put-files` — and maps
 the operations to them, and after a pairing it applies its own default by granting `write`; the
-library grants nothing by itself. `send` composes a JSON message document with a UUID the client
-generates itself and the text as `content`; it attaches no files. `grant` and `withdraw` accept any
-declared right name; the client exposes no folder, executor or stream handler, so only `write` has
-a supply and `grant` answers `NotSupplied` for the other declared names. A name the client did not
-declare is refused as an unknown right. `peers` also prints the rights the peer granted to this
-machine, as it last reported them. Every word a far side can write — a delivered message document,
-a refusal's wording, a right's name — is escaped before it is printed, so nothing a peer wrote can
-forge a line or move the cursor. A message document may be up to `MAX_DOCUMENT_BYTES` (about 25
-MiB), so the client prints a bounded escaped preview of its first bytes and the document's size
-rather than dumping the whole document to the terminal.
+library grants nothing by itself. Receiving a message and receiving its attachments are both mapped
+to `write`, so a paired operator needs no further grant for either. `send <fingerprint> <text>`
+composes a JSON message document with a UUID the client generates itself and the text as `content`.
+`send <fingerprint> --attach <path>... [-- <text>]` attaches one or more files named by their
+absolute paths on the sender's machine; quote a path with spaces in `"`, with `\"` and `\\` escaping
+a quote and a backslash. The text is optional in the attachment form (so `send <fingerprint>
+--attach <path>` sends empty text with the file), and `-- <text>` carries text that starts with
+`--attach`. The files are read from the sender's disk at delivery, not at send: keep them in place
+until the receiver takes the message. The receiver gets each file under its original name in its
+attachments directory, with a suffix when the name is already taken. On delivery the client shows
+the same escaped, bounded preview of the document text as for a plain message — with the attachment
+paths rewritten to the receiving machine's attachments directory — and the attached files are in
+that directory. `grant` and `withdraw` accept any declared right name; the client exposes no folder,
+executor or stream handler, so only `write` has a supply and `grant` answers `NotSupplied` for the
+other declared names. A name the client did not declare is refused as an unknown right. `peers`
+also prints the rights the peer granted to this machine, as it last reported them. Every word a far
+side can write — a delivered message document, a refusal's wording, a right's name — is escaped
+before it is printed, so nothing a peer wrote can forge a line or move the cursor. A message
+document may be up to `MAX_DOCUMENT_BYTES` (about 25 MiB), so the client prints a bounded escaped
+preview of its first bytes and the document's size rather than dumping the whole document to the
+terminal.
 
 ## Building and testing
 
@@ -1023,28 +1040,39 @@ The acceptance procedure for a pair on a real network: two machines, a beacon yo
 client on each, written for two people because the pairing compares symbols by voice. A step marked
 **not run** is the design as the modules state it; the procedure itself is
 `library.peer.connect.real_network`. The beacon root and each machine's root are the three
-directories to create first; note each machine's address, because `--listen` needs a literal one.
+directories to create first; to exercise attachments, also create one attachments directory per
+machine and give each client `--attachments` with its own directory. Note each machine's address,
+because `--listen` needs a literal one.
 
 ```sh
 cargo build --release -p mahbot-peers-client
 cargo build --release -p mahbot-beacon-server
-install -d -m 700 /tmp/beacon-root
+install -d -m 700 /tmp/beacon-root /tmp/a-attach /tmp/b-attach /tmp/a-send
+printf 'one\n' > /tmp/a-send/note.txt
+printf 'two\n' > "/tmp/a-send/two words.txt"
 ./target/release/mahbot-beacon-server --listen 0.0.0.0:4433 --root /tmp/beacon-root
 
-./target/release/mahbot-peers-client --root /tmp/a-root \
+./target/release/mahbot-peers-client --root /tmp/a-root --attachments /tmp/a-attach \
     --label work --listen 192.168.1.20:4434 --beacon 192.168.1.20:4433 --pin <identity>
 ```
 
 The beacon's `identity` line is the fingerprint both clients pin. Start the client on the second
-machine with its own root, address, port and the same `--label work`.
+machine with its own root, attachments directory, address, port and the same `--label work` (omit
+`--attachments` on one machine to prove it refuses messages carrying attachments instead).
 
 1. **Pair.** `wait` on B, `pair <B's fingerprint>` on A, compare the six symbols, answer `y` on both.
 2. **Message.** `send <fingerprint> hello` on A sends a JSON message document with a generated UUID, and B prints the delivered document.
-3. **The route.** A peer's block reads `route direct` on one network and `route via the beacon` when the
+3. **Message with attachments.** Keep `/tmp/a-send` files in place until B takes the message: the
+   sender reads them at delivery, not at send. On A run `send <B's fingerprint> --attach
+   /tmp/a-send/note.txt --attach "/tmp/a-send/two words.txt" -- hello with files`; B prints the
+   delivered document (its attachment paths rewritten to `/tmp/b-attach`) and `/tmp/b-attach`
+   contains `note.txt` and `two words.txt` (a repeated name gets a suffix). `send <B's fingerprint>
+   --attach /tmp/a-send/note.txt` sends empty text with one file.
+4. **The route.** A peer's block reads `route direct` on one network and `route via the beacon` when the
    two cannot meet.
-4. **Stop the beacon.** The carried pair ends and both recover when it returns; a direct pair is
+5. **Stop the beacon.** The carried pair ends and both recover when it returns; a direct pair is
    untouched. **Not run.**
-5. **Withdraw.** `withdraw <fingerprint> write` on B (the right B granted to A as its own default);
+6. **Withdraw.** `withdraw <fingerprint> write` on B (the right B granted to A as its own default);
    A's messages are refused and B's status names it.
-6. **What the check cannot show.** Read the route from `PeerState.route` as the client prints it: a
+7. **What the check cannot show.** Read the route from `PeerState.route` as the client prints it: a
    per-socket listing proves nothing, because both kinds of traffic share one socket.

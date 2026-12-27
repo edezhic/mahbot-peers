@@ -3,6 +3,8 @@
 //! waits on one: every function reads the library's state — `peer_detail` through `rights`, which
 //! stamps its answer from the machine's moment — or writes to the process's own output.
 
+use std::path::PathBuf;
+
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{
     Acceptance, Deliveries, Delivery, HeldStatus, Label, Outcome, PairedPeer, PeerState, Recovery,
@@ -23,7 +25,7 @@ pub enum Command {
     Help,
     Pair(Fingerprint),
     Wait,
-    Send(Fingerprint, String),
+    Send(Fingerprint, String, Vec<PathBuf>),
     Grant(Fingerprint, RightName),
     Withdraw(Fingerprint, RightName),
     Clear(Fingerprint),
@@ -47,12 +49,9 @@ pub fn parse(line: &str) -> Result<Option<Command>, String> {
             Command::Wait
         }
         "send" => {
-            let (peer, text) = take_word(rest)
-                .ok_or_else(|| "`send` needs a fingerprint and the text to send".to_owned())?;
-            if text.is_empty() {
-                return Err("`send` needs the text to send after the fingerprint".to_owned());
-            }
-            Command::Send(read_fingerprint(verb, peer)?, text.to_owned())
+            let (peer, rest) = split_fingerprint(verb, rest)?;
+            let (text, attachments) = send_body(verb, rest)?;
+            Command::Send(peer, text, attachments)
         }
         "grant" => {
             let (peer, rest) = split_fingerprint(verb, rest)?;
@@ -91,6 +90,8 @@ help                                  show this list
 pair <FINGERPRINT>                    start a pairing with that machine
 wait                                  answer a pairing another machine starts, for five minutes
 send <FINGERPRINT> <TEXT>             queue a JSON message with a generated UUID
+send <FINGERPRINT> --attach <PATH>... [-- <TEXT>]
+                                      queue a message with files attached; quote paths with spaces
 grant <FINGERPRINT> <RIGHT>           grant a right to that machine
 withdraw <FINGERPRINT> <RIGHT>        withdraw a right from that machine
 clear <FINGERPRINT>                   clear the pairing attempt lock and its failures
@@ -101,6 +102,90 @@ rights this client declares: {}
 ",
         rights_list()
     );
+}
+
+/// The plain form is `send <FINGERPRINT> <TEXT>`; the attachment form starts with `--attach` and
+/// takes one or more `--attach <PATH>` arguments, optionally followed by `-- <TEXT>`. A path with
+/// spaces is quoted with `"`; `\"` and `\\` escape a quote and a backslash inside the quotes.
+fn send_body(verb: &str, rest: &str) -> Result<(String, Vec<PathBuf>), String> {
+    let Some((word, after)) = take_word(rest) else {
+        return Err("`send` needs the text to send after the fingerprint".to_owned());
+    };
+    if word != "--attach" {
+        let text = match word {
+            "--" => after,
+            _ => rest,
+        };
+        if text.is_empty() {
+            return Err("`send` needs the text to send after the fingerprint".to_owned());
+        }
+        return Ok((text.to_owned(), Vec::new()));
+    }
+    let mut paths = Vec::new();
+    let mut rest = rest;
+    let mut text = String::new();
+    while let Some((word, after)) = take_word(rest) {
+        match word {
+            "--attach" => {
+                let (path, after) = take_path(verb, after)?;
+                paths.push(path);
+                rest = after;
+            }
+            "--" => {
+                after.clone_into(&mut text);
+                break;
+            }
+            other => {
+                return Err(format!(
+                    "`{verb}` expects `--attach <PATH>` or `-- <TEXT>`, and `{other}` was given"
+                ));
+            }
+        }
+    }
+    if paths.is_empty() {
+        return Err(format!("`{verb}` needs a path after `--attach`"));
+    }
+    Ok((text, paths))
+}
+
+fn take_path<'a>(verb: &str, rest: &'a str) -> Result<(PathBuf, &'a str), String> {
+    let rest = rest.trim_start();
+    let Some(quoted) = rest.strip_prefix('"') else {
+        let (word, after) =
+            take_word(rest).ok_or_else(|| format!("`{verb}` needs a path after `--attach`"))?;
+        return Ok((PathBuf::from(word), after));
+    };
+    let mut path = String::new();
+    let mut chars = quoted.char_indices();
+    while let Some((index, character)) = chars.next() {
+        match character {
+            '"' => {
+                let after = &quoted[index + 1..];
+                if after
+                    .chars()
+                    .next()
+                    .is_some_and(|next| !next.is_whitespace())
+                {
+                    return Err(format!(
+                        "`{verb}` needs whitespace after a quoted attachment path"
+                    ));
+                }
+                return Ok((PathBuf::from(path), after.trim_start()));
+            }
+            '\\' => {
+                let Some((_, escaped)) = chars.next() else {
+                    return Err(format!(
+                        "`{verb}` has an unfinished escape in a quoted path"
+                    ));
+                };
+                path.push(escaped);
+            }
+            other => path.push(other),
+        }
+    }
+    Err(format!(
+        "`{verb}` has a quoted attachment path with no closing `\"`"
+    ))
 }
 
 fn take_word(text: &str) -> Option<(&str, &str)> {
@@ -371,4 +456,66 @@ pub fn peer_detail(
     let mut text = lines.join("\n");
     text.push('\n');
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer() -> String {
+        "a".repeat(64)
+    }
+
+    fn send(line: &str) -> Result<(String, Vec<PathBuf>), String> {
+        match parse(line)? {
+            Some(Command::Send(_, text, attachments)) => Ok((text, attachments)),
+            _ => Err("not a send".to_owned()),
+        }
+    }
+
+    #[test]
+    fn plain_send_keeps_text_as_written() {
+        let line = format!("send {} hello there", peer());
+        let (text, attachments) = send(&line).expect("plain send parses");
+        assert_eq!(text, "hello there");
+        assert_eq!(attachments, Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn send_without_text_is_refused_unless_attaching() {
+        let bare = format!("send {}", peer());
+        assert!(send(&bare).is_err());
+        let attaching = format!("send {} --attach /tmp/a", peer());
+        let (text, attachments) = send(&attaching).expect("attachment send parses");
+        assert_eq!(text, "");
+        assert_eq!(attachments, vec![PathBuf::from("/tmp/a")]);
+    }
+
+    #[test]
+    fn attachments_accept_quoted_paths_and_text_after_double_dash() {
+        let line = format!(
+            "send {} --attach /tmp/a --attach \"/tmp/b c\" -- hello there",
+            peer()
+        );
+        let (text, attachments) = send(&line).expect("attachment send parses");
+        assert_eq!(text, "hello there");
+        assert_eq!(
+            attachments,
+            vec![PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b c")]
+        );
+    }
+
+    #[test]
+    fn double_dash_forces_plain_text() {
+        let line = format!("send {} -- --attach not-a-path", peer());
+        let (text, attachments) = send(&line).expect("forced text parses");
+        assert_eq!(text, "--attach not-a-path");
+        assert_eq!(attachments, Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn quoted_paths_must_close() {
+        let line = format!("send {} --attach \"/tmp/a b", peer());
+        assert!(send(&line).is_err());
+    }
 }

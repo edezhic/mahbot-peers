@@ -1,7 +1,8 @@
 //! The client an operator runs on two machines to exercise the library against a real beacon: it
-//! pairs, sends messages, grants and withdraws rights, and shows which route a pair takes. It is
-//! not a product: it supplies only a label and runs no actions. The storage root is the operator's
-//! to create.
+//! pairs, sends messages (with attachments when given an attachments directory), grants and
+//! withdraws rights, and shows which route a pair takes. It is not a product: it supplies only a
+//! label and runs no actions. The storage root and any attachments directory are the operator's to
+//! create.
 
 #![warn(clippy::pedantic)]
 #![allow(
@@ -37,9 +38,10 @@ use tokio::sync::mpsc::UnboundedReceiver;
 
 const TICK: Duration = Duration::from_secs(2);
 
-/// The rights this client declares and the operations it maps to them. Only receiving a message
-/// has a supply here; the others are declared so the operator can name them and learn that this
-/// client supplies no operation they need.
+/// The rights this client declares and the operations it maps to them. Receiving a message and a
+/// message's attachments both use `write`; the other declared rights map operations this client
+/// supplies no folder, executor or stream handler for, so the operator can name them and learn
+/// that no operation needs them.
 fn client_rights() -> Result<RightsConfig, String> {
     let name = |text: &str| RightName::new(text).map_err(|error| format!("`{text}`: {error}"));
     let write = name(console::RIGHT_WRITE)?;
@@ -51,7 +53,8 @@ fn client_rights() -> Result<RightsConfig, String> {
         .right(take.clone())
         .right(work.clone())
         .right(put.clone())
-        .operation(Operation::ReceiveMessage, write)
+        .operation(Operation::ReceiveMessage, write.clone())
+        .operation(Operation::ReceiveAttachments, write)
         .operation(Operation::RunAction, work)
         .operation(Operation::ListFolderNames, take.clone())
         .operation(Operation::ListFolder, take.clone())
@@ -73,6 +76,7 @@ const SOCKET_BUFFER: usize = 4 * 1024 * 1024;
 
 const USAGE: &str = "\
 usage: mahbot-peers-client --root DIR --label LABEL --listen ADDR:PORT
+                           [--attachments DIR]
                            [--beacon ADDR:PORT --pin FINGERPRINT] [--events FILE]
 ";
 
@@ -256,6 +260,7 @@ enum Arguments {
 
 struct Invocation {
     root: PathBuf,
+    attachments: Option<PathBuf>,
     label: Label,
     listen: SocketAddr,
     beacon: Option<BeaconConfig>,
@@ -264,6 +269,7 @@ struct Invocation {
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Arguments, String> {
     let mut root = None;
+    let mut attachments = None;
     let mut label = None;
     let mut listen = None;
     let mut beacon = None;
@@ -275,6 +281,10 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Arguments, Strin
             "--root" => {
                 let text = value(&mut args, "--root")?;
                 set(&mut root, PathBuf::from(text), "--root")?;
+            }
+            "--attachments" => {
+                let text = value(&mut args, "--attachments")?;
+                set(&mut attachments, PathBuf::from(text), "--attachments")?;
             }
             "--label" => {
                 let text = value(&mut args, "--label")?;
@@ -329,6 +339,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Arguments, Strin
     };
     Ok(Arguments::Run(Invocation {
         root,
+        attachments,
         label,
         listen,
         beacon,
@@ -350,7 +361,11 @@ fn set<T>(slot: &mut Option<T>, value: T, name: &str) -> Result<(), String> {
 }
 
 fn check_directories(invocation: &Invocation) -> Result<(), String> {
-    check_directory("storage root", &invocation.root)
+    check_directory("storage root", &invocation.root)?;
+    if let Some(dir) = &invocation.attachments {
+        check_directory("attachments directory", dir)?;
+    }
+    Ok(())
 }
 
 fn check_directory(role: &str, dir: &Path) -> Result<(), String> {
@@ -538,7 +553,7 @@ async fn run(
     let person = PersonName::new("operator")
         .map_err(|error| format!("the operator's name is not a label: {error}"))?;
     let binding = Binding::new(invocation.label.clone());
-    let config = MachineConfig::new(
+    let mut config = MachineConfig::new(
         invocation.root.clone(),
         socket,
         Arc::clone(&runtime),
@@ -550,6 +565,9 @@ async fn run(
     .rights(client_rights()?)
     .binding(binding)
     .declared(vec![invocation.listen]);
+    if let Some(dir) = &invocation.attachments {
+        config = config.attachments(dir.clone());
+    }
     let machine = Machine::open(config).map_err(|error| error.to_string())?;
 
     println!("this machine is {}", machine.identity());
@@ -563,6 +581,12 @@ async fn run(
         invocation.listen
     );
     println!("storage root {}", invocation.root.display());
+    match &invocation.attachments {
+        Some(dir) => println!("attachments directory {}", dir.display()),
+        None => {
+            println!("no attachments directory configured: messages with attachments are refused");
+        }
+    }
     println!("the pair's label is \"{}\"", invocation.label);
     println!("type `help` for the commands");
 
@@ -643,7 +667,9 @@ impl Client<'_> {
             console::Command::Help => console::help(),
             console::Command::Pair(peer) => self.pair(peer).await,
             console::Command::Wait => self.wait().await,
-            console::Command::Send(peer, text) => self.send(peer, &text),
+            console::Command::Send(peer, text, attachments) => {
+                self.send(peer, &text, &attachments);
+            }
             console::Command::Grant(peer, right) => self.grant(peer, &right),
             console::Command::Withdraw(peer, right) => self.withdraw(peer, &right),
             console::Command::Clear(peer) => self.clear(peer),
@@ -725,12 +751,13 @@ impl Client<'_> {
         }
     }
 
-    fn send(&self, peer: Fingerprint, text: &str) {
+    fn send(&self, peer: Fingerprint, text: &str, attachments: &[PathBuf]) {
         let Some(id) = uuid_v4() else {
             say(&"the system's randomness is unavailable");
             return;
         };
-        match self.machine.send(&peer, MessageDraft::new(id, text)) {
+        let draft = MessageDraft::new(id, text).attachments(attachments.iter().cloned());
+        match self.machine.send(&peer, draft) {
             Ok(envelope) => println!(
                 "queued {}, message {} for {peer}",
                 envelope.id(),
@@ -860,9 +887,11 @@ fn start_loops(shown: &[Shown], running: &Arc<Mutex<BTreeSet<Fingerprint>>>) {
         let Ok((peer, Some(state))) = &shown.resolved else {
             continue;
         };
-        // A loop that ended on a decision is `Stopped`, and the library re-derives `Idle` only when
-        // the cause no longer holds.
-        if !matches!(state.recovery, Recovery::Idle) {
+        // Run one runner per peer the machine answers for, not only when nothing is dialling: an
+        // established connection reads `Connected` and still needs its runner. A stop refusal holds
+        // while the projection reads `Stopped`; the library reports anything else once its cause is
+        // gone.
+        if matches!(state.recovery, Recovery::Stopped { .. }) {
             continue;
         }
         let id = shown.peer.peer;

@@ -6,7 +6,7 @@ rust-version = "1.99.1"
 publish = false
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/edezhic/mahbot-peers"
-description = "The client an operator runs on two machines to exercise mahbot-peers against a real beacon: pairing, messages, rights, and the direct and beacon-carried routes."
+description = "The client an operator runs on two machines to exercise mahbot-peers against a real beacon: pairing, messages with attachments, rights, and the direct and beacon-carried routes."
 
 # Like the beacon server it enables quinn's tokio runtime, so it is outside `default-members`.
 [dependencies]
