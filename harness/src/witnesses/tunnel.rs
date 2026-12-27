@@ -1612,10 +1612,10 @@ pub(crate) fn a_floor_holds_over_the_tunnel() -> Result<(), String> {
         let refused = named(&events, "message_refused");
         if !refused
             .iter()
-            .any(|fields| fields.contains(&sender) && fields.contains("reason=\"rights\""))
+            .any(|fields| fields.contains(&sender) && fields.contains("reason=\"floor\""))
         {
             return Err(format!(
-                "the sender emitted no rights refusal of a message the host's floor refused: \
+                "the sender emitted no floor refusal of a message the host's floor refused: \
                  {refused:?}"
             ));
         }

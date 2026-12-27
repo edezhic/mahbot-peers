@@ -513,16 +513,47 @@ impl fmt::Debug for Message {
     }
 }
 
+/// The cause a refused message answer names, as the sender's `message_refused` event reports it.
+/// Every permanent refusal outside the floor and a missing supply — a missing, unmapped, unknown
+/// or withdrawn/ended right, and any other permanent refusal such as a pair no longer valid — is
+/// `Rights`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RefusedCause {
+    Rights,
+    NotSupplied,
+    Floor,
+}
+
+impl RefusedCause {
+    const fn of(refusal: &Refusal) -> Self {
+        match refusal {
+            Refusal::NotSupplied { .. } => Self::NotSupplied,
+            Refusal::Floor { .. } | Refusal::FloorBroken => Self::Floor,
+            _ => Self::Rights,
+        }
+    }
+
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::Rights => "rights",
+            Self::NotSupplied => "not-supplied",
+            Self::Floor => "floor",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Answer {
     Taken,
     /// The identifier is one this machine took before; only the peer can say so.
     AlreadyTaken,
-    /// The receiver decided against it: its rights or floor; the class is all the sender is told,
-    /// and `retry` says whether asking again later may pass.
+    /// The receiver decided against it; `cause` names what refused it and `retry` says whether
+    /// asking again later may pass.
     Refused {
         retry: Retry,
+        cause: RefusedCause,
     },
     /// The receiving machine's product refused it; the sender drops the message and emits a
     /// refusal event.
@@ -1081,7 +1112,7 @@ impl Messages {
             }
             // A refusal a retry may pass keeps the message queued; a permanent one drops and
             // emits a refusal event.
-            Some(Answer::Refused { retry }) if retry.possible() => {
+            Some(Answer::Refused { retry, .. }) if retry.possible() => {
                 if let Some(wait) = retry.wait()
                     && !wait.is_zero()
                 {
@@ -1090,7 +1121,7 @@ impl Messages {
                 }
                 return Ok(false);
             }
-            Some(Answer::Refused { .. }) => Some("rights"),
+            Some(Answer::Refused { cause, .. }) => Some(cause.reason()),
             Some(Answer::RefusedByProduct) => Some("product"),
             // `Ready` belongs to the attachment handshake and is consumed there; reaching here
             // means the answer is not one this build reads.
@@ -1474,6 +1505,7 @@ impl Messages {
                     send,
                     &Answer::Refused {
                         retry: refusal.retry(),
+                        cause: RefusedCause::of(&refusal),
                     },
                     deadline,
                 )

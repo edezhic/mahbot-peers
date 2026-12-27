@@ -7,8 +7,9 @@
 //! enough for a maximum-size document; unknown tags are refused. An answer is
 //! `mahbot-peer-answer` with the shared framed header: `0x01` the status (1 taken, 2 refused, 3
 //! throttled, 4 unreadable, 5 already taken, 6 refused by the product, 7 ready for attachments, 8
-//! attachment failed), `0x02` the delay for a throttle, `0x03` the five-byte retry for a refusal
-//! and `0x04` the failed attachment's index. The attachment exchange carries `mahbot-peer-attachment-plan`
+//! attachment failed), `0x02` the delay for a throttle, `0x03` the five-byte retry for a refusal,
+//! `0x04` the failed attachment's index and `0x05` the refusal's cause (1 rights, 2 not supplied,
+//! 3 floor). The attachment exchange carries `mahbot-peer-attachment-plan`
 //! (repeated `0x01` fields of digest 32 then size 8) and `mahbot-peer-attachment-resume` (repeated
 //! `0x01` fields of an offset 8, or a plan-stage refusal: `0x02` status 1 unreadable or 2
 //! attachment failed, with `0x03` the failed index) in the same framed short-field layout.
@@ -18,7 +19,7 @@ use crate::peer::file::Digest;
 use crate::peer::messages::document::Document;
 use crate::peer::messages::{
     Answer, Envelope, EnvelopeId, FramingFault, MAX_ATTACHMENTS_BY_METADATA, MAX_DOCUMENT_BYTES,
-    MESSAGE_WINDOW, Message, MessageError,
+    MESSAGE_WINDOW, Message, MessageError, RefusedCause,
 };
 use crate::peer::record::Timestamp;
 use crate::peer::stream::FRAME_HEADER_BYTES;
@@ -45,6 +46,7 @@ mod answer_tag {
     pub const RETRY_AFTER: u8 = 0x02;
     pub const RETRY: u8 = 0x03;
     pub const INDEX: u8 = 0x04;
+    pub const CAUSE: u8 = 0x05;
 }
 
 mod answer_status {
@@ -56,6 +58,12 @@ mod answer_status {
     pub const REFUSED_BY_PRODUCT: u8 = 6;
     pub const READY: u8 = 7;
     pub const ATTACHMENT_FAILED: u8 = 8;
+}
+
+mod answer_cause {
+    pub const RIGHTS: u8 = 1;
+    pub const NOT_SUPPLIED: u8 = 2;
+    pub const FLOOR: u8 = 3;
 }
 
 mod plan_tag {
@@ -192,9 +200,15 @@ pub(super) fn decode_message(bytes: &[u8]) -> Result<(Message, Document), Messag
 pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(48);
     tlv::open_frame(&mut bytes, ANSWER_MAGIC);
-    let (status, delay, retry, index) = match answer {
-        Answer::Taken => (answer_status::TAKEN, None, None, None),
-        Answer::Refused { retry } => (answer_status::REFUSED, None, Some(retry.wire_bytes()), None),
+    let (status, delay, retry, index, cause) = match answer {
+        Answer::Taken => (answer_status::TAKEN, None, None, None, None),
+        Answer::Refused { retry, cause } => (
+            answer_status::REFUSED,
+            None,
+            Some(retry.wire_bytes()),
+            None,
+            Some(cause_byte(*cause)),
+        ),
         Answer::Throttled { retry_after } => {
             let seconds = u32::try_from(retry_after.as_secs()).unwrap_or(u32::MAX);
             (
@@ -202,17 +216,19 @@ pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
                 Some(seconds.to_be_bytes()),
                 None,
                 None,
+                None,
             )
         }
-        Answer::Unreadable => (answer_status::UNREADABLE, None, None, None),
-        Answer::AlreadyTaken => (answer_status::ALREADY_TAKEN, None, None, None),
-        Answer::RefusedByProduct => (answer_status::REFUSED_BY_PRODUCT, None, None, None),
-        Answer::Ready => (answer_status::READY, None, None, None),
+        Answer::Unreadable => (answer_status::UNREADABLE, None, None, None, None),
+        Answer::AlreadyTaken => (answer_status::ALREADY_TAKEN, None, None, None, None),
+        Answer::RefusedByProduct => (answer_status::REFUSED_BY_PRODUCT, None, None, None, None),
+        Answer::Ready => (answer_status::READY, None, None, None, None),
         Answer::AttachmentFailed { index } => (
             answer_status::ATTACHMENT_FAILED,
             None,
             None,
             Some(index.to_be_bytes()),
+            None,
         ),
     };
     tlv::put_short(&mut bytes, answer_tag::STATUS, &[status]);
@@ -225,6 +241,9 @@ pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
     if let Some(index) = index {
         tlv::put_short(&mut bytes, answer_tag::INDEX, &index);
     }
+    if let Some(cause) = cause {
+        tlv::put_short(&mut bytes, answer_tag::CAUSE, &[cause]);
+    }
     tlv::close_frame(&mut bytes, ANSWER_MAGIC);
     bytes
 }
@@ -235,6 +254,7 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<Answer, MessageError> {
     let mut retry_after = None;
     let mut retry = None;
     let mut index = None;
+    let mut cause = None;
     let mut seen = tlv::Seen::default();
     for field in tlv::Fields::new(rest) {
         let (tag, field) = field.map_err(field_error)?;
@@ -258,14 +278,26 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<Answer, MessageError> {
             answer_tag::INDEX => {
                 index = Some(tlv::u32_of(tag, field).map_err(field_error)?);
             }
+            answer_tag::CAUSE => {
+                cause =
+                    Some(tlv::one_byte(field).ok_or_else(|| field_fault(tag, "is not one byte"))?);
+            }
             _ => return Err(field_fault(tag, "is not a field this build reads")),
         }
     }
     match status.ok_or_else(|| field_fault(answer_tag::STATUS, "is missing"))? {
         answer_status::TAKEN => Ok(Answer::Taken),
-        answer_status::REFUSED => Ok(Answer::Refused {
-            retry: retry.ok_or_else(|| field_fault(answer_tag::RETRY, "is missing"))?,
-        }),
+        answer_status::REFUSED => {
+            let retry = retry.ok_or_else(|| field_fault(answer_tag::RETRY, "is missing"))?;
+            let byte = cause.ok_or_else(|| field_fault(answer_tag::CAUSE, "is missing"))?;
+            let cause = cause_from_byte(byte).ok_or_else(|| {
+                field_fault(
+                    answer_tag::CAUSE,
+                    &format!("is {byte}, which is not one this build knows"),
+                )
+            })?;
+            Ok(Answer::Refused { retry, cause })
+        }
         answer_status::THROTTLED => Ok(Answer::Throttled {
             retry_after: retry_after
                 .ok_or_else(|| field_fault(answer_tag::RETRY_AFTER, "is missing"))?
@@ -282,6 +314,23 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<Answer, MessageError> {
             answer_tag::STATUS,
             &format!("is {other}, which is not one this build knows"),
         )),
+    }
+}
+
+fn cause_byte(cause: RefusedCause) -> u8 {
+    match cause {
+        RefusedCause::Rights => answer_cause::RIGHTS,
+        RefusedCause::NotSupplied => answer_cause::NOT_SUPPLIED,
+        RefusedCause::Floor => answer_cause::FLOOR,
+    }
+}
+
+fn cause_from_byte(byte: u8) -> Option<RefusedCause> {
+    match byte {
+        answer_cause::RIGHTS => Some(RefusedCause::Rights),
+        answer_cause::NOT_SUPPLIED => Some(RefusedCause::NotSupplied),
+        answer_cause::FLOOR => Some(RefusedCause::Floor),
+        _ => None,
     }
 }
 

@@ -136,9 +136,11 @@ pub(crate) fn attempt_lock_cleared(peer: &Fingerprint, by: PersonName) {
 }
 
 /// An offer of a queued message met a permanent refusal from the receiver, or an attachment could
-/// not be delivered; `file` names the attachment when one did. A permanent refusal drops the
-/// message once its queue can be removed and is emitted once per refused attempt; an attachment
-/// failure keeps the message queued and names the same file once until the product drops it.
+/// not be delivered; `reason` names the receiver's cause (`rights`, `not-supplied`, `floor`,
+/// `product` or `unreadable`) or `attachment`, and `file` names the attachment when one failed. A
+/// permanent refusal drops the message once its queue can be removed and is emitted once per
+/// refused attempt; an attachment failure keeps the message queued and names the same file once
+/// until the product drops it.
 pub(crate) fn message_refused(
     peer: &Fingerprint,
     id: EnvelopeId,

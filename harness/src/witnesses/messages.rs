@@ -4880,10 +4880,10 @@ pub(crate) fn the_hosts_floor_refuses_a_message_and_its_words_stay_local() -> Re
         let refused = named(&events, "message_refused");
         if !refused
             .iter()
-            .any(|fields| fields.contains(&sender) && fields.contains("reason=\"rights\""))
+            .any(|fields| fields.contains(&sender) && fields.contains("reason=\"floor\""))
         {
             return Err(format!(
-                "the sender emitted no rights refusal of a message the host's floor refused: \
+                "the sender emitted no floor refusal of a message the host's floor refused: \
                  {refused:?}"
             ));
         }
@@ -5353,8 +5353,8 @@ async fn delivery_total_overflow_stays_queued_and_emits_once() -> Result<(), Str
 }
 
 async fn receiver_without_attachments_folder_refuses() -> Result<(), String> {
-    // A receiver without an attachments folder refuses a message carrying attachments like
-    // any ungranted request; the sender drops it and emits the rights refusal.
+    // A receiver without an attachments folder has no supply for receiving attachments; the
+    // sender drops the message and emits the not-supplied refusal.
     let (sim3, beacon3) = world()?;
     let laptop_only = attachments_dir("laptop-only-attachments")?;
     let sender_only = attachments_dir("sender-only-files")?;
@@ -5391,11 +5391,23 @@ async fn receiver_without_attachments_folder_refuses() -> Result<(), String> {
     let sender = format!("peer={}", no_folder.main.fingerprint());
     if !named(&events, "message_refused")
         .iter()
-        .any(|fields| fields.contains(&sender) && fields.contains("reason=\"rights\""))
+        .any(|fields| fields.contains(&sender) && fields.contains("reason=\"not-supplied\""))
     {
         return Err(format!(
-            "a receiver without an attachments folder emitted no rights refusal: {:?}",
+            "a receiver without an attachments folder emitted no not-supplied refusal: {:?}",
             named(&events, "message_refused")
+        ));
+    }
+    if !named(&events, "refused").iter().any(|fields| {
+        fields.contains("operation=receiving a message's attachments")
+            && fields.contains(
+                "refusal=this machine has no supply for receiving a message's attachments",
+            )
+    }) {
+        return Err(format!(
+            "a receiver without an attachments folder emitted no unsupplied attachments refusal: \
+             {:?}",
+            named(&events, "refused")
         ));
     }
     drop(_guard);

@@ -231,8 +231,10 @@ the filesystem supports one, or by a hard link and unlink of the copy otherwise.
 never adopted by content, while a publish retried after a crash recognises its own earlier copy by
 its recorded original name, file identity when one was recorded, size and digest and reuses it
 instead of adding a suffix. A machine with no attachments folder configured refuses messages that
-carry attachments, and a receiver that does not hold the attachments right or does not map
-`Operation::ReceiveAttachments` to a declared right refuses the message like any ungranted request;
+carry attachments, and the sender's `message_refused` event names that cause `not-supplied` (it
+supplies no `Operation::ReceiveAttachments`); a receiver that does not hold the attachments right
+or does not map `Operation::ReceiveAttachments` to a declared right refuses the message like any
+ungranted request, and the sender's event names that cause `rights`;
 an id the receiver already took is answered taken before that admission. A message with attachments
 needs both the message operation and the attachments operation, while a message without attachments
 needs only the message operation. In the delivered document every path of an attached file — in the
@@ -579,7 +581,7 @@ refusal answers false, because bytes that arrived are the sender's to mend, and 
 true, because a person clears or repairs a file on the machine they run. Every public enum
 is `#[non_exhaustive]`, so a host's match always needs a wildcard. A remote refusal carries its
 precise `Retry` (with the wait) on the wire, and every layer whose answer has a step carries it
-beside the retry; a message refusal carries only its class and retry. A remote answer that the
+beside the retry; a message refusal carries its cause and retry. A remote answer that the
 receiving machine could not authorise (`Unauthorised`) carries the
 receiver's retry. A step alone answers `Step::person_can_help` coarsely, and the answer holding the
 refusal carries the precise retry. `Refusal::Floor` prints "the floor refused: …" and
@@ -672,7 +674,7 @@ each event's own fields beyond those.
 | `trust_withdrawn` | `by`, `rights` (the count of rights cleared) |
 | `trust_restored` | `by` |
 | `attempt_lock_cleared` | `by` |
-| `message_refused` | `message_id` (32 hex), `count`, `reason` (`rights`, `unreadable`, `product` or `attachment`), `file` (the attachment's path when one could not be delivered; absent for other refusals) |
+| `message_refused` | `message_id` (32 hex), `count`, `reason` (`rights`, `not-supplied`, `floor`, `product`, `unreadable` or `attachment`), `file` (the attachment's path when one could not be delivered; absent for other refusals) |
 | `message_dropped` | `message_id` (32 hex), `count`, `reason` (`trust_withdrawn`); one event per dropped message |
 | `action_executed` | `action_id` (32 hex) |
 | `stream_opened` | — |

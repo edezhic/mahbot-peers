@@ -225,6 +225,7 @@ impl SeamPair {
     fn refused_once(
         &self,
         envelope: &Envelope,
+        reason: &str,
         expected: impl Fn(&str) -> bool,
         captured: &Captured,
     ) -> Result<(), String> {
@@ -251,6 +252,15 @@ impl SeamPair {
             );
         }
         let events = captured.events();
+        let sender = format!("peer={}", self.left.fingerprint());
+        let refused = named(&events, "message_refused");
+        if !refused.iter().any(|fields| {
+            fields.contains(&sender) && fields.contains(&format!("reason=\"{reason}\""))
+        }) {
+            return Err(format!(
+                "the sender emitted no `{reason}` refusal of the message: {refused:?}"
+            ));
+        }
         let refusals: Vec<&str> = named(&events, "refused")
             .into_iter()
             .filter(|fields| fields.contains("operation=receiving a message"))
@@ -700,6 +710,7 @@ pub(crate) fn a_bound_machine_with_no_delivery_sink_refuses_a_message_once() -> 
         pair.rounds().await;
         pair.refused_once(
             &envelope,
+            "not-supplied",
             |fields| fields.contains("this machine has no supply for receiving a message"),
             &captured,
         )
@@ -746,6 +757,7 @@ pub(crate) fn a_sinkless_machine_refuses_at_use_and_still_sends() -> Result<(), 
         pair.rounds().await;
         pair.refused_once(
             &envelope,
+            "not-supplied",
             |fields| fields.contains("this machine has no supply for receiving a message"),
             &captured,
         )?;
@@ -850,6 +862,7 @@ pub(crate) fn a_pair_named_before_its_default_is_issued_refuses_a_message() -> R
         pair.drained(&pair.right_runner, &pair.left).await?;
         pair.refused_once(
             &envelope,
+            "rights",
             |fields| fields.contains("the pair holds no `write to me` right"),
             &captured,
         )
