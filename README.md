@@ -733,22 +733,30 @@ to `write`, so a paired operator needs no further grant for either. `send <finge
 composes a JSON message document with a UUID the client generates itself and the text as `content`.
 `send <fingerprint> --attach <path>... [-- <text>]` attaches one or more files named by their
 absolute paths on the sender's machine; quote a path with spaces in `"`, with `\"` and `\\` escaping
-a quote and a backslash. The text is optional in the attachment form (so `send <fingerprint>
---attach <path>` sends empty text with the file), and `-- <text>` carries text that starts with
-`--attach`. The files are read from the sender's disk at delivery, not at send: keep them in place
-until the receiver takes the message. The receiver gets each file under its original name in its
-attachments directory, with a suffix when the name is already taken. On delivery the client shows
-the same escaped, bounded preview of the document text as for a plain message — with the attachment
-paths rewritten to the receiving machine's attachments directory — and the attached files are in
-that directory. `grant` and `withdraw` accept any declared right name; the client exposes no folder,
-executor or stream handler, so only `write` has a supply and `grant` answers `NotSupplied` for the
-other declared names. A name the client did not declare is refused as an unknown right. `peers`
-also prints the rights the peer granted to this machine, as it last reported them. Every word a far
-side can write — a delivered message document, a refusal's wording, a right's name — is escaped
-before it is printed, so nothing a peer wrote can forge a line or move the cursor. A message
-document may be up to `MAX_DOCUMENT_BYTES` (about 25 MiB), so the client prints a bounded escaped
-preview of its first bytes and the document's size rather than dumping the whole document to the
-terminal.
+a quote and a backslash, and `-- <text>` carries text that starts with `--attach`. A trailing `--`
+with nothing after it sends empty text in one line, so `send <fingerprint> --attach <path> --`
+sends empty text with the file. `send <fingerprint>` with nothing after it — and `send <fingerprint>
+--attach <path>...` with nothing after it — enters the message text over several lines instead:
+the text ends at a line that is exactly `.`, the lines before it are the text joined with newlines,
+the `.` line is not part of the text, and the text may be empty. End of input or a read error before
+that line sends nothing. The files are read from the sender's disk at delivery, not at send: keep
+them in place until the receiver takes the message. The receiver gets each file under its original
+name in its attachments directory, with a suffix when the name is already taken. On delivery the
+client shows the same escaped, bounded preview of the document text as for a plain message — with
+the attachment paths rewritten to the receiving machine's attachments directory — and next to it
+the complete list of the delivered document's attachments, each with its name, its size and its
+path, escaped the same way; a message without attachments adds nothing, and a document whose
+attachments cannot be read still shows the preview. The list is bounded by the 1 MiB attachment
+metadata bound rather than the document's size. The attached files are in that directory. `grant`
+and `withdraw` accept any declared right name; the client exposes no folder, executor or stream
+handler, so only `write` has a supply and `grant` answers `NotSupplied` for the other declared
+names. A name the client did not declare is refused as an unknown right. `peers` also prints the
+rights the peer granted to this machine, as it last reported them. Every word a far side can write
+— a delivered message document, a refusal's wording, a right's name — is escaped before it is
+printed, so nothing a peer wrote can forge a line or move the cursor. A message document may be up
+to `MAX_DOCUMENT_BYTES` (about 25 MiB), so the client prints a bounded escaped preview of its first
+bytes and the document's size rather than dumping the whole document to the terminal; only the
+attachment list is shown in full.
 
 ## Building and testing
 
@@ -1061,13 +1069,14 @@ machine with its own root, attachments directory, address, port and the same `--
 `--attachments` on one machine to prove it refuses messages carrying attachments instead).
 
 1. **Pair.** `wait` on B, `pair <B's fingerprint>` on A, compare the six symbols, answer `y` on both.
-2. **Message.** `send <fingerprint> hello` on A sends a JSON message document with a generated UUID, and B prints the delivered document.
+2. **Message.** `send <fingerprint> hello` on A sends a JSON message document with a generated UUID, and B prints the delivered document. `send <fingerprint>` on A, followed by several lines and a line with only `.`, sends text containing newlines.
 3. **Message with attachments.** Keep `/tmp/a-send` files in place until B takes the message: the
    sender reads them at delivery, not at send. On A run `send <B's fingerprint> --attach
    /tmp/a-send/note.txt --attach "/tmp/a-send/two words.txt" -- hello with files`; B prints the
-   delivered document (its attachment paths rewritten to `/tmp/b-attach`) and `/tmp/b-attach`
-   contains `note.txt` and `two words.txt` (a repeated name gets a suffix). `send <B's fingerprint>
-   --attach /tmp/a-send/note.txt` sends empty text with one file.
+   delivered document (its attachment paths rewritten to `/tmp/b-attach`) and its full attachment
+   list, and `/tmp/b-attach` contains `note.txt` and `two words.txt` (a repeated name gets a
+   suffix). `send <B's fingerprint> --attach /tmp/a-send/note.txt --` sends empty text with one
+   file; without the trailing `--` the same command enters the text over several lines.
 4. **The route.** A peer's block reads `route direct` on one network and `route via the beacon` when the
    two cannot meet.
 5. **Stop the beacon.** The carried pair ends and both recover when it returns; a direct pair is

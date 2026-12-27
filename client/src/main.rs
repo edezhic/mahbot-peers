@@ -609,11 +609,11 @@ async fn run(
                 Err(reason) => break Err(reason),
             };
             match console::parse(&line) {
-                Ok(Some(command)) => {
-                    if !client.run_command(command).await {
-                        break Ok(());
-                    }
-                }
+                Ok(Some(command)) => match client.run_command(command).await {
+                    Ok(true) => {}
+                    Ok(false) => break Ok(()),
+                    Err(reason) => break Err(reason),
+                },
                 Ok(None) => {}
                 Err(error) => println!("{error}"),
             }
@@ -662,7 +662,7 @@ struct Client<'a> {
 }
 
 impl Client<'_> {
-    async fn run_command(&mut self, command: console::Command) -> bool {
+    async fn run_command(&mut self, command: console::Command) -> Result<bool, String> {
         match command {
             console::Command::Help => console::help(),
             console::Command::Pair(peer) => self.pair(peer).await,
@@ -670,14 +670,42 @@ impl Client<'_> {
             console::Command::Send(peer, text, attachments) => {
                 self.send(peer, &text, &attachments);
             }
+            console::Command::SendMultiline(peer, attachments) => match self.multiline().await {
+                Ok(Some(text)) => self.send(peer, &text, &attachments),
+                Ok(None) => {
+                    println!(
+                        "the message text ended before a line with only `.`; nothing was sent"
+                    );
+                    return Ok(false);
+                }
+                Err(reason) => return Err(reason),
+            },
             console::Command::Grant(peer, right) => self.grant(peer, &right),
             console::Command::Withdraw(peer, right) => self.withdraw(peer, &right),
             console::Command::Clear(peer) => self.clear(peer),
             console::Command::Reconnect => self.reconnect(),
             console::Command::Peers => self.peers(),
-            console::Command::Quit => return false,
+            console::Command::Quit => return Ok(false),
         }
-        true
+        Ok(true)
+    }
+
+    /// Reads a multiline message text until a line that is exactly `.`; answers `Ok(None)` when the
+    /// input ends first, and the caller then sends nothing.
+    async fn multiline(&mut self) -> Result<Option<String>, String> {
+        println!("enter the message text; a line with only `.` ends it");
+        let mut continuation = console::Continuation::default();
+        loop {
+            match self.operator.line().await {
+                Ok(Some(line)) => {
+                    if let Some(text) = continuation.line(&line) {
+                        return Ok(Some(text));
+                    }
+                }
+                Ok(None) => return Ok(None),
+                Err(reason) => return Err(reason),
+            }
+        }
     }
 
     async fn pair(&mut self, peer: Fingerprint) {

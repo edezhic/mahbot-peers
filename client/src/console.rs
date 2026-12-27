@@ -3,6 +3,7 @@
 //! waits on one: every function reads the library's state — `peer_detail` through `rights`, which
 //! stamps its answer from the machine's moment — or writes to the process's own output.
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use mahbot_peers::identity::Fingerprint;
@@ -26,6 +27,7 @@ pub enum Command {
     Pair(Fingerprint),
     Wait,
     Send(Fingerprint, String, Vec<PathBuf>),
+    SendMultiline(Fingerprint, Vec<PathBuf>),
     Grant(Fingerprint, RightName),
     Withdraw(Fingerprint, RightName),
     Clear(Fingerprint),
@@ -51,7 +53,10 @@ pub fn parse(line: &str) -> Result<Option<Command>, String> {
         "send" => {
             let (peer, rest) = split_fingerprint(verb, rest)?;
             let (text, attachments) = send_body(verb, rest)?;
-            Command::Send(peer, text, attachments)
+            match text {
+                Some(text) => Command::Send(peer, text, attachments),
+                None => Command::SendMultiline(peer, attachments),
+            }
         }
         "grant" => {
             let (peer, rest) = split_fingerprint(verb, rest)?;
@@ -90,6 +95,8 @@ help                                  show this list
 pair <FINGERPRINT>                    start a pairing with that machine
 wait                                  answer a pairing another machine starts, for five minutes
 send <FINGERPRINT> <TEXT>             queue a JSON message with a generated UUID
+send <FINGERPRINT> [--attach <PATH>...]
+                                      enter the text over several lines; a line with only `.` ends it
 send <FINGERPRINT> --attach <PATH>... [-- <TEXT>]
                                       queue a message with files attached; quote paths with spaces
 grant <FINGERPRINT> <RIGHT>           grant a right to that machine
@@ -104,12 +111,15 @@ rights this client declares: {}
     );
 }
 
-/// The plain form is `send <FINGERPRINT> <TEXT>`; the attachment form starts with `--attach` and
-/// takes one or more `--attach <PATH>` arguments, optionally followed by `-- <TEXT>`. A path with
-/// spaces is quoted with `"`; `\"` and `\\` escape a quote and a backslash inside the quotes.
-fn send_body(verb: &str, rest: &str) -> Result<(String, Vec<PathBuf>), String> {
+/// Parses what follows the fingerprint. `send <FINGERPRINT> <TEXT>` sends one line of text; the
+/// attachment form takes one or more `--attach <PATH>` arguments, optionally followed by `-- <TEXT>`.
+/// `send <FINGERPRINT>` and `send <FINGERPRINT> --attach <PATH>...` with nothing after them answer
+/// no text and start the multiline entry; a trailing `--` with nothing after it sends empty text in
+/// one line. A path with spaces is quoted with `"`; `\"` and `\\` escape a quote and a backslash
+/// inside the quotes.
+fn send_body(verb: &str, rest: &str) -> Result<(Option<String>, Vec<PathBuf>), String> {
     let Some((word, after)) = take_word(rest) else {
-        return Err("`send` needs the text to send after the fingerprint".to_owned());
+        return Ok((None, Vec::new()));
     };
     if word != "--attach" {
         let text = match word {
@@ -117,13 +127,15 @@ fn send_body(verb: &str, rest: &str) -> Result<(String, Vec<PathBuf>), String> {
             _ => rest,
         };
         if text.is_empty() {
-            return Err("`send` needs the text to send after the fingerprint".to_owned());
+            return Err(format!(
+                "`{verb}` needs the text to send after the fingerprint"
+            ));
         }
-        return Ok((text.to_owned(), Vec::new()));
+        return Ok((Some(text.to_owned()), Vec::new()));
     }
     let mut paths = Vec::new();
     let mut rest = rest;
-    let mut text = String::new();
+    let mut text = None;
     while let Some((word, after)) = take_word(rest) {
         match word {
             "--attach" => {
@@ -132,7 +144,7 @@ fn send_body(verb: &str, rest: &str) -> Result<(String, Vec<PathBuf>), String> {
                 rest = after;
             }
             "--" => {
-                after.clone_into(&mut text);
+                text = Some(after.to_owned());
                 break;
             }
             other => {
@@ -250,15 +262,58 @@ pub fn escaped(text: impl std::fmt::Display) -> String {
     out
 }
 
+/// The lines of a multiline message text, collected until one is exactly `.`: the text is the
+/// lines before it joined with newlines, so the terminator itself is not part of the text.
+#[derive(Default)]
+pub struct Continuation {
+    lines: Vec<String>,
+}
+
+impl Continuation {
+    /// Take one input line; answer the finished text when the line is the terminator.
+    #[must_use]
+    pub fn line(&mut self, line: &str) -> Option<String> {
+        if line == "." {
+            return Some(self.lines.join("\n"));
+        }
+        self.lines.push(line.to_owned());
+        None
+    }
+}
+
 /// The most document bytes the operator's terminal is shown; the rest is only its size.
 const MESSAGE_PREVIEW_BYTES: usize = 256;
+
+/// One attachment as the delivered document names it: its delivered name, its size in bytes and
+/// its receiving path after rewriting.
+#[derive(serde::Deserialize)]
+struct DeliveredAttachment {
+    path: String,
+    name: String,
+    size: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct DeliveredDocument {
+    #[serde(default)]
+    attachments: Vec<DeliveredAttachment>,
+}
+
+/// The delivered document's attachments, or none when the document cannot be read that far: the
+/// preview is still shown and the message still taken.
+fn delivered_attachments(document: &str) -> Vec<DeliveredAttachment> {
+    serde_json::from_str::<DeliveredDocument>(document)
+        .map(|delivered| delivered.attachments)
+        .unwrap_or_default()
+}
 
 pub struct Printer;
 
 impl Deliveries for Printer {
     fn deliver(&self, delivery: Delivery) -> Acceptance {
         // The author is the connection's attested peer, never anything in the document. A document
-        // may be about 25 MiB, so the terminal is shown a bounded escaped preview and its size.
+        // may be about 25 MiB, so the terminal is shown a bounded escaped preview and its size,
+        // with only the attachment list in full.
         println!("{}", message_line(&delivery.sender, &delivery.document));
         Acceptance::Taken
     }
@@ -270,7 +325,7 @@ fn message_line(sender: &Fingerprint, document: &str) -> String {
         end -= 1;
     }
     let preview = escaped(&document[..end]);
-    if document.len() > MESSAGE_PREVIEW_BYTES {
+    let mut line = if document.len() > MESSAGE_PREVIEW_BYTES {
         format!(
             "message from {sender} ({} bytes, first {MESSAGE_PREVIEW_BYTES} shown): {preview}…",
             document.len()
@@ -280,7 +335,17 @@ fn message_line(sender: &Fingerprint, document: &str) -> String {
             "message from {sender} ({} bytes): {preview}",
             document.len()
         )
+    };
+    for attachment in delivered_attachments(document) {
+        let _ = write!(
+            line,
+            "\n  attachment {} ({} bytes): {}",
+            escaped(&attachment.name),
+            attachment.size,
+            escaped(&attachment.path)
+        );
     }
+    line
 }
 
 #[must_use]
@@ -469,8 +534,19 @@ mod tests {
     fn send(line: &str) -> Result<(String, Vec<PathBuf>), String> {
         match parse(line)? {
             Some(Command::Send(_, text, attachments)) => Ok((text, attachments)),
-            _ => Err("not a send".to_owned()),
+            _ => Err("not a one-line send".to_owned()),
         }
+    }
+
+    fn multiline(line: &str) -> Result<Vec<PathBuf>, String> {
+        match parse(line)? {
+            Some(Command::SendMultiline(_, attachments)) => Ok(attachments),
+            _ => Err("not a multiline send".to_owned()),
+        }
+    }
+
+    fn sender() -> Fingerprint {
+        Fingerprint::from_hex(&peer()).expect("fingerprint")
     }
 
     #[test]
@@ -482,13 +558,88 @@ mod tests {
     }
 
     #[test]
-    fn send_without_text_is_refused_unless_attaching() {
+    fn send_without_text_starts_multiline_entry() {
         let bare = format!("send {}", peer());
-        assert!(send(&bare).is_err());
+        assert_eq!(
+            multiline(&bare).expect("bare send starts multiline"),
+            Vec::<PathBuf>::new()
+        );
         let attaching = format!("send {} --attach /tmp/a", peer());
-        let (text, attachments) = send(&attaching).expect("attachment send parses");
+        assert_eq!(
+            multiline(&attaching).expect("attachment send starts multiline"),
+            vec![PathBuf::from("/tmp/a")]
+        );
+        assert!(send(&format!("send {} --", peer())).is_err());
+    }
+
+    #[test]
+    fn trailing_double_dash_sends_empty_text_with_attachments() {
+        let line = format!("send {} --attach /tmp/a --", peer());
+        let (text, attachments) = send(&line).expect("attachment send parses");
         assert_eq!(text, "");
         assert_eq!(attachments, vec![PathBuf::from("/tmp/a")]);
+    }
+
+    #[test]
+    fn continuation_joins_lines_until_dot() {
+        let mut continuation = Continuation::default();
+        assert_eq!(continuation.line("hello"), None);
+        assert_eq!(continuation.line(""), None);
+        assert_eq!(continuation.line("world"), None);
+        assert_eq!(continuation.line("."), Some("hello\n\nworld".to_owned()));
+    }
+
+    #[test]
+    fn continuation_may_be_empty_and_only_a_dot_line_terminates() {
+        let mut continuation = Continuation::default();
+        assert_eq!(continuation.line("."), Some(String::new()));
+
+        let mut continuation = Continuation::default();
+        assert_eq!(continuation.line(" ."), None);
+        assert_eq!(continuation.line(".."), None);
+        assert_eq!(continuation.line("."), Some(" .\n..".to_owned()));
+    }
+
+    #[test]
+    fn delivered_attachments_are_listed_in_full() {
+        let sender = sender();
+        let document = concat!(
+            r#"{"id":"00000000-0000-4000-8000-000000000000","content":"hello","attachments":["#,
+            r#"{"path":"/tmp/b/note.txt","name":"note.txt","size":4},"#,
+            r#"{"path":"/tmp/b/two words.txt","name":"two words.txt","size":8}]}"#
+        );
+        let line = message_line(&sender, document);
+        assert!(line.starts_with(&format!("message from {sender}")));
+        assert!(line.contains("\n  attachment note.txt (4 bytes): /tmp/b/note.txt"));
+        assert!(line.contains("\n  attachment two words.txt (8 bytes): /tmp/b/two words.txt"));
+    }
+
+    #[test]
+    fn message_without_attachments_adds_no_lines() {
+        let sender = sender();
+        let absent = r#"{"id":"00000000-0000-4000-8000-000000000000","content":"hello"}"#;
+        assert_eq!(message_line(&sender, absent).lines().count(), 1);
+        let empty =
+            r#"{"id":"00000000-0000-4000-8000-000000000000","content":"hello","attachments":[]}"#;
+        assert_eq!(message_line(&sender, empty).lines().count(), 1);
+    }
+
+    #[test]
+    fn unreadable_attachments_leave_only_the_preview() {
+        let sender = sender();
+        let broken = r#"{"id":"x","content":"hello","attachments":[{"path":"/tmp/a"}]}"#;
+        let line = message_line(&sender, broken);
+        assert_eq!(line.lines().count(), 1);
+        assert!(line.contains("hello"));
+    }
+
+    #[test]
+    fn attachment_values_are_escaped() {
+        let sender = sender();
+        let document = r#"{"id":"x","content":"hi","attachments":[{"path":"/tmp/b/a\u0007b","name":"a\nb","size":1}]}"#;
+        let line = message_line(&sender, document);
+        assert!(!line.contains('\u{7}'));
+        assert!(line.ends_with(r"  attachment a\nb (1 bytes): /tmp/b/a\u{7}b"));
     }
 
     #[test]
