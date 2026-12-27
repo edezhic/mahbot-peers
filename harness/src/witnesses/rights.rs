@@ -834,7 +834,10 @@ pub(crate) fn the_hosts_floor_refuses_a_granted_right_and_the_grant_stays() -> R
             .str_err()?;
         left_runner
             .machine
-            .send(&scaffold.right.fingerprint(), b"a word the floor allows")
+            .send(
+                &scaffold.right.fingerprint(),
+                crate::messages::draft(1, "a word the floor allows"),
+            )
             .str_err()?;
         poll_until(&scaffold.sim, Duration::from_secs(60), || {
             Ok((!deliveries.deliveries().is_empty()).then_some(()))

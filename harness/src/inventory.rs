@@ -1277,6 +1277,26 @@ fn platform_capabilities() -> Vec<Capability> {
         "the case needs a directory owned by a second account, and the suite runs as one unprivileged account that spawns no process; the same fact for the key file is `library.identity.key_file.foreign_owner`",
         ROOT_OWNER_HOW,
     );
+    let non_utf8_folder = if cfg!(all(unix, not(target_os = "macos"))) {
+        Capability::witnessed("library.peer.messages.attachment_non_utf8_folder")
+            .with_procedure(NON_UTF8_FOLDER_HOW)
+    } else {
+        Capability::unproducible(
+            "library.peer.messages.attachment_non_utf8_folder",
+            "the case creates a directory whose name is not UTF-8; macOS refuses those bytes with EILSEQ and this harness builds no non-UTF-8 path on Windows, so only a Linux host can produce the state",
+            NON_UTF8_FOLDER_HOW,
+        )
+    };
+    let publish_windows = if cfg!(windows) {
+        Capability::witnessed("library.peer.messages.attachment_publish_windows")
+            .with_procedure(WINDOWS_ATTACHMENT_PUBLISH_HOW)
+    } else {
+        Capability::unproducible(
+            "library.peer.messages.attachment_publish_windows",
+            "the publish path's Windows branch — the volume-serial and file-index identity from GetFileInformationByHandle, the directory flush and MoveFileExW's no-replace persist — runs only on a Windows file system; this host is not Windows, and windows-check only type-checks those sources for both Windows targets",
+            WINDOWS_ATTACHMENT_PUBLISH_HOW,
+        )
+    };
     vec![
         insecure_file,
         extended_acl,
@@ -1286,6 +1306,8 @@ fn platform_capabilities() -> Vec<Capability> {
         root_holder,
         beacon_root,
         root_owner,
+        non_utf8_folder,
+        publish_windows,
         Capability::unproducible(
             "library.identity.key_file.windows_create_protected",
             "the observation is a Windows creating call's security descriptor and the absence of a later hardening call: this host has no Windows API, no Process Monitor and no Windows file system, and the harness's own Windows reader and writer are only type-checked by `windows-check`",
@@ -1361,6 +1383,10 @@ const MOMENTARY_RUNNER_HOW: &str = "In a scratch root, run the case `a_momentary
 const CEREMONY_DEFAULT_HOW: &str = "In a scratch root, run the case `the_ceremony_leaves_a_working_pair` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines through their machine runners, requires both to hold a right, and sends a message that the far side's delivery sink receives; then, in a fresh pair, it hides the initiating machine's `peers/` directory after both people have answered the comparison and restores it while the ceremony's record write is still ahead, and requires the same `Paired` outcome and the same delivery. Nothing in the scratch root is kept";
 
 const BROKEN_QUEUE_HOW: &str = "In a scratch root, run the case `a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot_be_read_ends` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it makes one peer's queue file read-only with `chmod 400` and the service keeps running, then writes bytes that are not a record and the service returns that refusal. Nothing in the scratch root is kept";
+
+const NON_UTF8_FOLDER_HOW: &str = "On a Linux host, where a directory name may hold bytes that are not UTF-8, run the case `the_receivers_memory_survives_its_restart` (`cargo test -p mahbot-peers-harness`): it configures one machine's attachments directory with a non-UTF-8 final component, sends a message with one attachment, and requires a refusal event with reason attachment naming the sender's file, the message still queued, no delivered document and no file published in the folder. Nothing in the scratch root is kept";
+
+const WINDOWS_ATTACHMENT_PUBLISH_HOW: &str = "On a Windows host, run the case `the_receivers_memory_survives_its_restart` (`cargo test -p mahbot-peers-harness`) in a scratch root: it publishes received attachments through `tempfile::persist_noclobber` (MoveFileExW without replace), records the copy's volume serial and file index from GetFileInformationByHandle in the `.published` marker and reuses that copy by identity and digest. The Windows sources it exercises — the file-identity reader and the directory flush in `src/durable.rs` — are compiled for both Windows targets by windows-check on any host. Nothing in the scratch root is kept";
 
 const PEER_RECORD_INSECURE_HOW: &str = "In a scratch root, run the case `peer_record_refuses_other_readers` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it writes one record, `chmod 644` on that record file in the scratch root, and opens the store again, which refuses with `is not private`. `chmod 600` on the same file in the same scratch root makes the same store open and the pairing readable.";
 
@@ -1756,6 +1782,30 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.messages.offering_is_not_traffic"),
     Capability::witnessed("library.peer.messages.format"),
     Capability::witnessed("library.peer.messages.malformed"),
+    Capability::witnessed("library.peer.messages.document"),
+    Capability::witnessed("library.peer.messages.document_id"),
+    Capability::witnessed("library.peer.messages.document_extra"),
+    Capability::witnessed("library.peer.messages.document_duplicate_id"),
+    Capability::witnessed("library.peer.messages.document_ceilings"),
+    Capability::witnessed("library.peer.messages.attachment_metadata"),
+    Capability::witnessed("library.peer.messages.attachment_validation"),
+    Capability::witnessed("library.peer.messages.attachment_metadata_cap"),
+    Capability::witnessed("library.peer.messages.taken_id_reuse"),
+    Capability::witnessed("library.peer.messages.attachment_delivery"),
+    Capability::witnessed("library.peer.messages.attachment_collision"),
+    Capability::witnessed("library.peer.messages.attachment_content_rewrite"),
+    Capability::witnessed("library.peer.messages.attachment_read_at_delivery"),
+    Capability::witnessed("library.peer.messages.attachment_refusal"),
+    Capability::witnessed("library.peer.messages.attachment_right"),
+    Capability::witnessed("library.peer.messages.attachment_product_refusal"),
+    Capability::witnessed("library.peer.messages.attachment_document_ceiling"),
+    Capability::witnessed("library.peer.messages.attachment_resume"),
+    Capability::witnessed("library.peer.messages.attachment_restart"),
+    Capability::witnessed("library.peer.messages.attachment_changed_restart"),
+    Capability::witnessed("library.peer.messages.attachment_busy_accept"),
+    Capability::witnessed("library.peer.messages.damaged_document"),
+    Capability::witnessed("library.peer.messages.attachments_directory"),
+    Capability::witnessed("library.identity.access.attachments_directory"),
     Capability::witnessed("library.peer.actions.identifier_from_caller"),
     Capability::witnessed("library.peer.actions.identifier_is_one_operation"),
     Capability::witnessed("library.peer.actions.at_most_once"),

@@ -24,7 +24,7 @@ use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::link::{FaultPlan, Rates};
 use crate::machine::Machine;
-use crate::messages::{Collected, NOW};
+use crate::messages::{Collected, NOW, document_content, draft};
 use crate::pairing::{self, LEFT_LABEL, RIGHT_LABEL, binding};
 use crate::runner::{Runner, SEAM_BUDGET, Supplies};
 use crate::sim::{Sim, poll_until, within};
@@ -187,12 +187,7 @@ impl SeamPair {
         self.grant_write_sending()
     }
 
-    async fn receives(
-        &self,
-        sink: &Collected,
-        sender: &Machine,
-        body: &[u8],
-    ) -> Result<(), String> {
+    async fn receives(&self, sink: &Collected, sender: &Machine, body: &str) -> Result<(), String> {
         poll_until(&self.sim, SEAM_BUDGET, || {
             let held = sink.deliveries();
             let Some(first) = held.first() else {
@@ -207,7 +202,7 @@ impl SeamPair {
             if first.sender != sender.fingerprint() {
                 return Err("the delivered message names another author".to_owned());
             }
-            if first.body != body {
+            if document_content(&first.document)? != body {
                 return Err("the delivered body is not the one composed".to_owned());
             }
             Ok(Some(()))
@@ -383,10 +378,10 @@ pub(crate) fn a_machine_runner_pairs_and_speaks() -> Result<(), String> {
         let pair = SeamPair::start().await?;
         pair.connected().await?;
         pair.grant_write_both()?;
-        let body = b"the seam carries this";
+        let body = "the seam carries this";
         pair.left_runner
             .machine
-            .send(&pair.right.fingerprint(), body)
+            .send(&pair.right.fingerprint(), draft(1, body))
             .str_err()?;
         pair.drained(&pair.left_runner, &pair.right).await?;
         pair.receives(&pair.right_deliveries, &pair.left, body)
@@ -422,10 +417,10 @@ pub(crate) fn the_ceremony_leaves_a_working_pair() -> Result<(), String> {
             ));
         }
         pair.grant_write_both()?;
-        let body = b"the ceremony leaves a pair that speaks";
+        let body = "the ceremony leaves a pair that speaks";
         pair.left_runner
             .machine
-            .send(&pair.right.fingerprint(), body)
+            .send(&pair.right.fingerprint(), draft(1, body))
             .str_err()?;
         pair.receives(&pair.right_deliveries, &pair.left, body)
             .await?;
@@ -466,10 +461,10 @@ pub(crate) fn the_ceremony_leaves_a_working_pair() -> Result<(), String> {
         pair.right_runner.run_peer(&pair.left)?;
         pair.connected().await?;
         pair.grant_write_receiving()?;
-        let body = b"a pair whose record was hidden still speaks";
+        let body = "a pair whose record was hidden still speaks";
         pair.left_runner
             .machine
-            .send(&pair.right.fingerprint(), body)
+            .send(&pair.right.fingerprint(), draft(1, body))
             .str_err()?;
         pair.receives(&pair.right_deliveries, &pair.left, body)
             .await?;
@@ -567,14 +562,17 @@ pub(crate) fn an_unbound_machine_pairs_reads_the_claim_and_speaks() -> Result<()
                 None,
             )
             .str_err()?;
-        let body = b"an unbound machine speaks under the product's grant";
-        pair.left_runner.machine.send(&peer, body).str_err()?;
+        let body = "an unbound machine speaks under the product's grant";
+        pair.left_runner
+            .machine
+            .send(&peer, draft(1, body))
+            .str_err()?;
         pair.receives(&pair.right_deliveries, &pair.left, body)
             .await?;
-        let reply = b"and it takes what the bound one sends";
+        let reply = "and it takes what the bound one sends";
         pair.right_runner
             .machine
-            .send(&pair.left.fingerprint(), reply)
+            .send(&pair.left.fingerprint(), draft(1, reply))
             .str_err()?;
         pair.receives(&left_mail, &pair.right, reply).await?;
         Ok(())
@@ -668,8 +666,11 @@ pub(crate) fn a_product_binds_from_the_claim_without_a_second_ceremony() -> Resu
             return Err("the pair bound from the claim holds no granted work right".to_owned());
         }
         pair.grant_write_receiving()?;
-        let body = b"the bound pair still speaks";
-        pair.left_runner.machine.send(&peer, body).str_err()?;
+        let body = "the bound pair still speaks";
+        pair.left_runner
+            .machine
+            .send(&peer, draft(1, body))
+            .str_err()?;
         pair.receives(&pair.right_deliveries, &pair.left, body)
             .await?;
         Ok(())
@@ -688,7 +689,10 @@ pub(crate) fn a_bound_machine_with_no_delivery_sink_refuses_a_message_once() -> 
         let envelope = pair
             .right_runner
             .machine
-            .send(&pair.left.fingerprint(), b"nobody is here to take this")
+            .send(
+                &pair.left.fingerprint(),
+                draft(1, "nobody is here to take this"),
+            )
             .str_err()?;
         let captured = Captured::default();
         let _guard = tracing::subscriber::set_default(captured.clone());
@@ -712,10 +716,10 @@ pub(crate) fn a_sinkless_machine_refuses_at_use_and_still_sends() -> Result<(), 
         pair.right_runner.run_peer(&pair.left)?;
         pair.connected().await?;
         pair.grant_write_receiving()?;
-        let early = b"no row, and it still speaks";
+        let early = "no row, and it still speaks";
         pair.left_runner
             .machine
-            .send(&pair.right.fingerprint(), early)
+            .send(&pair.right.fingerprint(), draft(1, early))
             .str_err()?;
         pair.drained(&pair.left_runner, &pair.right).await?;
         pair.receives(&pair.right_deliveries, &pair.left, early)
@@ -731,7 +735,10 @@ pub(crate) fn a_sinkless_machine_refuses_at_use_and_still_sends() -> Result<(), 
         let envelope = pair
             .right_runner
             .machine
-            .send(&pair.left.fingerprint(), b"a row this machine cannot serve")
+            .send(
+                &pair.left.fingerprint(),
+                draft(1, "a row this machine cannot serve"),
+            )
             .str_err()?;
         let captured = Captured::default();
         let _guard = tracing::subscriber::set_default(captured.clone());
@@ -759,10 +766,10 @@ pub(crate) fn a_sinkless_machine_refuses_at_use_and_still_sends() -> Result<(), 
                 state.live_rights.len()
             ));
         }
-        let body = b"a machine that takes no message still speaks";
+        let body = "a machine that takes no message still speaks";
         pair.left_runner
             .machine
-            .send(&pair.right.fingerprint(), body)
+            .send(&pair.right.fingerprint(), draft(2, body))
             .str_err()?;
         pair.drained(&pair.left_runner, &pair.right).await?;
         pair.receives(&pair.right_deliveries, &pair.left, body)
@@ -836,7 +843,7 @@ pub(crate) fn a_pair_named_before_its_default_is_issued_refuses_a_message() -> R
         let envelope = pair
             .right_runner
             .machine
-            .send(&peer, b"named, but no write to me yet")
+            .send(&peer, draft(1, "named, but no write to me yet"))
             .str_err()?;
         let captured = Captured::default();
         let _guard = tracing::subscriber::set_default(captured.clone());
@@ -961,10 +968,10 @@ pub(crate) fn a_second_peer_runner_starts_nothing() -> Result<(), String> {
         .await?;
         pair.connected().await?;
         pair.grant_write_both()?;
-        let body = b"the waiting runner takes over";
+        let body = "the waiting runner takes over";
         pair.left_runner
             .machine
-            .send(&pair.right.fingerprint(), body)
+            .send(&pair.right.fingerprint(), draft(1, body))
             .str_err()?;
         pair.receives(&pair.right_deliveries, &pair.left, body)
             .await?;
@@ -1138,10 +1145,10 @@ pub(crate) fn a_runner_restarts_after_a_decision() -> Result<(), String> {
         pair.left_runner.run_peer(&pair.right)?;
         pair.connected().await?;
         pair.grant_write_receiving()?;
-        let body = b"after the decision";
+        let body = "after the decision";
         pair.left_runner
             .machine
-            .send(&pair.right.fingerprint(), body)
+            .send(&pair.right.fingerprint(), draft(1, body))
             .str_err()?;
         pair.receives(&pair.right_deliveries, &pair.left, body)
             .await?;
@@ -1379,7 +1386,7 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
             unpaired
                 .left_runner
                 .machine
-                .send(&unpaired.right.fingerprint(), b"x"),
+                .send(&unpaired.right.fingerprint(), draft(1, "x")),
             Refusal::NotPaired,
             "a peer this machine has no record of",
         )?;
@@ -1412,7 +1419,7 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
             unpaired
                 .left_runner
                 .machine
-                .send(&unpaired.right.fingerprint(), b"x"),
+                .send(&unpaired.right.fingerprint(), draft(1, "x")),
             Refusal::Closed,
             "a pair three rejected comparisons closed",
         )?;
@@ -1427,7 +1434,7 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
             paired
                 .left_runner
                 .machine
-                .send(&paired.right.fingerprint(), b"x"),
+                .send(&paired.right.fingerprint(), draft(1, "x")),
             Refusal::TrustWithdrawn,
             "a pair whose trust a person withdrew",
         )?;
@@ -1650,7 +1657,7 @@ pub(crate) fn the_persons_acts_through_the_seam() -> Result<(), String> {
             locked
                 .left_runner
                 .machine
-                .send(&locked.right.fingerprint(), b"x"),
+                .send(&locked.right.fingerprint(), draft(1, "x")),
             Refusal::Closed,
             "a pair three rejected comparisons closed",
         )?;
@@ -1664,7 +1671,7 @@ pub(crate) fn the_persons_acts_through_the_seam() -> Result<(), String> {
             locked
                 .left_runner
                 .machine
-                .send(&locked.right.fingerprint(), b"x"),
+                .send(&locked.right.fingerprint(), draft(1, "x")),
             Refusal::NotPaired,
             "a pair whose attempt lock a person cleared",
         )?;
@@ -1851,10 +1858,10 @@ pub(crate) fn a_momentary_fault_does_not_end_the_runner() -> Result<(), String> 
         // A message offered to the machine whose record the OS refuses meets the fault on its
         // admission path, which defers it: a record fault is no decision to end the reading
         // service over.
-        let body = b"a record fault on the way in is not a decision";
+        let body = "a record fault on the way in is not a decision";
         pair.left_runner
             .machine
-            .send(&pair.right.fingerprint(), body)
+            .send(&pair.right.fingerprint(), draft(1, body))
             .str_err()?;
         for _ in 0..20 {
             pair.sim.clock().advance(Duration::from_millis(500)).await;

@@ -90,7 +90,7 @@ pub fn help() {
 help                                  show this list
 pair <FINGERPRINT>                    start a pairing with that machine
 wait                                  answer a pairing another machine starts, for five minutes
-send <FINGERPRINT> <TEXT>             queue a text message
+send <FINGERPRINT> <TEXT>             queue a JSON message with a generated UUID
 grant <FINGERPRINT> <RIGHT>           grant a right to that machine
 withdraw <FINGERPRINT> <RIGHT>        withdraw a right from that machine
 clear <FINGERPRINT>                   clear the pairing attempt lock and its failures
@@ -165,31 +165,36 @@ pub fn escaped(text: impl std::fmt::Display) -> String {
     out
 }
 
-/// The most body bytes the operator's terminal is shown; the rest is only its size.
+/// The most document bytes the operator's terminal is shown; the rest is only its size.
 const MESSAGE_PREVIEW_BYTES: usize = 256;
 
 pub struct Printer;
 
 impl Deliveries for Printer {
     fn deliver(&self, delivery: Delivery) -> Acceptance {
-        // The author is the connection's attested peer, never anything in the body. A body may be
-        // four mebibytes, so the terminal is shown a bounded escaped preview and its size.
-        println!("{}", message_line(&delivery.sender, &delivery.body));
+        // The author is the connection's attested peer, never anything in the document. A document
+        // may be about 25 MiB, so the terminal is shown a bounded escaped preview and its size.
+        println!("{}", message_line(&delivery.sender, &delivery.document));
         Acceptance::Taken
     }
 }
 
-fn message_line(sender: &Fingerprint, body: &[u8]) -> String {
-    let preview = escaped(String::from_utf8_lossy(
-        &body[..body.len().min(MESSAGE_PREVIEW_BYTES)],
-    ));
-    if body.len() > MESSAGE_PREVIEW_BYTES {
+fn message_line(sender: &Fingerprint, document: &str) -> String {
+    let mut end = document.len().min(MESSAGE_PREVIEW_BYTES);
+    while !document.is_char_boundary(end) {
+        end -= 1;
+    }
+    let preview = escaped(&document[..end]);
+    if document.len() > MESSAGE_PREVIEW_BYTES {
         format!(
             "message from {sender} ({} bytes, first {MESSAGE_PREVIEW_BYTES} shown): {preview}…",
-            body.len()
+            document.len()
         )
     } else {
-        format!("message from {sender} ({} bytes): {preview}", body.len())
+        format!(
+            "message from {sender} ({} bytes): {preview}",
+            document.len()
+        )
     }
 }
 

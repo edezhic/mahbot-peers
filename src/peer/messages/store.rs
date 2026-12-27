@@ -4,7 +4,8 @@
 //! `mahbot-peer-messages`, the version placeholder byte, an eight-byte generation, the next count,
 //! the highest count delivered and the record count (each eight bytes), then
 //! `[tag][len u32 big-endian][body]`
-//! records: `0x01` a queued message (`id` 16, count 8, composed 8, queued 8, then the body),
+//! records: `0x01` a queued message (`id` 16, count 8, composed 8, queued 8, then the JSON
+//! document),
 //! `0x02` a taken identifier (`id`, count, moment), `0x04` a removal (`id`) and `0x05` a cut
 //! (moment) dropping taken entries older than it. Tag `0x03` is retired and refused as unknown.
 //! Appending one record is one enqueue or take and updates the header's record count; the file is
@@ -14,9 +15,10 @@
 //! [`MAX_CACHED_QUEUES`] idle peers' metadata indexes stay decoded in process, and the total live
 //! metadata entries across idle cached peers stay under [`MAX_CACHED_ENTRIES`]; an index in use is
 //! not evicted and can transiently exceed it. A further peer scans its journal's headers on the
-//! next touch, and a body is read from the file only when it is offered. A journal larger than the
-//! file bound or declaring more records than [`MAX_RECORDS`] allows is refused from its header and
-//! length before its records are decoded. An unknown tag is refused, never rewritten. A rewrite
+//! next touch, and a queued body is validated as a message document naming the record's identifier
+//! before anything in the journal is offered. A journal larger than the file bound or declaring
+//! more records than [`MAX_RECORDS`] allows is refused from its header and length before its
+//! records are decoded. An unknown tag is refused, never rewritten. A rewrite
 //! flushes its temporary file before the rename, then `messages/` after it and, when the temporary
 //! was staged in the configured temporary directory, that directory too.
 
@@ -29,18 +31,18 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aws_lc_rs::rand::{SecureRandom, SystemRandom};
-
 use crate::identity::{Fingerprint, PeerId};
 use crate::peer::messages::{
     CUT_RECORD_BYTES, Delivery, ENVELOPE_ID_BYTES, Envelope, EnvelopeId, FramingFault, Gap,
-    MAX_BODY_BYTES, MAX_MESSAGES_BYTES, MAX_QUEUE, MAX_QUEUE_FILE_BYTES, MAX_TAKEN, Message,
+    MAX_DOCUMENT_BYTES, MAX_MESSAGES_BYTES, MAX_QUEUE, MAX_QUEUE_FILE_BYTES, MAX_TAKEN, Message,
     MessageError, MessageMalformed, QUEUE_MAGIC, QUEUED_PREFIX_BYTES, QUEUED_RECORD_BYTES,
     RECORD_HEADER_BYTES, TAKEN_RECORD_BYTES, TAKEN_RETENTION, Waiting,
 };
 use crate::peer::record::Timestamp;
 use crate::peer::store::{self, Fault};
 use crate::private::{self, PrivateFileError, Staging};
+
+use super::document::{Attachment, Document};
 
 /// The directory's name and a queue file's extension; a file without it is ignored, a file with
 /// it must be a queue.
@@ -117,7 +119,7 @@ const _: () = {
     assert!(RECORD_HEADER_LEN as u64 == RECORD_HEADER_BYTES);
     assert!(
         QUEUED_RECORD_BYTES
-            == RECORD_HEADER_BYTES + QUEUED_PREFIX_BYTES as u64 + MAX_BODY_BYTES as u64
+            == RECORD_HEADER_BYTES + QUEUED_PREFIX_BYTES as u64 + MAX_DOCUMENT_BYTES as u64
     );
     assert!(TAKEN_RECORD_BYTES == RECORD_HEADER_BYTES + TAKEN_BODY_BYTES as u64);
     assert!(TAKEN_BODY_BYTES == ENVELOPE_ID_BYTES + 2 * MOMENT_BYTES);
@@ -130,9 +132,30 @@ const _: () = {
 pub(crate) enum Outcome {
     Accepted,
     AlreadyTaken,
-    Declined,
     Refused,
+}
+
+/// The receiver's place in one message's handover: claimed before any attachment moves, so a
+/// second concurrent offer of the same identifier gets nothing.
+pub(crate) enum Begin {
+    Claimed(Claim),
+    AlreadyTaken,
     Busy,
+}
+
+/// One claimed in-flight message, given back when dropped.
+pub(crate) struct Claim {
+    inflight: Arc<Mutex<BTreeSet<(PeerId, EnvelopeId)>>>,
+    key: (PeerId, EnvelopeId),
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.inflight
+            .lock()
+            .expect("the in-flight messages are not poisoned")
+            .remove(&self.key);
+    }
 }
 
 struct QueueFile {
@@ -443,20 +466,24 @@ impl MessageStore {
     pub(crate) fn enqueue(
         &self,
         peer: &PeerId,
+        id: EnvelopeId,
         at: Timestamp,
-        body: &[u8],
+        document: &str,
     ) -> Result<Envelope, MessageError> {
         let _held = self.lock(peer)?;
         self.with_cached(peer, |cached| {
+            if cached.file.queued.iter().any(|queued| queued.id == id) {
+                return Err(MessageError::DuplicateId { id });
+            }
             if cached.file.queued.len() >= MAX_QUEUE {
                 return Err(MessageError::Full {
                     peer: *peer,
                     limit: MAX_QUEUE,
                 });
             }
-            let id = EnvelopeId::from_bytes(random_id()?);
             let count = cached.file.next_count;
             let composed_at = at;
+            let body = document.as_bytes();
             let record = enqueued_record(id, count, composed_at, at, body);
             // A record that would cross the file's churn bound or the dead-record threshold
             // rewrites the live entries first, dropping dead records and keeping the append within
@@ -546,48 +573,104 @@ impl MessageStore {
                 return Ok(None);
             };
             if let Some(body) = self.body(peer, &first, generation)? {
-                return Message::new(first.envelope(), body).map(Some);
+                let path = self.files.path(peer);
+                // Revalidate the body read now: a queue changed in place after the scan is damage
+                // here too, never offered to the product.
+                let (text, parsed) = parse_document(&path, first.id, &body)?;
+                let attachments: Arc<[Attachment]> = parsed.attachments.into();
+                return Ok(Some(Message::from_queued(
+                    first.envelope(),
+                    text,
+                    attachments,
+                )));
             }
         }
         Err(MessageError::Busy { peer: *peer })
     }
 
+    /// The identifier of the queued message at the head, without reading its document.
+    pub(crate) fn head_id(&self, peer: &PeerId) -> Result<Option<EnvelopeId>, MessageError> {
+        self.with_cached(peer, |cached| {
+            Ok(cached.file.queued.first().map(|queued| queued.id))
+        })
+    }
+
     pub(crate) fn remove(&self, peer: &PeerId, id: &EnvelopeId) -> Result<(), MessageError> {
+        self.remove_matching(peer, id, None).map(|_| ())
+    }
+
+    /// Remove the queued message `id` only when it still carries `count`, answering whether one was
+    /// removed: a product that dropped the offered message and queued another with the same
+    /// product-chosen id keeps the new one.
+    pub(crate) fn remove_offered(
+        &self,
+        peer: &PeerId,
+        id: &EnvelopeId,
+        count: u64,
+    ) -> Result<bool, MessageError> {
+        self.remove_matching(peer, id, Some(count))
+    }
+
+    fn remove_matching(
+        &self,
+        peer: &PeerId,
+        id: &EnvelopeId,
+        count: Option<u64>,
+    ) -> Result<bool, MessageError> {
         if !self.files.present(peer).map_err(fault)? {
             self.forget_cached(peer);
-            return Ok(());
+            return Ok(false);
         }
         let _held = self.lock(peer)?;
         self.with_cached(peer, |cached| {
-            let Some(index) = cached
-                .file
-                .queued
-                .iter()
-                .position(|queued| queued.id == *id)
-            else {
-                return Ok(());
+            let Some(index) = cached.file.queued.iter().position(|queued| {
+                queued.id == *id && count.is_none_or(|expected| queued.count == expected)
+            }) else {
+                return Ok(false);
             };
             cached.file.queued.remove(index);
             cached.publish_entries();
-            self.commit(peer, cached, &removed_record(*id))
+            self.commit(peer, cached, &removed_record(*id))?;
+            Ok(true)
         })
+    }
+
+    /// Claim one offered message before any attachment moves, answering `AlreadyTaken` for a
+    /// remembered identifier and `Busy` when another offer of it is in flight.
+    pub(crate) fn begin(&self, sender: &PeerId, id: EnvelopeId) -> Result<Begin, MessageError> {
+        let _held = self.lock(sender)?;
+        let cache = self.cache(sender);
+        let mut cached = cache.lock().expect("the message queue is not poisoned");
+        self.refresh(sender, &mut cached)?;
+        // Only a remembered identifier suppresses a message; the count never decides it.
+        if cached.file.taken.contains(&id) {
+            return Ok(Begin::AlreadyTaken);
+        }
+        drop(cached);
+        let Some(claim) = self.claim(sender, id) else {
+            return Ok(Begin::Busy);
+        };
+        Ok(Begin::Claimed(claim))
     }
 
     /// Take one offered message: hand it to `deliver`, then remember it if the caller kept it. A
     /// product refusal is reported as [`Outcome::Refused`]; the caller emits its refusal event and
     /// then calls [`MessageStore::note_refused`] before answering. It runs with no lock held, so a
-    /// slow caller delays that peer's later messages only.
+    /// slow caller delays that peer's later messages only. The caller keeps `claim` alive through
+    /// the refusal record and the answer, so a concurrent offer of the same identifier cannot
+    /// claim it in between.
     pub(crate) fn accept(
         &self,
+        _claim: &Claim,
         sender: &PeerId,
-        message: &Message,
+        envelope: Envelope,
+        document: String,
         now: Timestamp,
         deliver: impl FnOnce(Delivery) -> super::Acceptance,
     ) -> Result<Outcome, MessageError> {
-        let envelope = *message.envelope();
         let id = envelope.id();
         let count = envelope.count();
-        let (gap, _claim) = {
+        let gap = {
             let _held = self.lock(sender)?;
             let cache = self.cache(sender);
             let mut cached = cache.lock().expect("the message queue is not poisoned");
@@ -596,11 +679,8 @@ impl MessageStore {
             if cached.file.taken.contains(&id) {
                 return Ok(Outcome::AlreadyTaken);
             }
-            let Some(claim) = self.claim(sender, id) else {
-                return Ok(Outcome::Busy);
-            };
             // A count that jumped forward names what is missing; one already used is a rewind.
-            let gap = if count > cached.file.last_count.saturating_add(1) {
+            if count > cached.file.last_count.saturating_add(1) {
                 Some(Gap::Missing {
                     count: count - cached.file.last_count - 1,
                 })
@@ -608,22 +688,22 @@ impl MessageStore {
                 None
             } else {
                 Some(Gap::Rewound)
-            };
-            (gap, claim)
+            }
         };
         let delivery = Delivery {
             sender: *sender,
             envelope,
-            body: message.body().to_vec(),
+            document,
             gap,
         };
-        // The claim is given back when this ends, panic or not: a stale one would hold the head.
+        // The claim stays with the caller, which releases it only after the take is recorded or
+        // the refusal is noted and answered, so a concurrent offer cannot claim the identifier in
+        // between.
         let answer = deliver(delivery);
         match answer {
             super::Acceptance::Taken => self
                 .record(sender, id, count, now)
                 .map(|()| Outcome::Accepted),
-            super::Acceptance::NotNow => Ok(Outcome::Declined),
             super::Acceptance::Refused => Ok(Outcome::Refused),
         }
     }
@@ -682,10 +762,10 @@ impl MessageStore {
         peer: &PeerId,
         now: Timestamp,
         older_than: Duration,
-    ) -> Result<usize, MessageError> {
+    ) -> Result<Vec<EnvelopeId>, MessageError> {
         if !self.files.present(peer).map_err(fault)? {
             self.forget_cached(peer);
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let _held = self.lock(peer)?;
         self.with_cached(peer, |cached| {
@@ -699,12 +779,12 @@ impl MessageStore {
                 }
             });
             if removed.is_empty() {
-                return Ok(0);
+                return Ok(removed);
             }
             let records: Vec<u8> = removed.iter().flat_map(|id| removed_record(*id)).collect();
             cached.publish_entries();
             self.commit(peer, cached, &records)?;
-            Ok(removed.len())
+            Ok(removed)
         })
     }
 
@@ -951,8 +1031,10 @@ impl MessageStore {
             return Ok(None);
         };
         let mut head = [0u8; HEADER_LEN];
-        if file.read_exact(&mut head).is_err() {
-            return Ok(None);
+        match file.read_exact(&mut head) {
+            Ok(()) => {}
+            Err(source) if source.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(source) => return Err(io_fault(&path, source)),
         }
         let Ok((found, _, _, _)) = parse_header(&head) else {
             return Ok(None);
@@ -963,29 +1045,42 @@ impl MessageStore {
         let mut record = [0u8; RECORD_HEADER_LEN];
         file.seek(SeekFrom::Start(queued.record_offset))
             .map_err(|source| io_fault(&path, source))?;
-        if file.read_exact(&mut record).is_err() {
-            return Ok(None);
-        }
+        read_body_part(
+            &mut file,
+            &path,
+            &mut record,
+            "stops before its record header",
+        )?;
         let length = usize::try_from(record_length(&record)).expect("a record body fits a usize");
         if record[0] != tag::ENQUEUED || length != QUEUED_PREFIX_BYTES + queued.body_len {
-            return Ok(None);
+            return Err(field_fault(
+                &path,
+                tag::ENQUEUED,
+                "does not match the queue index",
+            ));
         }
         let mut prefix = [0u8; QUEUED_PREFIX_BYTES];
         file.seek(SeekFrom::Start(
             queued.record_offset + RECORD_HEADER_LEN as u64,
         ))
         .map_err(|source| io_fault(&path, source))?;
-        if file.read_exact(&mut prefix).is_err()
-            || prefix[..ENVELOPE_ID_BYTES] != queued.id.as_bytes()[..]
-        {
-            return Ok(None);
+        read_body_part(
+            &mut file,
+            &path,
+            &mut prefix,
+            "stops before its record prefix",
+        )?;
+        if prefix[..ENVELOPE_ID_BYTES] != queued.id.as_bytes()[..] {
+            return Err(field_fault(
+                &path,
+                tag::ENQUEUED,
+                "names another identifier",
+            ));
         }
         file.seek(SeekFrom::Start(queued.body_offset))
             .map_err(|source| io_fault(&path, source))?;
         let mut body = vec![0u8; queued.body_len];
-        if file.read_exact(&mut body).is_err() {
-            return Ok(None);
-        }
+        read_body_part(&mut file, &path, &mut body, "stops before its body")?;
         Ok(Some(body))
     }
 
@@ -1203,29 +1298,16 @@ impl MessageStore {
         self.queues().by_peer.remove(peer);
     }
 
-    fn claim(&self, peer: &PeerId, id: EnvelopeId) -> Option<Claimed<'_>> {
+    fn claim(&self, peer: &PeerId, id: EnvelopeId) -> Option<Claim> {
         let key = (*peer, id);
         self.inflight
             .lock()
             .expect("the in-flight messages are not poisoned")
             .insert(key)
-            .then(|| Claimed { store: self, key })
-    }
-}
-
-/// One in-flight place, given back when dropped, so a panicking callback claims nothing for ever.
-struct Claimed<'a> {
-    store: &'a MessageStore,
-    key: (PeerId, EnvelopeId),
-}
-
-impl Drop for Claimed<'_> {
-    fn drop(&mut self) {
-        self.store
-            .inflight
-            .lock()
-            .expect("the in-flight messages are not poisoned")
-            .remove(&self.key);
+            .then(|| Claim {
+                inflight: Arc::clone(&self.inflight),
+                key,
+            })
     }
 }
 
@@ -1511,22 +1593,22 @@ fn scan_records(
         let body_end = body_start + length;
         match head[0] {
             tag::ENQUEUED => {
-                let length = usize::try_from(length).expect("a record body fits a usize");
-                if length < QUEUED_PREFIX_BYTES {
+                if length < QUEUED_PREFIX_BYTES as u64 {
                     return Err(field_fault(
                         path,
                         tag::ENQUEUED,
                         "is shorter than a queued message's fields",
                     ));
                 }
-                let body_len = length - QUEUED_PREFIX_BYTES;
-                if body_len > MAX_BODY_BYTES {
+                let body_len = length - QUEUED_PREFIX_BYTES as u64;
+                if body_len > MAX_DOCUMENT_BYTES as u64 {
                     return Err(field_fault(
                         path,
                         tag::ENQUEUED,
-                        "is longer than the body cap",
+                        "is longer than the document cap",
                     ));
                 }
+                let body_len = usize::try_from(body_len).expect("the document cap fits a usize");
                 let mut prefix = [0u8; QUEUED_PREFIX_BYTES];
                 reader
                     .read_exact(&mut prefix)
@@ -1549,6 +1631,13 @@ fn scan_records(
                         "the queue is longer than its cap",
                     ));
                 }
+                let mut body = vec![0u8; body_len];
+                if body_len > 0 {
+                    reader
+                        .read_exact(&mut body)
+                        .map_err(|source| io_fault(path, source))?;
+                }
+                validate_body(path, id, &body)?;
                 queue.add(Queued {
                     id,
                     count,
@@ -1558,12 +1647,6 @@ fn scan_records(
                     body_offset: body_start + QUEUED_PREFIX_BYTES as u64,
                     body_len,
                 });
-                if body_len > 0 {
-                    let skip = i64::try_from(body_len).expect("a body fits an i64");
-                    reader
-                        .seek(SeekFrom::Current(skip))
-                        .map_err(|source| io_fault(path, source))?;
-                }
             }
             tag::TAKEN => {
                 let body = fixed_body::<TAKEN_BODY_BYTES>(&mut reader, path, tag::TAKEN, length)?;
@@ -1661,6 +1744,58 @@ fn reset_on_err<T>(
     result
 }
 
+/// A queued record's document fault, naming the queue file.
+fn document_fault(path: &Path, detail: impl Into<String>) -> MessageError {
+    malformed_at(
+        path,
+        MessageMalformed::Document {
+            detail: detail.into(),
+        },
+    )
+}
+
+/// Read one part of a queued record's body: a short read is queue damage, any other I/O error is a
+/// plain I/O fault.
+fn read_body_part(
+    file: &mut File,
+    path: &Path,
+    buffer: &mut [u8],
+    detail: &'static str,
+) -> Result<(), MessageError> {
+    file.read_exact(buffer).map_err(|source| {
+        if source.kind() == io::ErrorKind::UnexpectedEof {
+            field_fault(path, tag::ENQUEUED, detail)
+        } else {
+            io_fault(path, source)
+        }
+    })
+}
+
+/// Parse a queued record's body as a message document naming `id`, naming the queue file on a
+/// fault.
+fn parse_document(
+    path: &Path,
+    id: EnvelopeId,
+    body: &[u8],
+) -> Result<(String, Document), MessageError> {
+    let text = std::str::from_utf8(body)
+        .map_err(|_| document_fault(path, "the record body is not UTF-8 text"))?;
+    let document =
+        Document::parse(text).map_err(|error| document_fault(path, error.to_string()))?;
+    if document.id != id {
+        return Err(document_fault(
+            path,
+            "the document's id does not match the envelope",
+        ));
+    }
+    Ok((text.to_owned(), document))
+}
+
+/// A queued record's body must be a valid message document naming the record's identifier.
+fn validate_body(path: &Path, id: EnvelopeId, body: &[u8]) -> Result<(), MessageError> {
+    parse_document(path, id, body).map(|_| ())
+}
+
 fn framing(reason: FramingFault) -> MessageMalformed {
     MessageMalformed::Framing(reason)
 }
@@ -1688,12 +1823,4 @@ pub(super) fn path_in(dir: &Path, peer: &PeerId) -> PathBuf {
 
 pub(super) fn lock_in(dir: &Path, peer: &PeerId) -> PathBuf {
     store::lock_in(dir, peer)
-}
-
-fn random_id() -> Result<[u8; ENVELOPE_ID_BYTES], MessageError> {
-    let mut id = [0u8; ENVELOPE_ID_BYTES];
-    SystemRandom::new()
-        .fill(&mut id)
-        .map_err(|_| MessageError::Random)?;
-    Ok(id)
 }

@@ -29,7 +29,7 @@ use crate::peer::folder::{
 use crate::peer::held::HeldRight;
 use crate::peer::inbox::Inbox;
 use crate::peer::listings::Listings;
-use crate::peer::messages::{Deliveries, Envelope, MessageError, Messages};
+use crate::peer::messages::{Deliveries, Envelope, MessageDraft, MessageError, Messages};
 use crate::peer::moment::Moment;
 use crate::peer::pair::{Opening, Outcome, PairError, Person};
 use crate::peer::presence::{Presence, Registration};
@@ -74,6 +74,7 @@ impl BeaconConfig {
 pub struct MachineConfig {
     root: PathBuf,
     temp_dir: Option<PathBuf>,
+    attachments: Option<PathBuf>,
     socket: Arc<dyn AsyncUdpSocket>,
     runtime: Arc<dyn Runtime>,
     beacon: Option<BeaconConfig>,
@@ -110,6 +111,7 @@ impl MachineConfig {
         Self {
             root: root.into(),
             temp_dir: None,
+            attachments: None,
             socket,
             runtime,
             beacon: None,
@@ -214,15 +216,26 @@ impl MachineConfig {
 
     /// The directory for the library's own temporary files — the identity key, peer records,
     /// message queues and action memories. It must already exist (the crate never
-    /// creates it), is resolved once with the storage root, is judged like the root, and must be
-    /// on the same filesystem as the root, checked once at open by comparing the resolved
-    /// directories' device identity. Resolution is of the pathname, so retargeting a link or
-    /// renaming the resolved directory needs a restart. Absent means a temporary beside its
-    /// destination. A directory shared by several roots is safe: staged names carry a token
-    /// derived from the resolved root, and each open sweeps only its own.
+    /// creates it), is resolved once at open before the key is minted or any state is written, is
+    /// judged like the root, and must be on the same filesystem as the root, checked once at open
+    /// by comparing the resolved directories' device identity. Resolution is of the pathname, so
+    /// retargeting a link or renaming the resolved directory needs a restart. Absent means a
+    /// temporary beside its destination. A directory shared by several roots is safe: staged names
+    /// carry a token derived from the resolved root, and each open sweeps only its own.
     #[must_use]
     pub fn temp_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.temp_dir = Some(dir.into());
+        self
+    }
+
+    /// The one directory where received message attachments land. It must already exist (the
+    /// crate never creates it), is resolved once at open before the key is minted or any state is
+    /// written, and is judged like the storage root. Resolution is of the pathname, so retargeting
+    /// a link or renaming the resolved directory needs a restart. Absent means this machine takes
+    /// no message attachments.
+    #[must_use]
+    pub fn attachments(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.attachments = Some(dir.into());
         self
     }
 }
@@ -232,65 +245,33 @@ impl fmt::Debug for MachineConfig {
         f.debug_struct("MachineConfig")
             .field("root", &self.root)
             .field("temp_dir", &self.temp_dir)
+            .field("attachments", &self.attachments)
             .field("beacon", &self.beacon)
             .field("declared", &self.declared)
             .finish_non_exhaustive()
     }
 }
 
-/// Why a configured temporary directory was refused at `Machine::open`; nothing was created or
-/// minted when one of these is returned.
+/// Why a configured directory — the temporary directory or the attachments directory — was refused
+/// at `Machine::open`; nothing was created or minted when one of these is returned.
 #[derive(Debug)]
 #[non_exhaustive]
-pub enum TempDirError {
+pub enum DirectoryError {
     /// The directory does not exist or is not a directory; the crate never creates it.
     Missing { path: PathBuf },
     /// Judged like the storage root, and refused for the same reason.
     Refused(RootRefusal),
-    /// One rename could not publish a finished write across the two directories.
-    DifferentFilesystem { root: PathBuf, temporary: PathBuf },
     /// The directory or its filesystem identity could not be read.
     Io { path: PathBuf, source: io::Error },
 }
 
-impl fmt::Display for TempDirError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Missing { path } => write!(
-                f,
-                "{}: the temporary directory does not exist or is not a directory; it is never \
-                 created",
-                path.display()
-            ),
-            Self::Refused(refusal) => refusal.fmt(f),
-            Self::DifferentFilesystem { root, temporary } => write!(
-                f,
-                "the temporary directory {} is on a different filesystem from the storage root \
-                 {}; a finished write could not be published there by one rename",
-                temporary.display(),
-                root.display()
-            ),
-            Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
-        }
-    }
-}
-
-impl std::error::Error for TempDirError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io { source, .. } => Some(source),
-            _ => None,
-        }
-    }
-}
-
-impl TempDirError {
+impl DirectoryError {
     /// Whether trying the same operation again later, with nobody changing anything, may succeed,
     /// and the shortest relative wait the library knows.
     #[must_use]
     pub fn retry(&self) -> Retry {
         match self {
-            Self::Missing { .. } | Self::DifferentFilesystem { .. } => Retry::Never,
+            Self::Missing { .. } => Retry::Never,
             Self::Refused(refusal) => refusal.retry(),
             Self::Io { source, .. } => io_retry(source),
         }
@@ -299,9 +280,37 @@ impl TempDirError {
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
-            Self::Missing { .. } | Self::DifferentFilesystem { .. } => false,
+            Self::Missing { .. } => false,
             Self::Refused(refusal) => refusal.person_can_help(),
-            Self::Io { .. } => matches!(self.retry(), Retry::Never),
+            Self::Io { source, .. } => matches!(io_retry(source), Retry::Never),
+        }
+    }
+
+    /// Write the refusal naming the configured directory as `label`.
+    fn fmt_named(&self, f: &mut fmt::Formatter<'_>, label: &str) -> fmt::Result {
+        match self {
+            Self::Missing { path } => write!(
+                f,
+                "{}: the {label} does not exist or is not a directory; it is never created",
+                path.display()
+            ),
+            Self::Refused(refusal) => fmt::Display::fmt(refusal, f),
+            Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
+        }
+    }
+}
+
+impl fmt::Display for DirectoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_named(f, "configured directory")
+    }
+}
+
+impl std::error::Error for DirectoryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            _ => None,
         }
     }
 }
@@ -311,7 +320,14 @@ impl TempDirError {
 pub enum MachineError {
     Identity(KeyFileError),
     Root(RootRefusal),
-    TempDir(TempDirError),
+    TempDir(DirectoryError),
+    /// One rename could not publish a finished write from the temporary directory to the storage
+    /// root.
+    TempDirDifferentFilesystem {
+        root: PathBuf,
+        temporary: PathBuf,
+    },
+    Attachments(DirectoryError),
     Limits(LimitsError),
     Record(RecordError),
     Messages(Box<MessageError>),
@@ -327,7 +343,15 @@ impl fmt::Display for MachineError {
         match self {
             Self::Identity(error) => error.fmt(f),
             Self::Root(error) => error.fmt(f),
-            Self::TempDir(error) => error.fmt(f),
+            Self::TempDir(error) => error.fmt_named(f, "temporary directory"),
+            Self::TempDirDifferentFilesystem { root, temporary } => write!(
+                f,
+                "the temporary directory {} is on a different filesystem from the storage root \
+                 {}; a finished write could not be published there by one rename",
+                temporary.display(),
+                root.display()
+            ),
+            Self::Attachments(error) => error.fmt_named(f, "attachments directory"),
             Self::Limits(error) => error.fmt(f),
             Self::Record(error) => error.fmt(f),
             Self::Messages(error) => error.fmt(f),
@@ -352,9 +376,20 @@ impl From<KeyFileError> for MachineError {
     }
 }
 
-impl From<TempDirError> for MachineError {
-    fn from(error: TempDirError) -> Self {
-        Self::TempDir(error)
+fn resolve_configured_directory(
+    path: &Path,
+    kind: DirectoryKind,
+) -> Result<PathBuf, DirectoryError> {
+    match resolve_judged(path, kind) {
+        Ok(ResolvedDirectory::Directory(resolved)) => Ok(resolved),
+        Ok(ResolvedDirectory::Missing) => Err(DirectoryError::Missing {
+            path: path.to_owned(),
+        }),
+        Ok(ResolvedDirectory::Refused(refusal)) => Err(DirectoryError::Refused(refusal)),
+        Err(source) => Err(DirectoryError::Io {
+            path: path.to_owned(),
+            source,
+        }),
     }
 }
 
@@ -636,7 +671,7 @@ fn validate_folders(
 /// What each guarded operation has behind it on this machine: a delivery sink, an executor,
 /// folders, or a stream handler.
 fn machine_supplies(config: &MachineConfig) -> Supplies {
-    Supplies::messages(config.deliveries.is_some())
+    Supplies::messages(config.deliveries.is_some(), config.attachments.is_some())
         .union(Supplies::actions(config.executor.is_some()))
         .union(Supplies::folders(!config.folders.is_empty()))
         .union(Supplies::streams(config.streams.is_some()))
@@ -655,6 +690,7 @@ fn open_layers(
         Arc::clone(&config.floor),
         Arc::clone(&config.moment),
         config.deliveries.clone(),
+        config.attachments.clone(),
         Arc::clone(&config.runtime),
         Arc::clone(&budget),
         staging,
@@ -744,9 +780,10 @@ fn note_state(found: &mut Vec<String>, count: usize, what: &str, path: &Path) {
 impl Machine {
     /// Builds the machine runner over `config` and answers the handle the product keeps: the only
     /// way into a machine. Every check that reads nothing but the configuration — limits,
-    /// transport, folders, root and temporary directory — comes first, so a machine
-    /// refused for one leaves nothing behind. The storage root and a configured temporary
-    /// directory are resolved once here and used for the machine's life.
+    /// transport, folders, storage root, temporary directory and attachments directory — comes
+    /// first, so a machine refused for one leaves nothing behind. The storage root and configured
+    /// temporary and attachments directories are resolved once here and used for the machine's
+    /// life.
     #[expect(
         clippy::too_many_lines,
         reason = "the one place the machine's startup order is written; splitting it would hide that order"
@@ -775,40 +812,30 @@ impl Machine {
         };
         config.root = root;
         if let Some(path) = config.temp_dir.clone() {
-            let resolved = match resolve_judged(&path, DirectoryKind::Temporary) {
-                Ok(ResolvedDirectory::Directory(resolved)) => resolved,
-                Ok(ResolvedDirectory::Missing) => {
-                    return Err(TempDirError::Missing { path: path.clone() }.into());
-                }
-                Ok(ResolvedDirectory::Refused(refusal)) => {
-                    return Err(TempDirError::Refused(refusal).into());
-                }
-                Err(source) => {
-                    return Err(TempDirError::Io {
-                        path: path.clone(),
-                        source,
-                    }
-                    .into());
-                }
-            };
+            let resolved = resolve_configured_directory(&path, DirectoryKind::Temporary)
+                .map_err(MachineError::TempDir)?;
             match durable::same_filesystem(&config.root, &resolved) {
                 Ok(true) => {}
                 Ok(false) => {
-                    return Err(TempDirError::DifferentFilesystem {
+                    return Err(MachineError::TempDirDifferentFilesystem {
                         root: config.root.clone(),
                         temporary: resolved,
-                    }
-                    .into());
+                    });
                 }
                 Err(source) => {
-                    return Err(TempDirError::Io {
+                    return Err(MachineError::TempDir(DirectoryError::Io {
                         path: resolved.clone(),
                         source,
-                    }
-                    .into());
+                    }));
                 }
             }
             config.temp_dir = Some(resolved);
+        }
+        if let Some(path) = config.attachments.clone() {
+            config.attachments = Some(
+                resolve_configured_directory(&path, DirectoryKind::Attachments)
+                    .map_err(MachineError::Attachments)?,
+            );
         }
         let staging = match &config.temp_dir {
             Some(dir) => Staging::in_dir(&config.root, dir.clone()),
@@ -1184,8 +1211,9 @@ impl Machine {
         }
     }
 
-    pub fn send(&self, peer: &Fingerprint, body: &[u8]) -> Result<Envelope, MessageError> {
-        self.inner.messages.send(peer, body)
+    /// Compose one message document for `peer` and queue it.
+    pub fn send(&self, peer: &Fingerprint, draft: MessageDraft) -> Result<Envelope, MessageError> {
+        self.inner.messages.send(peer, draft)
     }
 
     /// Ask `peer` to run one action: the identifier is the caller's and the body is opaque.
@@ -1537,15 +1565,12 @@ impl Peer {
                     };
                     let reader_machine = Arc::clone(&machine);
                     let reader = async move {
-                        let served = reader_machine
-                            .inbox
-                            .clone()
-                            .serve(
-                                Arc::clone(&reader_machine.connections),
-                                reader_machine.endpoint.clone(),
-                                peer,
-                            )
-                            .await;
+                        let served = Box::pin(reader_machine.inbox.clone().serve(
+                            Arc::clone(&reader_machine.connections),
+                            reader_machine.endpoint.clone(),
+                            peer,
+                        ))
+                        .await;
                         Some(match served {
                             Err(error) => crate::peer::refusal::from_inbox(error),
                             Ok(never) => match never {},
@@ -1794,7 +1819,8 @@ impl MachineError {
         match self {
             Self::Identity(error) => error.retry(),
             Self::Root(error) => error.retry(),
-            Self::TempDir(error) => error.retry(),
+            Self::TempDir(error) | Self::Attachments(error) => error.retry(),
+            Self::TempDirDifferentFilesystem { .. } => Retry::Never,
             Self::Limits(error) => error.retry(),
             Self::Record(error) => error.retry(),
             Self::Messages(error) => error.retry(),
@@ -1811,7 +1837,8 @@ impl MachineError {
         match self {
             Self::Identity(error) => error.person_can_help(),
             Self::Root(error) => error.person_can_help(),
-            Self::TempDir(error) => error.person_can_help(),
+            Self::TempDir(error) | Self::Attachments(error) => error.person_can_help(),
+            Self::TempDirDifferentFilesystem { .. } => false,
             Self::Limits(error) => error.person_can_help(),
             Self::Record(error) => error.person_can_help(),
             Self::Messages(error) => error.person_can_help(),

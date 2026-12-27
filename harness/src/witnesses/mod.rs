@@ -8,15 +8,18 @@ use crate::inventory::{Run, Witness};
 /// `case` is the case's path as an expression, and a `slow:` prefix puts it in the slow run.
 macro_rules! witness {
     ($id:literal, [$($capability:literal),* $(,)?], $($path:ident)::+) => {
-        witness!(run: Run::Standard, $id, [$($capability),*], $($path)::+)
+        witness!($id, capabilities: &[$($capability),*], $($path)::+)
     };
     (slow: $id:literal, [$($capability:literal),* $(,)?], $($path:ident)::+) => {
-        witness!(run: Run::Slow, $id, [$($capability),*], $($path)::+)
+        witness!(run: Run::Slow, $id, capabilities: &[$($capability),*], $($path)::+)
     };
-    (run: $run:expr, $id:literal, [$($capability:literal),* $(,)?], $($path:ident)::+) => {
+    ($id:literal, capabilities: $capabilities:expr, $($path:ident)::+) => {
+        witness!(run: Run::Standard, $id, capabilities: $capabilities, $($path)::+)
+    };
+    (run: $run:expr, $id:literal, capabilities: $capabilities:expr, $($path:ident)::+) => {
         Witness {
             id: $id,
-            capabilities: &[$($capability),*],
+            capabilities: $capabilities,
             run: $run,
             case: $($path)::+,
         }
@@ -183,6 +186,32 @@ pub const MACOS_WITNESSES: &[Witness] = &[
 
 #[cfg(not(target_os = "macos"))]
 pub const MACOS_WITNESSES: &[Witness] = &[];
+
+#[cfg(all(unix, not(target_os = "macos")))]
+const RECEIVER_MEMORY_CAPABILITIES: &[&str] = &[
+    "library.peer.messages.dedup_survives_restart",
+    "library.peer.messages.attachment_resume",
+    "library.peer.messages.attachment_restart",
+    "library.peer.messages.attachment_changed_restart",
+    "library.peer.messages.attachment_non_utf8_folder",
+];
+
+#[cfg(all(unix, target_os = "macos"))]
+const RECEIVER_MEMORY_CAPABILITIES: &[&str] = &[
+    "library.peer.messages.dedup_survives_restart",
+    "library.peer.messages.attachment_resume",
+    "library.peer.messages.attachment_restart",
+    "library.peer.messages.attachment_changed_restart",
+];
+
+#[cfg(windows)]
+const RECEIVER_MEMORY_CAPABILITIES: &[&str] = &[
+    "library.peer.messages.dedup_survives_restart",
+    "library.peer.messages.attachment_resume",
+    "library.peer.messages.attachment_restart",
+    "library.peer.messages.attachment_changed_restart",
+    "library.peer.messages.attachment_publish_windows",
+];
 
 const WITNESSES: &[Witness] = &[
     witness!(
@@ -581,7 +610,11 @@ const WITNESSES: &[Witness] = &[
     ),
     witness!(
         "key_file_is_one_identity_per_root",
-        ["library.identity.key_file.one_identity_per_root"],
+        [
+            "library.identity.key_file.one_identity_per_root",
+            "library.peer.messages.attachments_directory",
+            "library.identity.access.attachments_directory"
+        ],
         identity::key_file_is_one_identity_per_root
     ),
     witness!(
@@ -1094,7 +1127,14 @@ const WITNESSES: &[Witness] = &[
         "a_message_is_queued_and_stored_as_written",
         [
             "library.peer.messages.compose",
-            "library.peer.messages.body_stored_as_written"
+            "library.peer.messages.body_stored_as_written",
+            "library.peer.messages.document",
+            "library.peer.messages.document_id",
+            "library.peer.messages.document_extra",
+            "library.peer.messages.document_duplicate_id",
+            "library.peer.messages.attachment_metadata",
+            "library.peer.messages.attachment_validation",
+            "library.peer.messages.attachment_metadata_cap"
         ],
         messages::a_message_is_queued_and_stored_as_written
     ),
@@ -1110,7 +1150,10 @@ const WITNESSES: &[Witness] = &[
     ),
     witness!(
         "a_body_longer_than_the_cap_is_refused",
-        ["library.peer.messages.body_bounded"],
+        [
+            "library.peer.messages.body_bounded",
+            "library.peer.messages.document_ceilings"
+        ],
         messages::a_body_longer_than_the_cap_is_refused
     ),
     witness!(
@@ -1140,12 +1183,15 @@ const WITNESSES: &[Witness] = &[
     ),
     witness!(
         "the_same_envelope_reaches_the_caller_once",
-        ["library.peer.messages.taken_once"],
+        [
+            "library.peer.messages.taken_once",
+            "library.peer.messages.taken_id_reuse"
+        ],
         messages::the_same_envelope_reaches_the_caller_once
     ),
     witness!(
         "the_receivers_memory_survives_its_restart",
-        ["library.peer.messages.dedup_survives_restart"],
+        capabilities: RECEIVER_MEMORY_CAPABILITIES,
         messages::the_receivers_memory_survives_its_restart
     ),
     witness!(
@@ -1157,7 +1203,12 @@ const WITNESSES: &[Witness] = &[
         "the_queue_waits_for_the_pair_and_a_message_composed_while_away_arrives",
         [
             "library.peer.messages.waiting_for_pair",
-            "library.peer.messages.offered_when_connected"
+            "library.peer.messages.offered_when_connected",
+            "library.peer.messages.attachment_delivery",
+            "library.peer.messages.attachment_collision",
+            "library.peer.messages.attachment_content_rewrite",
+            "library.peer.messages.attachment_read_at_delivery",
+            "library.peer.messages.attachment_busy_accept"
         ],
         messages::the_queue_waits_for_the_pair_and_a_message_composed_while_away_arrives
     ),
@@ -1183,7 +1234,11 @@ const WITNESSES: &[Witness] = &[
     ),
     witness!(
         "a_refusal_is_final_and_the_queue_moves_on",
-        ["library.peer.messages.refusal_is_final"],
+        [
+            "library.peer.messages.refusal_is_final",
+            "library.peer.messages.attachment_refusal",
+            "library.peer.messages.attachment_right"
+        ],
         messages::a_refusal_is_final_and_the_queue_moves_on
     ),
     witness!(
@@ -1215,7 +1270,8 @@ const WITNESSES: &[Witness] = &[
         "a_message_file_writes_version_one_and_damage_is_refused",
         [
             "library.peer.messages.format",
-            "library.peer.messages.malformed"
+            "library.peer.messages.malformed",
+            "library.peer.messages.damaged_document"
         ],
         messages::a_message_file_writes_version_one_and_damage_is_refused
     ),
@@ -1769,7 +1825,11 @@ const WITNESSES: &[Witness] = &[
     ),
     witness!(
         "a_product_refuses_a_message_and_the_sender_drops_it",
-        ["library.peer.messages.product_refusal"],
+        [
+            "library.peer.messages.product_refusal",
+            "library.peer.messages.attachment_product_refusal",
+            "library.peer.messages.attachment_document_ceiling"
+        ],
         messages::a_product_refuses_a_message_and_the_sender_drops_it
     ),
     witness!(

@@ -66,6 +66,10 @@ aws-lc-rs.workspace = true
 tempfile = "3"
 zeroize = "1.9"
 tracing.workspace = true
+# The message document's JSON: the library builds and parses it, the product reads it, and its
+# raw value keeps the product's extra fields byte-exact.
+serde = { version = "1.0", default-features = false, features = ["std"] }
+serde_json = { version = "1.0", features = ["raw_value"] }
 
 # The key file's access checks; libc lacks Darwin's `sys/acl.h` calls, declared in `unix.rs` here.
 [target.'cfg(unix)'.dependencies]

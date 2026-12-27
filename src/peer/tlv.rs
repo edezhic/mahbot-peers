@@ -1,9 +1,7 @@
 //! Fields as `[tag][len u16 big-endian][body]` (four-byte lengths on the message request and both
-//! action frames) inside the `[magic][form][u32 body length]` frame most peer services share. The
-//! message answer omits the body length, carrying its form and fields directly, and is read
-//! through `open_form`. A frame whose body length does not match the rest is
-//! `FramingFault::Truncated`; a field whose length runs past the frame's end is refused by
-//! `Fields` as "runs past the end".
+//! action frames) inside the `[magic][form][u32 body length]` frame every peer service shares. A
+//! frame whose body length does not match the rest is `FramingFault::Truncated`; a field whose
+//! length runs past the frame's end is refused by `Fields` as "runs past the end".
 
 use std::fmt;
 use std::time::Duration;

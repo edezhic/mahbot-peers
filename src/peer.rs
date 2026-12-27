@@ -4,8 +4,9 @@
 //! independent questions `person_can_help` and `retry`; `Step` answers `person_can_help` alone,
 //! because the precise `Retry` travels beside it in every answer that carries a step, and
 //! `FramingFault` answers neither. Every format and protocol is version one: the placeholder byte
-//! each carries is written as 1 and never read, and a thing this build cannot read is damaged or
-//! malformed rather than a different edition.
+//! each carries is written as 1; the protocol and queue format version bytes are never read, while
+//! the attachment state file and publish marker check their own and ignore a file naming another.
+//! A thing this build cannot read is damaged or malformed rather than a different edition.
 
 use std::time::Duration;
 
@@ -92,9 +93,10 @@ pub use folder::{
 pub use held::{HeldRight, HeldStatus};
 pub use listings::Listings;
 pub use messages::{
-    Acceptance, Deliveries, Delivery, Envelope, EnvelopeId, FramingFault, Gap, MAX_BODY_BYTES,
-    MAX_QUEUE, MAX_TAKEN, MessageError, MessageMalformed, Messages, QueueState, Sweep,
-    TAKEN_RETENTION, Waiting,
+    Acceptance, AttachmentError, Deliveries, Delivery, Envelope, EnvelopeId, ExtraFieldsError,
+    FramingFault, Gap, MAX_ATTACHMENT_METADATA_BYTES, MAX_BODY_BYTES, MAX_DOCUMENT_BYTES,
+    MAX_QUEUE, MAX_TAKEN, MessageDraft, MessageError, MessageIdError, MessageMalformed, Messages,
+    QueueState, Sweep, TAKEN_RETENTION, Waiting,
 };
 pub use moment::Moment;
 pub use pair::{
@@ -107,8 +109,8 @@ pub use record::{
 pub use refusal::{Refusal, Step, TunnelReason};
 pub use rights::{Floor, NoFloor, Operation, Rights, RightsConfig, RightsConfigError, RightsError};
 pub use runner::{
-    BeaconConfig, Machine, MachineConfig, MachineError, MachineState, PairedPeer, Peer, PeerState,
-    Recovery, Route, TempDirError,
+    BeaconConfig, DirectoryError, Machine, MachineConfig, MachineError, MachineState, PairedPeer,
+    Peer, PeerState, Recovery, Route,
 };
 pub use streams::{MAX_LIVE_STREAMS, STREAM_BUDGET, Stream, StreamError, StreamHandler};
 // The transport crate's own types, named here so a product does not add that crate to name them.

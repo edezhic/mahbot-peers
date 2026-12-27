@@ -307,7 +307,7 @@ pub const MINT_RANDOM: &str = "SystemRandom::new()";
 pub const INVARIANTS: &[Invariant] = &[
     Invariant {
         id: "workspace.no_ambient_configuration",
-        claim: "no source performs a runtime environment lookup — a variable, an argument, the working, home or temporary directory, or the executable's own path — apart from the two exempt process entry points, `beacon-server/src/main.rs` and `client/src/main.rs`, which read their command line, and two library exceptions: `Machine::open` resolves the storage root and the configured temporary directory once when it opens the machine, and the access rule resolves the storage root when judging it, each reading the working directory for a relative path; what is resolved is the pathname, so retargeting a link or renaming the resolved directory needs a restart",
+        claim: "no source performs a runtime environment lookup — a variable, an argument, the working, home or temporary directory, or the executable's own path — apart from the two exempt process entry points, `beacon-server/src/main.rs` and `client/src/main.rs`, which read their command line, and two library exceptions: `Machine::open` resolves three directories once when it opens the machine — the storage root, the configured temporary directory and the configured attachments directory — and the access rule resolves the storage root when judging it, each reading the working directory for a relative path; what is resolved is the pathname, so retargeting a link or renaming the resolved directory needs a restart",
         scope: &[],
         control: r#"let root = std::env::var("MAHBOT_ROOT").unwrap();"#,
         check: no_ambient_configuration,
@@ -432,7 +432,7 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "messages.no_capability_from_a_body",
-        claim: "the message layer names no right name and asks no question of its own: its one decision is `Rights::may_take_message`, whose inputs are the transport's peer, the floor and the moment, and the right is the product's mapping of the operation, so a body cannot select a right or reach a grant",
+        claim: "the message layer names no right name and asks no question of its own: its decisions are `Rights::may_take_message` and `Rights::may_take_attachments`, whose inputs are the transport's peer, the floor and the moment, and the right is the product's mapping of each operation, so a body cannot select a right or reach a grant",
         scope: &["src/peer/messages.rs", "src/peer/messages/"],
         control: r#"let right = RightName::new("x").unwrap();"#,
         check: layer_names_no_capability,

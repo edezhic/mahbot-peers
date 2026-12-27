@@ -4,14 +4,15 @@
 //! The layers have no clock and no runtime of their own — both are injected — so only the case
 //! moves time.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use mahbot_peers::internals::peer::{Connections, Inbox, InboxError, inbox};
 use mahbot_peers::peer::{
-    Acceptance, Actions, Deliveries, Delivery, Executor, Floor, Messages, Moment, QueueState,
-    Timestamp,
+    Acceptance, Actions, Deliveries, Delivery, Executor, Floor, MessageDraft, Messages, Moment,
+    QueueState, Timestamp,
 };
 
 use crate::actions::Executions;
@@ -19,6 +20,37 @@ use crate::machine::Machine;
 use crate::sim::Sim;
 
 pub const NOW: Timestamp = Timestamp::from_unix_seconds(1_000_000);
+
+/// A valid hyphenated UUID text for message number `n`, deterministic across a case.
+#[must_use]
+pub fn uuid_text(n: u64) -> String {
+    format!("00000000-0000-4000-8000-{n:012x}")
+}
+
+/// A draft with a unique identifier for the message numbered `n` in one case.
+#[must_use]
+pub fn draft(n: u64, content: impl Into<String>) -> MessageDraft {
+    MessageDraft::new(uuid_text(n), content)
+}
+
+/// The content field of a delivered JSON message document.
+pub fn document_content(document: &str) -> Result<String, String> {
+    let value: serde_json::Value = serde_json::from_str(document)
+        .map_err(|error| format!("the delivered document is not JSON: {error}"))?;
+    value
+        .get("content")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| "the delivered document has no string content".to_owned())
+}
+
+/// A directory for received attachments, kept alive by its handle.
+pub fn attachments_dir(prefix: &str) -> Result<tempfile::TempDir, String> {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir()
+        .map_err(|error| error.to_string())
+}
 
 const WAIT_YIELDS: usize = 16;
 
@@ -82,6 +114,7 @@ pub fn layer_moment(clock: crate::clock::MockClock) -> Arc<SimMoment> {
 pub struct Collected {
     delivered: Mutex<Vec<Delivery>>,
     refusing: AtomicBool,
+    during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Default for Collected {
@@ -89,6 +122,7 @@ impl Default for Collected {
         Self {
             delivered: Mutex::new(Vec::new()),
             refusing: AtomicBool::new(false),
+            during: Mutex::new(None),
         }
     }
 }
@@ -127,6 +161,18 @@ impl Collected {
         self.refusing.store(false, Ordering::SeqCst);
     }
 
+    pub fn pop(&self) -> Option<Delivery> {
+        self.lock().pop()
+    }
+
+    /// Run `hook` once inside the next delivery, before the message is recorded.
+    pub fn during_next_delivery(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .during
+            .lock()
+            .expect("the delivery hook is not poisoned") = Some(Box::new(hook));
+    }
+
     fn lock(&self) -> MutexGuard<'_, Vec<Delivery>> {
         self.delivered
             .lock()
@@ -136,6 +182,14 @@ impl Collected {
 
 impl Deliveries for Collected {
     fn deliver(&self, delivery: Delivery) -> Acceptance {
+        if let Some(hook) = self
+            .during
+            .lock()
+            .expect("the delivery hook is not poisoned")
+            .take()
+        {
+            hook();
+        }
         if self.refusing.load(Ordering::SeqCst) {
             return Acceptance::Refused;
         }
@@ -158,14 +212,44 @@ pub struct Messaging {
 
 impl Messaging {
     pub fn open(sim: &Sim, machine: &Machine, floor: Arc<dyn Floor>) -> Result<Self, String> {
+        Self::open_with_attachments(sim, machine, floor, None)
+    }
+
+    pub fn open_with_attachments(
+        sim: &Sim,
+        machine: &Machine,
+        floor: Arc<dyn Floor>,
+        attachments_dir: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        Self::open_with_config(
+            sim,
+            machine,
+            floor,
+            attachments_dir,
+            crate::rights::standard(),
+        )
+    }
+
+    /// As [`Self::open_with_attachments`], with the product's own right mapping.
+    pub fn open_with_config(
+        sim: &Sim,
+        machine: &Machine,
+        floor: Arc<dyn Floor>,
+        attachments_dir: Option<PathBuf>,
+        rights: mahbot_peers::peer::RightsConfig,
+    ) -> Result<Self, String> {
         let collected = Collected::new();
         let moment = Arc::new(SimMoment::new(sim.clock().clone(), NOW));
         let runtime = sim.clock().runtime();
         let executions = Executions::new(Arc::clone(&runtime));
-        let messages = Arc::new(machine.messages(
+        let messages = Arc::new(machine.root.messages(
+            machine.records.clone(),
             Arc::clone(&floor),
             Arc::clone(&moment) as Arc<dyn Moment>,
             collected.clone(),
+            attachments_dir,
+            Arc::clone(&runtime),
+            rights,
         )?);
         let actions = Arc::new(machine.actions(
             Arc::clone(&floor),
@@ -175,7 +259,7 @@ impl Messaging {
         let inbox = Arc::new(inbox::open(
             Arc::clone(&messages),
             Arc::clone(&actions),
-            runtime,
+            Arc::clone(&runtime),
         ));
         Ok(Self {
             messages,

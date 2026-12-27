@@ -8,10 +8,11 @@ use mahbot_peers::internals::beacon::{BeaconError, Refusal as BeaconRefusal};
 use mahbot_peers::internals::identity::access::{symbolic_link, unreadable_access};
 use mahbot_peers::internals::peer::ConnectFailure;
 use mahbot_peers::peer::{
-    ActionAnswer, ActionError, ActionMalformed, FactError, FolderError, FramingFault, Label,
-    LabelError, MAX_FOLDER_ENTRIES, MAX_LIVE_STREAMS, MessageError, MessageMalformed, Pair,
-    PairError, RecordError, RecordMalformed, Refusal, Retry, RightName, RightsError, Step,
-    StreamError, TempDirError, Timestamp, TransportError, TunnelReason,
+    ActionAnswer, ActionError, ActionMalformed, AttachmentError, DirectoryError, EnvelopeId,
+    ExtraFieldsError, FactError, FolderError, FramingFault, Label, LabelError, MAX_FOLDER_ENTRIES,
+    MAX_LIVE_STREAMS, MessageError, MessageIdError, MessageMalformed, Pair, PairError, RecordError,
+    RecordMalformed, Refusal, Retry, RightName, RightsError, Step, StreamError, Timestamp,
+    TransportError, TunnelReason,
 };
 
 use super::support::StrErr;
@@ -24,6 +25,8 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
     let id = PeerId::from_hex(&"0".repeat(64)).ok_or("a peer id is 64 hex digits")?;
     let pair = Pair::new(peer, &Label::new("label").str_err()?);
     let path = || PathBuf::from("/root/peers");
+    let envelope_id = EnvelopeId::parse_uuid("00000000-0000-4000-8000-000000000001")
+        .expect("a UUID in hyphenated text form");
     let refused = || Refusal::NotPaired;
     let privacy = symbolic_link();
     let unjudged = || unreadable_access(io::Error::other("the access list could not be read"));
@@ -109,6 +112,22 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
                 path: path(),
                 reason: MessageMalformed::Empty,
             },
+            MessageError::Malformed {
+                path: path(),
+                reason: MessageMalformed::Name {
+                    name: "not-a-queue".to_owned(),
+                },
+            },
+            MessageError::Malformed {
+                path: path(),
+                reason: MessageMalformed::TooLarge { bytes: 1 << 30 },
+            },
+            MessageError::Malformed {
+                path: path(),
+                reason: MessageMalformed::Document {
+                    detail: "the record body is not a message document".to_owned(),
+                },
+            },
             MessageError::TooLarge {
                 path: path(),
                 bytes: 1 << 30,
@@ -130,7 +149,54 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             MessageError::Frame {
                 reason: FramingFault::Truncated,
             },
-            MessageError::Random,
+            MessageError::Id {
+                reason: MessageIdError::NotUuid,
+            },
+            MessageError::DuplicateId { id: envelope_id },
+            MessageError::Extra {
+                reason: ExtraFieldsError::NotJson,
+            },
+            MessageError::Extra {
+                reason: ExtraFieldsError::NotObject,
+            },
+            MessageError::Extra {
+                reason: ExtraFieldsError::ReservedKey {
+                    key: "id".to_owned(),
+                },
+            },
+            MessageError::Attachment {
+                reason: AttachmentError::Relative { path: path() },
+            },
+            MessageError::Attachment {
+                reason: AttachmentError::Missing { path: path() },
+            },
+            MessageError::Attachment {
+                reason: AttachmentError::Unreadable { path: path() },
+            },
+            MessageError::Attachment {
+                reason: AttachmentError::NotFile { path: path() },
+            },
+            MessageError::Attachment {
+                reason: AttachmentError::NotUtf8 { path: path() },
+            },
+            MessageError::Attachment {
+                reason: AttachmentError::InvalidName { path: path() },
+            },
+            MessageError::Attachment {
+                reason: AttachmentError::TotalTooLarge {
+                    bytes: 2 << 30,
+                    limit: 1 << 30,
+                },
+            },
+            MessageError::Attachment {
+                reason: AttachmentError::MetadataTooLarge {
+                    bytes: 2 << 20,
+                    limit: 1 << 20,
+                },
+            },
+            MessageError::Document {
+                detail: "the document is not JSON".to_owned(),
+            },
         ],
         MessageError::person_can_help,
         MessageError::retry,
@@ -611,13 +677,117 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
         Some(false),
     )?;
     answers(
-        "missing system randomness",
-        MessageError::Random,
-        MessageError::retry,
-        MessageError::person_can_help,
-        Retry::Now,
+        "a non-UUID message identifier",
+        MessageIdError::NotUuid,
+        MessageIdError::retry,
+        MessageIdError::person_can_help,
+        Retry::Never,
         Some(false),
     )?;
+    for (what, reason) in [
+        ("non-JSON extra fields", ExtraFieldsError::NotJson),
+        ("non-object extra fields", ExtraFieldsError::NotObject),
+        (
+            "extra fields using a reserved key",
+            ExtraFieldsError::ReservedKey {
+                key: "id".to_owned(),
+            },
+        ),
+    ] {
+        answers(
+            what,
+            reason,
+            ExtraFieldsError::retry,
+            ExtraFieldsError::person_can_help,
+            Retry::Never,
+            Some(false),
+        )?;
+    }
+    for (what, reason) in [
+        (
+            "a relative attachment path",
+            AttachmentError::Relative { path: path() },
+        ),
+        (
+            "a missing attachment",
+            AttachmentError::Missing { path: path() },
+        ),
+        (
+            "an unreadable attachment",
+            AttachmentError::Unreadable { path: path() },
+        ),
+        (
+            "an attachment that is not a file",
+            AttachmentError::NotFile { path: path() },
+        ),
+        (
+            "an attachment path that is not UTF-8",
+            AttachmentError::NotUtf8 { path: path() },
+        ),
+        (
+            "an attachment without an ordinary file name",
+            AttachmentError::InvalidName { path: path() },
+        ),
+        (
+            "attachments over the total cap",
+            AttachmentError::TotalTooLarge {
+                bytes: 2 << 30,
+                limit: 1 << 30,
+            },
+        ),
+        (
+            "attachment metadata over its cap",
+            AttachmentError::MetadataTooLarge {
+                bytes: 2 << 20,
+                limit: 1 << 20,
+            },
+        ),
+    ] {
+        answers(
+            what,
+            reason,
+            AttachmentError::retry,
+            AttachmentError::person_can_help,
+            Retry::Never,
+            Some(false),
+        )?;
+    }
+    answers(
+        "a missing attachments directory",
+        DirectoryError::Missing { path: path() },
+        DirectoryError::retry,
+        DirectoryError::person_can_help,
+        Retry::Never,
+        Some(false),
+    )?;
+    answers(
+        "an attachments directory the OS would not read",
+        DirectoryError::Io {
+            path: path(),
+            source: io::Error::new(io::ErrorKind::PermissionDenied, "the OS refused"),
+        },
+        DirectoryError::retry,
+        DirectoryError::person_can_help,
+        Retry::Never,
+        Some(true),
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777))
+            .map_err(|error| error.to_string())?;
+        let refusal = mahbot_peers::internals::identity::access::attachments_refusal(dir.path())
+            .ok_or("an attachments directory other accounts can write in was not refused")?;
+        answers(
+            "an attachments directory other accounts can write in",
+            DirectoryError::Refused(refusal),
+            DirectoryError::retry,
+            DirectoryError::person_can_help,
+            Retry::Never,
+            Some(true),
+        )?;
+    }
     for (what, reason, want) in [
         (
             "a tunnel at capacity",
@@ -713,12 +883,12 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
         )?;
         answers(
             "a temporary directory the OS would not read",
-            TempDirError::Io {
+            DirectoryError::Io {
                 path: path(),
                 source: io_of(),
             },
-            TempDirError::retry,
-            TempDirError::person_can_help,
+            DirectoryError::retry,
+            DirectoryError::person_can_help,
             Retry::Never,
             Some(true),
         )?;

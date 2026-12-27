@@ -43,10 +43,11 @@ pub enum Operation {
     DeleteFile,
     RenameFile,
     OpenStream,
+    ReceiveAttachments,
 }
 
 impl Operation {
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::ReceiveMessage,
         Self::RunAction,
         Self::ListFolderNames,
@@ -58,6 +59,7 @@ impl Operation {
         Self::DeleteFile,
         Self::RenameFile,
         Self::OpenStream,
+        Self::ReceiveAttachments,
     ];
 }
 
@@ -75,6 +77,7 @@ impl fmt::Display for Operation {
             Self::DeleteFile => "deleting a file",
             Self::RenameFile => "renaming a file",
             Self::OpenStream => "a byte stream",
+            Self::ReceiveAttachments => "receiving a message's attachments",
         })
     }
 }
@@ -335,8 +338,10 @@ impl Supplies {
     }
 
     /// The operations the message layer supplies.
-    pub(crate) const fn messages(deliveries: bool) -> Self {
-        Self::NONE.with(Operation::ReceiveMessage, deliveries)
+    pub(crate) const fn messages(deliveries: bool, attachments: bool) -> Self {
+        Self::NONE
+            .with(Operation::ReceiveMessage, deliveries)
+            .with(Operation::ReceiveAttachments, attachments)
     }
 
     /// The operations the action layer supplies.
@@ -520,7 +525,9 @@ impl Rights {
     }
 
     /// A peer with no record at all is `Refusal::NotPaired`, unless an in-memory failure count
-    /// closed it, which is `Refusal::Closed`.
+    /// closed it, which is `Refusal::Closed`. A message with attachments is admitted under
+    /// `ReceiveMessage` first and then under `ReceiveAttachments`, so the refusal names the
+    /// operation that refused.
     pub(crate) fn may_take_message(
         &self,
         peer: &Fingerprint,
@@ -530,6 +537,23 @@ impl Rights {
         self.admission(
             peer,
             Operation::ReceiveMessage,
+            Wanted::Mapped,
+            floor,
+            now,
+            None,
+        )
+    }
+
+    /// The attachments operation a message with attachments needs beside `ReceiveMessage`.
+    pub(crate) fn may_take_attachments(
+        &self,
+        peer: &Fingerprint,
+        floor: &dyn Floor,
+        now: Timestamp,
+    ) -> Result<Admission, RightsError> {
+        self.admission(
+            peer,
+            Operation::ReceiveAttachments,
             Wanted::Mapped,
             floor,
             now,

@@ -3,6 +3,7 @@
 use std::fmt::{Display, Write as _};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -421,7 +422,7 @@ pub(super) async fn ready_without_tunnel(
     beacon: &TestBeacon,
     floor: Arc<dyn Floor>,
 ) -> Result<Ready, String> {
-    ready_bound(sim, beacon, false, floor, Path::DirectOnly).await
+    ready_bound(sim, beacon, false, floor, Path::DirectOnly, None, None).await
 }
 
 pub(super) async fn ready(
@@ -430,7 +431,28 @@ pub(super) async fn ready(
     bind_laptop: bool,
     floor: Arc<dyn Floor>,
 ) -> Result<Ready, String> {
-    ready_bound(sim, beacon, bind_laptop, floor, Path::Any).await
+    ready_bound(sim, beacon, bind_laptop, floor, Path::Any, None, None).await
+}
+
+/// As [`ready`], with an attachments folder configured on either side.
+pub(super) async fn ready_with_attachments(
+    sim: &Sim,
+    beacon: &TestBeacon,
+    bind_laptop: bool,
+    floor: Arc<dyn Floor>,
+    main_attachments: Option<PathBuf>,
+    laptop_attachments: Option<PathBuf>,
+) -> Result<Ready, String> {
+    ready_bound(
+        sim,
+        beacon,
+        bind_laptop,
+        floor,
+        Path::Any,
+        main_attachments,
+        laptop_attachments,
+    )
+    .await
 }
 
 /// As [`ready`], with direct addresses blocked so the pair comes up through the beacon tunnel.
@@ -439,7 +461,7 @@ pub(super) async fn ready_tunnelled(
     beacon: &TestBeacon,
     floor: Arc<dyn Floor>,
 ) -> Result<Ready, String> {
-    let ready = ready_bound(sim, beacon, false, floor, Path::TunnelOnly).await?;
+    let ready = ready_bound(sim, beacon, false, floor, Path::TunnelOnly, None, None).await?;
     for (side, manager, peer) in [
         (
             "main",
@@ -468,6 +490,8 @@ async fn ready_bound(
     bind_laptop: bool,
     floor: Arc<dyn Floor>,
     path: Path,
+    main_attachments: Option<PathBuf>,
+    laptop_attachments: Option<PathBuf>,
 ) -> Result<Ready, String> {
     let admin = label("admin")?;
     let laptop_label = if bind_laptop {
@@ -485,7 +509,17 @@ async fn ready_bound(
             .bind(&main.fingerprint(), binding(&laptop_label)?)
             .str_err()?;
     }
-    let ready = connect(sim, beacon, main, laptop, floor, path).await?;
+    let ready = connect(
+        sim,
+        beacon,
+        main,
+        laptop,
+        floor,
+        path,
+        main_attachments,
+        laptop_attachments,
+    )
+    .await?;
     if !bind_laptop {
         wait_claim(
             sim,
@@ -521,6 +555,10 @@ async fn ready_bound(
     Ok(ready)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per wiring fact a ready pair varies, beside the existing connect supplies"
+)]
 async fn connect(
     sim: &Sim,
     beacon: &TestBeacon,
@@ -528,6 +566,8 @@ async fn connect(
     laptop: Machine,
     floor: Arc<dyn Floor>,
     path: Path,
+    main_attachments: Option<PathBuf>,
+    laptop_attachments: Option<PathBuf>,
 ) -> Result<Ready, String> {
     let main_managed = Managed::start(sim, beacon, &main, &main.records())?;
     let laptop_managed = if matches!(path, Path::DirectOnly) {
@@ -539,8 +579,10 @@ async fn connect(
         sim.link().blocks(main.addr(), laptop.addr());
         sim.link().blocks(laptop.addr(), main.addr());
     }
-    let main_messages = Messaging::open(sim, &main, Arc::clone(&floor))?;
-    let laptop_messages = Messaging::open(sim, &laptop, floor)?;
+    let main_messages =
+        Messaging::open_with_attachments(sim, &main, Arc::clone(&floor), main_attachments)?;
+    let laptop_messages =
+        Messaging::open_with_attachments(sim, &laptop, floor, laptop_attachments)?;
     let keeper = spawn_keeper(&laptop_managed, &main);
     if matches!(path, Path::TunnelOnly) {
         let main_peer = laptop.fingerprint();

@@ -200,12 +200,17 @@ impl Root {
         self.relative(&paths::record(self.dir.path(), peer))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one supply per layer product surface, as the library's open has"
+    )]
     pub(crate) fn messages(
         &self,
         records: RecordStore,
         floor: Arc<dyn Floor>,
         moment: Arc<dyn Moment>,
         deliveries: Arc<dyn Deliveries>,
+        attachments_dir: Option<PathBuf>,
         runtime: Arc<dyn quinn::Runtime>,
         rights: mahbot_peers::peer::RightsConfig,
     ) -> Result<Messages, String> {
@@ -216,6 +221,7 @@ impl Root {
             floor,
             moment,
             Some(deliveries),
+            attachments_dir,
             runtime,
             rights,
         )

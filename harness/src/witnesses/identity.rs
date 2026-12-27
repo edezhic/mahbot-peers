@@ -14,7 +14,7 @@ use mahbot_peers::internals::keyfile::{self, KeyFileError, Malformed};
 use mahbot_peers::internals::peer::{RecordStore, staging_scope};
 use mahbot_peers::peer::paths;
 use mahbot_peers::peer::{
-    Binding, Label, Limits, Machine, MachineError, TempDirError, Timestamp, Transport,
+    Binding, DirectoryError, Label, Limits, Machine, MachineError, Timestamp, Transport,
 };
 
 use crate::clock::block_on;
@@ -353,7 +353,7 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
         Ok(_) => return Err("a missing temporary directory was accepted".to_owned()),
     };
     match &refusal {
-        MachineError::TempDir(TempDirError::Missing { path }) if *path == missing_temp => {}
+        MachineError::TempDir(DirectoryError::Missing { path }) if *path == missing_temp => {}
         other => {
             return Err(format!(
                 "a missing temporary directory was answered {other:?}"
@@ -368,7 +368,7 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
     {
         return Err("a missing temporary directory left state or minted a key".to_owned());
     }
-    let different = TempDirError::DifferentFilesystem {
+    let different = MachineError::TempDirDifferentFilesystem {
         root: Path::new("/state").to_owned(),
         temporary: Path::new("/elsewhere").to_owned(),
     };
@@ -381,6 +381,45 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
         return Err(format!(
             "the cross-filesystem refusal does not name both directories clearly: `{message}`"
         ));
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let shm = Path::new("/dev/shm");
+        if shm.is_dir() {
+            let root = temp_root()?;
+            let root_dev = fs::metadata(root.path())
+                .map(|metadata| metadata.dev())
+                .ok();
+            let shm_dev = fs::metadata(shm).map(|metadata| metadata.dev()).ok();
+            if root_dev.is_some() && root_dev != shm_dev {
+                let other_fs = tempfile::Builder::new()
+                    .prefix("mahbot-other-fs")
+                    .tempdir_in(shm)
+                    .map_err(io_error)?;
+                let resolved_root = fs::canonicalize(root.path()).str_err()?;
+                let resolved_other = fs::canonicalize(other_fs.path()).str_err()?;
+                match open_with_temp(root.path(), other_fs.path()) {
+                    Err(MachineError::TempDirDifferentFilesystem {
+                        root: got_root,
+                        temporary,
+                    }) if got_root == resolved_root && temporary == resolved_other => {}
+                    other => {
+                        return Err(format!(
+                            "a temporary directory on another filesystem was answered {other:?}"
+                        ));
+                    }
+                }
+                if paths::identity(root.path()).exists()
+                    || fs::read_dir(root.path()).str_err()?.next().is_some()
+                {
+                    return Err(
+                        "a cross-filesystem temporary refusal left state or minted a key"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
     }
     let staged_root = temp_root()?;
     let staging = temp_root()?;
@@ -512,7 +551,7 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
             }
         };
         match &refusal {
-            MachineError::TempDir(TempDirError::Refused(inner))
+            MachineError::TempDir(DirectoryError::Refused(inner))
                 if inner.path() == fs::canonicalize(sharing_temp.path()).str_err()?
                     && inner
                         .reason()
@@ -601,6 +640,174 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
             return Err(
                 "retargeting the link moved the key instead of resolving the new target".to_owned(),
             );
+        }
+    }
+    attachments_directory_is_judged(&sim, &template)?;
+    Ok(())
+}
+
+/// A configured attachments directory is resolved and judged at open like the storage root: it
+/// must exist, it is never created or written into at open, and another account's write bit is
+/// refused naming the attachments directory or its holder.
+fn attachments_directory_is_judged(
+    sim: &Sim,
+    template: &crate::machine::Machine,
+) -> Result<(), String> {
+    let open_with_attachments = |root: &Path, attachments: &Path| {
+        block_on(async {
+            let config = Runner::config(
+                sim,
+                None,
+                template,
+                root.to_owned(),
+                Supplies::default(),
+                None,
+                None,
+                Limits::default(),
+                Transport::default(),
+                sim.clock().runtime(),
+            )
+            .attachments(attachments.to_owned());
+            Machine::open(config)
+        })
+    };
+    let missing_attachments_root = temp_root()?;
+    let missing_attachments = missing_attachments_root.path().join("no-such-attachments");
+    match open_with_attachments(missing_attachments_root.path(), &missing_attachments) {
+        Err(MachineError::Attachments(DirectoryError::Missing { path }))
+            if path == missing_attachments => {}
+        Err(other) => {
+            return Err(format!(
+                "a missing attachments directory was answered {other:?}, not as missing"
+            ));
+        }
+        Ok(_) => return Err("a missing attachments directory was accepted".to_owned()),
+    }
+    if paths::identity(missing_attachments_root.path()).exists()
+        || fs::read_dir(missing_attachments_root.path())
+            .str_err()?
+            .next()
+            .is_some()
+    {
+        return Err("a missing attachments directory left state or minted a key".to_owned());
+    }
+    let file_attachments_root = temp_root()?;
+    let file_attachments = file_attachments_root.path().join("not-a-directory");
+    fs::write(&file_attachments, b"not a directory").str_err()?;
+    match open_with_attachments(file_attachments_root.path(), &file_attachments) {
+        Err(MachineError::Attachments(DirectoryError::Missing { path }))
+            if path == file_attachments => {}
+        Err(other) => {
+            return Err(format!(
+                "a file configured as the attachments directory was answered {other:?}"
+            ));
+        }
+        Ok(_) => {
+            return Err("a file configured as the attachments directory was accepted".to_owned());
+        }
+    }
+    let valid_attachments_root = temp_root()?;
+    let valid_attachments = temp_root()?;
+    match open_with_attachments(valid_attachments_root.path(), valid_attachments.path()) {
+        Ok(_) => {}
+        Err(error) => {
+            return Err(format!(
+                "an open with a valid attachments directory failed: {error}"
+            ));
+        }
+    }
+    if !paths::identity(valid_attachments_root.path()).exists()
+        || fs::read_dir(valid_attachments.path())
+            .str_err()?
+            .next()
+            .is_some()
+    {
+        return Err(
+            "a valid attachments directory was not accepted or was written into at open".to_owned(),
+        );
+    }
+    #[cfg(unix)]
+    {
+        let sharing_root = temp_root()?;
+        let sharing_attachments = temp_root()?;
+        set_mode(sharing_attachments.path(), 0o775)?;
+        let refusal = match open_with_attachments(sharing_root.path(), sharing_attachments.path()) {
+            Err(error) => error,
+            Ok(_) => {
+                return Err(
+                    "an attachments directory other accounts can write in was accepted".to_owned(),
+                );
+            }
+        };
+        match &refusal {
+            MachineError::Attachments(DirectoryError::Refused(inner))
+                if inner.path() == fs::canonicalize(sharing_attachments.path()).str_err()?
+                    && inner
+                        .reason()
+                        .fact()
+                        .contains("group or other permission bits") => {}
+            other => {
+                return Err(format!(
+                    "a writable attachments directory was refused as {other:?}"
+                ));
+            }
+        }
+        let message = refusal.to_string();
+        if !message.starts_with("the attachments directory ") || !message.contains("is not private")
+        {
+            return Err(format!(
+                "the attachments-directory refusal does not name it as the attachments \
+                 directory: `{message}`"
+            ));
+        }
+        if paths::identity(sharing_root.path()).exists()
+            || fs::read_dir(sharing_root.path())
+                .str_err()?
+                .next()
+                .is_some()
+        {
+            return Err("a refused attachments directory left state or minted a key".to_owned());
+        }
+        set_mode(sharing_attachments.path(), 0o700)?;
+
+        let holder_root = temp_root()?;
+        let holder = temp_root()?;
+        let shared_parent = holder.path().join("shared");
+        fs::create_dir(&shared_parent).str_err()?;
+        set_mode(&shared_parent, 0o777)?;
+        let held_attachments = shared_parent.join("attachments");
+        fs::create_dir(&held_attachments).str_err()?;
+        set_mode(&held_attachments, 0o700)?;
+        let refusal = match open_with_attachments(holder_root.path(), &held_attachments) {
+            Err(error) => error,
+            Ok(_) => {
+                return Err(
+                    "an attachments directory under a parent others can write in was accepted"
+                        .to_owned(),
+                );
+            }
+        };
+        match &refusal {
+            MachineError::Attachments(DirectoryError::Refused(inner))
+                if inner.path() == fs::canonicalize(&shared_parent).str_err()? => {}
+            other => {
+                return Err(format!(
+                    "an attachments directory under a writable parent was refused as {other:?}"
+                ));
+            }
+        }
+        let message = refusal.to_string();
+        if !message.starts_with("the directory that holds the attachments directory ")
+            || !message.contains("is not private")
+        {
+            return Err(format!(
+                "the attachments-holder refusal does not name the holder directory: `{message}`"
+            ));
+        }
+        if paths::identity(holder_root.path()).exists()
+            || fs::read_dir(holder_root.path()).str_err()?.next().is_some()
+        {
+            return Err("a refused attachments holder left state or minted a key".to_owned());
         }
     }
     Ok(())

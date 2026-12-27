@@ -290,6 +290,8 @@ dependencies = [
  "quinn",
  "quinn-proto",
  "rustls",
+ "serde",
+ "serde_json",
  "tempfile",
  "tracing",
  "windows-sys 0.61.2",
@@ -300,6 +302,7 @@ dependencies = [
 name = "mahbot-peers-client"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "mahbot-peers",
  "quinn",
  "rustls",
@@ -321,6 +324,7 @@ dependencies = [
  "mahbot-peers",
  "quinn",
  "rustls",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",

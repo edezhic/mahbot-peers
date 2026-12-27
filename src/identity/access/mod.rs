@@ -444,10 +444,11 @@ fn check_following(path: &Path, object: Object) -> std::io::Result<Option<Insecu
 pub(crate) enum DirectoryKind {
     StorageRoot,
     Temporary,
+    Attachments,
 }
 
-/// The directory the rule judged — the storage root or the temporary directory — or the directory
-/// that holds it, and the message says which.
+/// The directory the rule judged — the storage root, the temporary directory or the attachments
+/// directory — or the directory that holds it, and the message says which.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootRefusal {
     path: PathBuf,
@@ -506,6 +507,10 @@ impl fmt::Display for RootRefusal {
             (true, DirectoryKind::StorageRoot) => "the directory that holds the storage root",
             (false, DirectoryKind::Temporary) => "the temporary directory",
             (true, DirectoryKind::Temporary) => "the directory that holds the temporary directory",
+            (false, DirectoryKind::Attachments) => "the attachments directory",
+            (true, DirectoryKind::Attachments) => {
+                "the directory that holds the attachments directory"
+            }
         };
         write!(f, "{what} ")?;
         self.reason.write_finding(f, &self.path)

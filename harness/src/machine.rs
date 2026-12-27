@@ -161,22 +161,6 @@ impl Machine {
             .map(|(rights, _)| rights)
     }
 
-    pub fn messages(
-        &self,
-        floor: Arc<dyn Floor>,
-        moment: Arc<dyn mahbot_peers::peer::Moment>,
-        deliveries: Arc<dyn mahbot_peers::peer::Deliveries>,
-    ) -> Result<mahbot_peers::peer::Messages, String> {
-        self.root.messages(
-            self.records.clone(),
-            floor,
-            moment,
-            deliveries,
-            self.clock.runtime(),
-            crate::rights::standard(),
-        )
-    }
-
     pub fn actions(
         &self,
         floor: Arc<dyn Floor>,

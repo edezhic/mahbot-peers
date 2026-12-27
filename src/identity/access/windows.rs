@@ -28,7 +28,8 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE,
 };
 use windows_sys::Win32::System::SystemServices::{
     ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE, SYSTEM_ALARM_ACE_TYPE, SYSTEM_AUDIT_ACE_TYPE,
@@ -40,21 +41,23 @@ use super::{Account, Cause, Dacl, DaclEntry, Insecurity, Opening};
 
 const SID_BUFFER: usize = SECURITY_MAX_SID_SIZE as usize;
 
-/// The link check is by path: a handle does not report a reparse point; the DACL is read on it.
+/// The link and file-type checks are on the opened handle, which is opened at the reparse point
+/// itself rather than following it.
 pub(super) fn open(path: &Path, options: &mut OpenOptions) -> io::Result<Opening> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
+    options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = match options.open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Opening::Absent),
         Err(error) => return Err(error),
     };
-    let file_type = metadata.file_type();
+    let file_type = file.metadata()?.file_type();
     if file_type.is_symlink() {
         return Ok(Opening::Refused(Insecurity::of(&Cause::Link)));
     }
     if !file_type.is_file() {
         return Ok(Opening::Refused(Insecurity::of(&Cause::NotRegularFile)));
     }
-    Ok(Opening::File(options.open(path)?))
+    Ok(Opening::File(file))
 }
 
 pub(super) fn check_dir(dir: &Path) -> io::Result<Option<Insecurity>> {

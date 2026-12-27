@@ -610,7 +610,10 @@ pub(crate) fn folder_ops_are_gated() -> Result<(), String> {
         duo.withdraw(crate::rights::write())?;
         duo.left_runner
             .machine
-            .send(&duo.right.fingerprint(), b"no-right-budgeted")
+            .send(
+                &duo.right.fingerprint(),
+                crate::messages::draft(1, "no-right-budgeted"),
+            )
             .str_err()?;
         poll_until(&duo.sim, BUDGET, || {
             Ok(duo
@@ -688,7 +691,10 @@ pub(crate) fn folder_ops_are_gated() -> Result<(), String> {
         }
         duo.left_runner
             .machine
-            .send(&duo.right.fingerprint(), b"budgeted")
+            .send(
+                &duo.right.fingerprint(),
+                crate::messages::draft(2, "budgeted"),
+            )
             .str_err()?;
         duo.sim.clock().advance(Duration::from_secs(2)).await;
         if duo

@@ -117,7 +117,7 @@ impl Inbox {
                     .await
                     .map_err(|error| InboxError::Messages(Box::new(error)))
             };
-            match stream::either(reader, offer).await {
+            match Box::pin(stream::either(reader, offer)).await {
                 // A fault of the moment: the round is over, one round passes, and a fresh one reads
                 // this machine's files again.
                 Err(error) if deferrable(&error) => sleep(&*self.runtime, INBOX_POLL).await,

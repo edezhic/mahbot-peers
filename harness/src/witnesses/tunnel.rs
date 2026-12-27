@@ -30,7 +30,7 @@ use crate::clock::block_on;
 use crate::folders::{BytesSource, MemoryFolder, digest_of, generated};
 use crate::link::FaultPlan;
 use crate::machine::Machine;
-use crate::messages::{Collected, NOW};
+use crate::messages::{Collected, NOW, document_content, draft};
 use crate::pairing::{self, LEFT_LABEL, RIGHT_LABEL};
 use crate::runner::{SEAM_BUDGET, Supplies};
 use crate::sim::{Sim, poll_until, within};
@@ -1590,7 +1590,10 @@ pub(crate) fn a_floor_holds_over_the_tunnel() -> Result<(), String> {
         let _guard = tracing::subscriber::set_default(captured.clone());
         left_runner
             .machine
-            .send(&scaffold.right.fingerprint(), b"will you take this?")
+            .send(
+                &scaffold.right.fingerprint(),
+                draft(1, "will you take this?"),
+            )
             .str_err()?;
         poll_until(&scaffold.sim, Duration::from_secs(120), || {
             let pending = left_runner
@@ -1683,10 +1686,10 @@ pub(crate) fn carries_everything() -> Result<(), String> {
                 .grant(&pair, right, person.clone(), None)
                 .str_err()?;
         }
-        let body = b"carried by the beacon";
+        let body = "carried by the beacon";
         left_runner
             .machine
-            .send(&scaffold.right.fingerprint(), body)
+            .send(&scaffold.right.fingerprint(), draft(1, body))
             .str_err()?;
         poll_until(&scaffold.sim, SEAM_BUDGET, || {
             let held = deliveries.deliveries();
@@ -1696,7 +1699,7 @@ pub(crate) fn carries_everything() -> Result<(), String> {
             if first.sender != scaffold.left.fingerprint() {
                 return Err("the delivered message names another author".to_owned());
             }
-            if first.body != body {
+            if document_content(&first.document)? != body {
                 return Err("the delivered body is not the one composed".to_owned());
             }
             Ok(Some(()))

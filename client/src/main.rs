@@ -26,9 +26,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{
-    BeaconConfig, Binding, Confirmation, Label, Machine, MachineConfig, MachineState, Moment,
-    NoFloor, Opening, Operation, Outcome, Pair, PairError, PairedPeer, Peer, PeerState, Person,
-    PersonName, Recovery, Refusal, RightName, RightsConfig, Timestamp,
+    BeaconConfig, Binding, Confirmation, Label, Machine, MachineConfig, MachineState, MessageDraft,
+    Moment, NoFloor, Opening, Operation, Outcome, Pair, PairError, PairedPeer, Peer, PeerState,
+    Person, PersonName, Recovery, Refusal, RightName, RightsConfig, Timestamp,
 };
 use quinn::{Runtime, TokioRuntime};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -122,6 +122,25 @@ fn main() -> ExitCode {
 fn fail(error: impl std::fmt::Display) -> ExitCode {
     eprintln!("{}", console::escaped(error));
     ExitCode::FAILURE
+}
+
+/// A fresh UUID version 4 in its standard lowercase hyphenated text form.
+fn uuid_v4() -> Option<String> {
+    use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+    use std::fmt::Write as _;
+
+    let mut bytes = [0_u8; 16];
+    SystemRandom::new().fill(&mut bytes).ok()?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let mut id = String::with_capacity(36);
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            id.push('-');
+        }
+        let _ = write!(id, "{byte:02x}");
+    }
+    Some(id)
 }
 
 fn say(error: &impl std::fmt::Display) {
@@ -707,7 +726,11 @@ impl Client<'_> {
     }
 
     fn send(&self, peer: Fingerprint, text: &str) {
-        match self.machine.send(&peer, text.as_bytes()) {
+        let Some(id) = uuid_v4() else {
+            say(&"the system's randomness is unavailable");
+            return;
+        };
+        match self.machine.send(&peer, MessageDraft::new(id, text)) {
             Ok(envelope) => println!(
                 "queued {}, message {} for {peer}",
                 envelope.id(),

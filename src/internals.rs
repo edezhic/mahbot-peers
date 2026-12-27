@@ -27,6 +27,18 @@ pub mod identity {
                 &crate::identity::access::Cause::UnreadableAccess { error },
             )
         }
+
+        /// The rule's refusal for `path` judged as the attachments directory, for the rig.
+        #[must_use]
+        pub fn attachments_refusal(path: &std::path::Path) -> Option<crate::identity::RootRefusal> {
+            match crate::identity::access::resolve_judged(
+                path,
+                crate::identity::access::DirectoryKind::Attachments,
+            ) {
+                Ok(crate::identity::access::ResolvedDirectory::Refused(refusal)) => Some(refusal),
+                _ => None,
+            }
+        }
     }
 
     pub const PUBLIC_KEY_LEN: usize = crate::identity::PUBLIC_KEY_LEN;
@@ -429,12 +441,17 @@ pub mod peer {
         use crate::peer::record::RecordStore;
         use crate::peer::rights::Floor;
 
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "the rig's open passes one supply per product surface, as the machine does"
+        )]
         pub fn open(
             root: &Path,
             records: RecordStore,
             floor: Arc<dyn Floor>,
             moment: Arc<dyn Moment>,
             deliveries: Option<Arc<dyn Deliveries>>,
+            attachments_dir: Option<std::path::PathBuf>,
             runtime: Arc<dyn Runtime>,
             config: crate::peer::rights::RightsConfig,
         ) -> Result<Messages, MessageError> {
@@ -444,6 +461,7 @@ pub mod peer {
                 floor,
                 moment,
                 deliveries,
+                attachments_dir,
                 runtime,
                 Arc::new(crate::peer::budget::Budget::new()),
                 config,
@@ -453,9 +471,9 @@ pub mod peer {
         pub fn send(
             messages: &Messages,
             peer: &crate::identity::Fingerprint,
-            body: &[u8],
+            draft: crate::peer::messages::MessageDraft,
         ) -> Result<crate::peer::messages::Envelope, MessageError> {
-            messages.send(peer, body)
+            messages.send(peer, draft)
         }
 
         pub fn compact(
@@ -490,6 +508,73 @@ pub mod peer {
 
         pub fn decode_answer(bytes: &[u8]) -> Result<Answer, MessageError> {
             Answer::decode(bytes)
+        }
+
+        pub use crate::peer::messages::files::AttachmentPlace;
+
+        #[must_use]
+        pub fn attachment_place(
+            dir: &Path,
+            peer: &crate::identity::Fingerprint,
+            id: crate::peer::messages::EnvelopeId,
+            index: usize,
+        ) -> AttachmentPlace {
+            crate::peer::messages::files::attachment_place(dir, peer, id, index)
+        }
+
+        /// Plant the hidden files an interrupted publish leaves behind: a complete private
+        /// partial, its state for `digest`, and a private copy under `destination` with its
+        /// publish marker. The harness drives one offer against them to witness crash reuse and
+        /// refusal cleanup.
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "one call plants every file field of one attachment attempt"
+        )]
+        pub fn plant_published_attempt(
+            dir: &Path,
+            peer: &crate::identity::Fingerprint,
+            id: crate::peer::messages::EnvelopeId,
+            index: usize,
+            digest: &[u8; 32],
+            marker_digest: &[u8; 32],
+            bytes: &[u8],
+            original: &str,
+            destination: &str,
+        ) -> std::io::Result<()> {
+            use crate::durable::{FileIdentity, open_no_follow, ordinary_metadata};
+            use crate::peer::file::Digest;
+            use crate::peer::messages::document::bare_name;
+            use crate::peer::messages::files;
+
+            let digest = Digest::from_slice(digest)
+                .ok_or_else(|| std::io::Error::other("a SHA-256 digest is 32 bytes"))?;
+            let marker_digest = Digest::from_slice(marker_digest)
+                .ok_or_else(|| std::io::Error::other("a SHA-256 digest is 32 bytes"))?;
+            if !bare_name(original) || !bare_name(destination) || files::internal_name(destination)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "a planted attachment name is not a bare ordinary name",
+                ));
+            }
+            let place = files::attachment_place(dir, peer, id, index);
+            files::write_private_bytes(&place.partial, bytes)?;
+            files::write_state(&place.state, &digest)?;
+            let path = dir.join(destination);
+            files::write_private_bytes(&path, bytes)?;
+            let handle = open_no_follow(&path)?;
+            if ordinary_metadata(&handle).is_none() {
+                return Err(std::io::Error::other(
+                    "the planted copy is not an ordinary file",
+                ));
+            }
+            let file = FileIdentity::of(&handle)
+                .ok_or_else(|| std::io::Error::other("the planted copy has no file identity"))?;
+            files::write_private_bytes(
+                &place.published,
+                files::published_record(original, destination, Some(file), &marker_digest)
+                    .as_bytes(),
+            )
         }
     }
 

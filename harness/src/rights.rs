@@ -41,7 +41,17 @@ pub fn put_files() -> RightName {
 /// and a byte stream opened under `take files from me`.
 #[must_use]
 pub fn standard() -> RightsConfig {
-    RightsConfig::new()
+    mapped(Some(write()))
+}
+
+/// The standard configuration with no mapping for receiving a message's attachments.
+#[must_use]
+pub fn without_receive_attachments() -> RightsConfig {
+    mapped(None)
+}
+
+fn mapped(attachments: Option<RightName>) -> RightsConfig {
+    let mut config = RightsConfig::new()
         .right(write())
         .right(take_files())
         .right(work())
@@ -56,7 +66,11 @@ pub fn standard() -> RightsConfig {
         .operation(Operation::ReplaceFile, put_files())
         .operation(Operation::DeleteFile, put_files())
         .operation(Operation::RenameFile, put_files())
-        .operation(Operation::OpenStream, take_files())
+        .operation(Operation::OpenStream, take_files());
+    if let Some(right) = attachments {
+        config = config.operation(Operation::ReceiveAttachments, right);
+    }
+    config
 }
 
 /// The standard configuration with byte streams opened under `right` instead of `take files from
