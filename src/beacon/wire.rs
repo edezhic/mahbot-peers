@@ -195,8 +195,9 @@ pub async fn write_open(send: &mut SendStream, bytes: &[u8]) -> Result<(), Beaco
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Request {
-    /// No address travels in the frame: the address is the path's. The handle is one-way over the
-    /// fingerprint, and the key material is sealed under a key derived from that fingerprint.
+    /// No address travels in the frame: the address is the path's. The handle is one-way over a
+    /// rendezvous secret, a step and a fingerprint, and the key material is sealed under a key
+    /// derived from that secret.
     Register {
         handle: Handle,
         key: Vec<u8>,

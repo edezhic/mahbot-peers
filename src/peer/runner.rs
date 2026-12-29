@@ -31,7 +31,7 @@ use crate::peer::inbox::Inbox;
 use crate::peer::listings::Listings;
 use crate::peer::messages::{Deliveries, Envelope, MessageDraft, MessageError, Messages};
 use crate::peer::moment::Moment;
-use crate::peer::pair::{Opening, Outcome, PairError, Person};
+use crate::peer::pair::{Invitation, Opening, Outcome, PairError, Person};
 use crate::peer::presence::{Presence, Registration};
 use crate::peer::record::{Limits, LimitsError, PeerRecord, RecordError, RecordStore};
 use crate::peer::recovery::Recovery as Pacing;
@@ -1165,10 +1165,21 @@ impl Machine {
         &self.inner.rights
     }
 
-    /// On a machine with a binding the pair is bound as part of the act; a ceremony does not move
-    /// a pair to another label — `Rights::bind` is that act. A machine with no binding binds
-    /// nothing: the far side's claim names it. A ceremony grants nothing; the product grants what
-    /// it wants afterwards.
+    /// Shows the machine's one-time invitation for another machine to pair through, creating it
+    /// when none is already waiting. The invitation is held in memory only, expires after
+    /// [`crate::peer::INVITATION_LIFETIME`], and is consumed by one pairing attempt; the machine
+    /// runner must be running, because its handle rides the machine's beacon registration.
+    pub async fn invitation(&self) -> Result<Invitation, PairError> {
+        let presence = self.inner.presence.as_ref().ok_or(PairError::NoBeacon)?;
+        presence.invitation().await
+    }
+
+    /// `Opening::Initiate(invitation)` enters another machine's invitation;
+    /// `Opening::Respond(invitation)` waits on this machine's own invitation. The machine runner
+    /// must be running, because the ceremony rides its beacon registration. On a machine with a
+    /// binding the pair is bound as part of the act; a ceremony does not move a pair to another
+    /// label — `Rights::bind` is that act. A machine with no binding binds nothing: the far side's
+    /// claim names it. A ceremony grants nothing; the product grants what it wants afterwards.
     pub async fn pair<P: Person>(&self, opening: Opening, person: P) -> Result<Outcome, PairError> {
         let presence = self.inner.presence.as_ref().ok_or(PairError::NoBeacon)?;
         let commit = self
@@ -1500,6 +1511,12 @@ impl Peer {
                 }),
         };
         let held_rights = inner.connections.held_rights(peer);
+        if trouble.is_none() {
+            trouble = inner
+                .presence
+                .as_ref()
+                .and_then(|presence| presence.peer_trouble(peer));
+        }
         PeerState {
             peer: *peer,
             route,

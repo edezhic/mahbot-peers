@@ -49,22 +49,31 @@ pub mod identity {
 
     pub const ENCRYPTION_SECRET_LEN: usize = crate::identity::key::ENCRYPTION_SECRET_LEN;
 
-    /// The key material a registration carries, sealed under the fingerprint it names.
+    /// The key material a registration carries, sealed under a rendezvous secret's key.
     #[must_use]
     pub fn sealed_key(
-        fingerprint: &crate::identity::Fingerprint,
+        key: &[u8; crate::peer::rendezvous::SECRET_LEN],
         public: &crate::identity::PublicKey,
     ) -> Option<Vec<u8>> {
-        crate::identity::seal::seal_public(fingerprint, public)
+        crate::identity::seal::seal_public(key, public)
     }
 
-    /// Open a registration's key material and check it names the fingerprint.
+    /// The key a rendezvous secret seals its registration with.
+    #[must_use]
+    pub fn blob_key(
+        secret: &[u8; crate::peer::rendezvous::SECRET_LEN],
+    ) -> Option<[u8; crate::peer::rendezvous::SECRET_LEN]> {
+        crate::identity::seal::blob_key(secret)
+    }
+
+    /// Open a registration's key material and check it names the expected fingerprint.
     #[must_use]
     pub fn open_sealed_key(
-        fingerprint: &crate::identity::Fingerprint,
+        key: &[u8; crate::peer::rendezvous::SECRET_LEN],
         blob: &[u8],
+        expected: &crate::identity::Fingerprint,
     ) -> Option<crate::identity::PublicKey> {
-        crate::identity::seal::open_public(fingerprint, blob)
+        crate::identity::seal::open_public(key, blob, expected)
     }
 
     pub const SIGNATURE_LEN: usize = crate::identity::SIGNATURE_LEN;
@@ -159,6 +168,9 @@ pub mod peer {
         ConnectFailure, NotTrustedCause, RECOVERY_DIALS, RECOVERY_FIRST_GAP, RECOVERY_RECHECK,
         Recovery, StopCause,
     };
+    pub mod rendezvous {
+        pub use crate::peer::rendezvous::*;
+    }
     pub use crate::peer::rights::decision::{Decision, Question, Speaker};
     pub use crate::peer::*;
 
@@ -174,6 +186,7 @@ pub mod peer {
         use crate::beacon::{Beacon, Introduction};
         use crate::identity::PeerId;
         use crate::peer::moment::Moment;
+        use crate::peer::pair::{Invitation, PairError};
         use crate::peer::presence::Presence;
         use crate::peer::record::RecordStore;
 
@@ -189,9 +202,34 @@ pub mod peer {
             presence
         }
 
+        /// Shows and registers the machine's waiting one-time invitation on `presence`.
+        pub async fn invitation(presence: &Presence) -> Result<Invitation, PairError> {
+            presence.invitation().await
+        }
+        /// The expiry moment the waiting machine set on its invitation, in whole Unix seconds.
+        #[must_use]
+        pub fn invitation_expiry(invitation: &Invitation) -> u64 {
+            invitation.expires_at().unix_seconds()
+        }
+
+        /// The rendezvous secret the invitation text carries, for a case that sets up a joiner's reply
+        /// registration directly.
+        #[must_use]
+        pub fn invitation_secret(
+            invitation: &Invitation,
+        ) -> [u8; crate::peer::rendezvous::SECRET_LEN] {
+            *invitation.secret()
+        }
+
         /// Route one signed introduction as if the beacon had pushed it.
         pub fn route(presence: &Presence, introduction: Introduction) {
             presence.route_push(introduction);
+        }
+
+        /// The rendezvous trouble a per-pair registration or ratchet advance last reported.
+        #[must_use]
+        pub fn peer_trouble(presence: &Presence, peer: &PeerId) -> Option<crate::peer::Refusal> {
+            presence.peer_trouble(peer)
         }
 
         /// The generation of the last coordination accepted from `peer`, or `None` when none is
@@ -204,13 +242,15 @@ pub mod peer {
         /// The lookup walk the dial uses, bounded as the dial bounds it.
         pub async fn lookup_on(
             session: &crate::beacon::Session,
+            store: &RecordStore,
+            me: &crate::identity::Fingerprint,
             id: &PeerId,
             now: u64,
         ) -> Result<
             Option<(std::net::SocketAddr, crate::identity::PublicKey)>,
             crate::beacon::BeaconError,
         > {
-            crate::peer::presence::lookup_on(session, id, now)
+            crate::peer::presence::lookup_on(session, store, me, id, now)
                 .await
                 .map(|looked| looked.map(|found| (found.address, found.public_key)))
         }

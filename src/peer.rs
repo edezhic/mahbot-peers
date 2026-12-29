@@ -30,6 +30,7 @@ pub(crate) mod rate;
 pub(crate) mod record;
 pub(crate) mod recovery;
 pub(crate) mod refusal;
+pub(crate) mod rendezvous;
 pub(crate) mod rights;
 pub(crate) mod runner;
 pub(crate) mod store;
@@ -100,7 +101,8 @@ pub use messages::{
 };
 pub use moment::Moment;
 pub use pair::{
-    COMPARISON_SYMBOLS, Comparison, Confirmation, Opening, Outcome, PairError, Person, Role,
+    COMPARISON_SYMBOLS, Comparison, Confirmation, INVITATION_LIFETIME, Invitation, Opening,
+    Outcome, PairError, Person, Role,
 };
 pub use presence::Registration;
 pub use record::{

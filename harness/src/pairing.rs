@@ -35,12 +35,11 @@ pub async fn registered(sim: &Sim, left: &Arc<Runner>, right: &Arc<Runner>) -> R
     .await
 }
 
-/// The left machine initiates and names `right`, the one fact the ceremony takes from outside.
+/// The right machine shows an invitation and the left machine enters it.
 pub async fn ceremony<L, R>(
     sim: &Sim,
     left_runner: &Arc<Runner>,
     right_runner: &Arc<Runner>,
-    right: &Machine,
     left_person: L,
     right_person: R,
 ) -> Result<(), String>
@@ -48,12 +47,17 @@ where
     L: Person,
     R: Person,
 {
+    let invitation = within(sim, SEAM_BUDGET, right_runner.machine.invitation())
+        .await?
+        .map_err(|error| error.to_string())?;
     let (left_outcome, right_outcome) = within(sim, SEAM_BUDGET, async {
         tokio::join!(
             left_runner
                 .machine
-                .pair(Opening::Initiate(right.fingerprint()), left_person),
-            right_runner.machine.pair(Opening::Respond, right_person),
+                .pair(Opening::Initiate(invitation.clone()), left_person),
+            right_runner
+                .machine
+                .pair(Opening::Respond(invitation), right_person),
         )
     })
     .await?;
@@ -114,7 +118,6 @@ async fn started(
         &scaffold.sim,
         left_runner,
         right_runner,
-        &scaffold.right,
         accepting,
         accepting,
     )

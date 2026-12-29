@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::internals::beacon::Introduction;
 use mahbot_peers::internals::identity::{
-    ENCRYPTION_SECRET_LEN, Identity, PUBLIC_KEY_LEN, PeerId, PublicKey, SEED_LEN, sealed_key,
+    ENCRYPTION_SECRET_LEN, Identity, PUBLIC_KEY_LEN, PeerId, PublicKey, SEED_LEN,
 };
 use mahbot_peers::internals::keyfile::{self, KeyFileError, Malformed};
 use mahbot_peers::internals::peer::{RecordStore, staging_scope};
@@ -21,7 +21,7 @@ use crate::clock::block_on;
 use crate::root;
 use crate::runner::{Runner, Supplies};
 use crate::sim::Sim;
-use crate::witnesses::support::{StrErr, io_error, temp_root};
+use crate::witnesses::support::{PAIR_SECRET, StrErr, io_error, temp_root, test_sealed_key};
 
 /// The key file's permanent length: the magic, one tag byte, the signing seed, the encryption
 /// secret and the composite public key.
@@ -77,7 +77,7 @@ pub(crate) fn identity_fingerprint_is_the_digest() -> Result<(), String> {
     if PublicKey::from_bytes(&tampered).is_some() {
         return Err("a key with another encoding tag was accepted".to_owned());
     }
-    let blob = sealed_key(&fingerprint, key).ok_or("the public key did not seal")?;
+    let blob = test_sealed_key(key).ok_or("the public key did not seal")?;
     if blob[0] != 1 {
         return Err(format!("the key blob's tag is {}, not 1", blob[0]));
     }
@@ -522,7 +522,7 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
     let records = RecordStore::open(write_root.path(), Limits::default())
         .map_err(|error| format!("a record store for a staged write did not open: {error}"))?;
     records
-        .record_pairing(peer_key, Timestamp::from_unix_seconds(1))
+        .record_pairing(peer_key, Timestamp::from_unix_seconds(1), &PAIR_SECRET)
         .map_err(|error| format!("a record store did not write a pairing: {error}"))?;
     let binding =
         |label: &str| -> Result<Binding, String> { Ok(Binding::new(Label::new(label).str_err()?)) };

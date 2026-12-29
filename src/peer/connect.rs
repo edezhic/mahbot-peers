@@ -36,7 +36,9 @@ use crate::peer::binding;
 use crate::peer::held::{self, HeldRight, HeldStatus, Projection};
 use crate::peer::presence::{Looked, Presence};
 use crate::peer::rate::Rate;
-use crate::peer::record::{PeerRecord, RecordError, RecordStore, Timestamp, Untrusted};
+use crate::peer::record::{
+    PeerRecord, RecordError, RecordStore, RecordTrouble, RecordTroubleKind, Timestamp, Untrusted,
+};
 use crate::peer::recovery::{
     ConnectFailure, NotTrustedCause, RECOVERY_FIRST_GAP, Recovery, StopCause, recheck,
 };
@@ -515,15 +517,25 @@ enum Leg<'a> {
 }
 
 impl Leg<'_> {
-    async fn lookup(&self, id: &PeerId, now: u64) -> Result<Option<Looked>, BeaconError> {
+    async fn lookup(
+        &self,
+        store: &RecordStore,
+        me: &Fingerprint,
+        id: &PeerId,
+        now: u64,
+    ) -> Result<Option<Looked>, BeaconError> {
         match self {
             Self::Presence(presence) => presence.lookup(id, now).await,
-            Self::Session(session) => crate::peer::presence::lookup_on(session, id, now).await,
+            Self::Session(session) => {
+                crate::peer::presence::lookup_on(session, store, me, id, now).await
+            }
         }
     }
 
     async fn introduce(
         &self,
+        store: &RecordStore,
+        me: &Fingerprint,
         to: PeerId,
         payload: &[u8],
         recipient: &PublicKey,
@@ -531,7 +543,12 @@ impl Leg<'_> {
     ) -> Result<(), BeaconError> {
         match self {
             Self::Presence(presence) => presence.introduce_to(to, recipient, payload, now).await,
-            Self::Session(session) => session.introduce_sealed(to, recipient, payload, now).await,
+            Self::Session(session) => {
+                crate::peer::presence::introduce_pair_on(
+                    session, store, me, to, recipient, payload, now,
+                )
+                .await
+            }
         }
     }
 }
@@ -1314,16 +1331,31 @@ impl Connections {
         if let Some(key) = recipient {
             let introduce = async {
                 match (payload, may_send) {
-                    (Some(payload), true) => leg.introduce(*peer, payload, &key, now).await,
+                    (Some(payload), true) => {
+                        leg.introduce(&self.store, &self.me, *peer, payload, &key, now)
+                            .await
+                    }
                     _ => Ok(()),
                 }
             };
-            return Box::pin(traverse::join2(leg.lookup(peer, now), introduce)).await;
+            return Box::pin(traverse::join2(
+                leg.lookup(&self.store, &self.me, peer, now),
+                introduce,
+            ))
+            .await;
         }
-        let lookup = leg.lookup(peer, now).await;
+        let lookup = leg.lookup(&self.store, &self.me, peer, now).await;
         let introduced = match (&lookup, payload, may_send) {
             (Ok(Some(found)), Some(payload), true) => {
-                leg.introduce(*peer, payload, &found.public_key, now).await
+                leg.introduce(
+                    &self.store,
+                    &self.me,
+                    *peer,
+                    payload,
+                    &found.public_key,
+                    now,
+                )
+                .await
             }
             _ => Ok(()),
         };
@@ -1499,6 +1531,7 @@ impl Connections {
             beacon,
             peer,
             &self.identity,
+            &self.store,
             &self.runtime,
             policy,
             &self.transport,
@@ -1520,6 +1553,9 @@ impl Connections {
                 peer: *peer,
                 reason,
             }),
+            Err(tunnel::Unavailable::Record(error)) => {
+                Err(record_trouble_failure(*peer, &RecordTrouble::of(&error)))
+            }
             Err(tunnel::Unavailable::Carried) => Err(ConnectFailure::Carried),
         }
     }
@@ -2590,20 +2626,8 @@ impl Connections {
     /// Fold a deferrable record-read failure into the pair's recovery policy and name it: a
     /// record a person repairs is named as such, a fault of the moment stays momentary.
     fn record_failure(&self, peer: &PeerId, error: &RecordError) -> ConnectFailure {
-        let detail = error.to_string();
+        let failure = record_trouble_failure(*peer, &RecordTrouble::of(error));
         let now = self.runtime.now();
-        let failure = if error.person_can_help() {
-            ConnectFailure::RecordUnreadable {
-                peer: *peer,
-                detail,
-                retry: error.retry(),
-            }
-        } else {
-            ConnectFailure::Deferred {
-                peer: *peer,
-                detail,
-            }
-        };
         self.adjust(*peer, now, |watched| {
             watched.record_fault(now, failure.clone(), self.recheck);
         });
@@ -3397,6 +3421,30 @@ fn cause(tried: &[(SocketAddr, AddressError)], detail: &str) -> String {
     text
 }
 
+/// One classification of a record fault for a dial: a record a person repairs or that can never
+/// pass is named as unreadable, and a fault of the moment is deferred.
+fn record_trouble_failure(peer: Fingerprint, trouble: &RecordTrouble) -> ConnectFailure {
+    match trouble.kind {
+        RecordTroubleKind::TrustWithdrawn => ConnectFailure::NotTrusted {
+            peer,
+            cause: NotTrustedCause::Withdrawn,
+        },
+        RecordTroubleKind::NotPaired => ConnectFailure::NotTrusted {
+            peer,
+            cause: NotTrustedCause::NoRecord,
+        },
+        _ if trouble.needs_repair() => ConnectFailure::RecordUnreadable {
+            peer,
+            detail: trouble.detail.clone(),
+            retry: trouble.retry,
+        },
+        _ => ConnectFailure::Deferred {
+            peer,
+            detail: trouble.detail.clone(),
+        },
+    }
+}
+
 /// The dial's answer for a beacon error.
 fn beacon_failure(
     peer: Fingerprint,
@@ -3408,6 +3456,7 @@ fn beacon_failure(
             peer,
             cause: cause(tried, &error.to_string()),
         },
+        BeaconError::Record(error) => record_trouble_failure(peer, &RecordTrouble::of(error)),
         _ => ConnectFailure::BeaconUnreachable {
             peer,
             cause: cause(tried, &unreachable(error)),

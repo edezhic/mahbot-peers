@@ -7,9 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use mahbot_peers::identity::{Fingerprint, PeerId};
-use mahbot_peers::internals::beacon::{
-    BEACON_REQUEST_TIMEOUT, Beacon, BeaconError, Request, handle_of, handles_for,
-};
+use mahbot_peers::internals::beacon::{BEACON_REQUEST_TIMEOUT, Beacon, BeaconError, Request};
 use mahbot_peers::internals::peer::actions;
 use mahbot_peers::internals::peer::connect::{exchanging, reach};
 use mahbot_peers::internals::peer::{
@@ -17,7 +15,8 @@ use mahbot_peers::internals::peer::{
     KEEPER_SETTLE, MAX_EXCHANGE_BYTES, Moment, NoFloor, NotTrustedCause, PROTOCOL_VERSION,
     PersonName, Presence, REACH_BUDGET, RECOVERY_DIALS, RECOVERY_FIRST_GAP, RECOVERY_FORGET,
     RECOVERY_RECHECK, RecordStore, Recovery, Refusal, Registration, Rights, Started, StopCause,
-    TRUST_POLL, TunnelReason, VANISH_BOUND, coordination_payload, handshake_rate, rearmed_at,
+    TRUST_POLL, Timestamp, TunnelReason, VANISH_BOUND, coordination_payload, handshake_rate,
+    rearmed_at,
 };
 
 use crate::beacon::TestBeacon;
@@ -32,8 +31,9 @@ use super::peer::NOW;
 use super::rights::{label, person};
 use super::support::{
     BUDGET, StrErr, carries, counted_dial, exchange_frame, io_error, keep_findable, moment_now,
-    pair, pair_both, pair_without_address, record_pair, round_trip, send_via_beacon, snapshot,
-    spawn_keeper, unreadable_exchange, world,
+    pair, pair_both, pair_without_address, record_pair, record_pair_both, record_pair_side,
+    registered_at, round_trip, send_via_beacon, spawn_keeper, test_peer_handle,
+    unreadable_exchange, world,
 };
 
 /// The accept loop is the case's own task: the library returns the future and the caller keeps
@@ -255,8 +255,7 @@ pub(crate) fn reconnect_uses_remembered_address_first() -> Result<(), String> {
         // wrong-key address.
         let other = sim.machine().map_err(io_error)?;
         let other_store = other.records();
-        record_pair(&left_store, &other)?;
-        record_pair(&other_store, &left)?;
+        record_pair_both(&left, &other)?;
         left_store
             .record_address(&right.fingerprint(), other.addr(), NOW)
             .str_err()?;
@@ -2646,7 +2645,7 @@ pub(crate) fn a_learned_address_reopens_a_stop() -> Result<(), String> {
         left.storage()
             .remove_record(&right.fingerprint())
             .map_err(io_error)?;
-        record_pair(&left.reopen_records()?, &right)?;
+        record_pair_side(&left.reopen_records()?, &left, &right)?;
         left_manager.disconnect(&right.fingerprint());
         sim.clock().advance(KEEPER_SETTLE + TRUST_POLL).await;
         let (state, _) = left_manager
@@ -3193,7 +3192,7 @@ pub(crate) fn pair_recovers_after_the_beacon_returns() -> Result<(), String> {
         ] {
             machine.storage().remove_record(&peer).map_err(io_error)?;
             let store = machine.reopen_records()?;
-            record_pair(&store, other)?;
+            record_pair_side(&store, machine, other)?;
             store.record_address(&peer, stale, NOW).str_err()?;
         }
         beacon.close();
@@ -3225,14 +3224,22 @@ pub(crate) fn pair_recovers_after_the_beacon_returns() -> Result<(), String> {
         .await?;
         beacon.restart().await?;
         drive_until(&sim, 3 * RECOVERY_RECHECK, || {
-            let held = snapshot(&beacon);
-            let registered = |peer: &PeerId| {
-                let now = moment_now(&sim);
-                handles_for(peer, now)
-                    .iter()
-                    .any(|handle| held.iter().any(|(id, _)| id == handle))
-            };
-            if registered(&left.fingerprint()) && registered(&right.fingerprint()) {
+            let now = moment_now(&sim);
+            let here = registered_at(
+                &beacon,
+                &left_store,
+                &left.fingerprint(),
+                &right.fingerprint(),
+                now,
+            );
+            let there = registered_at(
+                &beacon,
+                &right_store,
+                &right.fingerprint(),
+                &left.fingerprint(),
+                now,
+            );
+            if here && there {
                 Ok(())
             } else {
                 Err("the restarted beacon did not hold both machines again".to_owned())
@@ -3368,6 +3375,9 @@ pub(crate) fn a_stop_is_learned_at_once_and_rearms_after_the_return() -> Result<
         let sim = Sim::new().map_err(io_error)?;
         let mut beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let machine = sim.machine().map_err(io_error)?;
+        let peer = sim.machine().map_err(io_error)?;
+        let store = machine.records();
+        record_pair(&store, &peer)?;
         let presence = keep_findable(&sim, &beacon, &machine).await?;
         let session = within(&sim, BUDGET, beacon.client(&machine)?.connect())
             .await?
@@ -3376,7 +3386,7 @@ pub(crate) fn a_stop_is_learned_at_once_and_rearms_after_the_return() -> Result<
         let answered = within(
             &sim,
             Duration::from_secs(1),
-            session.lookup(handle_of(&machine.fingerprint(), moment_now(&sim))),
+            session.lookup(test_peer_handle(&machine.fingerprint(), moment_now(&sim))),
         )
         .await?;
         match answered {
@@ -3402,11 +3412,14 @@ pub(crate) fn a_stop_is_learned_at_once_and_rearms_after_the_return() -> Result<
         .await?;
         beacon.restart().await?;
         drive_until(&sim, RECOVERY_FIRST_GAP + Duration::from_secs(1), || {
-            let held = snapshot(&beacon);
             let now = moment_now(&sim);
-            let registered = held.iter().any(|(id, address)| {
-                handles_for(&machine.fingerprint(), now).contains(id) && *address == machine.addr()
-            });
+            let registered = registered_at(
+                &beacon,
+                &store,
+                &machine.fingerprint(),
+                &peer.fingerprint(),
+                now,
+            );
             match presence.state() {
                 Registration::Registered if registered => Ok(()),
                 state => Err(format!(
@@ -3887,6 +3900,14 @@ pub(crate) fn a_filtered_address_is_never_dialled() -> Result<(), String> {
         let store = left.records();
         record_pair(&store, &peer)?;
         let filtered = SocketAddr::from(([127, 0, 0, 1], 4433));
+        let rendezvous = store
+            .rendezvous(
+                &peer.fingerprint(),
+                &left.fingerprint(),
+                Timestamp::from_unix_seconds(moment_now(&sim)),
+            )
+            .str_err()?
+            .ok_or("the pair lost its rendezvous state")?;
         {
             let registry = beacon.registry();
             let mut registry = registry
@@ -3897,9 +3918,9 @@ pub(crate) fn a_filtered_address_is_never_dialled() -> Result<(), String> {
                 filtered,
                 Duration::ZERO,
                 Request::Register {
-                    handle: handle_of(&peer.fingerprint(), moment_now(&sim)),
+                    handle: rendezvous.peer[0],
                     key: mahbot_peers::internals::identity::sealed_key(
-                        &peer.fingerprint(),
+                        &rendezvous.keys[0],
                         peer.identity.public_key(),
                     )
                     .expect("the peer's key seals"),

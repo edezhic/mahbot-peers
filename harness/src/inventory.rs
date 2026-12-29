@@ -1341,6 +1341,11 @@ fn platform_capabilities() -> Vec<Capability> {
             RECORD_FAULT_WHY,
             DEFERRED_RECORD_HOW,
         ),
+        host_dependent(
+            "library.peer.rendezvous.deferred_write",
+            "the case makes the records directory read-only with a unix mode so the ratchet publish fails: this host has no mode bits, and the access-list state it would need instead is the one `library.peer.record.windows_dacl` records, which no case builds here",
+            DEFERRED_RATCHET_HOW,
+        ),
         Capability::witnessed("library.peer.record.missing_directory"),
         host_dependent(
             "library.peer.inbox.decision_outlives_its_round",
@@ -1393,6 +1398,8 @@ const PEER_RECORD_INSECURE_HOW: &str = "In a scratch root, run the case `peer_re
 const PEER_RECORD_PRIVATE_DIR_HOW: &str = "In a scratch root, run the case `peer_record_creates_a_private_directory` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it opens the store on an empty root, which creates `peers/`, and reads the directory's mode — it is 0700.";
 
 const PEER_RECORD_INSECURE_DIR_HOW: &str = "In a scratch root, run the case `peer_record_refuses_other_writers` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it writes one record, `chmod 777` on the `peers/` directory in the scratch root, and opens the store again, which refuses with `is not private`. `chmod 700` on the same directory makes the same store open and the pairing readable.";
+
+const DEFERRED_RATCHET_HOW: &str = "In a scratch root, run the case `a_deferred_ratchet_write_keeps_the_advanced_handles` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it records a pair, makes `peers/` read-only with `chmod 500`, and asks the store for the rendezvous handles three steps ahead. The publish fails, while the answer is the advanced step's handles and the stored ratchet stays at step zero; `chmod 700` on the directory makes the next call publish step three, and removing the record file makes the store answer no handles from the stale map or after a reload. Nothing in the scratch root is kept";
 
 const PEER_RECORD_SYMLINK_HOW: &str = "In a scratch root, run the case `peer_record_refuses_a_symlinked_directory` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it writes one record, renames `peers/` aside and puts a symbolic link in its place, then opens the store again, which refuses with `it is a symbolic link, which is never followed`. Replacing the link with the real directory makes the same store open and the pairing readable.";
 
@@ -1594,8 +1601,13 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.beacon.no_caller_key"),
     Capability::witnessed("library.beacon.address_codec"),
     Capability::witnessed("library.beacon.handle_pseudonymous"),
+    Capability::witnessed("library.beacon.handle_derivation"),
+    Capability::witnessed("library.beacon.handle_domains"),
+    Capability::witnessed("library.beacon.invitation_handle"),
+    Capability::witnessed("library.beacon.fingerprint_yields_no_handle"),
     Capability::witnessed("library.beacon.handle_cap"),
     Capability::witnessed("library.beacon.global_handle_cap"),
+    Capability::witnessed("library.beacon.handle_cap_share"),
     Capability::witnessed("library.beacon.epoch_rollover"),
     Capability::witnessed("library.beacon.key_material_verified"),
     Capability::witnessed("library.beacon.registration_unlinkable"),
@@ -1629,6 +1641,7 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.record.drops_expired_attempts"),
     Capability::witnessed("library.peer.record.round_trip"),
     Capability::witnessed("library.peer.record.malformed"),
+    Capability::witnessed("library.peer.record.rendezvous_required"),
     Capability::witnessed("library.peer.record.damage"),
     Capability::witnessed("library.peer.record.never_unpairs"),
     Capability::witnessed("library.peer.record.survives_restart"),
@@ -1652,10 +1665,32 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.pairing.stranger_no_file"),
     Capability::witnessed("library.peer.pairing.stale_opening"),
     Capability::witnessed("library.peer.pairing.confirmation_truthful"),
+    Capability::witnessed("library.peer.pairing.invitation"),
+    Capability::witnessed("library.peer.pairing.simultaneous_start"),
+    Capability::witnessed("library.peer.pairing.single_waiting_invitation"),
+    Capability::witnessed("library.peer.pairing.record_secret"),
+    Capability::witnessed("library.peer.pairing.invitation_one_time"),
+    Capability::witnessed("library.peer.pairing.invitation_joiner_spent"),
+    Capability::witnessed("library.peer.pairing.invitation_paired_joiner_no_registration"),
+    Capability::witnessed("library.peer.pairing.invitation_expiry_immediate"),
+    Capability::witnessed("library.peer.pairing.invitation_leftover_opening"),
+    Capability::witnessed("library.peer.pairing.opening_restored"),
+    Capability::witnessed("library.peer.pairing.invitation_expiry"),
+    Capability::witnessed("library.peer.pairing.invitation_opening_kept"),
+    Capability::witnessed("library.peer.rendezvous.ratchet"),
+    Capability::witnessed("library.peer.rendezvous.high_water"),
+    Capability::witnessed("library.peer.rendezvous.window"),
+    Capability::witnessed("library.peer.rendezvous.neighbouring_epochs"),
+    Capability::witnessed("library.peer.rendezvous.removed_record"),
     Capability::witnessed("library.peer.presence.stranger_pool"),
     Capability::witnessed("library.peer.presence.work_floor"),
     Capability::witnessed("library.peer.presence.sender_push_limit"),
     Capability::witnessed("library.peer.presence.read_floor"),
+    Capability::witnessed("library.peer.presence.per_pair_handles"),
+    Capability::witnessed("library.peer.presence.idle_registers_nothing"),
+    Capability::witnessed("library.peer.presence.pair_handle_trouble"),
+    Capability::witnessed("library.peer.presence.invitation_registration_failure"),
+    Capability::witnessed("library.peer.presence.closed_session_backoff"),
     Capability::witnessed("library.peer.connect.lookup_filtered"),
     Capability::witnessed("library.peer.connect.handshake_bounds"),
     Capability::witnessed("library.peer.connect.exhausted_rearm"),

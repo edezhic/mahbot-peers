@@ -70,6 +70,8 @@ jobs:
           restore-keys: ${{ runner.os }}-test-
       # Root `cargo test`, never `--workspace`: the rig's runtime is the default members'.
       - run: cargo test
+      # The client is not a default member; its own tests cover its command parsing.
+      - run: cargo test -p mahbot-peers-client
 
   slow:
     runs-on: ubuntu-24.04

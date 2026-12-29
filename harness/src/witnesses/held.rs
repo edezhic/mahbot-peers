@@ -102,7 +102,6 @@ impl HeldPair {
             &sim,
             &left_runner,
             &right_runner,
-            &right,
             Shown::accepting(),
             Shown::accepting(),
         )

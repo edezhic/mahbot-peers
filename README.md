@@ -2,9 +2,11 @@
 
 The peer layer between mahbot instances: machines connect directly when they can and, when they
 cannot, through the beacon, which forwards their own end-to-end encrypted connection and cannot read
-it. The beacon knows a machine only by a rotating one-way handle and never sees a fingerprint, a key
-or a pairing flight: a registration carries sealed key material, every pairing flight and coordination
-payload is sealed end-to-end to its recipient, and a tunnel is paired by two mutual handle requests.
+it. The beacon knows a machine only by one-way handles that ratchet with time and derive from a secret,
+never seeing a fingerprint, a key or a pairing flight: each pair has its own secret derived at
+pairing, pairing goes by a one-time invitation that carries its own secret, a registration carries
+key material sealed under the secret, every pairing flight and coordination payload is sealed
+end-to-end to its recipient, and a tunnel is paired by two mutual handle requests.
 They remember each other by key. This crate is the network half — keys, addresses, byte counts,
 the JSON message documents one machine queues for another (with their attachments), the actions
 one asks another to run, named folder operations over product-supplied folders, and raw byte
@@ -66,8 +68,11 @@ non-default `internals` feature, which a consumer build must never enable.
 The verbs are `Machine::{send, request, stream, list_folders, list_folder, read_file, write_file,
 replace_file, delete_file, rename_file, fetch, claim, identity, state, network_changed}` and, on
 `machine.rights()`, the person's acts `grant`, `withdraw`, `withdraw_trust`, `restore_trust`,
-`clear_attempt_lock` and `bind`. `machine.pair(opening, person)` runs the ceremony and needs the
-runner running, because a ceremony rides the machine's beacon registration. `machine.state()` and
+`clear_attempt_lock` and `bind`. `machine.invitation()` shows the machine's one-time invitation
+while waiting to pair — the same one until it is consumed or expires — and
+`machine.pair(opening, person)` runs the ceremony with `Opening::Initiate(invitation)` or
+`Opening::Respond(invitation)`; it needs the runner running, because a ceremony rides the machine's
+beacon registration. `machine.state()` and
 `peer.state()` give the two state projections the product reads; the stateful layer handles are
 public, but the machine runner is the only way in.
 
@@ -310,10 +315,24 @@ A machine's identity is an ML-DSA-44 signing key and a hybrid encryption key (X2
 its public key is the one composite encoding of both, and its fingerprint — the name a person reads
 and the peer id — is the SHA-256 digest of that whole encoding, so a substituted encryption key cannot
 match a fingerprint. `identity.key` holds the signing seed, the encryption secret and the composite
-public key. Peers seal introductions to that encryption key; a machine never met is found by
-fingerprint alone through the beacon, which serves key material sealed under a key derived from the
-fingerprint, and the looker-up checks the served key's digest against the fingerprint before sealing
-anything to it.
+public key. Peers seal introductions to that encryption key. A machine never met is found by a
+one-time invitation alone: `machine.invitation()` shows a random secret held in memory only, with a
+limited lifetime (`peer::INVITATION_LIFETIME`, five minutes) and the waiting machine's fingerprint, and
+the joining machine computes the rendezvous handle from that secret; a machine keeps one waiting
+invitation at a time, an invitation is consumed by one pairing attempt and discarded after pairing,
+and a joining machine refuses an invitation it has already used. After pairing both machines derive
+the pair's rendezvous secret from the same pairing transcript, and the invitation is discarded. The
+pair's secret runs a one-way ratchet stepped by `HANDLE_EPOCH_SECS` (300 seconds), anchored at the
+pairing moment: each beacon handle — peer and tunnel alike — is
+`SHA-256(domain ‖ step ‖ secret ‖ fingerprint)`, so the fingerprint alone yields no handle, and the
+two sides of a pair derive distinct handles. The record keeps the current chain state at its
+high-water step, the previous step's handles and the previous step's blob key for the
+neighbouring-step window; advancing overwrites the old state and never rewinds, so earlier handles
+cannot be recomputed from the record — only the previous step's handles and blob key remain — and a
+long offline catches up one hash per skipped epoch, at most ten years of steps in one advance with
+the rest on later calls. A registration's key material is sealed under a key derived from the secret
+(the invitation's during pairing, the pair's current step in normal work), and the opened key's
+digest is checked against the expected fingerprint from the invitation or the pair record.
 
 It mints the machine's key only when the root has none, and never a second one. If the key is
 missing while the root still holds state that belongs to an identity — a peer record, a queued
@@ -465,7 +484,9 @@ wire's request op 8, answer status 1 and its retired event frame (magic, tags, k
 and end reasons), the message queue's record tag 0x03, and the beacon's refusal code 1. The message
 request's field 0x04 is not retired: it keeps its slot and now carries the JSON document. A record
 of the old shape — one carrying a capability byte or a default marker — is damaged and mended by
-that file's existing rule.
+that file's existing rule. A paired record carries its rendezvous ratchet under tag 0x0f (chain state,
+high-water step, four previous-step handles and previous-step blob key); a paired record without it is
+not this build's format and is damaged like any other record this build cannot read.
 
 One damaged record file is isolated to that file: opening the machine skips it, every other peer
 keeps working, and the damaged peer is listed in `MachineState.peers` with its own trouble until a
@@ -529,25 +550,40 @@ header and the public-key, seal and key-blob headers are fixed format tags, not 
 keep their exact bytes; the key file's tag is 2. A second version will be considered only after the
 peers are fully integrated, together with whatever machinery it then needs.
 
-The beacon routes by pseudonymous handles, not fingerprints: a handle is the SHA-256 of a domain
-label, an epoch and the fingerprint — one-way, and different in every five-minute epoch. A
-registration names the handle of its current epoch, while a lookup, an introduction and a tunnel try
-the epochs around their own clock, so a small clock difference across a boundary still meets and
-registrations in different epochs share no handle. The beacon stores each registration as a handle,
+The beacon routes by opaque 32-byte handles derived from secrets, not from fingerprints. A pair's
+handle is `SHA-256(domain ‖ step ‖ secret ‖ fingerprint)` — one-way, different in every
+five-minute step, distinct per side and per domain (registration and tunnel). Each pair's secret is
+created at pairing from the pairing transcript and ratchets with time: the step is the 300-second
+epoch anchored at pairing, both sides compute the step from their clocks and catch up the chain one
+hash per skipped epoch (at most ten years of steps per advance) without exchanging anything, the
+stored step is a high-water mark that a clock stepping back does not rewind, and advancing overwrites
+the old state so earlier handles cannot be recomputed from the record (only the previous step's
+handles and blob key are kept for the window). A waiting machine's invitation — one random secret at
+a time, held in memory only, with a limited lifetime — yields its rendezvous handle
+`SHA-256(domain ‖ step ‖ secret)`, and the joining machine registers a reply handle from the
+invitation secret and its own fingerprint, which the waiting machine computes from the opening; the
+joining machine refuses an invitation it has already used. Registrations name only the current step's
+handle, while a lookup, an introduction and a tunnel try the steps around their own clock, so a
+small clock difference across a boundary still meets; the previous step's blob key stays available
+for a registration the beacon has not yet expired. Each rendezvous call rereads the pair's record
+under the record-map write lock so a removed or re-paired record is seen at once; a presence
+registration round therefore reads every paired peer's record once, with any catch-up reading
+again. The beacon stores each registration as a handle,
 the observed address, the connection and the sealed key material. It cannot tell which identity is
-behind a handle, cannot link one epoch's handle to another by the handles or key blobs it stores,
-and cannot compute the pairing comparison — six symbols over both composite public keys and both
-fresh values, shown on both machines. It necessarily sees handles and the graph of handle
-interactions, the count, size and timing of flights, the source address of a registration, the
-presence session those registrations ride on, and the volume of a carried tunnel. It holds no
-per-identity share: its limits are per connection and global capacity, so one machine may mint many
-handles and take more than a per-identity share would have allowed. There is no forward privacy — a
-beacon that later learns a fingerprint can recompute its past handles — and anyone who knows a
-fingerprint can compute its handle and overwrite the registration's address; that is availability
-noise, not impersonation, because a connection still needs the peer's key. A tunnel is paired when
-both machines ask for each other's tunnel handles — a domain of their own, asked for the three
-epochs around each clock, so a clock difference across a boundary still meets; the beacon cannot tie
-them to a registration, cannot read the tunnel, and a pair it mis-pairs is refused by the pin.
+behind a handle, cannot compute the pairing comparison — six symbols over both composite public keys
+and both fresh values, shown on both machines. It necessarily sees handles and the graph of handle
+interactions (including that one machine's pair handles share a presence connection), the count,
+size and timing of flights, the source address of a registration, the presence session those
+registrations ride on, and the volume of a carried tunnel. It holds no per-identity share: its limits
+are per connection and global capacity, so one machine may mint many handles (up to the
+per-connection ceiling). A leaked fingerprint alone reaches nothing: no handle, no lookup answer, no
+registration overwrite, no dial target and no pairing attempt, because the invitation is random; an
+address learned another way still meets a refusal at the handshake, and the fingerprint stays the
+identity for trust, records and TLS pinning. An old invitation is useless once used or expired, and
+a compromised pair secret exposes only that pair's handles. A tunnel is paired when both machines
+ask for each other's tunnel handles — a domain of their own, asked for the steps around each clock,
+so a clock difference across a boundary still meets; the beacon cannot tie them to a registration,
+cannot read the tunnel, and a pair it mis-pairs is refused by the pin.
 
 The beacon sizes itself to a quarter of the memory the host gives it — a cgroup's `memory.max`
 (cgroup v2) or `memory.limit_in_bytes` (v1) when one is set, otherwise the machine's total;
@@ -560,9 +596,18 @@ entries and pending requests. The share bounds admission and the extra window cr
 grants, not the service an admitted connection gets: an admitted connection always gets its tunnel,
 running on the minimum window when the share has no room for more and receiving more credit as the
 share frees. When the beacon is at capacity it refuses new connections as before, without evicting
-live connections or queueing. The connection, carried-tunnel, pending-tunnel and global handle
-ceilings, and the per-connection shares, are all derived from the same memory figure rather than
-fixed numbers.
+live connections or queueing. A connection holds at most 256 registration handles — two per pair
+(peer and tunnel) plus an invitation's handles, sharing the cap with any previous-step entries still
+within their TTL, so at most 128 pairs fit and fewer while the previous step or an invitation is
+registered — replacing its oldest place rather than growing when it mints more; the whole registry
+is capped at `min(connections × 256, share / REGISTRY_ENTRY_CHARGE)`, where an entry is charged its
+map overhead plus the sealed key blob, budgeted at the largest blob a registration may carry (4,096
+bytes, about 4.25 KB per entry). That cap counts the entries alone; besides it, a registration
+evicts the oldest entry whenever the share left after the admitted connections and their active
+charges has no room for the new one. When the registry is empty nothing is left to evict, so an
+admitted connection's mandatory registration is stored past the share at extreme pressure. The
+connection, carried-tunnel, pending-tunnel and global handle ceilings, and the per-connection
+shares, are all derived from the same memory figure rather than fixed numbers.
 
 Every refusal is a typed value, never a log line a caller can continue past. `Refusal` is the one
 vocabulary for a pair that is not working, and every public failure type answers the same two
@@ -726,8 +771,10 @@ system for one, and a wildcard address is refused because it declares nothing. `
 tracing subscriber: the library's events are shown on the console and, when `--events FILE` is
 given, appended to that file; it no longer tails an audit log.
 
-`pair` shows the six symbols and the other machine's fingerprint, then asks `do they match? [y/N]`,
-and three mismatches close the pair on that machine until a person runs `clear <fingerprint>`.
+`wait` shows a one-time invitation, prints it, and answers one pairing for its lifetime
+(five minutes); `pair <invitation>` enters the invitation the other machine showed. Both show the six
+symbols and the other machine's fingerprint, then ask `do they match? [y/N]`, and three mismatches
+close the pair on that machine until a person runs `clear <fingerprint>`.
 The client declares its own right names — `write`, `take-files`, `work` and `put-files` — and maps
 the operations to them, and after a pairing it applies its own default by granting `write`; the
 library grants nothing by itself. Receiving a message and receiving its attachments are both mapped
@@ -768,6 +815,7 @@ gates:
 ```sh
 cargo fmt --all -- --check
 cargo test
+cargo test -p mahbot-peers-client
 cargo test -p mahbot-peers-harness --test summary -- --ignored   # the slow run
 cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
@@ -788,7 +836,8 @@ A `cargo audit` of the whole graph runs by hand before every tag and release and
 lock file; the result goes into the release notes.
 
 `cargo test` is the standard run: at the workspace root, on a warm build, with nothing else running.
-Every case is bounded — the runner abandons one that never answers
+The client's own tests run separately as `cargo test -p mahbot-peers-client` because the client is
+not a default member. Every case is bounded — the runner abandons one that never answers
 and fails the run with its name. A case whose cost is work at the size of what it proves belongs to the
 slow run, which is started on purpose and is the only verdict for some capabilities:
 
@@ -1070,7 +1119,8 @@ The beacon's `identity` line is the fingerprint both clients pin. Start the clie
 machine with its own root, attachments directory, address, port and the same `--label work` (omit
 `--attachments` on one machine to prove it refuses messages carrying attachments instead).
 
-1. **Pair.** `wait` on B, `pair <B's fingerprint>` on A, compare the six symbols, answer `y` on both.
+1. **Pair.** `wait` on B prints an invitation; enter it on A as `pair <invitation>`, compare the six
+   symbols, answer `y` on both.
 2. **Message.** `send <fingerprint> hello` on A sends a JSON message document with a generated UUID, and B prints the delivered document. `send <fingerprint>` on A, followed by several lines and a line with only `.`, sends text containing newlines.
 3. **Message with attachments.** Keep `/tmp/a-send` files in place until B takes the message: the
    sender reads them at delivery, not at send. On A run `send <B's fingerprint> --attach

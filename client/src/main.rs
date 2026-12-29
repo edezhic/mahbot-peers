@@ -27,9 +27,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{
-    BeaconConfig, Binding, Confirmation, Label, Machine, MachineConfig, MachineState, MessageDraft,
-    Moment, NoFloor, Opening, Operation, Outcome, Pair, PairError, PairedPeer, Peer, PeerState,
-    Person, PersonName, Recovery, Refusal, RightName, RightsConfig, Timestamp,
+    BeaconConfig, Binding, Confirmation, INVITATION_LIFETIME, Invitation, Label, Machine,
+    MachineConfig, MachineState, MessageDraft, Moment, NoFloor, Opening, Operation, Outcome, Pair,
+    PairError, PairedPeer, Peer, PeerState, Person, PersonName, Recovery, Refusal, RightName,
+    RightsConfig, Timestamp,
 };
 use quinn::{Runtime, TokioRuntime};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -66,8 +67,6 @@ fn client_rights() -> Result<RightsConfig, String> {
         .operation(Operation::DeleteFile, put.clone())
         .operation(Operation::RenameFile, put))
 }
-
-const PAIR_WAIT: Duration = Duration::from_secs(300);
 
 /// Without it the default mode would hang forever on a machine with no route to the host.
 const DOCUMENT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -483,7 +482,6 @@ impl Moment for Clock {
 struct Operator {
     /// A line that is not valid text is not the operator quitting, and must not be read as one.
     lines: UnboundedReceiver<Result<String, String>>,
-    prompted: bool,
     ended: Option<String>,
 }
 
@@ -504,11 +502,7 @@ impl Operator {
                 }
             }
         });
-        Self {
-            lines,
-            prompted: false,
-            ended: None,
-        }
+        Self { lines, ended: None }
     }
 
     async fn line(&mut self) -> Result<Option<String>, String> {
@@ -525,7 +519,6 @@ impl Operator {
 
 impl Person for &mut Operator {
     async fn ask(&mut self, confirmation: Confirmation) -> bool {
-        self.prompted = true;
         println!("{confirmation}");
         print!("do they match? [y/N] ");
         let _ = std::io::stdout().flush();
@@ -708,34 +701,36 @@ impl Client<'_> {
         }
     }
 
-    async fn pair(&mut self, peer: Fingerprint) {
+    async fn pair(&mut self, invitation: Invitation) {
         // Boxed because the ceremony's future is too large for clippy's `large_futures`.
         let outcome = Box::pin(
             self.machine
-                .pair(Opening::Initiate(peer), &mut *self.operator),
+                .pair(Opening::Initiate(invitation), &mut *self.operator),
         )
         .await;
         self.finish_pair(outcome);
     }
 
     async fn wait(&mut self) {
-        println!("waiting for a machine to start a pairing, for five minutes");
-        self.operator.prompted = false;
-        let outcome = Box::pin(tokio::time::timeout(
-            PAIR_WAIT,
-            self.machine.pair(Opening::Respond, &mut *self.operator),
-        ))
-        .await;
-        if let Ok(outcome) = outcome {
-            self.finish_pair(outcome);
-        } else {
-            println!("no pairing completed within five minutes");
-            if self.operator.prompted {
-                println!(
-                    "the pairing was abandoned; this machine records an outcome only if the comparison was already answered"
-                );
+        println!(
+            "waiting for a machine to start a pairing, for {} minutes",
+            INVITATION_LIFETIME.as_secs() / 60
+        );
+        let invitation = match self.machine.invitation().await {
+            Ok(invitation) => invitation,
+            Err(error) => {
+                say(&error);
+                return;
             }
-        }
+        };
+        println!("show this invitation to the other operator: {invitation}");
+        // The library bounds the wait by the invitation's own lifetime; no second timer is needed.
+        let outcome = Box::pin(
+            self.machine
+                .pair(Opening::Respond(invitation), &mut *self.operator),
+        )
+        .await;
+        self.finish_pair(outcome);
     }
 
     /// Print the outcome and, when a new pair was made, apply this client's own default right:

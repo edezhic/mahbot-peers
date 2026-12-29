@@ -4,7 +4,8 @@
 //! failures, `0x04` attempt (8 expiry, 4 lifetime), `0x05` withdrawal, `0x06` binding, `0x07`
 //! claim, `0x08` retired, `0x09` right, `0x0a` last withdrawal, `0x0b` addresses,
 //! `0x0c` moments, `0x0d` disproved, `0x0e` composite public key (whose own first byte is
-//! `PUBLIC_KEY_TAG` `0x01`). A publish flushes the file before the rename, then `peers/` after it
+//! `PUBLIC_KEY_TAG` `0x01`), `0x0f` rendezvous ratchet (200 bytes: chain state, step, four previous
+//! handles, previous blob key). A publish flushes the file before the rename, then `peers/` after it
 //! and, when the temporary was staged in the configured temporary directory, that directory too; a
 //! removal flushes `peers/` too.
 
@@ -21,6 +22,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 use std::time::Duration;
 
+use zeroize::Zeroizing;
+
 use crate::address;
 use crate::durable;
 use crate::identity::access::Insecurity;
@@ -28,6 +31,7 @@ use crate::identity::{FINGERPRINT_LEN, Fingerprint, PeerId, PublicKey};
 use crate::peer::access::{
     Binding, Claim, Fact, FactError, Label, Pair, Right, RightName, Standing,
 };
+use crate::peer::rendezvous::{PairRendezvous, Ratchet, SECRET_LEN};
 use crate::peer::store::{self, Fault, LOCK_ATTEMPTS, Lock, Locking, ONE_ATTEMPT};
 use crate::peer::tlv;
 use crate::private::{self, Staging};
@@ -89,6 +93,7 @@ mod tag {
     pub const ADDRESS_MOMENTS: u8 = 0x0c;
     pub const DISPROVED: u8 = 0x0d;
     pub const PUBLIC_KEY: u8 = 0x0e;
+    pub const RENDEZVOUS: u8 = 0x0f;
 }
 
 /// The longest duration the crate turns into a wait: ten years. A right's term, an attempt's
@@ -296,6 +301,8 @@ pub struct PeerRecord {
     binding: Option<Binding>,
     claim: Option<Vec<u8>>,
     rights: Vec<Right>,
+    /// The pair's rendezvous chain state; present exactly when the record is paired.
+    ratchet: Option<Ratchet>,
 }
 
 impl PeerRecord {
@@ -314,6 +321,7 @@ impl PeerRecord {
             binding: None,
             claim: None,
             rights: Vec::new(),
+            ratchet: None,
         }
     }
 
@@ -337,6 +345,11 @@ impl PeerRecord {
     #[must_use]
     pub const fn is_paired(&self) -> bool {
         self.paired_at.is_some()
+    }
+
+    #[must_use]
+    pub fn ratchet(&self) -> Option<&Ratchet> {
+        self.ratchet.as_ref()
     }
 
     #[must_use]
@@ -871,9 +884,16 @@ impl RecordStore {
         Ok(())
     }
 
-    /// The peer is the key's own digest, and an existing pairing keeps the moment it was made.
-    pub fn record_pairing(&self, key: &PublicKey, at: Timestamp) -> Result<(), RecordError> {
-        self.record_pairing_with(key, at, |_, _| Ok(Change::Nothing))
+    /// The peer is the key's own digest. A completed pairing replaces the moment and the
+    /// rendezvous chain together: both sides anchor the same step on the opening moment and start
+    /// from the same secret derived from the transcript.
+    pub fn record_pairing(
+        &self,
+        key: &PublicKey,
+        at: Timestamp,
+        secret: &[u8; SECRET_LEN],
+    ) -> Result<(), RecordError> {
+        self.record_pairing_with(key, at, secret, |_, _| Ok(()))
     }
 
     /// As `record_pairing`, with `extra` applied to the same record in the same publish: a refusal
@@ -883,7 +903,8 @@ impl RecordStore {
         &self,
         key: &PublicKey,
         at: Timestamp,
-        extra: impl FnOnce(&mut PeerRecord, Timestamp) -> Result<Change, E>,
+        secret: &[u8; SECRET_LEN],
+        extra: impl FnOnce(&mut PeerRecord, Timestamp) -> Result<(), E>,
     ) -> Result<(), E>
     where
         E: From<RecordError>,
@@ -902,24 +923,14 @@ impl RecordStore {
                 if record.is_closed(limits) || carried >= limits.max_failures {
                     return Err(E::from(RecordError::Closed { peer }));
                 }
-                let mut changed = record.paired_at.is_none()
-                    || record.attempt.is_some()
-                    || record.failures < carried;
-                if record.paired_at.is_none() {
-                    record.paired_at = Some(at);
-                }
+                record.paired_at = Some(at);
                 record.public = Some(key.clone());
+                record.ratchet = Some(Ratchet::new(secret));
                 cleared = record.attempt;
                 record.attempt = None;
                 record.failures = record.failures.max(carried);
-                if matches!(extra(record, at)?, Change::Write) {
-                    changed = true;
-                }
-                Ok(if changed {
-                    Change::Write
-                } else {
-                    Change::Nothing
-                })
+                extra(record, at)?;
+                Ok(Change::Write)
             })
             .map(drop)?;
         self.pending().remove(&peer);
@@ -927,6 +938,97 @@ impl RecordStore {
             self.disown_attempt(&peer, attempt);
         }
         Ok(())
+    }
+
+    /// The peer's rendezvous handles and key blob keys around `now`. The step is anchored at the
+    /// pairing moment and never rewinds: a clock that steps back keeps the stored high-water step.
+    /// The record is reread so a removed or re-paired record is seen at once: each call takes the
+    /// record-map write lock to read it, which a presence registration round spends once per
+    /// paired peer before any catch-up reads again. The catch-up is hashed outside the record lock
+    /// and adopted only while the stored chain is still the snapshot, so a concurrent pairing
+    /// that resets the chain cannot be advanced with a stale step.
+    pub fn rendezvous(
+        &self,
+        peer: &PeerId,
+        me: &Fingerprint,
+        now: Timestamp,
+    ) -> Result<Option<PairRendezvous>, RecordError> {
+        enum Outcome {
+            Paired(Ratchet),
+            Conflict,
+        }
+        loop {
+            let Some(record) = self.reread(peer)? else {
+                return Ok(None);
+            };
+            let (Some(anchor), Some(ratchet)) = (record.paired_at(), record.ratchet()) else {
+                return Ok(None);
+            };
+            let clock_step = |anchor: Timestamp| {
+                now.unix_seconds().saturating_sub(anchor.unix_seconds())
+                    / crate::beacon::HANDLE_EPOCH_SECS
+            };
+            let target = clock_step(anchor);
+            if target <= ratchet.step() {
+                return Ok(Some(ratchet.rendezvous(me, peer)));
+            }
+            // Hash the catch-up outside the record lock so an advance does not stall other peers'
+            // writes; the update adopts it only while the stored chain is still the snapshot.
+            let mut advanced = ratchet.clone();
+            advanced.advance(target, me, peer);
+            if advanced == *ratchet {
+                return Ok(Some(ratchet.rendezvous(me, peer)));
+            }
+            let mut next = Some(advanced);
+            let mut outcome = None;
+            let saved = self.update_existing(peer, Locking::Bounded, |record, _| {
+                let (Some(anchor), Some(current)) = (record.paired_at(), record.ratchet.as_mut())
+                else {
+                    return Ok(Change::Nothing);
+                };
+                if clock_step(anchor) <= current.step() {
+                    outcome = Some(Outcome::Paired(current.clone()));
+                    return Ok(Change::Nothing);
+                }
+                if *current != *ratchet {
+                    outcome = Some(Outcome::Conflict);
+                    return Ok(Change::Nothing);
+                }
+                let Some(advanced) = next.take() else {
+                    return Ok(Change::Nothing);
+                };
+                *current = advanced.clone();
+                outcome = Some(Outcome::Paired(advanced));
+                Ok(Change::Write)
+            });
+            match saved {
+                Ok(Some(_)) if matches!(outcome.as_ref(), Some(Outcome::Conflict)) => {}
+                Ok(Some(record)) => {
+                    return Ok(record.ratchet().map(|ratchet| ratchet.rendezvous(me, peer)));
+                }
+                Ok(None) => return Ok(None),
+                // A transient write fault must not fail a dial: the state the update read or
+                // adopted still gives the current, previous and next handles for the window.
+                Err(error) if error.deferrable() => match outcome {
+                    Some(Outcome::Conflict) => {}
+                    Some(Outcome::Paired(state)) => {
+                        return Ok(Some(state.rendezvous(me, peer)));
+                    }
+                    None => return Err(error),
+                },
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Every peer this store holds a paired record for.
+    #[must_use]
+    pub(crate) fn paired_ids(&self) -> Vec<PeerId> {
+        self.records()
+            .iter()
+            .filter(|(_, record)| record.is_paired())
+            .map(|(peer, _)| *peer)
+            .collect()
     }
 
     /// An address that arrived only as a hint from the network and did not complete is never
@@ -1843,6 +1945,56 @@ impl fmt::Display for RecordMalformed {
     }
 }
 
+/// A record fault reduced to the classification the layers above the record store answer: its
+/// words, whether a person can help, the shortest retry, and which fault it is. Shared by the
+/// refusal and dial decisions so a record fault keeps its retryability wherever it surfaces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecordTrouble {
+    pub(crate) detail: String,
+    pub(crate) retry: Retry,
+    pub(crate) person_can_help: bool,
+    pub(crate) kind: RecordTroubleKind,
+}
+
+impl RecordTrouble {
+    pub(crate) fn of(error: &RecordError) -> Self {
+        let retry = error.retry();
+        let kind = match error {
+            RecordError::TrustWithdrawn { .. } => RecordTroubleKind::TrustWithdrawn,
+            RecordError::Unpaired { .. } => RecordTroubleKind::NotPaired,
+            RecordError::Insecure { .. }
+            | RecordError::Malformed { .. }
+            | RecordError::Unreadable { .. }
+                if retry == Retry::Never =>
+            {
+                RecordTroubleKind::Unusable
+            }
+            _ => RecordTroubleKind::Other,
+        };
+        Self {
+            detail: error.to_string(),
+            retry,
+            person_can_help: error.person_can_help(),
+            kind,
+        }
+    }
+
+    /// Whether the fault is a person's to repair or never clears by itself, rather than a fault of
+    /// the moment that a later attempt passes.
+    pub(crate) fn needs_repair(&self) -> bool {
+        self.person_can_help || self.retry == Retry::Never
+    }
+}
+
+/// How a [`RecordTrouble`] becomes a refusal or a connection failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecordTroubleKind {
+    Other,
+    Unusable,
+    TrustWithdrawn,
+    NotPaired,
+}
+
 pub(crate) struct Listing {
     pub(crate) peers: Vec<PeerId>,
     /// `.record` files whose name is not a peer id, reported without hiding the valid peers.
@@ -1929,6 +2081,7 @@ fn read_file(path: &Path, expected: &PeerId) -> Result<Option<PeerRecord>, Recor
         Err(private::PrivateFileError::Io(source)) => return Err(unreadable(source)),
     };
     let (bytes, length) = private::read_capped(file, MAX_RECORD_BYTES + 1).map_err(unreadable)?;
+    let bytes = Zeroizing::new(bytes);
     if let Some(length) = length
         && length > MAX_RECORD_BYTES
     {
@@ -1995,7 +2148,7 @@ fn publish(dir: &Path, record: &PeerRecord, staging: &Staging) -> Result<(), Rec
         });
     }
     staging
-        .replace_private(&path, ".peer.", &bytes)
+        .replace_private(&path, ".peer.", &bytes[..])
         .map_err(|error| file_fault(&path, error))
 }
 
@@ -2052,13 +2205,21 @@ fn push_count(body: &mut Vec<u8>, count: usize) {
 }
 
 /// The record's bytes; a body too large for the field length is `RecordError::TooLarge`.
-fn encode(record: &PeerRecord, path: &Path) -> Result<Vec<u8>, RecordError> {
-    let mut bytes = Vec::with_capacity(128);
+fn encode(record: &PeerRecord, path: &Path) -> Result<Zeroizing<Vec<u8>>, RecordError> {
+    let mut bytes = Zeroizing::new(Vec::with_capacity(128));
     bytes.extend_from_slice(MAGIC);
     bytes.push(VERSION);
     field(&mut bytes, tag::NAME, record.name.as_bytes(), path)?;
     if let Some(public) = &record.public {
         field(&mut bytes, tag::PUBLIC_KEY, public.as_bytes(), path)?;
+    }
+    if let Some(ratchet) = &record.ratchet {
+        field(
+            &mut bytes,
+            tag::RENDEZVOUS,
+            &ratchet.encode_body()[..],
+            path,
+        )?;
     }
     field_moment(&mut bytes, tag::PAIRED_AT, record.paired_at, path)?;
     encode_addresses(&mut bytes, record, path)?;
@@ -2143,6 +2304,10 @@ fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, RecordMalformed
                         malformed(tag, "is not this build's composite public key")
                     })?);
             }
+            tag::RENDEZVOUS => {
+                record.ratchet =
+                    Some(Ratchet::decode_body(body).map_err(|detail| malformed(tag, detail))?);
+            }
             tag::PAIRED_AT => {
                 record.paired_at = Some(Timestamp::from_unix_seconds(read_u64(tag, body)?));
             }
@@ -2210,6 +2375,13 @@ fn compose(
     // A record that says it is a pair must carry the key the comparison attested.
     if record.public.is_none() && (record.paired_at.is_some() || record.pair().is_some()) {
         return Err(RecordMalformed::NoPublicKey);
+    }
+    // A pair carries its rendezvous chain: a record without one is not this build's.
+    if record.paired_at.is_some() != record.ratchet.is_some() {
+        return Err(malformed(
+            tag::RENDEZVOUS,
+            "stands without a pairing moment, or a pairing stands without it",
+        ));
     }
     if record.stranger_disagrees() {
         return Err(malformed(

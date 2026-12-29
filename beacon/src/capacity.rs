@@ -12,7 +12,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use mahbot_peers::internals::beacon::{CONNECTION_WINDOW, MAX_FRAME_BYTES, MIN_CONNECTION_WINDOW};
+use mahbot_peers::internals::beacon::{
+    CONNECTION_WINDOW, MAX_FRAME_BYTES, MAX_KEY_BLOB_BYTES, MIN_CONNECTION_WINDOW,
+};
 
 /// The rest of the machine's memory is the operating system's and whatever else runs on the host.
 pub const SHARE: u64 = 4;
@@ -37,6 +39,11 @@ pub const FRAME_BUFFER_BYTES: u64 = MAX_FRAME_BYTES as u64;
 /// A registry entry: the handle and map entry beside the sealed key material it stores.
 pub const REGISTRY_ENTRY_OVERHEAD: u64 = 256;
 
+/// The worst-case cost of one registry entry against the share: its map overhead plus the largest
+/// sealed key blob a registration may carry. The ledger charges each entry's actual size; the
+/// global handle cap uses this ceiling so it never under-counts an entry's charge.
+pub const REGISTRY_ENTRY_CHARGE: u64 = REGISTRY_ENTRY_OVERHEAD + MAX_KEY_BLOB_BYTES as u64;
+
 /// A carried tunnel's two copy buffers, always held while it is carried.
 pub const TUNNEL_MANDATORY_CHARGE: u64 = 2 * TUNNEL_COPY_BYTES;
 
@@ -59,9 +66,12 @@ pub const CARRIED_SHARE: usize = 64;
 /// room.
 pub const PENDING_SHARE: usize = 16;
 
-/// A connection holds at most this many registration handles: a few epochs' handles while older
-/// ones expire. A machine that mints more replaces its oldest place rather than growing memory.
-pub const MAX_HANDLES_PER_CONNECTION: usize = 4;
+/// A connection holds at most this many registration handles: two per pair (the peer handle and
+/// the tunnel handle) plus an active invitation's handles. A handle registered at the step just
+/// past stays at the beacon until its registration TTL expires beside the current one, so crossing
+/// a step boundary briefly doubles a pair's places. A cap is shared, with the oldest entry replaced
+/// first rather than memory growing.
+pub const MAX_HANDLES_PER_CONNECTION: usize = 256;
 
 #[must_use]
 pub const fn share_of(memory: u64) -> u64 {
@@ -111,11 +121,16 @@ impl Capacity {
         self.connections
     }
 
-    /// The whole registry, so a bookkeeping fault cannot grow the entries map past what the
-    /// connections' shares account for.
+    /// The whole registry: the per-connection ceilings, capped so the entries' worst-case charge
+    /// alone stays inside the memory share; the admitted connections are charged separately.
+    /// Registration also evicts the oldest entry whenever the share has no room left beside the
+    /// admitted connections and their active charges.
     #[must_use]
     pub fn max_handles(self) -> usize {
-        self.connections.saturating_mul(MAX_HANDLES_PER_CONNECTION)
+        let by_memory = usize::try_from(self.share / REGISTRY_ENTRY_CHARGE).unwrap_or(usize::MAX);
+        self.connections
+            .saturating_mul(MAX_HANDLES_PER_CONNECTION)
+            .min(by_memory)
     }
 
     #[must_use]
@@ -217,6 +232,18 @@ impl Ledger {
         let mut inner = lock(&self.inner);
         inner.active = inner.active.saturating_sub(bytes);
         refresh(&self.room, &inner);
+    }
+
+    /// Charges `bytes` only when the share has room for them beside the admitted connections and
+    /// active uses; answers whether the charge was made.
+    pub fn try_charge(&self, bytes: u64) -> bool {
+        let mut inner = lock(&self.inner);
+        if inner.available() < bytes {
+            return false;
+        }
+        inner.active = inner.active.saturating_add(bytes);
+        refresh(&self.room, &inner);
+        true
     }
 
     /// Charges a mandatory active use; an admitted connection always gets it, so this never

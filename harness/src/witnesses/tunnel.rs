@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mahbot_peers::internals::beacon::{
-    Beacon, HANDLE_EPOCH_SECS, Refusal as BeaconRefusal, Response, TUNNEL_EXPIRED_CODE, handle_of,
+    Beacon, HANDLE_EPOCH_SECS, Refusal as BeaconRefusal, Response, TUNNEL_EXPIRED_CODE,
 };
 use mahbot_peers::internals::peer::budget::{clear as clear_budget, seed_inbound, seed_outbound};
 use mahbot_peers::internals::peer::connect::exchanging;
@@ -41,8 +41,8 @@ use crate::raw::{Rogue, RogueBeacon};
 use super::connection::Managed;
 use super::support::{
     Captured, StrErr, answer_exchange_bytes, io_error, moment_now, named, open_session as session,
-    pair_both, pair_without_address, paired_tunnels, record_pair, rendered, spawn_keeper,
-    unreadable_exchange, world,
+    pair_both, pair_without_address, paired_tunnels, record_pair, record_pair_both, rendered,
+    spawn_keeper, test_tunnel_handle, unreadable_exchange, world,
 };
 
 struct TunnelPair {
@@ -233,6 +233,8 @@ pub(crate) fn tunnel_pairs_across_a_clock_skew() -> Result<(), String> {
         let right_id = right.fingerprint();
         let left_identity = left.identity.clone();
         let right_identity = right.identity.clone();
+        let left_store = left.records();
+        let right_store = right.records();
         let left_policy: Arc<dyn PeerPolicy> = Arc::new(left.records());
         let right_policy: Arc<dyn PeerPolicy> = Arc::new(right.records());
         let left_transport = left.transport;
@@ -243,6 +245,7 @@ pub(crate) fn tunnel_pairs_across_a_clock_skew() -> Result<(), String> {
                     &left_client,
                     &right_id,
                     &left_identity,
+                    &left_store,
                     &runtime,
                     Arc::clone(&left_policy),
                     &left_transport,
@@ -252,6 +255,7 @@ pub(crate) fn tunnel_pairs_across_a_clock_skew() -> Result<(), String> {
                     &right_client,
                     &left_id,
                     &right_identity,
+                    &right_store,
                     &runtime,
                     Arc::clone(&right_policy),
                     &right_transport,
@@ -363,6 +367,7 @@ pub(crate) fn a_tunnel_whose_exchange_is_unreadable_is_not_adopted() -> Result<(
         let client = beacon.client(&laptop)?;
         let runtime = sim.clock().runtime();
         let policy: Arc<dyn PeerPolicy> = Arc::new(laptop.records());
+        let store = laptop.records();
         let identity = laptop.identity.clone();
         let transport = laptop.transport;
         let moment = crate::messages::layer_moment(sim.clock().clone());
@@ -373,6 +378,7 @@ pub(crate) fn a_tunnel_whose_exchange_is_unreadable_is_not_adopted() -> Result<(
                     &client,
                     &main_id,
                     &identity,
+                    &store,
                     &runtime,
                     Arc::clone(&policy),
                     &transport,
@@ -1427,8 +1433,8 @@ pub(crate) fn a_tunnel_kept_alive_by_keep_alives_keeps_its_place() -> Result<(),
         let first_session = session(&sim, &beacon, &first).await?;
         let second_session = session(&sim, &beacon, &second).await?;
         let now = moment_now(&sim);
-        let first_handle = handle_of(&first.fingerprint(), now);
-        let second_handle = handle_of(&second.fingerprint(), now);
+        let first_handle = test_tunnel_handle(&first.fingerprint(), now);
+        let second_handle = test_tunnel_handle(&second.fingerprint(), now);
         let (first_tunnel, second_tunnel) = paired_tunnels(
             &sim,
             &first_session,
@@ -2011,10 +2017,8 @@ pub(crate) fn a_mispaired_tunnel_proves_the_wrong_key() -> Result<(), String> {
         let left = machines.pop().ok_or("no largest machine")?;
         let other = machines.pop().ok_or("no second machine")?;
         let asked_for = machines.pop().ok_or("no first machine")?;
-        for peer in [&asked_for, &other] {
-            record_pair(&left.records(), peer)?;
-        }
-        record_pair(&other.records(), &left)?;
+        record_pair(&left.records(), &asked_for)?;
+        record_pair_both(&left, &other)?;
         let client =
             |machine: &Machine| -> Result<mahbot_peers::internals::beacon::Beacon, String> {
                 Ok(mahbot_peers::internals::beacon::Beacon::new(

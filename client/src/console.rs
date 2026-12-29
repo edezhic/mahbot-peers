@@ -8,8 +8,9 @@ use std::path::PathBuf;
 
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{
-    Acceptance, Deliveries, Delivery, HeldStatus, Label, Outcome, PairedPeer, PeerState, Recovery,
-    Refusal, Registration, Right, RightName, Rights, Route, Standing,
+    Acceptance, Deliveries, Delivery, HeldStatus, INVITATION_LIFETIME, Invitation, Label, Outcome,
+    PairedPeer, PeerState, Recovery, Refusal, Registration, Right, RightName, Rights, Route,
+    Standing,
 };
 
 /// The right names this client declares and `client_rights` maps operations to.
@@ -24,7 +25,7 @@ fn rights_list() -> String {
 
 pub enum Command {
     Help,
-    Pair(Fingerprint),
+    Pair(Invitation),
     Wait,
     Send(Fingerprint, String, Vec<PathBuf>),
     SendMultiline(Fingerprint, Vec<PathBuf>),
@@ -45,7 +46,7 @@ pub fn parse(line: &str) -> Result<Option<Command>, String> {
             nothing_more(verb, rest)?;
             Command::Help
         }
-        "pair" => Command::Pair(fingerprint(verb, rest)?),
+        "pair" => Command::Pair(invitation(verb, rest)?),
         "wait" => {
             nothing_more(verb, rest)?;
             Command::Wait
@@ -92,8 +93,8 @@ pub fn help() {
     print!(
         "\
 help                                  show this list
-pair <FINGERPRINT>                    start a pairing with that machine
-wait                                  answer a pairing another machine starts, for five minutes
+pair <INVITATION>                     start a pairing with the machine that showed the invitation
+wait                                  show an invitation and answer a pairing, for {} minutes
 send <FINGERPRINT> <TEXT>             queue a JSON message with a generated UUID
 send <FINGERPRINT> [--attach <PATH>...]
                                       enter the text over several lines; a line with only `.` ends it
@@ -107,6 +108,7 @@ peers                                 print every peer and every right still hel
 quit                                  leave
 rights this client declares: {}
 ",
+        INVITATION_LIFETIME.as_secs() / 60,
         rights_list()
     );
 }
@@ -233,6 +235,16 @@ fn fingerprint(verb: &str, rest: &str) -> Result<Fingerprint, String> {
     let (peer, rest) = split_fingerprint(verb, rest)?;
     nothing_more(verb, rest)?;
     Ok(peer)
+}
+
+fn invitation(verb: &str, rest: &str) -> Result<Invitation, String> {
+    let (word, rest) = take_word(rest).ok_or_else(|| {
+        format!("`{verb}` needs an invitation — the text the other machine shows")
+    })?;
+    nothing_more(verb, rest)?;
+    Invitation::parse(word).ok_or_else(|| {
+        format!("`{verb}` needs an invitation — `mahbot-invite:` and lowercase hex — and `{word}` is not one")
+    })
 }
 
 fn split_fingerprint<'a>(verb: &str, rest: &'a str) -> Result<(Fingerprint, &'a str), String> {
@@ -668,5 +680,24 @@ mod tests {
     fn quoted_paths_must_close() {
         let line = format!("send {} --attach \"/tmp/a b", peer());
         assert!(send(&line).is_err());
+    }
+
+    #[test]
+    fn pair_takes_an_invitation_and_wait_parses() {
+        let text = format!(
+            "mahbot-invite:{}{}{:016x}",
+            "0a".repeat(32),
+            "b".repeat(64),
+            1_900_000_000u64
+        );
+        match parse(&format!("pair {text}")).expect("pair parses") {
+            Some(Command::Pair(parsed)) => assert_eq!(parsed.to_string(), text),
+            _ => panic!("pair did not take an invitation"),
+        }
+        assert!(matches!(
+            parse("wait").expect("wait parses"),
+            Some(Command::Wait)
+        ));
+        assert!(parse("pair deadbeef").is_err());
     }
 }

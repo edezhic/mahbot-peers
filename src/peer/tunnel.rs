@@ -18,12 +18,13 @@ use quinn::{AsyncUdpSocket, Connection, Endpoint, RecvStream, Runtime, SendStrea
 
 use crate::beacon::{
     Beacon, BeaconError, Closing, Handle, Refusal as BeaconRefusal, Session, TUNNEL_EXPIRED_CODE,
-    TUNNEL_LIMIT_CODE, TUNNEL_PEER_GONE_CODE, Tunnel, sleep, timeout, tunnel_handles_for,
+    TUNNEL_LIMIT_CODE, TUNNEL_PEER_GONE_CODE, Tunnel, sleep, timeout,
 };
 use crate::identity::{Fingerprint, Identity};
 use crate::net::{SERVER_NAME, Transport};
 use crate::peer::connect::DEFAULT_CONNECT_BUDGET;
 use crate::peer::moment::Moment;
+use crate::peer::record::{RecordError, RecordStore, Timestamp};
 use crate::peer::refusal::TunnelReason;
 use crate::peer::wake::{Signal, Waiter};
 use crate::tls::PeerPolicy;
@@ -66,13 +67,15 @@ const QUEUE_BYTES: usize = 512 * 1024;
 /// what a beacon stream can make this machine allocate.
 const MAX_DATAGRAM_BYTES: usize = 4 * 1024;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum Unavailable {
     Beacon(String),
     /// Not [`Self::Beacon`]: the service answered; a place can come free, and a person gives the
     /// beacon more memory.
     Full(String),
+    /// The pair's record could not supply its rendezvous state.
+    Record(RecordError),
     Refused(TunnelReason),
     Carried,
 }
@@ -92,10 +95,15 @@ pub struct Tunnelled {
 /// The caller adopts the connection as it adopts any other, and hands the endpoint to the watcher
 /// that ends with it. `Unavailable` names which way the stage failed. Dropping the future before
 /// adoption closes the beacon session, as a failed attempt does.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the beacon, peer, identity, store, runtime, policy, transport and moment are each the caller's own"
+)]
 pub async fn open(
     beacon: &Beacon,
     peer: &Fingerprint,
     me: &Identity,
+    store: &RecordStore,
     runtime: &Arc<dyn Runtime>,
     policy: Arc<dyn PeerPolicy>,
     transport: &Transport,
@@ -107,13 +115,21 @@ pub async fn open(
         Some(Err(error)) => return Err(Unavailable::Beacon(error.to_string())),
         None => return Err(Unavailable::Beacon("the beacon did not answer".to_owned())),
     };
-    tunnelled(&session, peer, me, runtime, policy, transport, moment).await
+    tunnelled(
+        &session, peer, me, store, runtime, policy, transport, moment,
+    )
+    .await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the session, peer, identity, store, runtime, policy, transport and moment are each the caller's own"
+)]
 async fn tunnelled(
     session: &Session,
     peer: &Fingerprint,
     me: &Identity,
+    store: &RecordStore,
     runtime: &Arc<dyn Runtime>,
     policy: Arc<dyn PeerPolicy>,
     transport: &Transport,
@@ -131,8 +147,16 @@ async fn tunnelled(
             ));
         }
         let now = moment.now().unix_seconds();
-        let from = tunnel_handles_for(&me.fingerprint(), now);
-        let to = tunnel_handles_for(peer, now);
+        let Some(rendezvous) = store
+            .rendezvous(peer, &me.fingerprint(), Timestamp::from_unix_seconds(now))
+            .map_err(Unavailable::Record)?
+        else {
+            return Err(Unavailable::Beacon(
+                "the pair has no rendezvous state".to_owned(),
+            ));
+        };
+        let from = rendezvous.own_tunnel;
+        let to = rendezvous.peer_tunnel;
         match ask_epochs(session, from, to, left).await {
             Ok(Some(tunnel)) => break tunnel,
             // The stage's own bound cut this ask off: the last refusal stands, and with no answer

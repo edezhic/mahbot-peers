@@ -23,7 +23,7 @@ use crate::peer::folder::FolderName;
 use crate::peer::held::Projection;
 use crate::peer::moment::Moment;
 use crate::peer::record::{
-    Change, Cleared, MAX_DURATION, PeerRecord, RecordError, RecordStore, Timestamp, Untrusted,
+    Cleared, MAX_DURATION, PeerRecord, RecordError, RecordStore, Timestamp, Untrusted,
 };
 use crate::peer::store::Locking;
 use crate::retry::Retry;
@@ -984,28 +984,30 @@ impl Rights {
         &self,
         key: &PublicKey,
         at: Timestamp,
+        secret: &[u8; crate::peer::rendezvous::SECRET_LEN],
         binding: &Binding,
     ) -> Result<(), RightsError> {
         let acts = self.acts();
         let peer = key.fingerprint();
         let binding = binding.clone().stamped(at);
         let mut before = None;
-        self.records.record_pairing_with(key, at, |record, at| {
-            before = Some(Projection::of_record(
-                record,
-                at,
-                &self.config,
-                self.supplies,
-            ));
-            if record.binding().is_some() {
-                return Ok(Change::Nothing);
-            }
-            if record.is_withdrawn() {
-                return Err(RightsError::Refused(Refusal::TrustWithdrawn));
-            }
-            record.set_binding(binding);
-            Ok(Change::Write)
-        })?;
+        self.records
+            .record_pairing_with(key, at, secret, |record, at| {
+                before = Some(Projection::of_record(
+                    record,
+                    at,
+                    &self.config,
+                    self.supplies,
+                ));
+                if record.binding().is_some() {
+                    return Ok(());
+                }
+                if record.is_withdrawn() {
+                    return Err(RightsError::Refused(Refusal::TrustWithdrawn));
+                }
+                record.set_binding(binding);
+                Ok(())
+            })?;
         self.mark_if_changed(&peer, before, self.projection(&peer));
         drop(acts);
         Ok(())

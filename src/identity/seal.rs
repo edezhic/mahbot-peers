@@ -24,17 +24,20 @@ const SEAL_DOMAIN: &[u8] = b"mahbot-peers seal v1";
 const KEY_BLOB_TAG: u8 = 1;
 const KEY_BLOB_DOMAIN: &[u8] = b"mahbot-peers key blob v1";
 
+/// The length of a rendezvous secret and of the key derived from one.
+pub const SECRET_LEN: usize = 32;
+
 /// The bytes a key blob for a public key of `key_len` occupies.
 pub(crate) const fn key_blob_len(key_len: usize) -> usize {
     1 + NONCE_LEN + key_len + TAG_LEN
 }
 
-fn derive(domain: &[u8], info: &[u8], ikm: &[u8]) -> Option<[u8; 32]> {
+fn derive(domain: &[u8], info: &[u8], ikm: &[u8]) -> Option<[u8; SECRET_LEN]> {
     let salt = Salt::new(HKDF_SHA256, domain);
     let prk = salt.extract(ikm);
     let slices = [info];
     let okm = prk.expand(&slices, &AES_256_GCM).ok()?;
-    let mut key = [0u8; 32];
+    let mut key = [0u8; SECRET_LEN];
     if okm.fill(&mut key).is_err() {
         key.zeroize();
         return None;
@@ -48,7 +51,7 @@ fn random_nonce(rng: &SystemRandom) -> Option<[u8; NONCE_LEN]> {
     Some(bytes)
 }
 
-fn aead(key: &[u8; 32]) -> Option<LessSafeKey> {
+fn aead(key: &[u8; SECRET_LEN]) -> Option<LessSafeKey> {
     let unbound = UnboundKey::new(&AES_256_GCM, key).ok()?;
     Some(LessSafeKey::new(unbound))
 }
@@ -161,15 +164,17 @@ pub(crate) fn open(me: &Identity, aad: &[u8], blob: &[u8]) -> Option<Vec<u8>> {
     Some(plaintext)
 }
 
-/// The key material a registration carries: the public key sealed under a key derived from the
-/// fingerprint it names. Only someone who knows the fingerprint opens it, and the fingerprint is
-/// checked again against what came out.
-pub(crate) fn seal_public(fingerprint: &Fingerprint, public: &PublicKey) -> Option<Vec<u8>> {
+/// The key a registration's key material is sealed under, derived from a rendezvous secret.
+pub(crate) fn blob_key(secret: &[u8; SECRET_LEN]) -> Option<[u8; SECRET_LEN]> {
+    derive(KEY_BLOB_DOMAIN, b"public", secret)
+}
+
+/// The key material a registration carries: the public key sealed under `key`, derived from the
+/// rendezvous secret the handle came from. Only someone who knows the secret opens it, and the
+/// opened key's fingerprint is checked against the expected name.
+pub(crate) fn seal_public(key: &[u8; SECRET_LEN], public: &PublicKey) -> Option<Vec<u8>> {
     let nonce = random_nonce(&SystemRandom::new())?;
-    let mut key = derive(KEY_BLOB_DOMAIN, b"public", fingerprint.as_bytes())?;
-    let sealing = aead(&key);
-    key.zeroize();
-    let sealing = sealing?;
+    let sealing = aead(key)?;
     let mut body = public.as_bytes().to_vec();
     sealing
         .seal_in_place_append_tag(
@@ -185,18 +190,19 @@ pub(crate) fn seal_public(fingerprint: &Fingerprint, public: &PublicKey) -> Opti
     Some(out)
 }
 
-/// Open a registration's key material and check it names `fingerprint`; `None` for a blob this
-/// fingerprint does not open or a key whose digest is another name.
-pub(crate) fn open_public(fingerprint: &Fingerprint, blob: &[u8]) -> Option<PublicKey> {
+/// Open a registration's key material with `key` and check the opened key names `expected`;
+/// `None` for a blob this key does not open or a key whose digest is another name.
+pub(crate) fn open_public(
+    key: &[u8; SECRET_LEN],
+    blob: &[u8],
+    expected: &Fingerprint,
+) -> Option<PublicKey> {
     let (&tag, rest) = blob.split_first()?;
     if tag != KEY_BLOB_TAG || rest.len() < NONCE_LEN + TAG_LEN {
         return None;
     }
     let (nonce, body) = rest.split_at(NONCE_LEN);
-    let mut key = derive(KEY_BLOB_DOMAIN, b"public", fingerprint.as_bytes())?;
-    let opening = aead(&key);
-    key.zeroize();
-    let opening = opening?;
+    let opening = aead(key)?;
     let mut nonce_bytes = [0u8; NONCE_LEN];
     nonce_bytes.copy_from_slice(nonce);
     let mut body = body.to_vec();
@@ -208,5 +214,5 @@ pub(crate) fn open_public(fingerprint: &Fingerprint, blob: &[u8]) -> Option<Publ
         )
         .ok()?;
     let public = PublicKey::from_bytes(plaintext)?;
-    (public.fingerprint() == *fingerprint).then_some(public)
+    (public.fingerprint() == *expected).then_some(public)
 }

@@ -1,7 +1,8 @@
 //! The beacon: the one global service, as the protocol and the client see it. It keeps no state on
 //! disk and cannot read a tunnelled pair's traffic: it forwards the pair's own end-to-end encrypted
-//! QUIC connection. Registrations and lookups use rotating one-way handles, and every introduction
-//! is sealed to its recipient, so the beacon routes without learning who is who or what it carries.
+//! QUIC connection. Registrations and lookups use one-way handles derived from secrets and ratcheted
+//! with time, and every introduction is sealed to its recipient, so the beacon routes without
+//! learning who is who or what it carries.
 
 // The rig drives the beacon's stages directly, and the beacon library and its server are built on
 // them; a default build reaches them through the machine.
@@ -18,6 +19,7 @@ use crate::identity::seal::{self, SEAL_OVERHEAD, key_blob_len};
 use crate::identity::{
     FINGERPRINT_LEN, Fingerprint, Identity, PUBLIC_KEY_LEN, PeerId, PublicKey, SIGNATURE_LEN,
 };
+use crate::peer::record::RecordError;
 use crate::tls::{self, PeerPolicy};
 
 pub(crate) mod client;
@@ -74,18 +76,26 @@ pub const MIN_CONNECTION_WINDOW: u64 = 8 * 1024;
 
 const _: () = assert!(MIN_CONNECTION_WINDOW <= CONNECTION_WINDOW);
 
-/// A pseudonymous handle: one-way over the fingerprint and an epoch, so the beacon can route by it
-/// without learning whose it is and cannot link one epoch's handle to another's.
+/// A pseudonymous handle: one-way over a secret, a step and a machine's fingerprint, so the beacon
+/// can route by it without learning whose it is and cannot link one epoch's handle to another's
+/// without the secret. The fingerprint alone yields no handle.
 pub const HANDLE_LEN: usize = 32;
+/// The length of a rendezvous secret and of the key it derives a registration's blob with.
+pub use crate::identity::seal::SECRET_LEN;
 
 /// How long one handle names a machine: long enough to refresh a few times, short enough that a
 /// beacon's history of handles is not a history of machines.
 pub const HANDLE_EPOCH_SECS: u64 = 300;
 
 const HANDLE_DOMAIN: &[u8] = b"mahbot-peers handle v1";
-/// A domain of its own, so the beacon cannot tie a tunnel's handles to the handles a machine
-/// registers.
+/// A domain of its own for a pair's tunnel handles.
 const TUNNEL_HANDLE_DOMAIN: &[u8] = b"mahbot-peers tunnel handle v1";
+/// A domain of its own for a waiting machine's invitation rendezvous handle; it takes no
+/// fingerprint.
+const INVITATION_HANDLE_DOMAIN: &[u8] = b"mahbot-peers invitation handle v1";
+/// A domain of its own for the joining machine's reply handle, derived from the invitation secret
+/// and its own fingerprint.
+const INVITATION_REPLY_HANDLE_DOMAIN: &[u8] = b"mahbot-peers invitation reply handle v1";
 
 /// The domain separator of an introduction's signature and of its sealing's associated data.
 const INTRODUCTION_DOMAIN: &[u8] = b"mahbot-peers introduction v1";
@@ -94,7 +104,8 @@ const INTRODUCTION_DOMAIN: &[u8] = b"mahbot-peers introduction v1";
 pub const MAX_SEALED_BYTES: usize =
     SEAL_OVERHEAD + FINGERPRINT_LEN + PUBLIC_KEY_LEN + SIGNATURE_LEN + 4 + MAX_PAYLOAD_BYTES;
 
-/// A registration or lookup key: 32 bytes derived from a fingerprint and an epoch.
+/// A registration or lookup key: 32 bytes derived from a secret and a step, plus a fingerprint for
+/// a pair's handles.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Handle([u8; HANDLE_LEN]);
 
@@ -128,46 +139,95 @@ impl fmt::Display for Handle {
     }
 }
 
-/// The handle a fingerprint has in one epoch under `domain`: one-way, and different in every
-/// epoch.
-fn handle_in(domain: &[u8], fingerprint: &Fingerprint, epoch: u64) -> Handle {
-    let mut input = Vec::with_capacity(domain.len() + 8 + FINGERPRINT_LEN);
-    input.extend_from_slice(domain);
-    input.extend_from_slice(&epoch.to_be_bytes());
-    input.extend_from_slice(fingerprint.as_bytes());
-    let digest = digest::digest(&digest::SHA256, &input);
+/// Every handle domain, so the input bound below is derived from the same constants the handle
+/// constructors use.
+const HANDLE_DOMAINS: [&[u8]; 4] = [
+    HANDLE_DOMAIN,
+    TUNNEL_HANDLE_DOMAIN,
+    INVITATION_HANDLE_DOMAIN,
+    INVITATION_REPLY_HANDLE_DOMAIN,
+];
+
+/// The most a handle derivation hashes: the longest domain, the step, the secret and a fingerprint.
+const HANDLE_INPUT_MAX: usize = longest_domain() + 8 + SECRET_LEN + FINGERPRINT_LEN;
+
+const fn longest_domain() -> usize {
+    let mut longest = 0;
+    let mut at = 0;
+    while at < HANDLE_DOMAINS.len() {
+        let len = HANDLE_DOMAINS[at].len();
+        if len > longest {
+            longest = len;
+        }
+        at += 1;
+    }
+    longest
+}
+
+/// One handle under `domain` over a secret state, a step and an optional fingerprint.
+fn handle_in(
+    domain: &[u8],
+    step: u64,
+    secret: &[u8; SECRET_LEN],
+    fingerprint: Option<&Fingerprint>,
+) -> Handle {
+    let mut input = Zeroizing::new([0u8; HANDLE_INPUT_MAX]);
+    let mut at = domain.len();
+    input[..at].copy_from_slice(domain);
+    input[at..at + 8].copy_from_slice(&step.to_be_bytes());
+    at += 8;
+    input[at..at + SECRET_LEN].copy_from_slice(secret);
+    at += SECRET_LEN;
+    if let Some(fingerprint) = fingerprint {
+        input[at..at + FINGERPRINT_LEN].copy_from_slice(fingerprint.as_bytes());
+        at += FINGERPRINT_LEN;
+    }
+    let digest = digest::digest(&digest::SHA256, &input[..at]);
     Handle::from_bytes(digest.as_ref()).expect("SHA-256 is one handle long")
 }
 
-/// The handle a fingerprint has at a moment, in whole Unix seconds.
+/// The peer handle a fingerprint has at `step` under a secret state.
 #[must_use]
-pub fn handle_of(fingerprint: &Fingerprint, unix_seconds: u64) -> Handle {
-    handle_in(HANDLE_DOMAIN, fingerprint, unix_seconds / HANDLE_EPOCH_SECS)
+pub fn peer_handle(secret: &[u8; SECRET_LEN], step: u64, fingerprint: &Fingerprint) -> Handle {
+    handle_in(HANDLE_DOMAIN, step, secret, Some(fingerprint))
 }
 
-/// The current epoch's handle first, then the one before and the one after: a lookup, an
-/// introduction and a tunnel try them so a small clock difference across an epoch boundary still
-/// meets, while a registration names only its own epoch's handle so registrations in different
-/// epochs share nothing.
+/// The tunnel handle a fingerprint has at `step` under a secret state, in a domain of its own.
 #[must_use]
-pub fn handles_for(fingerprint: &Fingerprint, unix_seconds: u64) -> [Handle; 3] {
-    around_epoch(HANDLE_DOMAIN, fingerprint, unix_seconds)
+pub fn tunnel_handle(secret: &[u8; SECRET_LEN], step: u64, fingerprint: &Fingerprint) -> Handle {
+    handle_in(TUNNEL_HANDLE_DOMAIN, step, secret, Some(fingerprint))
 }
 
-/// The tunnel handles around a moment in a domain of their own, so the beacon cannot tie a
-/// tunnel's handles to a machine's registrations.
+/// A waiting machine's invitation rendezvous handle at `step`: derived from the invitation secret
+/// alone, so it names no machine.
 #[must_use]
-pub fn tunnel_handles_for(fingerprint: &Fingerprint, unix_seconds: u64) -> [Handle; 3] {
-    around_epoch(TUNNEL_HANDLE_DOMAIN, fingerprint, unix_seconds)
+pub fn invitation_handle(secret: &[u8; SECRET_LEN], step: u64) -> Handle {
+    handle_in(INVITATION_HANDLE_DOMAIN, step, secret, None)
 }
 
-fn around_epoch(domain: &[u8], fingerprint: &Fingerprint, unix_seconds: u64) -> [Handle; 3] {
-    let epoch = unix_seconds / HANDLE_EPOCH_SECS;
-    [epoch, epoch.saturating_sub(1), epoch.saturating_add(1)]
-        .map(|epoch| handle_in(domain, fingerprint, epoch))
+/// The joining machine's reply handle at `step`: derived from the invitation secret and the
+/// joining machine's fingerprint.
+#[must_use]
+pub fn invitation_reply_handle(
+    secret: &[u8; SECRET_LEN],
+    step: u64,
+    fingerprint: &Fingerprint,
+) -> Handle {
+    handle_in(
+        INVITATION_REPLY_HANDLE_DOMAIN,
+        step,
+        secret,
+        Some(fingerprint),
+    )
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+/// The epoch a moment in whole Unix seconds falls in.
+#[must_use]
+pub const fn epoch_of(unix_seconds: u64) -> u64 {
+    unix_seconds / HANDLE_EPOCH_SECS
+}
+
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum BeaconError {
     Unavailable,
@@ -175,8 +235,8 @@ pub enum BeaconError {
     Full,
     /// Nothing was stored: no registration for the addressee, or its connection could not take it.
     UnknownPeer(Handle),
-    /// The beacon holds no registration for a peer this machine asked for by fingerprint: no key
-    /// material was served, so nothing could be sealed to it.
+    /// The beacon holds no registration for a peer this machine asked for: no key material was
+    /// served, so nothing could be sealed to it.
     NoRegistration(PeerId),
     /// The beacon did not hand a sealed payload to the peer: no registration, or its connection
     /// could not take the frame.
@@ -199,6 +259,8 @@ pub enum BeaconError {
     /// The beacon answered with a message this request does not expect, named as it arrived.
     Unexpected(&'static str),
     Transport(String),
+    /// The pair's record could not supply its rendezvous state: the record error is the fault.
+    Record(RecordError),
 }
 
 impl fmt::Display for BeaconError {
@@ -238,6 +300,10 @@ impl fmt::Display for BeaconError {
                 )
             }
             Self::Transport(error) => write!(f, "transport: {error}"),
+            Self::Record(error) => write!(
+                f,
+                "the pair record could not supply its rendezvous state: {error}"
+            ),
         }
     }
 }

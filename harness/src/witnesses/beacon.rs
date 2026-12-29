@@ -2,12 +2,13 @@
 
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use mahbot_beacon::capacity::{
     ACTIVE_CONNECTION_WINDOW_CHARGE, Capacity, IDLE_CONNECTION_CHARGE, Ledger,
-    MAX_HANDLES_PER_CONNECTION, REGISTRY_ENTRY_OVERHEAD, SHARE, TUNNEL_MANDATORY_CHARGE,
+    MAX_HANDLES_PER_CONNECTION, REGISTRY_ENTRY_CHARGE, REGISTRY_ENTRY_OVERHEAD, SHARE,
+    TUNNEL_MANDATORY_CHARGE,
 };
 use mahbot_beacon::core::{
     Action, Carried, ConnectionId, INTRODUCE_BURST, REGISTRATION_TTL, Registry, TUNNEL_CONSENT,
@@ -17,17 +18,19 @@ use mahbot_beacon::server::{SHUTDOWN_BOUND, WindowCredits};
 use mahbot_peers::identity::PeerId;
 use mahbot_peers::internals::beacon::{
     BEACON_REQUEST_TIMEOUT, Beacon, BeaconError, CONNECTION_WINDOW, Found, Frame,
-    HANDLE_EPOCH_SECS, HANDLE_LEN, Handle, Introduction, MAX_FRAME_BYTES, MIN_CONNECTION_WINDOW,
-    PROTOCOL_VERSION, Push, Refusal, Request, Response, Session, TUNNEL_LIMIT_CODE, handle_of,
-    handles_for, tunnel_handles_for,
+    HANDLE_EPOCH_SECS, HANDLE_LEN, Handle, Introduction, MAX_FRAME_BYTES, MAX_KEY_BLOB_BYTES,
+    MIN_CONNECTION_WINDOW, PROTOCOL_VERSION, Push, Refusal, Request, Response, Session,
+    TUNNEL_LIMIT_CODE,
 };
-use mahbot_peers::internals::identity::{open_sealed_key, sealed_key};
 use mahbot_peers::internals::net::{self, Transport};
-use mahbot_peers::internals::peer::presence::coordination_generation;
+use mahbot_peers::internals::peer::presence::{
+    coordination_generation, invitation as make_invitation, peer_trouble,
+};
 use mahbot_peers::internals::peer::{
-    ACCEPT_IN_FLIGHT, HANDSHAKE_SOURCE_BURST, PUSH_FLOOR, READ_BURST, Registration,
+    ACCEPT_IN_FLIGHT, HANDSHAKE_SOURCE_BURST, PUSH_FLOOR, READ_BURST, Registration, Timestamp,
     coordination_payload,
 };
+use mahbot_peers::peer::PairError;
 
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
@@ -39,7 +42,8 @@ use crate::sim::{Sim, poll_until, within};
 
 use super::support::{
     BUDGET, StrErr, holds_bytes, io_error, moment_now, open_session as session, paired_tunnels,
-    record_pair, register, rendered, signed_introduction, snapshot, world,
+    record_pair, register, rendered, signed_introduction, snapshot, test_key, test_open_key,
+    test_peer_handle, test_sealed_key, test_tunnel_handle, world,
 };
 
 pub(crate) fn two_clients_find_each_other() -> Result<(), String> {
@@ -94,11 +98,11 @@ pub(crate) fn registration_is_bound_to_its_handle() -> Result<(), String> {
         let victim = sim.machine().map_err(io_error)?;
         let attacker = sim.machine().map_err(io_error)?;
         let victim_session = session(&sim, &beacon, &victim).await?;
-        let victim_handle = handle_of(&victim.fingerprint(), moment_now(&sim));
+        let victim_handle = test_peer_handle(&victim.fingerprint(), moment_now(&sim));
         register(&sim, &victim_session, &victim).await?;
 
-        let attacker_handle = handle_of(&attacker.fingerprint(), moment_now(&sim));
-        let attacker_key = sealed_key(&attacker.fingerprint(), attacker.identity.public_key())
+        let attacker_handle = test_peer_handle(&attacker.fingerprint(), moment_now(&sim));
+        let attacker_key = test_sealed_key(attacker.identity.public_key())
             .ok_or("the attacker's key did not seal")?;
         let raw = RawClient::connect(&attacker, &beacon).await?;
         let registration = Request::Register {
@@ -153,12 +157,12 @@ pub(crate) fn registration_is_bound_to_its_handle() -> Result<(), String> {
         if found.address != victim.addr() {
             return Err("the victim's lookup did not return its address".to_owned());
         }
-        if open_sealed_key(&victim.fingerprint(), &found.key)
+        if test_open_key(&victim.fingerprint(), &found.key)
             != Some(victim.identity.public_key().clone())
         {
             return Err("the stored key blob did not open to the victim's key".to_owned());
         }
-        if open_sealed_key(&attacker.fingerprint(), &found.key).is_some() {
+        if test_open_key(&attacker.fingerprint(), &found.key).is_some() {
             return Err("the stored key blob opened with another fingerprint".to_owned());
         }
         Ok(())
@@ -176,13 +180,13 @@ pub(crate) fn handle_cap_evicts_oldest() -> Result<(), String> {
         let first_session = session(&sim, &beacon, &first).await?;
         let base = moment_now(&sim);
         let handles: Vec<Handle> = (0..=MAX_HANDLES_PER_CONNECTION as u64)
-            .map(|i| handle_of(&first.fingerprint(), base + i * HANDLE_EPOCH_SECS))
+            .map(|i| test_peer_handle(&first.fingerprint(), base + i * HANDLE_EPOCH_SECS))
             .collect();
         for handle in &handles[..MAX_HANDLES_PER_CONNECTION] {
-            within(&sim, BUDGET, first_session.register(*handle))
+            within(&sim, BUDGET, first_session.register(*handle, &test_key()))
                 .await?
                 .str_err()?;
-            sim.clock().advance(Duration::from_secs(1)).await;
+            sim.clock().advance(Duration::from_millis(10)).await;
         }
         let held = |beacon: &TestBeacon| -> Vec<Handle> {
             snapshot(beacon)
@@ -198,9 +202,13 @@ pub(crate) fn handle_cap_evicts_oldest() -> Result<(), String> {
                 held(&beacon)
             ));
         }
-        within(&sim, BUDGET, first_session.register(handles[1]))
-            .await?
-            .str_err()?;
+        within(
+            &sim,
+            BUDGET,
+            first_session.register(handles[1], &test_key()),
+        )
+        .await?
+        .str_err()?;
         if held(&beacon) != expected {
             return Err(format!(
                 "re-registering a held handle changed the snapshot to {:?}",
@@ -210,7 +218,7 @@ pub(crate) fn handle_cap_evicts_oldest() -> Result<(), String> {
         within(
             &sim,
             BUDGET,
-            first_session.register(handles[MAX_HANDLES_PER_CONNECTION]),
+            first_session.register(handles[MAX_HANDLES_PER_CONNECTION], &test_key()),
         )
         .await?
         .str_err()?;
@@ -218,20 +226,21 @@ pub(crate) fn handle_cap_evicts_oldest() -> Result<(), String> {
         expected.sort_by_key(|handle| *handle);
         if held(&beacon) != expected {
             return Err(format!(
-                "a new handle at the cap left {:?}, not the three newest and the new one",
+                "a new handle at the cap left {:?}, not the cap's handles without the oldest and \
+                 with the new one",
                 held(&beacon)
             ));
         }
         let second_session = session(&sim, &beacon, &second).await?;
         let second_base = moment_now(&sim);
         let second_handles: Vec<Handle> = (0..MAX_HANDLES_PER_CONNECTION as u64)
-            .map(|i| handle_of(&second.fingerprint(), second_base + i * HANDLE_EPOCH_SECS))
+            .map(|i| test_peer_handle(&second.fingerprint(), second_base + i * HANDLE_EPOCH_SECS))
             .collect();
         for handle in &second_handles {
-            within(&sim, BUDGET, second_session.register(*handle))
+            within(&sim, BUDGET, second_session.register(*handle, &test_key()))
                 .await?
                 .str_err()?;
-            sim.clock().advance(Duration::from_secs(1)).await;
+            sim.clock().advance(Duration::from_millis(10)).await;
         }
         let mut expected = handles[1..=MAX_HANDLES_PER_CONNECTION].to_vec();
         expected.extend(&second_handles);
@@ -244,24 +253,29 @@ pub(crate) fn handle_cap_evicts_oldest() -> Result<(), String> {
         }
         // Taking over a handle another connection holds is a place for this one too: the second
         // connection evicts its oldest and the first refills, and the map does not grow.
-        within(&sim, BUDGET, second_session.register(handles[1]))
-            .await?
-            .str_err()?;
+        within(
+            &sim,
+            BUDGET,
+            second_session.register(handles[1], &test_key()),
+        )
+        .await?
+        .str_err()?;
         let mut expected = handles[2..=MAX_HANDLES_PER_CONNECTION].to_vec();
         expected.extend(&second_handles[1..]);
         expected.push(handles[1]);
         expected.sort_by_key(|handle| *handle);
         if held(&beacon) != expected {
             return Err(format!(
-                "taking over a held handle left {:?}, not the first's three and the second's four",
+                "taking over a held handle left {:?}, not the first's remaining handles and the \
+                 second's including the taken one",
                 held(&beacon)
             ));
         }
-        let refill = handle_of(
+        let refill = test_peer_handle(
             &first.fingerprint(),
             base + (MAX_HANDLES_PER_CONNECTION as u64 + 1) * HANDLE_EPOCH_SECS,
         );
-        within(&sim, BUDGET, first_session.register(refill))
+        within(&sim, BUDGET, first_session.register(refill, &test_key()))
             .await?
             .str_err()?;
         if held(&beacon).len() != 2 * MAX_HANDLES_PER_CONNECTION {
@@ -295,25 +309,24 @@ pub(crate) fn global_handle_cap_evicts_the_oldest() -> Result<(), String> {
         };
         let mut registry = Registry::new(capacity);
         let mut next = 0u64;
-        for connection in 0..capacity.connections() {
-            let id = ConnectionId(u64::try_from(connection).expect("a connection index fits") + 1);
-            for _ in 0..MAX_HANDLES_PER_CONNECTION {
-                let now = if next == 0 {
-                    Duration::ZERO
-                } else {
-                    Duration::from_secs(1)
-                };
-                registry.handle(
-                    id,
-                    observed,
-                    now,
-                    Request::Register {
-                        handle: handle(next),
-                        key: vec![1],
-                    },
-                );
-                next += 1;
-            }
+        for index in 0..max_handles {
+            let connection = index / MAX_HANDLES_PER_CONNECTION + 1;
+            let id = ConnectionId(u64::try_from(connection).expect("a connection index fits"));
+            let now = if index == 0 {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(1)
+            };
+            registry.handle(
+                id,
+                observed,
+                now,
+                Request::Register {
+                    handle: handle(next),
+                    key: vec![1],
+                },
+            );
+            next += 1;
         }
         if registry.snapshot().len() != max_handles {
             return Err(format!(
@@ -426,8 +439,8 @@ pub(crate) fn introduction_payload_is_opaque_to_the_beacon() -> Result<(), Strin
         let recipient = sim.machine().map_err(io_error)?;
         let sender_session = session(&sim, &beacon, &sender).await?;
         let recipient_session = session(&sim, &beacon, &recipient).await?;
-        let sender_handle = handle_of(&sender.fingerprint(), moment_now(&sim));
-        let recipient_handle = handle_of(&recipient.fingerprint(), moment_now(&sim));
+        let sender_handle = test_peer_handle(&sender.fingerprint(), moment_now(&sim));
+        let recipient_handle = test_peer_handle(&recipient.fingerprint(), moment_now(&sim));
         register(&sim, &sender_session, &sender).await?;
         register(&sim, &recipient_session, &recipient).await?;
 
@@ -500,9 +513,8 @@ pub(crate) fn closed_message_set_refuses_unknown_kinds() -> Result<(), String> {
         let wrong_length = Frame::new(0x02, vec![0; 33]).encode();
         expect_refusal(&raw, &wrong_length, Refusal::Malformed).await?;
 
-        let handle = handle_of(&machine.fingerprint(), moment_now(&sim));
-        let key = sealed_key(&machine.fingerprint(), machine.identity.public_key())
-            .ok_or("the key did not seal")?;
+        let handle = test_peer_handle(&machine.fingerprint(), moment_now(&sim));
+        let key = test_sealed_key(machine.identity.public_key()).ok_or("the key did not seal")?;
         let mut trailing = Request::Register { handle, key }.encode();
         trailing.push(0);
         expect_refusal(&raw, &trailing, Refusal::Malformed).await?;
@@ -531,9 +543,8 @@ pub(crate) fn a_frame_writes_version_one_and_its_placeholder_is_ignored() -> Res
         let raw = RawClient::connect(&machine, &beacon).await?;
 
         let other = PROTOCOL_VERSION + 1;
-        let handle = handle_of(&machine.fingerprint(), moment_now(&sim));
-        let key = sealed_key(&machine.fingerprint(), machine.identity.public_key())
-            .ok_or("the key did not seal")?;
+        let handle = test_peer_handle(&machine.fingerprint(), moment_now(&sim));
+        let key = test_sealed_key(machine.identity.public_key()).ok_or("the key did not seal")?;
         let register = Request::Register { handle, key };
         let encoded = register.encode();
         if encoded.first() != Some(&1) {
@@ -568,7 +579,7 @@ pub(crate) fn a_frame_writes_version_one_and_its_placeholder_is_ignored() -> Res
             machine.identity.clone(),
         );
         let session = within(&sim, BUDGET, client.connect()).await?.str_err()?;
-        match within(&sim, BUDGET, session.register(handle)).await? {
+        match within(&sim, BUDGET, session.register(handle, &test_key())).await? {
             Err(BeaconError::Malformed) => {}
             answered => {
                 return Err(format!(
@@ -577,13 +588,32 @@ pub(crate) fn a_frame_writes_version_one_and_its_placeholder_is_ignored() -> Res
             }
         }
         drop(session);
+        drop(client);
 
-        // A request that waits out its timeout while the presence is unreachable answers the
+        // A request that waits on a presence whose beacon closes every connection answers the
         // unreachable beacon. Wait for a retry gap longer than the request timeout so no session is
         // installed while the request waits.
+        let peer = sim.machine().map_err(io_error)?;
+        let store = machine.records();
+        record_pair(&store, &peer)?;
+        let closed = Arc::new(AtomicUsize::new(0));
+        let refusing = RogueBeacon::start(
+            &sim,
+            beacon.identity(),
+            Rogue::ReplyAndClose {
+                bytes: Response::Address(None).encode(),
+                requests: closed,
+            },
+        )?;
+        let client = Beacon::new(
+            machine.endpoint().str_err()?,
+            sim.clock().runtime(),
+            refusing.address(),
+            beacon.key(),
+            machine.identity.clone(),
+        );
         let moment = crate::messages::layer_moment(sim.clock().clone());
-        let presence =
-            mahbot_peers::internals::peer::presence::open(client, machine.records(), moment);
+        let presence = mahbot_peers::internals::peer::presence::open(client, store, moment);
         poll_until(&sim, Duration::from_secs(90), || {
             Ok(matches!(
                 presence.state(),
@@ -592,7 +622,7 @@ pub(crate) fn a_frame_writes_version_one_and_its_placeholder_is_ignored() -> Res
                     dials,
                     last,
                 } if dials >= 1
-                    && last.contains("malformed")
+                    && !last.is_empty()
                     && after > BEACON_REQUEST_TIMEOUT + Duration::from_secs(1)
             )
             .then_some(()))
@@ -628,8 +658,8 @@ pub(crate) fn impostor_beacon_gives_no_answers() -> Result<(), String> {
         );
         let answered = match within(&sim, BUDGET, client.connect()).await? {
             Ok(session) => {
-                let handle = handle_of(&machine.fingerprint(), moment_now(&sim));
-                within(&sim, BUDGET, session.register(handle))
+                let handle = test_peer_handle(&machine.fingerprint(), moment_now(&sim));
+                within(&sim, BUDGET, session.register(handle, &test_key()))
                     .await?
                     .is_ok()
             }
@@ -658,9 +688,8 @@ pub(crate) fn the_beacon_asks_no_caller_for_a_key() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
-        let handle = handle_of(&machine.fingerprint(), moment_now(&sim));
-        let key = sealed_key(&machine.fingerprint(), machine.identity.public_key())
-            .ok_or("the key did not seal")?;
+        let handle = test_peer_handle(&machine.fingerprint(), moment_now(&sim));
+        let key = test_sealed_key(machine.identity.public_key()).ok_or("the key did not seal")?;
 
         let config = mahbot_peers::internals::beacon::client_config(beacon.key()).str_err()?;
         let raw = within(
@@ -709,13 +738,13 @@ pub(crate) fn the_beacon_asks_no_caller_for_a_key() -> Result<(), String> {
         if found.address != machine.addr() {
             return Err("the lookup did not return the caller's address".to_owned());
         }
-        if open_sealed_key(&machine.fingerprint(), &found.key)
+        if test_open_key(&machine.fingerprint(), &found.key)
             != Some(machine.identity.public_key().clone())
         {
             return Err("the stored key blob did not open to the caller's key".to_owned());
         }
         let stranger = detached_identity().map_err(io_error)?;
-        if open_sealed_key(&stranger.fingerprint(), &found.key).is_some() {
+        if test_open_key(&stranger.fingerprint(), &found.key).is_some() {
             return Err("the stored key blob opened without its fingerprint".to_owned());
         }
         Ok(())
@@ -769,8 +798,8 @@ pub(crate) fn tunnel_pairing() -> Result<(), String> {
         let first_session = session(&sim, &beacon, &first).await?;
         let second_session = session(&sim, &beacon, &second).await?;
         let now = moment_now(&sim);
-        let first_handle = handle_of(&first.fingerprint(), now);
-        let second_handle = handle_of(&second.fingerprint(), now);
+        let first_handle = test_peer_handle(&first.fingerprint(), now);
+        let second_handle = test_peer_handle(&second.fingerprint(), now);
         let (first_tunnel, second_tunnel) = paired_tunnels(
             &sim,
             &first_session,
@@ -847,8 +876,8 @@ pub(crate) fn tunnel_consent() -> Result<(), String> {
         let second = sim.machine().map_err(io_error)?;
         let first_session = session(&sim, &beacon, &first).await?;
         let now = moment_now(&sim);
-        let first_handle = handle_of(&first.fingerprint(), now);
-        let second_handle = handle_of(&second.fingerprint(), now);
+        let first_handle = test_peer_handle(&first.fingerprint(), now);
+        let second_handle = test_peer_handle(&second.fingerprint(), now);
         let started = sim.clock().elapsed();
         let answer = within(
             &sim,
@@ -893,8 +922,8 @@ pub(crate) fn abandoned_tunnel_wait_releases_at_once() -> Result<(), String> {
         let second = sim.machine().map_err(io_error)?;
         let session = session(&sim, &beacon, &first).await?;
         let now = moment_now(&sim);
-        let first_handle = tunnel_handles_for(&first.fingerprint(), now)[0];
-        let second_handle = tunnel_handles_for(&second.fingerprint(), now)[0];
+        let first_handle = test_tunnel_handle(&first.fingerprint(), now);
+        let second_handle = test_tunnel_handle(&second.fingerprint(), now);
         let registry = beacon.registry();
         let asking = tokio::spawn(async move {
             let _ = session
@@ -986,8 +1015,8 @@ pub(crate) fn stale_tunnel_wait_cannot_steal_a_newer_wait() -> Result<(), String
         let first = detached_identity().map_err(io_error)?;
         let second = detached_identity().map_err(io_error)?;
         let mut registry = Registry::new(test_capacity()?);
-        let first_handle = tunnel_handles_for(&first.fingerprint(), 0)[0];
-        let second_handle = tunnel_handles_for(&second.fingerprint(), 0)[0];
+        let first_handle = test_tunnel_handle(&first.fingerprint(), 0);
+        let second_handle = test_tunnel_handle(&second.fingerprint(), 0);
         let key = tunnel_key(first_handle, second_handle);
         let first_token =
             match tunnel_request(&mut registry, ConnectionId(1), first_handle, second_handle) {
@@ -1487,8 +1516,8 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
         let right = live_sim.machine().map_err(io_error)?;
         let left_session = session(&live_sim, &live, &left).await?;
         let right_session = session(&live_sim, &live, &right).await?;
-        let left_handle = handle_of(&left.fingerprint(), moment_now(&live_sim));
-        let right_handle = handle_of(&right.fingerprint(), moment_now(&live_sim));
+        let left_handle = test_peer_handle(&left.fingerprint(), moment_now(&live_sim));
+        let right_handle = test_peer_handle(&right.fingerprint(), moment_now(&live_sim));
         let (left_tunnel, right_tunnel) = paired_tunnels(
             &live_sim,
             &left_session,
@@ -1540,8 +1569,8 @@ pub(crate) fn tunnel_carried() -> Result<(), String> {
         let second = detached_identity().map_err(io_error)?;
         let now = Duration::ZERO;
         let mut registry = Registry::new(test_capacity()?);
-        let first_handle = handle_of(&first.fingerprint(), 0);
-        let second_handle = handle_of(&second.fingerprint(), 0);
+        let first_handle = test_peer_handle(&first.fingerprint(), 0);
+        let second_handle = test_peer_handle(&second.fingerprint(), 0);
         match tunnel_request(&mut registry, ConnectionId(1), first_handle, second_handle) {
             Action::Wait { .. } => {}
             other => {
@@ -1615,8 +1644,8 @@ pub(crate) fn tunnel_abandoned() -> Result<(), String> {
         let second = detached_identity().map_err(io_error)?;
         let now = Duration::ZERO;
         let mut registry = Registry::new(test_capacity()?);
-        let first_handle = handle_of(&first.fingerprint(), 0);
-        let second_handle = handle_of(&second.fingerprint(), 0);
+        let first_handle = test_peer_handle(&first.fingerprint(), 0);
+        let second_handle = test_peer_handle(&second.fingerprint(), 0);
         match tunnel_request(&mut registry, ConnectionId(1), first_handle, second_handle) {
             Action::Wait { .. } => {}
             other => {
@@ -1664,8 +1693,8 @@ pub(crate) fn tunnel_limits() -> Result<(), String> {
         let first_session = session(&sim, &paced, &first).await?;
         let second_session = session(&sim, &paced, &second).await?;
         let now = moment_now(&sim);
-        let first_handle = handle_of(&first.fingerprint(), now);
-        let second_handle = handle_of(&second.fingerprint(), now);
+        let first_handle = test_peer_handle(&first.fingerprint(), now);
+        let second_handle = test_peer_handle(&second.fingerprint(), now);
         let (first_tunnel, second_tunnel) = paired_tunnels(
             &sim,
             &first_session,
@@ -1706,8 +1735,8 @@ pub(crate) fn tunnel_limits() -> Result<(), String> {
         let third_session = session(&sim, &bounded, &third).await?;
         let fourth_session = session(&sim, &bounded, &fourth).await?;
         let now = moment_now(&sim);
-        let third_handle = handle_of(&third.fingerprint(), now);
-        let fourth_handle = handle_of(&fourth.fingerprint(), now);
+        let third_handle = test_peer_handle(&third.fingerprint(), now);
+        let fourth_handle = test_peer_handle(&fourth.fingerprint(), now);
         let (third_tunnel, fourth_tunnel) = paired_tunnels(
             &sim,
             &third_session,
@@ -1753,8 +1782,8 @@ pub(crate) fn tunnel_nothing_stored() -> Result<(), String> {
         let first_session = session(&sim, &beacon, &first).await?;
         let second_session = session(&sim, &beacon, &second).await?;
         let now = moment_now(&sim);
-        let first_handle = handle_of(&first.fingerprint(), now);
-        let second_handle = handle_of(&second.fingerprint(), now);
+        let first_handle = test_peer_handle(&first.fingerprint(), now);
+        let second_handle = test_peer_handle(&second.fingerprint(), now);
         let (first_tunnel, second_tunnel) = paired_tunnels(
             &sim,
             &first_session,
@@ -1803,8 +1832,8 @@ pub(crate) fn wire_tunnel() -> Result<(), String> {
     let machine = detached_identity().map_err(io_error)?;
     let other = detached_identity().map_err(io_error)?;
     let request = Request::Tunnel {
-        from: handle_of(&machine.fingerprint(), 0),
-        to: handle_of(&other.fingerprint(), 0),
+        from: test_peer_handle(&machine.fingerprint(), 0),
+        to: test_peer_handle(&other.fingerprint(), 0),
     };
     let encoded = request.encode();
     if encoded.first() != Some(&1) {
@@ -1875,17 +1904,15 @@ async fn lookup(
     session: &Session,
     id: &PeerId,
 ) -> Result<Option<std::net::SocketAddr>, String> {
-    let handles = handles_for(id, moment_now(sim));
-    for handle in handles {
-        let found = within(sim, BUDGET, session.lookup(handle))
-            .await?
-            .str_err()?;
-        if let Some(found) = found {
-            if open_sealed_key(id, &found.key).is_none() {
-                return Err(format!("the stored key for {id} did not open"));
-            }
-            return Ok(Some(found.address));
+    let handle = test_peer_handle(id, moment_now(sim));
+    if let Some(found) = within(sim, BUDGET, session.lookup(handle))
+        .await?
+        .str_err()?
+    {
+        if test_open_key(id, &found.key).is_none() {
+            return Err(format!("the stored key for {id} did not open"));
         }
+        return Ok(Some(found.address));
     }
     Ok(None)
 }
@@ -1904,7 +1931,7 @@ async fn introduce(
         to.identity.public_key(),
         payload.to_vec(),
     )?;
-    let handle = handle_of(&to_fp, moment_now(sim));
+    let handle = test_peer_handle(&to_fp, moment_now(sim));
     match within(sim, BUDGET, session.introduce(handle, &blob)).await {
         Ok(result) => result,
         Err(_) => Err(BeaconError::Transport(
@@ -1976,9 +2003,8 @@ pub(crate) fn the_beacon_limits_one_sender_to_a_stated_rate() -> Result<(), Stri
     let mut registry = Registry::new(test_capacity()?);
     let now = Duration::ZERO;
     let observed = SocketAddr::from(([11, 0, 0, 1], 41000));
-    let recipient_handle = handle_of(&recipient.fingerprint(), 0);
-    let key = sealed_key(&recipient.fingerprint(), recipient.public_key())
-        .ok_or("the recipient's key did not seal")?;
+    let recipient_handle = test_peer_handle(&recipient.fingerprint(), 0);
+    let key = test_sealed_key(recipient.public_key()).ok_or("the recipient's key did not seal")?;
     let registered = registry.handle(
         ConnectionId(1),
         observed,
@@ -2036,6 +2062,68 @@ pub(crate) fn the_beacon_limits_one_sender_to_a_stated_rate() -> Result<(), Stri
     Ok(())
 }
 
+/// A session that registers and then closes at once escalates the presence backoff instead of
+/// retrying at the first one-second gap for ever.
+pub(crate) fn a_closed_session_escalates_the_presence_backoff() -> Result<(), String> {
+    block_on(async {
+        let (sim, beacon) = world()?;
+        let machine = sim.machine().map_err(io_error)?;
+        let peer = sim.machine().map_err(io_error)?;
+        let store = machine.records();
+        record_pair(&store, &peer)?;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let reply = Response::Registered {
+            lifetime: Duration::from_secs(120),
+        }
+        .encode();
+        let rogue = RogueBeacon::start(
+            &sim,
+            beacon.identity(),
+            Rogue::ReplyCountThenClose {
+                bytes: reply,
+                answers: 2,
+                requests: Arc::clone(&requests),
+            },
+        )?;
+        let client = Beacon::new(
+            machine.endpoint().str_err()?,
+            sim.clock().runtime(),
+            rogue.address(),
+            beacon.key(),
+            machine.identity.clone(),
+        );
+        let moment = crate::messages::layer_moment(sim.clock().clone());
+        let presence = mahbot_peers::internals::peer::presence::open(client, store, moment);
+        let reached = within(&sim, Duration::from_secs(10), async {
+            loop {
+                if matches!(
+                    presence.state(),
+                    Registration::Unreachable { dials, .. } if dials >= 3
+                ) {
+                    return Ok::<(), String>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let state = presence.state();
+        let count = requests.load(Ordering::SeqCst);
+        drop(presence);
+        if reached.is_err() {
+            return Err(format!(
+                "a session that closed after registering left presence reading `{state}`, not an \
+                 escalated backoff"
+            ));
+        }
+        if count > 12 {
+            return Err(format!(
+                "a closing session drove {count} registrations before the backoff escalated"
+            ));
+        }
+        Ok(())
+    })
+}
+
 /// A beacon that answers fast and closes at once advances the presence backoff instead of driving
 /// a one-second loop, and a beacon that answers an enormous lifetime cannot push the refresh past
 /// its own registration TTL.
@@ -2063,9 +2151,11 @@ pub(crate) fn the_beacon_cannot_drive_refresh_faster_than_the_floor() -> Result<
             beacon.key(),
             machine.identity.clone(),
         );
+        let peer = sim.machine().map_err(io_error)?;
+        let store = machine.records();
+        record_pair(&store, &peer)?;
         let moment = crate::messages::layer_moment(sim.clock().clone());
-        let presence =
-            mahbot_peers::internals::peer::presence::open(client, machine.records(), moment);
+        let presence = mahbot_peers::internals::peer::presence::open(client, store, moment);
         within(&sim, Duration::from_secs(2), async {
             loop {
                 if requests.load(Ordering::SeqCst) > 0 {
@@ -2116,9 +2206,11 @@ pub(crate) fn the_beacon_cannot_drive_refresh_faster_than_the_floor() -> Result<
             beacon.key(),
             machine.identity.clone(),
         );
+        let peer = sim.machine().map_err(io_error)?;
+        let store = machine.records();
+        record_pair(&store, &peer)?;
         let moment = crate::messages::layer_moment(sim.clock().clone());
-        let presence =
-            mahbot_peers::internals::peer::presence::open(client, machine.records(), moment);
+        let presence = mahbot_peers::internals::peer::presence::open(client, store, moment);
         within(&sim, Duration::from_secs(2), async {
             loop {
                 if presence.state() == Registration::Registered {
@@ -2128,16 +2220,17 @@ pub(crate) fn the_beacon_cannot_drive_refresh_faster_than_the_floor() -> Result<
             }
         })
         .await??;
-        if requests.load(Ordering::SeqCst) != 1 {
+        if requests.load(Ordering::SeqCst) != 2 {
             return Err(format!(
-                "the rogue counted {} registrations before the first one answered",
+                "the rogue counted {} registrations before the first one answered, not one \
+                 pair's peer and tunnel handle",
                 requests.load(Ordering::SeqCst)
             ));
         }
         sim.clock().advance(REGISTRATION_TTL).await;
         within(&sim, Duration::from_secs(2), async {
             loop {
-                if requests.load(Ordering::SeqCst) > 1 {
+                if requests.load(Ordering::SeqCst) > 2 {
                     return Ok::<(), String>(());
                 }
                 tokio::task::yield_now().await;
@@ -2329,6 +2422,275 @@ pub(crate) fn the_beacon_endpoint_holds_the_in_flight_cap() -> Result<(), String
         }
         if answer.is_ok() {
             return Err("the beacon admitted a handshake past its in-flight cap".to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// The registry's ceilings are derived from the share: each connection holds the raised ceiling of
+/// 256 handles and the whole registry is capped at whichever is smaller of that and the share
+/// divided by one entry's charge.
+pub(crate) fn beacon_handle_limit_is_derived_from_the_share() -> Result<(), String> {
+    if MAX_HANDLES_PER_CONNECTION != 256 {
+        return Err(format!(
+            "a connection holds {MAX_HANDLES_PER_CONNECTION} handles, not the raised 256"
+        ));
+    }
+    let largest = REGISTRY_ENTRY_OVERHEAD + MAX_KEY_BLOB_BYTES as u64;
+    if REGISTRY_ENTRY_CHARGE < largest {
+        return Err(format!(
+            "the registry charges {REGISTRY_ENTRY_CHARGE} bytes per entry while a registration \
+             may carry {largest}"
+        ));
+    }
+    for memory in [64 * 1024 * 1024u64, 128 * 1024 * 1024, 1024 * 1024 * 1024] {
+        let capacity = Capacity::of(memory)
+            .ok_or_else(|| format!("{memory} bytes cannot hold a connection"))?;
+        let by_memory = usize::try_from(capacity.share() / REGISTRY_ENTRY_CHARGE)
+            .expect("the share divided by an entry charge fits usize");
+        let by_connections = capacity
+            .connections()
+            .saturating_mul(MAX_HANDLES_PER_CONNECTION);
+        let expected = by_memory.min(by_connections);
+        if capacity.max_handles() != expected {
+            return Err(format!(
+                "a {memory}-byte host caps the registry at {}, not the smaller of {by_memory} by \
+                 memory and {by_connections} by connections",
+                capacity.max_handles()
+            ));
+        }
+    }
+    let capacity = test_capacity()?;
+    let by_memory = usize::try_from(capacity.share() / REGISTRY_ENTRY_CHARGE)
+        .expect("the share divided by an entry charge fits usize");
+    if capacity.max_handles()
+        >= capacity
+            .connections()
+            .saturating_mul(MAX_HANDLES_PER_CONNECTION)
+    {
+        return Err("the test capacity did not let the share bound the registry".to_owned());
+    }
+    if capacity.max_handles() != by_memory {
+        return Err(format!(
+            "the test capacity's registry cap is {}, not the {by_memory} its share allows",
+            capacity.max_handles()
+        ));
+    }
+    let small = Capacity::of(SHARE * 2 * IDLE_CONNECTION_CHARGE)
+        .ok_or("the small capacity cannot hold two idle connections")?;
+    let mut registry = Registry::new(small);
+    let ledger = registry.ledger();
+    if !ledger.admit() {
+        return Err("the small capacity refused an idle connection".to_owned());
+    }
+    let max_handles = small.max_handles();
+    let observed: SocketAddr = "192.0.2.1:1".parse().expect("a valid address");
+    for index in 0..max_handles as u64 {
+        let mut bytes = [0u8; HANDLE_LEN];
+        bytes[..8].copy_from_slice(&index.to_be_bytes());
+        registry.handle(
+            ConnectionId(1),
+            observed,
+            Duration::from_millis(1 + index),
+            Request::Register {
+                handle: Handle::from_digest(bytes),
+                key: vec![0u8; MAX_KEY_BLOB_BYTES],
+            },
+        );
+    }
+    let room = small.share() - IDLE_CONNECTION_CHARGE;
+    if ledger.active() > room {
+        return Err(format!(
+            "the registry charged {} bytes, past the {room} the share leaves beside its connections",
+            ledger.active()
+        ));
+    }
+    if registry.snapshot().len() >= max_handles {
+        return Err(
+            "the share did not bind the small registry before its count cap did".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// A failed pair handle registration is that peer's trouble, leaves the other pair alone, and is
+/// retried on the next round rather than at the full refresh interval.
+pub(crate) fn a_failed_pair_handle_is_trouble_and_is_retried() -> Result<(), String> {
+    block_on(async {
+        let (sim, beacon) = world()?;
+        let machine = sim.machine().map_err(io_error)?;
+        let one = sim.machine().map_err(io_error)?;
+        let two = sim.machine().map_err(io_error)?;
+        let store = machine.records();
+        record_pair(&store, &one)?;
+        record_pair(&store, &two)?;
+        let now = moment_now(&sim);
+        let me = machine.fingerprint();
+        let rendezvous = store
+            .rendezvous(&one.fingerprint(), &me, Timestamp::from_unix_seconds(now))
+            .str_err()?
+            .ok_or("a paired record lost its rendezvous state")?;
+        let refused = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let reply = Response::Registered {
+            lifetime: Duration::from_secs(120),
+        }
+        .encode();
+        let failure = Response::Refused(Refusal::Slow {
+            retry_after: Duration::from_secs(1),
+        })
+        .encode();
+        let rogue = RogueBeacon::start(
+            &sim,
+            beacon.identity(),
+            Rogue::RefuseHandleOnce {
+                handle: rendezvous.own[0],
+                failure,
+                reply,
+                refused: Arc::clone(&refused),
+                requests: Arc::clone(&requests),
+            },
+        )?;
+        let client = Beacon::new(
+            machine.endpoint().str_err()?,
+            sim.clock().runtime(),
+            rogue.address(),
+            beacon.key(),
+            machine.identity.clone(),
+        );
+        let moment = crate::messages::layer_moment(sim.clock().clone());
+        let presence = mahbot_peers::internals::peer::presence::open(client, store, moment);
+        poll_until(&sim, Duration::from_secs(5), || {
+            Ok((presence.state() == Registration::Registered
+                && requests.load(Ordering::SeqCst) >= 4)
+                .then_some(()))
+        })
+        .await?;
+        if !refused.load(Ordering::SeqCst) {
+            return Err("the rogue did not refuse the chosen pair's handle".to_owned());
+        }
+        if peer_trouble(&presence, &one.fingerprint()).is_none() {
+            return Err(
+                "a failed pair handle registration left no trouble on that peer".to_owned(),
+            );
+        }
+        if peer_trouble(&presence, &two.fingerprint()).is_some() {
+            return Err("one pair's failed handle gave another pair trouble".to_owned());
+        }
+        sim.clock().advance(Duration::from_secs(2)).await;
+        poll_until(&sim, Duration::from_secs(5), || {
+            Ok((requests.load(Ordering::SeqCst) > 4
+                && peer_trouble(&presence, &one.fingerprint()).is_none())
+            .then_some(()))
+        })
+        .await?;
+        Ok(())
+    })
+}
+
+/// An invitation whose registration fails once is retried inside `invitation()`, and one whose
+/// registration keeps failing makes `invitation()` answer an error instead of a dead invitation.
+pub(crate) fn an_invitation_registration_failure_is_retried_or_refused() -> Result<(), String> {
+    block_on(async {
+        let (sim, beacon) = world()?;
+        let machine = sim.machine().map_err(io_error)?;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let reply = Response::Registered {
+            lifetime: Duration::from_secs(120),
+        }
+        .encode();
+        let failure = Response::Refused(Refusal::Slow {
+            retry_after: Duration::from_secs(1),
+        })
+        .encode();
+        let rogue = RogueBeacon::start(
+            &sim,
+            beacon.identity(),
+            Rogue::RefuseFirstRegisters {
+                count: 1,
+                failure,
+                reply,
+                requests: Arc::clone(&requests),
+            },
+        )?;
+        let client = Beacon::new(
+            machine.endpoint().str_err()?,
+            sim.clock().runtime(),
+            rogue.address(),
+            beacon.key(),
+            machine.identity.clone(),
+        );
+        let moment = crate::messages::layer_moment(sim.clock().clone());
+        let presence =
+            mahbot_peers::internals::peer::presence::open(client, machine.records(), moment);
+        let _invitation = within(&sim, Duration::from_secs(10), make_invitation(&presence))
+            .await?
+            .str_err()?;
+        if requests.load(Ordering::SeqCst) < 2 {
+            return Err(format!(
+                "an invitation whose first registration failed was not retried ({} requests)",
+                requests.load(Ordering::SeqCst)
+            ));
+        }
+        drop(presence);
+
+        let (sim, beacon) = world()?;
+        let machine = sim.machine().map_err(io_error)?;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let reply = Response::Registered {
+            lifetime: Duration::from_secs(120),
+        }
+        .encode();
+        let failure = Response::Refused(Refusal::Slow {
+            retry_after: Duration::from_secs(5),
+        })
+        .encode();
+        let rogue = RogueBeacon::start(
+            &sim,
+            beacon.identity(),
+            Rogue::RefuseFirstRegisters {
+                count: usize::MAX,
+                failure,
+                reply,
+                requests: Arc::clone(&requests),
+            },
+        )?;
+        let client = Beacon::new(
+            machine.endpoint().str_err()?,
+            sim.clock().runtime(),
+            rogue.address(),
+            beacon.key(),
+            machine.identity.clone(),
+        );
+        let moment = crate::messages::layer_moment(sim.clock().clone());
+        let presence =
+            mahbot_peers::internals::peer::presence::open(client, machine.records(), moment);
+        let mut pending = Box::pin(make_invitation(&presence));
+        if within(&sim, Duration::from_secs(3), &mut pending)
+            .await
+            .is_ok()
+        {
+            return Err("an invitation answered before its registration succeeded".to_owned());
+        }
+        if requests.load(Ordering::SeqCst) != 1 {
+            return Err(format!(
+                "a slow registration refusal was retried before its wait ({} requests)",
+                requests.load(Ordering::SeqCst)
+            ));
+        }
+        let answer = within(&sim, Duration::from_secs(20), &mut pending).await?;
+        match answer {
+            Err(PairError::Beacon(_)) => {}
+            other => {
+                return Err(format!(
+                    "an invitation whose registration never succeeded answered {other:?}"
+                ));
+            }
+        }
+        if requests.load(Ordering::SeqCst) < 2 {
+            return Err(
+                "a persistently failing invitation registration was not retried".to_owned(),
+            );
         }
         Ok(())
     })

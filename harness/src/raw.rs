@@ -5,13 +5,13 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mahbot_peers::identity::Identity;
 use mahbot_peers::internals::beacon::{
-    Frame, MAX_FRAME_BYTES, Request, Response, SERVER_NAME, client_config,
+    Frame, Handle, MAX_FRAME_BYTES, Request, Response, SERVER_NAME, client_config,
 };
 use mahbot_peers::internals::net::SERVER_NAME as PEER_SERVER_NAME;
 use quinn::{Connection, Endpoint};
@@ -96,6 +96,30 @@ pub enum Rogue {
     /// Answer one request on each connection, count it, and close the connection at once.
     ReplyAndClose {
         bytes: Vec<u8>,
+        requests: Arc<AtomicUsize>,
+    },
+    /// Answer registrations with `reply`, except the first registration of `handle`, which is
+    /// answered with `failure` once; every registration is counted.
+    RefuseHandleOnce {
+        handle: Handle,
+        failure: Vec<u8>,
+        reply: Vec<u8>,
+        refused: Arc<AtomicBool>,
+        requests: Arc<AtomicUsize>,
+    },
+    /// Refuse the first `count` registration requests with `failure`, answering every later one
+    /// with `reply`; every registration is counted.
+    RefuseFirstRegisters {
+        count: usize,
+        failure: Vec<u8>,
+        reply: Vec<u8>,
+        requests: Arc<AtomicUsize>,
+    },
+    /// Answer every request on the connection with `reply`, counting registrations, and close the
+    /// connection once `answers` requests have been answered; keep it open until then.
+    ReplyCountThenClose {
+        bytes: Vec<u8>,
+        answers: usize,
         requests: Arc<AtomicUsize>,
     },
     /// Answer the registration request, then push every introduction without waiting.
@@ -188,6 +212,78 @@ impl Rogue {
                     let _ = send.write_all(bytes).await;
                     let _ = send.finish();
                     connection.close(0u32.into(), b"the rogue closed at once");
+                }
+                let _ = connection.closed().await;
+            }
+            Self::RefuseHandleOnce {
+                handle,
+                failure,
+                reply,
+                refused,
+                requests,
+            } => {
+                while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                    let frame = Frame::read(&mut recv).await;
+                    let mut answer = reply;
+                    if let Ok(ref frame) = frame
+                        && let Ok(Request::Register {
+                            handle: requested, ..
+                        }) = Request::decode(frame)
+                    {
+                        requests.fetch_add(1, Ordering::SeqCst);
+                        if requested == *handle && !refused.swap(true, Ordering::SeqCst) {
+                            answer = failure;
+                        }
+                    }
+                    if send.write_all(answer).await.is_err() || send.finish().is_err() {
+                        break;
+                    }
+                }
+            }
+            Self::RefuseFirstRegisters {
+                count,
+                failure,
+                reply,
+                requests,
+            } => {
+                while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                    let frame = Frame::read(&mut recv).await;
+                    let mut answer = reply;
+                    if let Ok(ref frame) = frame
+                        && matches!(Request::decode(frame), Ok(Request::Register { .. }))
+                    {
+                        let index = requests.fetch_add(1, Ordering::SeqCst);
+                        if index < *count {
+                            answer = failure;
+                        }
+                    }
+                    if send.write_all(answer).await.is_err() || send.finish().is_err() {
+                        break;
+                    }
+                }
+            }
+            Self::ReplyCountThenClose {
+                bytes,
+                answers,
+                requests,
+            } => {
+                while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                    let frame = Frame::read(&mut recv).await;
+                    if let Ok(ref frame) = frame
+                        && matches!(Request::decode(frame), Ok(Request::Register { .. }))
+                    {
+                        requests.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if send.write_all(bytes).await.is_err() || send.finish().is_err() {
+                        break;
+                    }
+                    if requests.load(Ordering::SeqCst) >= *answers {
+                        for _ in 0..8 {
+                            tokio::task::yield_now().await;
+                        }
+                        connection.close(0u32.into(), b"the rogue answered and closed");
+                        break;
+                    }
                 }
                 let _ = connection.closed().await;
             }

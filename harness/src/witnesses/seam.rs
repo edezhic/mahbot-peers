@@ -33,7 +33,7 @@ use super::peer::Shown;
 #[cfg(unix)]
 use super::support::PAIR_RECORD_PAUSE;
 use super::support::io_error;
-use super::support::{Captured, StrErr, moment_now, named, registered_at, world};
+use super::support::{Captured, StrErr, moment_now, named, record_pair, registered_at, world};
 
 struct SeamPair {
     sim: Sim,
@@ -67,7 +67,6 @@ impl SeamPair {
             &self.sim,
             &self.left_runner,
             &self.right_runner,
-            &self.right,
             Shown::accepting(),
             Shown::accepting(),
         )
@@ -438,13 +437,19 @@ pub(crate) fn the_ceremony_leaves_a_working_pair() -> Result<(), String> {
         let answers = Arc::new(AtomicUsize::new(0));
         let left = &pair.left_runner.machine;
         let right = &pair.right_runner.machine;
+        let invitation = within(&pair.sim, SEAM_BUDGET, right.invitation())
+            .await?
+            .map_err(|error| error.to_string())?;
         let (left_outcome, right_outcome, driver) = within(&pair.sim, SEAM_BUDGET, async {
             tokio::join!(
                 left.pair(
-                    Opening::Initiate(pair.right.fingerprint()),
+                    Opening::Initiate(invitation.clone()),
                     Answering(Arc::clone(&answers)),
                 ),
-                right.pair(Opening::Respond, Answering(Arc::clone(&answers))),
+                right.pair(
+                    Opening::Respond(invitation),
+                    Answering(Arc::clone(&answers))
+                ),
                 async {
                     while answers.load(Ordering::SeqCst) < 2 {
                         tokio::task::yield_now().await;
@@ -1404,16 +1409,23 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
             "a peer this machine has no record of",
         )?;
         for ceremony in 0..3 {
+            let invitation = within(
+                &unpaired.sim,
+                SEAM_BUDGET,
+                unpaired.right_runner.machine.invitation(),
+            )
+            .await?
+            .map_err(|error| error.to_string())?;
             let (left_outcome, right_outcome) = within(&unpaired.sim, SEAM_BUDGET, async {
                 tokio::join!(
-                    unpaired.left_runner.machine.pair(
-                        Opening::Initiate(unpaired.right.fingerprint()),
-                        Shown::rejecting(),
-                    ),
+                    unpaired
+                        .left_runner
+                        .machine
+                        .pair(Opening::Initiate(invitation.clone()), Shown::rejecting(),),
                     unpaired
                         .right_runner
                         .machine
-                        .pair(Opening::Respond, Shown::rejecting()),
+                        .pair(Opening::Respond(invitation), Shown::rejecting()),
                 )
             })
             .await?;
@@ -1575,15 +1587,21 @@ pub(crate) fn paths_name_a_backup() -> Result<(), String> {
 /// Three comparisons a person said no to close the pair on both machines.
 async fn reject_every_comparison(pair: &SeamPair) -> Result<(), String> {
     for ceremony in 0..3 {
+        let invitation = within(
+            &pair.sim,
+            SEAM_BUDGET,
+            pair.right_runner.machine.invitation(),
+        )
+        .await?
+        .map_err(|error| error.to_string())?;
         let (left_outcome, right_outcome) = within(&pair.sim, SEAM_BUDGET, async {
             tokio::join!(
-                pair.left_runner.machine.pair(
-                    Opening::Initiate(pair.right.fingerprint()),
-                    Shown::rejecting()
-                ),
+                pair.left_runner
+                    .machine
+                    .pair(Opening::Initiate(invitation.clone()), Shown::rejecting()),
                 pair.right_runner
                     .machine
-                    .pair(Opening::Respond, Shown::rejecting()),
+                    .pair(Opening::Respond(invitation), Shown::rejecting()),
             )
         })
         .await?;
@@ -1949,15 +1967,33 @@ pub(crate) fn a_dropped_machine_stops_its_registration() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
+        let peer = sim.machine().map_err(io_error)?;
+        let store = machine.records();
+        record_pair(&store, &peer)?;
         let runner = Runner::bare(&sim, Some(&beacon), &machine, Some(binding(LEFT_LABEL)?))?;
         runner.run();
         wait_registered(&sim, &runner).await?;
+        if !registered_at(
+            &beacon,
+            &store,
+            &machine.fingerprint(),
+            &peer.fingerprint(),
+            moment_now(&sim),
+        ) {
+            return Err("a running paired machine registered no pair handle".to_owned());
+        }
         drop(runner);
         for _ in 0..20 {
             sim.clock().advance(Duration::from_millis(500)).await;
             tokio::task::yield_now().await;
         }
-        let held = registered_at(&beacon, &machine.fingerprint(), moment_now(&sim));
+        let held = registered_at(
+            &beacon,
+            &store,
+            &machine.fingerprint(),
+            &peer.fingerprint(),
+            moment_now(&sim),
+        );
         if held {
             return Err("the beacon still holds a dropped machine's registration".to_owned());
         }
@@ -1971,15 +2007,33 @@ pub(crate) fn a_stopped_machine_run_stops_its_registration() -> Result<(), Strin
     block_on(async {
         let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
+        let peer = sim.machine().map_err(io_error)?;
+        let store = machine.records();
+        record_pair(&store, &peer)?;
         let runner = Runner::bare(&sim, Some(&beacon), &machine, Some(binding(LEFT_LABEL)?))?;
         runner.run();
         wait_registered(&sim, &runner).await?;
+        if !registered_at(
+            &beacon,
+            &store,
+            &machine.fingerprint(),
+            &peer.fingerprint(),
+            moment_now(&sim),
+        ) {
+            return Err("a running paired machine registered no pair handle".to_owned());
+        }
         runner.abort_machine();
         for _ in 0..20 {
             sim.clock().advance(Duration::from_millis(500)).await;
             tokio::task::yield_now().await;
         }
-        let held = registered_at(&beacon, &machine.fingerprint(), moment_now(&sim));
+        let held = registered_at(
+            &beacon,
+            &store,
+            &machine.fingerprint(),
+            &peer.fingerprint(),
+            moment_now(&sim),
+        );
         if held {
             return Err("the beacon still holds a stopped machine's registration".to_owned());
         }

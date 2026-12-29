@@ -10,14 +10,14 @@ use std::time::Duration;
 
 use quinn::{Connection, Endpoint, RecvStream, Runtime, SendStream};
 
-use crate::beacon::Handle;
+use crate::beacon::{Handle, SECRET_LEN};
 use crate::identity::{Fingerprint, Identity, PeerId, seal};
 
 use super::time::timeout;
 use super::wire::write_open;
 use super::{
     BEACON_REQUEST_TIMEOUT, BeaconError, FULL_CODE, Found, Frame, Introduction, Push, Request,
-    Response, SERVER_NAME, client_config, handles_for,
+    Response, SERVER_NAME, client_config,
 };
 
 #[derive(Clone, Debug)]
@@ -154,11 +154,18 @@ impl Session {
 
     /// The beacon records the handle and the address it observes on this connection, never what
     /// the frame says. The latest registration of a handle wins, so a session that registers
-    /// itself displaces the one `Presence` keeps until its next refresh.
-    pub async fn register(&self, handle: Handle) -> Result<Duration, BeaconError> {
-        let key = seal::seal_public(&self.me.fingerprint(), self.me.public_key())
-            .ok_or(BeaconError::SealFailed)?;
-        match self.request(Request::Register { handle, key }).await? {
+    /// itself displaces the one `Presence` keeps until its next refresh. The key material is
+    /// sealed under `key`, derived from the rendezvous secret the handle came from.
+    pub async fn register(
+        &self,
+        handle: Handle,
+        key: &[u8; SECRET_LEN],
+    ) -> Result<Duration, BeaconError> {
+        let blob = seal::seal_public(key, self.me.public_key()).ok_or(BeaconError::SealFailed)?;
+        match self
+            .request(Request::Register { handle, key: blob })
+            .await?
+        {
             Response::Registered { lifetime } => Ok(lifetime),
             other => Err(unexpected(&other)),
         }
@@ -180,19 +187,19 @@ impl Session {
         }
     }
 
-    /// Seal a payload to `recipient` and hand the beacon only the addressee's handle and the blob.
-    /// The handles of the neighbouring epochs are tried too, so a small clock difference across a
-    /// boundary still meets the one handle the recipient registered.
-    pub async fn introduce_sealed(
+    /// Seal a payload to `recipient` and hand the beacon only the addressee's handles and the
+    /// blob. The handles of the neighbouring steps are tried too, so a small clock difference
+    /// across a boundary still meets the one handle the recipient registered.
+    pub async fn introduce_sealed_to(
         &self,
         to: PeerId,
         recipient: &crate::identity::PublicKey,
         payload: &[u8],
-        now: u64,
+        handles: &[Handle; 3],
     ) -> Result<(), BeaconError> {
         let blob = Introduction::sealed(&self.me, to, recipient, payload.to_vec())?;
-        for handle in handles_for(&to, now) {
-            match self.introduce(handle, &blob).await {
+        for handle in handles {
+            match self.introduce(*handle, &blob).await {
                 Ok(()) => return Ok(()),
                 Err(BeaconError::UnknownPeer(_)) => {}
                 Err(error) => return Err(error),

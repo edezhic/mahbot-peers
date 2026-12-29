@@ -99,6 +99,9 @@ pub enum Action {
 #[derive(Debug)]
 pub struct Registry {
     entries: HashMap<Handle, Entry>,
+    /// How many entries each connection holds, so a registration below the per-connection cap
+    /// never scans the map.
+    held: HashMap<ConnectionId, usize>,
     waiting: HashMap<(Handle, Handle), Waiting>,
     carried: HashMap<(Handle, Handle), Carried>,
     /// One bounded bucket per connection, oldest evicted at the cap, so per-sender introduction
@@ -114,6 +117,7 @@ impl Registry {
     pub fn new(capacity: Capacity) -> Self {
         Self {
             entries: HashMap::new(),
+            held: HashMap::new(),
             waiting: HashMap::new(),
             carried: HashMap::new(),
             introductions: Bounded::new(
@@ -259,6 +263,21 @@ impl Registry {
         }
     }
 
+    fn remove_entry(&mut self, handle: &Handle) -> Option<Entry> {
+        let removed = self.entries.remove(handle)?;
+        let empty = match self.held.get_mut(&removed.connection) {
+            Some(count) => {
+                *count = count.saturating_sub(1);
+                *count == 0
+            }
+            None => false,
+        };
+        if empty {
+            self.held.remove(&removed.connection);
+        }
+        Some(removed)
+    }
+
     /// One connection owns at most [`MAX_HANDLES_PER_CONNECTION`] places, whether it mints a new
     /// handle or takes over one another connection registered; the whole map is capped too.
     fn register(
@@ -269,42 +288,50 @@ impl Registry {
         handle: Handle,
         key: Vec<u8>,
     ) {
-        let mut held = 0;
-        let mut oldest: Option<(Handle, Duration)> = None;
-        for (existing, entry) in &self.entries {
-            if entry.connection != connection || *existing == handle {
-                continue;
-            }
-            held += 1;
-            if oldest.is_none_or(|(_, expires)| entry.expires < expires) {
-                oldest = Some((*existing, entry.expires));
-            }
+        let same_connection = self
+            .entries
+            .get(&handle)
+            .is_some_and(|entry| entry.connection == connection);
+        let mut effective = self.held.get(&connection).copied().unwrap_or(0);
+        if same_connection {
+            effective = effective.saturating_sub(1);
         }
-        if held >= MAX_HANDLES_PER_CONNECTION
-            && let Some((victim, _)) = oldest
-            && let Some(removed) = self.entries.remove(&victim)
-        {
-            self.ledger.release(removed.charge);
+        if effective >= MAX_HANDLES_PER_CONNECTION {
+            self.evict_oldest(|existing, entry| {
+                entry.connection == connection && *existing != handle
+            });
         }
-        let max_handles = self.capacity.max_handles();
-        if !self.entries.contains_key(&handle) && self.entries.len() >= max_handles {
-            let oldest = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.expires)
-                .map(|(handle, _)| *handle);
-            if let Some(victim) = oldest
-                && let Some(removed) = self.entries.remove(&victim)
-            {
-                self.ledger.release(removed.charge);
-            }
-        }
-        if let Some(removed) = self.entries.remove(&handle) {
-            self.ledger.release(removed.charge);
-        }
+        self.release_entry(handle);
         let charge =
             REGISTRY_ENTRY_OVERHEAD.saturating_add(u64::try_from(key.len()).unwrap_or(u64::MAX));
-        self.ledger.charge(charge);
+        if self.entries.len() >= self.capacity.max_handles() {
+            self.evict_oldest(|_, _| true);
+        }
+        // Evict the oldest entries while the share left beside the admitted connections and
+        // active uses has no room for the new one; with the registry empty nothing is left to
+        // evict, so the admitted connection's mandatory entry is charged past the share.
+        let mut charged = self.ledger.try_charge(charge);
+        if !charged {
+            let mut victims: Vec<(Duration, Handle)> = self
+                .entries
+                .iter()
+                .map(|(handle, entry)| (entry.expires, *handle))
+                .collect();
+            victims.sort_unstable_by_key(|(expires, _)| *expires);
+            for (_, victim) in victims {
+                self.release_entry(victim);
+                if self.ledger.try_charge(charge) {
+                    charged = true;
+                    break;
+                }
+            }
+        }
+        if !charged {
+            // With the registry empty there is nothing to evict; an admitted connection always
+            // gets its registration, so the charge is mandatory.
+            self.ledger.charge(charge);
+        }
+        *self.held.entry(connection).or_insert(0) += 1;
         self.entries.insert(
             handle,
             Entry {
@@ -315,6 +342,28 @@ impl Registry {
                 charge,
             },
         );
+    }
+
+    /// Removes `handle` and releases what it charged against the ledger.
+    fn release_entry(&mut self, handle: Handle) -> bool {
+        match self.remove_entry(&handle) {
+            Some(removed) => {
+                self.ledger.release(removed.charge);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Removes the matching entry closest to expiry, releasing its charge.
+    fn evict_oldest(&mut self, wanted: impl Fn(&Handle, &Entry) -> bool) -> bool {
+        let oldest = self
+            .entries
+            .iter()
+            .filter(|(handle, entry)| wanted(handle, entry))
+            .min_by_key(|(_, entry)| entry.expires)
+            .map(|(handle, _)| *handle);
+        oldest.is_some_and(|victim| self.release_entry(victim))
     }
 
     fn asking(&self, connection: ConnectionId) -> usize {
@@ -339,14 +388,17 @@ impl Registry {
 
     pub fn disconnect(&mut self, connection: ConnectionId) {
         let mut freed = 0u64;
-        self.entries.retain(|_, entry| {
-            if entry.connection == connection {
-                freed = freed.saturating_add(entry.charge);
-                false
-            } else {
-                true
+        let stale: Vec<Handle> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.connection == connection)
+            .map(|(handle, _)| *handle)
+            .collect();
+        for handle in stale {
+            if let Some(removed) = self.remove_entry(&handle) {
+                freed = freed.saturating_add(removed.charge);
             }
-        });
+        }
         let waiting = self
             .waiting
             .values()
@@ -395,14 +447,17 @@ impl Registry {
     /// them after `TUNNEL_CONSENT`.
     fn expire(&mut self, now: Duration) {
         let mut freed = 0u64;
-        self.entries.retain(|_, entry| {
-            if entry.expires > now {
-                true
-            } else {
-                freed = freed.saturating_add(entry.charge);
-                false
+        let stale: Vec<Handle> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.expires <= now)
+            .map(|(handle, _)| *handle)
+            .collect();
+        for handle in stale {
+            if let Some(removed) = self.remove_entry(&handle) {
+                freed = freed.saturating_add(removed.charge);
             }
-        });
+        }
         if freed > 0 {
             self.ledger.release(freed);
         }
@@ -424,6 +479,7 @@ impl Registry {
     pub fn render(&self, now: Duration) -> String {
         let Self {
             entries,
+            held: _,
             waiting,
             carried,
             introductions: _,

@@ -1,13 +1,14 @@
 //! One machine's presence at the beacon: one registration session, kept alive by itself, and the
-//! one reader of what the beacon pushes. The machine registers the handle of its current epoch on
-//! that session and refreshes at a third of the answered lifetime (bounded by
-//! `MAX_REGISTRATION_LIFETIME`) before the beacon forgets it, so registrations in different epochs
-//! share no handle; a lookup tries the epochs around its own clock. Every flight is sealed to its
-//! recipient and signed by its sender, so the beacon carries only handles and blobs. No request
-//! dials: a request rides the registration and, at `BEACON_REQUEST_TIMEOUT`, answers the last
-//! recorded fact — `Full` or `Unavailable`. A payload this build does not know is dropped.
+//! one reader of what the beacon pushes. The machine registers the current step's peer and tunnel
+//! handle for each pair and the handles of its in-memory invitations on that session, refreshing at
+//! a third of the answered lifetime (bounded by `MAX_REGISTRATION_LIFETIME`) before the beacon
+//! forgets them, so registrations in different steps share no handle; a lookup tries the steps
+//! around its own clock. Every flight is sealed to its recipient and signed by its sender, so the
+//! beacon carries only handles and blobs. No request dials: a request rides the registration and, at
+//! `BEACON_REQUEST_TIMEOUT`, answers the last recorded fact — `Full` or `Unavailable`. A payload
+//! this build does not know is dropped.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,17 +17,23 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use quinn::Runtime;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::beacon::{
-    BEACON_REQUEST_TIMEOUT, Beacon, BeaconError, Introduction, Session, handle_of, handles_for,
-    sleep, timeout,
+    BEACON_REQUEST_TIMEOUT, Beacon, BeaconError, Handle, Introduction, Refusal as BeaconRefusal,
+    Session, sleep, timeout,
 };
-use crate::identity::{PeerId, PublicKey, seal};
+use crate::identity::{Fingerprint, PeerId, PublicKey, seal};
 use crate::peer::moment::Moment;
-use crate::peer::pair::{PAIR_FLIGHT_TIMEOUT, waits_for_the_attempt};
+use crate::peer::pair::{
+    INVITATION_LIFETIME, Invitation, PAIR_FLIGHT_TIMEOUT, PairError, invitation_expired,
+    waits_for_the_attempt,
+};
 use crate::peer::rate::{Bounded, Bucket, Rate};
-use crate::peer::record::RecordStore;
+use crate::peer::record::{RecordStore, Timestamp};
 use crate::peer::recovery::{RECOVERY_DIALS, after, recheck};
+use crate::peer::refusal::Refusal;
+use crate::peer::rendezvous::{self, Secret};
 use crate::peer::traverse::{self, Candidates};
 use crate::peer::wake::{Gate, record_waker};
 
@@ -82,6 +89,9 @@ pub const MAX_STRANGER_HELD: usize = 4;
 /// One side of an attempt sends at most three flights, so four leaves room for one attempt plus the
 /// first flight of a peer that started again.
 pub const MAX_PENDING: usize = 4;
+
+/// How many used invitations one machine remembers to refuse a repeat at once.
+const MAX_SPENT_INVITATIONS: usize = 64;
 
 /// Not durable: a restart registers again, and the state is the attempt in progress's own answer.
 #[non_exhaustive]
@@ -215,6 +225,10 @@ impl Presence {
                     ),
                 }),
                 read_rate: Mutex::new(Bucket::new(READ_BURST, READ_RATE, now)),
+                invites: Mutex::new(Invites::default()),
+                handles_changed: Gate::default(),
+                registered_changed: Gate::default(),
+                peer_trouble: Mutex::new(BTreeMap::new()),
             }),
         }
     }
@@ -247,8 +261,8 @@ impl Presence {
     }
 
     /// `Ok(None)`: the beacon has no registration for the peer, which says nothing about the peer
-    /// itself. A key the beacon hands back is opened with the fingerprint and checked against it, so
-    /// a substituted key is refused rather than returned.
+    /// itself. The key material is opened with the pair's current rendezvous blob key and checked
+    /// against the peer's fingerprint, so a substituted key is refused rather than returned.
     pub(crate) async fn lookup(
         &self,
         id: &PeerId,
@@ -256,23 +270,30 @@ impl Presence {
     ) -> Result<Option<Looked>, BeaconError> {
         self.bounded(async {
             let session = self.session_wait().await;
-            lookup_handles(&session, id, now).await
+            lookup_handles(
+                &session,
+                &self.inner.store,
+                &self.inner.beacon.me(),
+                id,
+                now,
+            )
+            .await
         })
         .await
     }
 
-    /// The public key a flight to `to` is sealed to: the record's when a pair holds one, and
-    /// otherwise the key material the beacon serves, verified against the fingerprint.
-    async fn recipient_key(&self, to: &PeerId) -> Result<PublicKey, BeaconError> {
-        if let Some(key) = record_key(&self.inner.store, to) {
-            return Ok(key);
-        }
-        let now = self.inner.moment.now().unix_seconds();
-        if let Some(found) = self.lookup(to, now).await? {
-            Ok(found.public_key)
-        } else {
-            Err(BeaconError::NoRegistration(*to))
-        }
+    /// Look up a waiting machine by its invitation's rendezvous handles; the served key material
+    /// is opened with the invitation secret and checked against the invitation's host fingerprint.
+    pub(crate) async fn lookup_invitation(
+        &self,
+        invitation: &Invitation,
+        now: u64,
+    ) -> Result<Option<Looked>, BeaconError> {
+        self.bounded(async {
+            let session = self.session_wait().await;
+            lookup_invitation_on(&session, invitation, now).await
+        })
+        .await
     }
 
     pub async fn observed_address(&self) -> Result<SocketAddr, BeaconError> {
@@ -293,17 +314,8 @@ impl Presence {
         self.inner.renew();
     }
 
-    /// The payload travels sealed to `to` and signed by this machine; the beacon sees only the
-    /// handle and the blob. `NoRegistration` names the peer fingerprint when the beacon has no
-    /// registration to seal to, and `NotDelivered` when it did not hand the payload over.
-    pub async fn introduce(&self, to: PeerId, payload: &[u8]) -> Result<(), BeaconError> {
-        let recipient = self.recipient_key(&to).await?;
-        let now = self.inner.moment.now().unix_seconds();
-        self.introduce_to(to, &recipient, payload, now).await
-    }
-
-    /// [`Self::introduce`] with the recipient's key already resolved, so a caller that just looked
-    /// the peer up does not ask the beacon again.
+    /// The payload travels sealed to `to` and signed by this machine, over the pair's rendezvous
+    /// handles; the beacon sees only the handle and the blob.
     pub(crate) async fn introduce_to(
         &self,
         to: PeerId,
@@ -313,9 +325,225 @@ impl Presence {
     ) -> Result<(), BeaconError> {
         self.bounded(async {
             let session = self.session_wait().await;
-            session.introduce_sealed(to, recipient, payload, now).await
+            introduce_pair_on(
+                &session,
+                &self.inner.store,
+                &self.inner.beacon.me(),
+                to,
+                recipient,
+                payload,
+                now,
+            )
+            .await
         })
         .await
+    }
+
+    /// Whether `peer` registered a reply handle for `invitation` around `now`: the waiting
+    /// machine checks this before answering an opening, so a leftover from an earlier invitation
+    /// whose registration the beacon has not expired yet is not mistaken for one for this wait.
+    pub(crate) async fn invitation_reply_registered(
+        &self,
+        invitation: &Invitation,
+        peer: &Fingerprint,
+        now: u64,
+    ) -> Result<bool, BeaconError> {
+        let key = rendezvous::invitation_key(invitation.secret());
+        let keys = Zeroizing::new([*key; rendezvous::HANDLE_WINDOW]);
+        let handles = rendezvous::invitation_reply_handles(invitation.secret(), peer, now);
+        self.bounded(async {
+            let session = self.session_wait().await;
+            lookup_through(&session, &handles, &keys, peer).await
+        })
+        .await
+        .map(|found| found.is_some())
+    }
+
+    /// A pairing flight over an invitation: the joiner addresses the waiting machine's invitation
+    /// handles, the waiting machine addresses the joiner's reply handles.
+    pub(crate) async fn introduce_invitation(
+        &self,
+        invitation: &Invitation,
+        to: PeerId,
+        recipient: &PublicKey,
+        payload: &[u8],
+        waiter: bool,
+        now: u64,
+    ) -> Result<(), BeaconError> {
+        let handles = if waiter {
+            rendezvous::invitation_reply_handles(invitation.secret(), &to, now)
+        } else {
+            rendezvous::invitation_handles(invitation.secret(), now)
+        };
+        self.bounded(async {
+            let session = self.session_wait().await;
+            session
+                .introduce_sealed_to(to, recipient, payload, &handles)
+                .await
+        })
+        .await
+    }
+
+    /// Shows the machine's one-time invitation, creating it in memory only when none is waiting,
+    /// and waits until its rendezvous handle is registered on the live session. Openings held
+    /// before a new invitation are cleared, not when the wait starts, so an opening that arrives
+    /// after the invitation is shown is kept. A failed wait leaves the waiting invitation in place
+    /// for a later call, so a concurrent caller's returned invitation stays valid.
+    pub(crate) async fn invitation(&self) -> Result<Invitation, PairError> {
+        let now = self.inner.moment.now();
+        let (secret, expires_at, created) = self.inner.update_invites(now, |invites| {
+            if let Some(entry) = invites.waiting.as_ref() {
+                Ok::<_, PairError>((entry.secret.clone(), entry.expires_at, false))
+            } else {
+                let secret = Secret::random().ok_or(PairError::Entropy)?;
+                let expires_at = now.plus(INVITATION_LIFETIME);
+                invites.waiting = Some(WaitingInvite {
+                    secret: secret.clone(),
+                    expires_at,
+                });
+                // Clear openings heard before the invitation under the same lock that makes it
+                // visible, so a concurrent caller cannot show it before its old openings are gone.
+                self.inner.mail().held_openings.clear();
+                Ok((secret, expires_at, true))
+            }
+        })?;
+        if created {
+            self.inner.bump_handles();
+        }
+        self.wait_registered(|now| rendezvous::invitation_handles(secret.as_bytes(), now))
+            .await?;
+        Ok(Invitation::new(secret, self.inner.beacon.me(), expires_at))
+    }
+
+    /// Claims the waiting invitation for one ceremony; a second claim is refused as spent and one
+    /// after expiry as expired. The invitation stays registered while the returned guard lives.
+    pub(crate) fn begin_wait(&self, invitation: &Invitation) -> Result<WaitGuard, PairError> {
+        if invitation.host() != &self.inner.beacon.me() {
+            return Err(PairError::Malformed("the invitation names another machine"));
+        }
+        let now = self.inner.moment.now();
+        let claimed = self
+            .inner
+            .update_invites(now, |invites| invites.claim(Some(invitation.secret())));
+        match claimed {
+            Claimed::Taken { secret, expires_at } => Ok(self.wait_guard(secret, expires_at)),
+            Claimed::Absent => Err(if invitation.is_expired(now) {
+                PairError::InvitationExpired
+            } else {
+                PairError::InvitationSpent
+            }),
+        }
+    }
+
+    /// Registers the joining machine's reply handle for one ceremony; the returned guard keeps it
+    /// registered while the ceremony runs.
+    pub(crate) fn join_invitation(&self, invitation: &Invitation) -> JoinGuard {
+        self.inner.invites().join(invitation.secret());
+        self.inner.bump_handles();
+        JoinGuard {
+            inner: Arc::clone(&self.inner),
+            secret: Secret::new(*invitation.secret()),
+        }
+    }
+
+    /// Whether this machine has already used `invitation` to join a ceremony.
+    pub(crate) fn invitation_spent(&self, invitation: &Invitation) -> bool {
+        let now = self.inner.moment.now();
+        self.inner.update_invites(now, |invites| {
+            invites
+                .spent
+                .contains_key(&Secret::new(*invitation.secret()))
+        })
+    }
+
+    /// Records that a joining ceremony used `invitation`, so re-entering it fails at once.
+    pub(crate) fn note_invitation_used(&self, invitation: &Invitation) {
+        let now = self.inner.moment.now();
+        self.inner.update_invites(now, |invites| {
+            let until = invitation.expires_at().min(now.plus(INVITATION_LIFETIME));
+            if until > now {
+                invites
+                    .spent
+                    .insert(Secret::new(*invitation.secret()), until);
+                while invites.spent.len() > MAX_SPENT_INVITATIONS {
+                    let oldest = invites
+                        .spent
+                        .iter()
+                        .min_by_key(|(_, until)| until.unix_seconds())
+                        .map(|(secret, _)| secret.clone());
+                    match oldest {
+                        Some(secret) => {
+                            invites.spent.remove(&secret);
+                        }
+                        None => break,
+                    }
+                }
+            }
+        });
+    }
+
+    /// Waits until any handle around the given rendezvous step is registered on the live session.
+    pub(crate) async fn wait_registered(
+        &self,
+        handles: impl Fn(u64) -> [Handle; rendezvous::HANDLE_WINDOW] + Send,
+    ) -> Result<(), BeaconError> {
+        self.bounded(async {
+            self.inner
+                .registered_changed
+                .wait_for(|| {
+                    let now = self.inner.moment.now().unix_seconds();
+                    self.inner.is_registered(&handles(now)).then_some(())
+                })
+                .await;
+            Ok(())
+        })
+        .await
+    }
+
+    fn wait_guard(&self, secret: Secret, expires_at: Timestamp) -> WaitGuard {
+        WaitGuard {
+            inner: Arc::clone(&self.inner),
+            secret,
+            expires_at,
+        }
+    }
+
+    /// Claims the machine's waiting invitation for a ceremony that received a simultaneous
+    /// opening, so the losing initiator answers on the invitation the peer joined. There is one
+    /// waiting invitation at a time, so the invitation the peer joined is the one claimed.
+    pub(crate) fn claim_waiting(&self) -> Option<(Invitation, WaitGuard)> {
+        let now = self.inner.moment.now();
+        let claimed = self
+            .inner
+            .update_invites(now, |invites| invites.claim(None));
+        match claimed {
+            Claimed::Taken { secret, expires_at } => {
+                let invitation =
+                    Invitation::new(secret.clone(), self.inner.beacon.me(), expires_at);
+                Some((invitation, self.wait_guard(secret, expires_at)))
+            }
+            Claimed::Absent => None,
+        }
+    }
+
+    /// Drops this machine's waiting invitation once a pairing completes, whether over that
+    /// invitation, another one, or a simultaneous start.
+    pub(crate) fn discard_waiting(&self) {
+        let dropped = self.inner.invites().waiting.take().is_some();
+        if dropped {
+            self.inner.bump_handles();
+        }
+    }
+
+    /// The rendezvous trouble a per-pair registration or ratchet advance last reported.
+    #[must_use]
+    pub(crate) fn peer_trouble(&self, peer: &PeerId) -> Option<Refusal> {
+        self.inner
+            .peer_trouble
+            .lock()
+            .expect("the peer trouble is not poisoned")
+            .get(peer)
+            .cloned()
     }
 
     /// The handle is the ceremony's claim on that peer: dropping the last handle takes the claim
@@ -431,18 +659,21 @@ pub(crate) fn record_key(store: &RecordStore, to: &PeerId) -> Option<PublicKey> 
         .and_then(|record| record.public_key().cloned())
 }
 
-/// Look a peer up on `session` by the handles of its fingerprint, opening the key material the
-/// beacon serves and checking it names the fingerprint that was asked for. The whole walk of
-/// handles shares one [`BEACON_REQUEST_TIMEOUT`], so the beacon stage stays inside the dial budget.
+/// Look a peer up on `session` by the pair's rendezvous handles around `now`, opening the key
+/// material the beacon serves with the matching step's blob key and checking it names the peer's
+/// fingerprint. The whole walk of handles shares one [`BEACON_REQUEST_TIMEOUT`], so the beacon
+/// stage stays inside the dial budget.
 pub(crate) async fn lookup_on(
     session: &Session,
+    store: &RecordStore,
+    me: &Fingerprint,
     id: &PeerId,
     now: u64,
 ) -> Result<Option<Looked>, BeaconError> {
     let looked = timeout(
         &**session.runtime(),
         BEACON_REQUEST_TIMEOUT,
-        lookup_handles(session, id, now),
+        lookup_handles(session, store, me, id, now),
     )
     .await;
     looked.unwrap_or(Err(BeaconError::Unavailable))
@@ -450,14 +681,34 @@ pub(crate) async fn lookup_on(
 
 async fn lookup_handles(
     session: &Session,
+    store: &RecordStore,
+    me: &Fingerprint,
     id: &PeerId,
     now: u64,
 ) -> Result<Option<Looked>, BeaconError> {
-    for handle in handles_for(id, now) {
-        let Some(found) = session.lookup(handle).await? else {
+    let stamp = Timestamp::from_unix_seconds(now);
+    let Some(rendezvous) = store
+        .rendezvous(id, me, stamp)
+        .map_err(BeaconError::Record)?
+    else {
+        return Ok(None);
+    };
+    lookup_through(session, &rendezvous.peer, &rendezvous.keys, id).await
+}
+
+/// Walk `handles` with the blob key each step's registration was sealed under, opening the served
+/// key material and checking it names `expected`.
+async fn lookup_through(
+    session: &Session,
+    handles: &[Handle; rendezvous::HANDLE_WINDOW],
+    keys: &[[u8; rendezvous::SECRET_LEN]; rendezvous::HANDLE_WINDOW],
+    expected: &Fingerprint,
+) -> Result<Option<Looked>, BeaconError> {
+    for (handle, key) in handles.iter().zip(keys) {
+        let Some(found) = session.lookup(*handle).await? else {
             continue;
         };
-        let Some(public_key) = seal::open_public(id, &found.key) else {
+        let Some(public_key) = seal::open_public(key, &found.key, expected) else {
             continue;
         };
         return Ok(Some(Looked {
@@ -466,6 +717,47 @@ async fn lookup_handles(
         }));
     }
     Ok(None)
+}
+
+/// Introduce a payload to a paired peer over `session`, addressing the peer's handles around
+/// `now` and sealing it to `recipient`.
+pub(crate) async fn introduce_pair_on(
+    session: &Session,
+    store: &RecordStore,
+    me: &Fingerprint,
+    to: PeerId,
+    recipient: &PublicKey,
+    payload: &[u8],
+    now: u64,
+) -> Result<(), BeaconError> {
+    let stamp = Timestamp::from_unix_seconds(now);
+    let Some(rendezvous) = store
+        .rendezvous(&to, me, stamp)
+        .map_err(BeaconError::Record)?
+    else {
+        return Err(BeaconError::NoRegistration(to));
+    };
+    session
+        .introduce_sealed_to(to, recipient, payload, &rendezvous.peer)
+        .await
+}
+
+/// Look a waiting machine up by its invitation's rendezvous handles; the served key material is
+/// opened with the invitation secret and checked against the invitation's host fingerprint.
+pub(crate) async fn lookup_invitation_on(
+    session: &Session,
+    invitation: &Invitation,
+    now: u64,
+) -> Result<Option<Looked>, BeaconError> {
+    let key = rendezvous::invitation_key(invitation.secret());
+    let keys = Zeroizing::new([*key; rendezvous::HANDLE_WINDOW]);
+    lookup_through(
+        session,
+        &rendezvous::invitation_handles(invitation.secret(), now),
+        &keys,
+        invitation.host(),
+    )
+    .await
 }
 
 /// What a verified lookup answers: the beacon's observed address and the public key whose digest
@@ -501,8 +793,14 @@ impl fmt::Debug for Flights {
 
 impl Flights {
     /// One wait at a time: the handle files one waker for the flight it will take next.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
     pub async fn next(&self) -> Introduction {
-        std::future::poll_fn(|context| self.inner.poll_next(self, context)).await
+        std::future::poll_fn(|context| {
+            self.inner
+                .poll_next_held(self, context)
+                .map(|held| held.introduction)
+        })
+        .await
     }
 
     /// Like [`Self::next`], but keeps the opening's metadata so an unanswered one can go back to
@@ -548,7 +846,8 @@ impl TakenOpening {
     }
 
     /// Stops the drop from returning the opening to the mail: the answer flight was sent, or the
-    /// opening was refused as stale, malformed, misaddressed or for a closed peer.
+    /// opening was refused as stale, malformed, misaddressed, for a closed peer, for another
+    /// invitation, or for a sender without a reply handle registered for this invitation.
     pub(crate) fn disarm(&mut self) {
         self.held = None;
     }
@@ -578,6 +877,157 @@ struct Inner {
     next_id: AtomicU64,
     push_rate: Mutex<PushRate>,
     read_rate: Mutex<Bucket>,
+    invites: Mutex<Invites>,
+    /// Opened when the handle set changes so the keep loop registers it promptly.
+    handles_changed: Gate,
+    registered_changed: Gate,
+    peer_trouble: Mutex<BTreeMap<PeerId, Refusal>>,
+}
+
+/// The invitations held in memory only: the machine's one waiting invitation, the invitations
+/// waiting ceremonies have claimed, the reply handles joining ceremonies are using and the
+/// invitations this machine has already used to join.
+#[derive(Default)]
+struct Invites {
+    waiting: Option<WaitingInvite>,
+    /// Invitations a waiting ceremony has claimed; their handles stay registered until it ends.
+    claimed: BTreeSet<Secret>,
+    /// Joining ceremonies per invitation secret; the count keeps one ceremony's guard from
+    /// unregistering a handle another ceremony still uses.
+    joining: BTreeMap<Secret, usize>,
+    /// Invitations this machine has used to join, with the moment each stops mattering.
+    spent: BTreeMap<Secret, Timestamp>,
+}
+
+/// What claiming a waiting invitation answered.
+enum Claimed {
+    Taken {
+        secret: Secret,
+        expires_at: Timestamp,
+    },
+    Absent,
+}
+
+impl Invites {
+    /// Clears an expired waiting invitation and expired spent entries; answers whether a waiting
+    /// invitation was dropped, so its registered handle can be retired.
+    fn prune(&mut self, now: Timestamp) -> bool {
+        let dropped = self
+            .waiting
+            .as_ref()
+            .is_some_and(|entry| invitation_expired(entry.expires_at, now));
+        if dropped {
+            self.waiting = None;
+        }
+        self.spent.retain(|_, until| now < *until);
+        dropped
+    }
+
+    /// Takes the waiting invitation matching `secret` (or the current waiting one when `None`)
+    /// and marks it claimed; callers prune first, so an expired invitation is never taken.
+    fn claim(&mut self, secret: Option<&[u8; rendezvous::SECRET_LEN]>) -> Claimed {
+        let Some(entry) = self.waiting.take() else {
+            return Claimed::Absent;
+        };
+        if secret.is_some_and(|secret| entry.secret.as_bytes() != secret) {
+            self.waiting = Some(entry);
+            return Claimed::Absent;
+        }
+        self.claimed.insert(entry.secret.clone());
+        Claimed::Taken {
+            secret: entry.secret,
+            expires_at: entry.expires_at,
+        }
+    }
+
+    fn join(&mut self, secret: &[u8; rendezvous::SECRET_LEN]) {
+        *self.joining.entry(Secret::new(*secret)).or_insert(0) += 1;
+    }
+
+    fn forget_joining(&mut self, secret: &Secret) -> bool {
+        match self.joining.get_mut(secret) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            Some(_) => {
+                self.joining.remove(secret);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+struct WaitingInvite {
+    secret: Secret,
+    expires_at: Timestamp,
+}
+
+/// One handle to register and the blob key its key material is sealed under.
+struct RegistrationEntry {
+    handle: Handle,
+    key: [u8; rendezvous::SECRET_LEN],
+    peer: Option<PeerId>,
+}
+
+impl Drop for RegistrationEntry {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+/// What one registration round answered: the shortest lifetime the beacon granted, whether any
+/// entry failed (retried on the next round), the longest wait a slow refusal asked for, and
+/// whether the machine's entries are on the beacon.
+struct RegistrationRound {
+    lifetime: Option<Duration>,
+    failed: bool,
+    retry_after: Option<Duration>,
+    stored: bool,
+}
+
+/// The longer wait a round's failures must respect when one is refused `Slow`.
+fn slow_retry(error: &BeaconError, current: Option<Duration>) -> Option<Duration> {
+    match error {
+        BeaconError::Refused(BeaconRefusal::Slow { retry_after }) => {
+            Some(current.map_or(*retry_after, |wait| wait.max(*retry_after)))
+        }
+        _ => current,
+    }
+}
+
+/// One waiting ceremony's claim on its invitation: the invitation stays registered while the
+/// ceremony runs and is discarded when the guard drops.
+pub(crate) struct WaitGuard {
+    inner: Arc<Inner>,
+    secret: Secret,
+    expires_at: Timestamp,
+}
+
+impl WaitGuard {
+    /// The moment this machine set for the invitation, not the text the caller supplied.
+    pub(crate) const fn expires_at(&self) -> Timestamp {
+        self.expires_at
+    }
+}
+
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        self.inner.release_claim(&self.secret);
+    }
+}
+
+/// One joining ceremony's claim on its reply handle: it stays registered while the ceremony runs.
+pub(crate) struct JoinGuard {
+    inner: Arc<Inner>,
+    secret: Secret,
+}
+
+impl Drop for JoinGuard {
+    fn drop(&mut self) {
+        self.inner.release_join(&self.secret);
+    }
 }
 
 /// A start, a renewal, a stop and a halt each move the attempt in one step, so a task's token names
@@ -587,6 +1037,8 @@ struct Attempt {
     token: u64,
     state: Status,
     live: Option<Session>,
+    /// The handles successfully registered on the live session.
+    registered: HashSet<Handle>,
     /// `None` while there is no registration, and dropped with the session it was observed on.
     observed: Option<SocketAddr>,
 }
@@ -598,6 +1050,7 @@ impl Attempt {
             token,
             state,
             live: None,
+            registered: HashSet::new(),
             observed: None,
         }
     }
@@ -608,6 +1061,7 @@ impl Attempt {
         if let Some(session) = self.live.take() {
             session.close(why);
         }
+        self.registered.clear();
         self.observed = None;
     }
 }
@@ -820,6 +1274,217 @@ impl Inner {
         self.mail.lock().expect("the beacon's mail is not poisoned")
     }
 
+    fn invites(&self) -> MutexGuard<'_, Invites> {
+        self.invites
+            .lock()
+            .expect("the invitations are not poisoned")
+    }
+
+    fn bump_handles(&self) {
+        self.handles_changed.open();
+    }
+
+    /// Runs `work` over the invitation registry after pruning expired entries, retiring the
+    /// waiting handle when pruning dropped one.
+    fn update_invites<T>(&self, now: Timestamp, work: impl FnOnce(&mut Invites) -> T) -> T {
+        let (value, dropped) = {
+            let mut invites = self.invites();
+            let dropped = invites.prune(now);
+            (work(&mut invites), dropped)
+        };
+        if dropped {
+            self.bump_handles();
+        }
+        value
+    }
+
+    fn release_claim(&self, secret: &Secret) {
+        if self.invites().claimed.remove(secret) {
+            self.bump_handles();
+        }
+    }
+
+    fn release_join(&self, secret: &Secret) {
+        if self.invites().forget_joining(secret) {
+            self.bump_handles();
+        }
+    }
+
+    /// The handles to register now: for each pair its current peer and tunnel handle, and the
+    /// handles of the invitations held in memory. Every round asks the store for each paired
+    /// peer's rendezvous state; a rendezvous call rereads that peer's record under the record-map
+    /// write lock so a removed or re-paired record is seen at once, which costs one record read
+    /// per paired peer per round (catch-up can read again). A pair whose rendezvous state cannot
+    /// be read is reported in the trouble map instead of failing the others.
+    fn registration_entries(
+        &self,
+        now: Timestamp,
+    ) -> (Vec<RegistrationEntry>, BTreeMap<PeerId, Refusal>) {
+        let me = self.beacon.me();
+        let mut entries = Vec::new();
+        let mut trouble = BTreeMap::new();
+        for peer in self.store.paired_ids() {
+            match self.store.rendezvous(&peer, &me, now) {
+                Ok(Some(rendezvous)) => {
+                    entries.push(RegistrationEntry {
+                        handle: rendezvous.own[0],
+                        key: rendezvous.keys[0],
+                        peer: Some(peer),
+                    });
+                    entries.push(RegistrationEntry {
+                        handle: rendezvous.own_tunnel[0],
+                        key: rendezvous.keys[0],
+                        peer: Some(peer),
+                    });
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    trouble.insert(peer, Refusal::from(error));
+                }
+            }
+        }
+        let unix = now.unix_seconds();
+        entries.extend(self.update_invites(now, |invites| {
+            let waiting = invites
+                .waiting
+                .as_ref()
+                .map(|entry| entry.secret.as_bytes());
+            let claimed: Vec<_> = invites.claimed.iter().map(Secret::as_bytes).collect();
+            let joining: Vec<_> = invites.joining.keys().map(Secret::as_bytes).collect();
+            let mut entries = Vec::new();
+            for secret in waiting.into_iter().chain(claimed) {
+                entries.push(RegistrationEntry {
+                    handle: rendezvous::invitation_handles(secret, unix)[0],
+                    key: *rendezvous::invitation_key(secret),
+                    peer: None,
+                });
+            }
+            for secret in joining {
+                entries.push(RegistrationEntry {
+                    handle: rendezvous::invitation_reply_handles(secret, &me, unix)[0],
+                    key: *rendezvous::invitation_key(secret),
+                    peer: None,
+                });
+            }
+            entries
+        }));
+        (entries, trouble)
+    }
+
+    /// Registers the handle set on `session`: every current handle for a refresh, or only the ones
+    /// this session has not stored yet after a change. Registrations run concurrently, but a beacon
+    /// connection admits 16 bidirectional streams at a time, so a full refresh of many pairs goes
+    /// in successive waves (about eight pairs' two handles per wave) and the rest wait for stream
+    /// credit rather than failing; one pair's failure is kept for that pair and does not stop the
+    /// others. A closed session is the caller's failed dial.
+    async fn register_handles(
+        &self,
+        session: &Session,
+        token: u64,
+        now: Timestamp,
+        refresh: bool,
+    ) -> Result<RegistrationRound, BeaconError> {
+        let (entries, rendezvous_trouble) = self.registration_entries(now);
+        let current: HashSet<Handle> = entries.iter().map(|entry| entry.handle).collect();
+        let already: HashSet<Handle> = if refresh {
+            HashSet::new()
+        } else {
+            let held = self.attempt();
+            let Some(attempt) = held.as_ref().filter(|attempt| attempt.token == token) else {
+                return Ok(RegistrationRound {
+                    lifetime: None,
+                    failed: false,
+                    retry_after: None,
+                    stored: false,
+                });
+            };
+            attempt.registered.clone()
+        };
+        let selected: Vec<&RegistrationEntry> = entries
+            .iter()
+            .filter(|entry| !already.contains(&entry.handle))
+            .collect();
+        let attempts: Vec<_> = selected
+            .iter()
+            .map(|entry| Box::pin(session.register(entry.handle, &entry.key)))
+            .collect();
+        let outcomes = traverse::join_all(attempts).await;
+        let mut lifetime: Option<Duration> = None;
+        let mut retry_after: Option<Duration> = None;
+        let mut successes: Vec<(Handle, Option<PeerId>)> = Vec::new();
+        let mut failures: Vec<(Handle, Option<PeerId>, BeaconError)> = Vec::new();
+        for (entry, outcome) in selected.iter().zip(outcomes) {
+            match outcome {
+                Ok(answered) => {
+                    lifetime = Some(lifetime.map_or(answered, |current| current.min(answered)));
+                    successes.push((entry.handle, entry.peer));
+                }
+                Err(error) => {
+                    if session.is_closed() {
+                        return Err(error);
+                    }
+                    retry_after = slow_retry(&error, retry_after);
+                    failures.push((entry.handle, entry.peer, error));
+                }
+            }
+        }
+        let (updated, stored_nothing) = {
+            let mut held = self.attempt();
+            match held.as_mut().filter(|attempt| attempt.token == token) {
+                Some(attempt) => {
+                    attempt.registered.retain(|handle| current.contains(handle));
+                    for (handle, _) in &successes {
+                        attempt.registered.insert(*handle);
+                    }
+                    for (handle, _, _) in &failures {
+                        attempt.registered.remove(handle);
+                    }
+                    (true, attempt.registered.is_empty())
+                }
+                None => (false, true),
+            }
+        };
+        let stored = updated && (entries.is_empty() || !stored_nothing);
+        let failed = !failures.is_empty();
+        {
+            let mut trouble = self
+                .peer_trouble
+                .lock()
+                .expect("the peer trouble is not poisoned");
+            trouble.retain(|peer, _| {
+                entries
+                    .iter()
+                    .any(|entry| entry.peer.as_ref() == Some(peer))
+                    || rendezvous_trouble.contains_key(peer)
+            });
+            for entry in &entries {
+                if let Some(peer) = entry.peer {
+                    trouble.remove(&peer);
+                }
+            }
+            for (peer, refusal) in rendezvous_trouble {
+                trouble.insert(peer, refusal);
+            }
+            for (_, peer, error) in failures {
+                if let Some(peer) = peer {
+                    trouble.insert(peer, Refusal::from(error));
+                }
+            }
+        }
+        if updated {
+            self.registered_changed.open();
+        }
+        // A failed invitation or reply handle fails the round, not the session: the round is
+        // retried at MIN_REFRESH (or the wait a slow refusal asked for, whichever is longer) while
+        // the session and its pair registrations stay.
+        Ok(RegistrationRound {
+            lifetime,
+            failed,
+            retry_after,
+            stored,
+        })
+    }
+
     fn coord(&self) -> MutexGuard<'_, HashMap<PeerId, Coordinated>> {
         self.coord
             .lock()
@@ -883,6 +1548,7 @@ impl Inner {
         }
         drop(held);
         self.changed.open();
+        self.registered_changed.open();
         run
     }
 
@@ -898,6 +1564,7 @@ impl Inner {
         }
         drop(held);
         self.changed.open();
+        self.registered_changed.open();
     }
 
     fn halt(&self) {
@@ -907,6 +1574,7 @@ impl Inner {
         }
         drop(held);
         self.changed.open();
+        self.registered_changed.open();
     }
 
     /// The move is what makes the change total: a dial or a registration in flight for the attempt
@@ -922,6 +1590,7 @@ impl Inner {
         attempt.close(b"this machine's network changed");
         drop(held);
         self.changed.open();
+        self.registered_changed.open();
     }
 
     fn next_id(&self) -> u64 {
@@ -954,6 +1623,21 @@ impl Inner {
             .filter(|session| !session.is_closed())
     }
 
+    /// Whether any handle of `window` was successfully registered on the live session. A closed
+    /// session or a superseded attempt registers nothing.
+    fn is_registered(&self, window: &[Handle; rendezvous::HANDLE_WINDOW]) -> bool {
+        let held = self.attempt();
+        let Some(attempt) = held.as_ref() else {
+            return false;
+        };
+        if attempt.live.as_ref().is_none_or(Session::is_closed) {
+            return false;
+        }
+        window
+            .iter()
+            .any(|handle| attempt.registered.contains(handle))
+    }
+
     /// Registering on a session any other attempt dialled would keep the machine findable on a
     /// connection it never chose.
     fn install(&self, token: u64, session: Session) -> bool {
@@ -963,9 +1647,11 @@ impl Inner {
             return false;
         };
         attempt.live = Some(session);
+        attempt.registered.clear();
         attempt.observed = None;
         drop(held);
         self.changed.open();
+        self.registered_changed.open();
         true
     }
 
@@ -973,7 +1659,9 @@ impl Inner {
     /// machine's registration, so a peer would be told it is reachable on a connection nobody
     /// reads. `why` travels to the beacon as the close's reason.
     fn close(&self, token: u64, why: &'static [u8]) {
-        self.with_attempt(token, |attempt| attempt.close(why));
+        if self.with_attempt(token, |attempt| attempt.close(why)) {
+            self.registered_changed.open();
+        }
     }
 
     /// Kept only for the current attempt: an address observed on a superseded session may be the
@@ -1086,11 +1774,6 @@ impl Inner {
         }
     }
 
-    fn poll_next(&self, flights: &Flights, context: &mut Context<'_>) -> Poll<Introduction> {
-        self.poll_next_held(flights, context)
-            .map(|held| held.introduction)
-    }
-
     fn poll_next_held(&self, flights: &Flights, context: &mut Context<'_>) -> Poll<Held> {
         let now = self.runtime().now();
         let mut mail = self.mail();
@@ -1147,6 +1830,11 @@ impl Inner {
 
 async fn keep(inner: Arc<Inner>, run: u64) {
     let mut dials = 0u32;
+    let mut lifetime = MAX_REGISTRATION_LIFETIME;
+    // A fresh session registers every handle; a change registers only the new ones; the refresh
+    // timer renews them all before the beacon's TTL. An incremental round keeps the refresh
+    // deadline instead of pushing it out.
+    let mut refresh_at: Option<Instant> = None;
     loop {
         // The attempt this round belongs to: a renewal landing while a dial is in flight moves it.
         let Some(token) = inner.token(run) else {
@@ -1170,52 +1858,78 @@ async fn keep(inner: Arc<Inner>, run: u64) {
                 }
                 continue;
             }
+            refresh_at = None;
             session
         };
-        let handle = handle_of(&inner.beacon.me(), inner.moment.now().unix_seconds());
-        match session.register(handle).await {
-            Ok(lifetime) => {
+        let seen = inner.handles_changed.generation();
+        let now = inner.moment.now();
+        let refresh = refresh_at.is_none();
+        match inner.register_handles(&session, token, now, refresh).await {
+            Ok(round) => {
+                if let Some(answered) = round.lifetime {
+                    lifetime = lifetime.min(answered);
+                }
                 let lifetime = lifetime.min(MAX_REGISTRATION_LIFETIME);
                 // An attempt superseded during the round-trip wins.
-                if !inner.set(token, Status::Registered) {
+                if round.stored {
+                    if !inner.set(token, Status::Registered) {
+                        continue;
+                    }
+                    if let Ok(address) = session.observed_address().await {
+                        inner.set_observed(token, address);
+                    }
+                } else if inner.moved(token) {
                     continue;
                 }
-                let refreshed_at = inner.runtime().now();
-                if let Ok(address) = session.observed_address().await {
-                    inner.set_observed(token, address);
+                let finished_at = inner.runtime().now();
+                if refresh {
+                    refresh_at = Some(finished_at + (lifetime / 3).max(MIN_REFRESH));
                 }
+                let refresh_due = refresh_at.expect("a full refresh sets its deadline");
+                // A slow refusal's wait is honored in full, even past the refresh deadline: that
+                // round is retried once the beacon allows it, then refreshes all handles.
+                let next_due = if round.failed {
+                    match round.retry_after {
+                        Some(wait) => finished_at + wait.max(MIN_REFRESH),
+                        None => (finished_at + MIN_REFRESH).min(refresh_due),
+                    }
+                } else {
+                    refresh_due
+                };
                 // A session that closes before its next refresh is due is a failed presence
                 // attempt: it advances the backoff, so a beacon that accepts a registration and
                 // closes at once cannot drive a loop. A deliberate renew or stop moves the token,
                 // and that close is not a failure.
-                let refresh = (lifetime / 3).max(MIN_REFRESH);
-                let closed = timeout(&*inner.runtime(), refresh, session.closed())
-                    .await
-                    .is_some();
-                if closed {
-                    if inner.moved(token) {
-                        continue;
+                let wait = next_due.saturating_duration_since(finished_at);
+                let runtime = inner.runtime();
+                let closed = timeout(&*runtime, wait, session.closed());
+                let changed = inner.handles_changed.wait_past(seen);
+                match traverse::race2(closed, changed).await {
+                    traverse::Either::Second(()) => {}
+                    traverse::Either::First(Some(())) => {
+                        if inner.moved(token) {
+                            continue;
+                        }
+                        inner.close(token, b"the beacon closed the session before its refresh");
+                        let error = BeaconError::Transport(
+                            "the beacon closed the session before its next refresh was due"
+                                .to_owned(),
+                        );
+                        inner.failed_dial(&mut dials, &error, token).await;
                     }
-                    inner.close(token, b"the beacon closed the session before its refresh");
-                    let error = BeaconError::Transport(
-                        "the beacon closed the session before its next refresh was due".to_owned(),
-                    );
-                    inner.failed_dial(&mut dials, &error, token).await;
-                    continue;
-                }
-                dials = 0;
-                let spent = inner
-                    .runtime()
-                    .now()
-                    .saturating_duration_since(refreshed_at);
-                if spent < MIN_REFRESH {
-                    sleep(&*inner.runtime(), MIN_REFRESH.saturating_sub(spent)).await;
+                    traverse::Either::First(None) => {
+                        if inner.runtime().now() >= refresh_due {
+                            refresh_at = None;
+                            dials = 0;
+                        }
+                    }
                 }
             }
             Err(error) => {
                 // The session is what failed, not the beacon's memory of it; the current attempt
                 // owns the live one.
                 inner.close(token, b"this machine's registration failed on this session");
+                refresh_at = None;
                 inner.failed_dial(&mut dials, &error, token).await;
             }
         }

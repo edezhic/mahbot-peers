@@ -560,25 +560,32 @@ impl From<crate::peer::connect::RecordFault> for Refusal {
     }
 }
 
+impl From<&crate::peer::record::RecordError> for Refusal {
+    fn from(error: &crate::peer::record::RecordError) -> Self {
+        Self::from(&crate::peer::record::RecordTrouble::of(error))
+    }
+}
+
 impl From<crate::peer::record::RecordError> for Refusal {
     fn from(error: crate::peer::record::RecordError) -> Self {
-        use crate::peer::record::RecordError;
-        let retry = error.retry();
-        match &error {
-            RecordError::TrustWithdrawn { .. } => return Self::TrustWithdrawn,
-            RecordError::Unpaired { .. } => return Self::NotPaired,
-            RecordError::Insecure { .. }
-            | RecordError::Malformed { .. }
-            | RecordError::Unreadable { .. }
-                if retry == Retry::Never =>
-            {
-                return Self::RecordUnusable {
-                    detail: error.to_string(),
-                };
+        Self::from(&error)
+    }
+}
+
+/// A record fault becomes the refusal its classification names.
+impl From<&crate::peer::record::RecordTrouble> for Refusal {
+    fn from(trouble: &crate::peer::record::RecordTrouble) -> Self {
+        use crate::peer::record::RecordTroubleKind;
+        match trouble.kind {
+            RecordTroubleKind::TrustWithdrawn => Self::TrustWithdrawn,
+            RecordTroubleKind::NotPaired => Self::NotPaired,
+            RecordTroubleKind::Unusable => Self::RecordUnusable {
+                detail: trouble.detail.clone(),
+            },
+            RecordTroubleKind::Other => {
+                split(trouble.retry, trouble.person_can_help, &trouble.detail)
             }
-            _ => {}
         }
-        split(retry, error.person_can_help(), &error)
     }
 }
 
@@ -615,6 +622,7 @@ impl From<crate::beacon::BeaconError> for Refusal {
                 detail: error.to_string(),
                 retry: Retry::Now,
             },
+            BeaconError::Record(error) => Self::from(error),
             BeaconError::NoRegistration(_)
             | BeaconError::NotDelivered(_)
             | BeaconError::UnknownPeer(_) => Self::Momentary {

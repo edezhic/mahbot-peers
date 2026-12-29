@@ -219,14 +219,17 @@ pub(crate) fn an_unreadable_record_keeps_a_stop() -> Result<(), String> {
         let right_runner = Runner::bare(&sim, Some(&beacon), &right, Some(binding(RIGHT_LABEL)?))?;
         left_runner.run();
         right_runner.run();
+        let invitation = within(&sim, SEAM_BUDGET, right_runner.machine.invitation())
+            .await?
+            .map_err(|error| error.to_string())?;
         let (paired, answered) = within(&sim, SEAM_BUDGET, async {
             tokio::join!(
                 left_runner
                     .machine
-                    .pair(Opening::Initiate(right.fingerprint()), Shown::accepting()),
+                    .pair(Opening::Initiate(invitation.clone()), Shown::accepting()),
                 right_runner
                     .machine
-                    .pair(Opening::Respond, Shown::accepting()),
+                    .pair(Opening::Respond(invitation), Shown::accepting()),
             )
         })
         .await?;

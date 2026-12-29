@@ -103,6 +103,11 @@ pub const UNIX_WITNESSES: &[Witness] = &[
         peer::peer_record_creates_a_private_directory
     ),
     witness!(
+        "a_deferred_ratchet_write_keeps_the_advanced_handles",
+        ["library.peer.rendezvous.deferred_write"],
+        peer::a_deferred_ratchet_write_keeps_the_advanced_handles
+    ),
+    witness!(
         "peer_record_refuses_a_symlinked_directory",
         ["library.peer.record.symlinked_directory"],
         peer::peer_record_refuses_a_symlinked_directory
@@ -570,7 +575,10 @@ const WITNESSES: &[Witness] = &[
     ),
     witness!(
         "lookup_meets_a_clock_one_epoch_apart",
-        ["library.beacon.lookup_skew"],
+        [
+            "library.beacon.lookup_skew",
+            "library.peer.rendezvous.neighbouring_epochs"
+        ],
         privacy::lookup_meets_a_clock_one_epoch_apart
     ),
     witness!(
@@ -1882,5 +1890,122 @@ const WITNESSES: &[Witness] = &[
         "a_failing_folder_is_a_store_failure",
         ["library.peer.folder.failed_store_failure"],
         folders::a_failing_folder_is_a_store_failure
+    ),
+    witness!(
+        "handles_follow_secret_and_step",
+        [
+            "library.beacon.handle_derivation",
+            "library.beacon.handle_domains",
+            "library.beacon.invitation_handle"
+        ],
+        privacy::handles_follow_secret_and_step
+    ),
+    witness!(
+        "a_leaked_fingerprint_yields_no_handle",
+        ["library.beacon.fingerprint_yields_no_handle"],
+        privacy::a_leaked_fingerprint_yields_no_handle
+    ),
+    witness!(
+        "the_ratchet_never_rewinds_and_keeps_the_window",
+        [
+            "library.peer.rendezvous.ratchet",
+            "library.peer.rendezvous.high_water",
+            "library.peer.rendezvous.window"
+        ],
+        peer::the_ratchet_never_rewinds_and_keeps_the_window
+    ),
+    witness!(
+        "a_removed_pair_record_has_no_rendezvous",
+        ["library.peer.rendezvous.removed_record"],
+        peer::a_removed_pair_record_has_no_rendezvous
+    ),
+    witness!(
+        "an_invitation_is_one_time_and_expires",
+        [
+            "library.peer.pairing.invitation_one_time",
+            "library.peer.pairing.invitation_expiry"
+        ],
+        peer::an_invitation_is_one_time_and_expires
+    ),
+    witness!(
+        "a_pairing_by_invitation_shares_the_record_secret",
+        [
+            "library.peer.pairing.invitation",
+            "library.peer.pairing.record_secret"
+        ],
+        peer::a_pairing_by_invitation_shares_the_record_secret
+    ),
+    witness!(
+        "an_invitation_keeps_an_opening_that_came_before_respond",
+        ["library.peer.pairing.invitation_opening_kept"],
+        peer::an_invitation_keeps_an_opening_that_came_before_respond
+    ),
+    witness!(
+        "presence_registers_per_pair_handles_and_nothing_when_idle",
+        [
+            "library.peer.presence.per_pair_handles",
+            "library.peer.presence.idle_registers_nothing"
+        ],
+        peer::presence_registers_per_pair_handles_and_nothing_when_idle
+    ),
+    witness!(
+        "beacon_handle_limit_is_derived_from_the_share",
+        ["library.beacon.handle_cap_share"],
+        beacon::beacon_handle_limit_is_derived_from_the_share
+    ),
+    witness!(
+        "a_simultaneous_start_lets_the_smaller_fingerprint_win",
+        ["library.peer.pairing.simultaneous_start"],
+        peer::a_simultaneous_start_lets_the_smaller_fingerprint_win
+    ),
+    witness!(
+        "a_machine_shows_one_invitation_and_simultaneous_starts_use_it",
+        ["library.peer.pairing.single_waiting_invitation"],
+        peer::a_machine_shows_one_invitation_and_simultaneous_starts_use_it
+    ),
+    witness!(
+        "a_used_invitation_is_refused_at_once_by_its_joiner",
+        ["library.peer.pairing.invitation_joiner_spent"],
+        peer::a_used_invitation_is_refused_at_once_by_its_joiner
+    ),
+    witness!(
+        "a_paired_joiner_without_invitation_registration_is_not_spent",
+        ["library.peer.pairing.invitation_paired_joiner_no_registration"],
+        peer::a_paired_joiner_without_invitation_registration_is_not_spent
+    ),
+    witness!(
+        "an_expired_invitation_is_refused_at_once_by_its_joiner",
+        ["library.peer.pairing.invitation_expiry_immediate"],
+        peer::an_expired_invitation_is_refused_at_once_by_its_joiner
+    ),
+    witness!(
+        "a_fresh_invitation_ignores_a_previous_invitations_opening",
+        ["library.peer.pairing.invitation_leftover_opening"],
+        peer::a_fresh_invitation_ignores_a_previous_invitations_opening
+    ),
+    witness!(
+        "an_unanswerable_simultaneous_opening_is_restored",
+        ["library.peer.pairing.opening_restored"],
+        peer::an_unanswerable_simultaneous_opening_is_restored
+    ),
+    witness!(
+        "a_paired_record_without_its_rendezvous_is_refused",
+        ["library.peer.record.rendezvous_required"],
+        peer::a_paired_record_without_its_rendezvous_is_refused
+    ),
+    witness!(
+        "a_closed_session_escalates_the_presence_backoff",
+        ["library.peer.presence.closed_session_backoff"],
+        beacon::a_closed_session_escalates_the_presence_backoff
+    ),
+    witness!(
+        "a_failed_pair_handle_is_trouble_and_is_retried",
+        ["library.peer.presence.pair_handle_trouble"],
+        beacon::a_failed_pair_handle_is_trouble_and_is_retried
+    ),
+    witness!(
+        "an_invitation_registration_failure_is_retried_or_refused",
+        ["library.peer.presence.invitation_registration_failure"],
+        beacon::an_invitation_registration_failure_is_retried_or_refused
     ),
 ];

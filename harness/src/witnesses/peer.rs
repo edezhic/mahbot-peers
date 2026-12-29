@@ -5,20 +5,30 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mahbot_peers::identity::PeerId;
-use mahbot_peers::internals::beacon::handles_for;
-use mahbot_peers::internals::peer::pair::{
-    self, Ceremony, Opening, Outcome, PAIR_CLOCK_SKEW, PAIR_OPENING_WAIT, PAIR_OPENING_WINDOW,
-    PairError,
+use mahbot_beacon::core::REGISTRATION_TTL;
+use mahbot_peers::internals::beacon::{
+    HANDLE_EPOCH_SECS, Session, peer_handle, sleep, tunnel_handle,
 };
-use mahbot_peers::internals::peer::presence::{coordination_generation, route as route_push};
+use mahbot_peers::internals::identity::blob_key;
+use mahbot_peers::internals::peer::pair::{
+    self, Ceremony, Invitation, Opening, Outcome, PAIR_CLOCK_SKEW, PAIR_OPENING_WAIT,
+    PAIR_OPENING_WINDOW, PairError,
+};
+use mahbot_peers::internals::peer::presence::{
+    coordination_generation, invitation as make_invitation, invitation_expiry, invitation_secret,
+    route as route_push,
+};
+use mahbot_peers::internals::peer::rendezvous::{
+    RATCHET_BYTES, SECRET_LEN, invitation_key, invitation_reply_handles, next_secret,
+};
 use mahbot_peers::internals::peer::{
     COMPARISON_SYMBOLS, Confirmation, ConnectFailure, Label, Limits, LimitsError, MAX_PUSH_SENDERS,
     MAX_RIGHT_NAME_BYTES, MAX_STRANGER_HELD, NotTrustedCause, PROTOCOL_VERSION, Pair, Person,
-    Presence, RecordError, RecordMalformed, RecordStore, Recovery, Retry, SENDER_PUSH_BURST,
-    STRANGER_PUSH_BURST, StopCause, Timestamp, coordination_payload, held_candidates,
+    Presence, RecordError, RecordMalformed, RecordStore, Recovery, Registration, Retry,
+    SENDER_PUSH_BURST, STRANGER_PUSH_BURST, StopCause, Timestamp, coordination_payload,
+    held_candidates,
 };
-use mahbot_peers::peer::Refusal;
+use mahbot_peers::peer::{INVITATION_LIFETIME, Refusal};
 
 use crate::beacon::TestBeacon;
 use crate::clock::{MockClock, block_on};
@@ -32,8 +42,8 @@ use crate::sim::{Sim, poll_until, within, within_by};
 use super::connection::Managed;
 use super::rights::person;
 use super::support::{
-    BUDGET, StrErr, field, io_error, keep_findable, moment_now, pair_both, record_pair,
-    recorded_pair, send_via_beacon, signed_introduction, snapshot, world,
+    BUDGET, StrErr, field, io_error, keep_findable, moment_now, open_session, pair_both,
+    pair_secret, record_pair, recorded_pair, send_via_beacon, signed_introduction, snapshot, world,
 };
 
 pub(super) use crate::messages::NOW;
@@ -146,8 +156,6 @@ pub(super) struct Pairing<'a> {
     pub right: &'a Machine,
     pub left_presence: &'a Presence,
     pub right_presence: &'a Presence,
-    pub left_opens: Opening,
-    pub right_opens: Opening,
     pub left_person: Shown,
     pub right_person: Shown,
 }
@@ -165,8 +173,6 @@ impl<'a> Pairing<'a> {
             right,
             left_presence,
             right_presence,
-            left_opens: Opening::Initiate(right.fingerprint()),
-            right_opens: Opening::Respond,
             left_person: Shown::accepting(),
             right_person: Shown::accepting(),
         }
@@ -182,20 +188,19 @@ pub(super) async fn pair_together(
         right,
         left_presence,
         right_presence,
-        left_opens,
-        right_opens,
         left_person,
         right_person,
     } = pairing;
     let left_store = left.records();
     let right_store = right.records();
-    let (left_outcome, right_outcome) = within(sim, PAIRING_BUDGET, async {
+    let paired = within(sim, PAIRING_BUDGET, async {
+        let invitation = make_invitation(right_presence).await?;
         let moment = FixedMoment(NOW);
-        tokio::join!(
+        let outcomes = tokio::join!(
             pair::run(
                 left_presence,
                 &left.identity,
-                left_opens,
+                Opening::Initiate(invitation.clone()),
                 &left_store,
                 &moment,
                 left_person,
@@ -203,14 +208,16 @@ pub(super) async fn pair_together(
             pair::run(
                 right_presence,
                 &right.identity,
-                right_opens,
+                Opening::Respond(invitation),
                 &right_store,
                 &moment,
                 right_person,
             ),
-        )
+        );
+        Ok::<_, PairError>(outcomes)
     })
     .await?;
+    let (left_outcome, right_outcome) = paired.str_err()?;
     Ok((left_outcome.str_err(), right_outcome.str_err()))
 }
 
@@ -269,24 +276,61 @@ pub(super) fn initiate_opening(
     .map(|(_, opening)| opening)
 }
 
+/// Registers `joiner`'s reply handle for `invitation` on a raw session, as its presence would, so
+/// the waiter's opening probe accepts an opening the joiner would send.
+async fn register_reply(
+    sim: &Sim,
+    session: &Session,
+    invitation: &Invitation,
+    joiner: &Machine,
+) -> Result<(), String> {
+    let secret = invitation_secret(invitation);
+    let reply = invitation_reply_handles(&secret, &joiner.fingerprint(), NOW.unix_seconds())[0];
+    let key = invitation_key(&secret);
+    let _ = within(sim, BUDGET, session.register(reply, &key))
+        .await?
+        .str_err()?;
+    Ok(())
+}
+
 pub(super) fn paired(outcome: &Result<Outcome, String>) -> bool {
     matches!(outcome, Ok(Outcome::Paired { .. }))
 }
 
-fn held(beacon: &TestBeacon, expected: &[(PeerId, SocketAddr)], now: u64) -> Result<(), String> {
+fn held(beacon: &TestBeacon, pairs: &[(&Machine, &Machine)], now: u64) -> Result<(), String> {
     let registrations = snapshot(beacon);
-    for (peer, address) in expected {
-        let handles = handles_for(peer, now);
-        match registrations.iter().find(|(id, _)| handles.contains(id)) {
-            Some((_, found)) if found == address => {}
-            Some((_, found)) => {
-                return Err(format!(
-                    "the beacon holds {} at {found}, not at {address}",
-                    peer
-                ));
-            }
-            None => {
-                return Err(format!("the beacon holds no registration for {}", peer));
+    for (me, peer) in pairs {
+        let rendezvous = me
+            .records()
+            .rendezvous(
+                &peer.fingerprint(),
+                &me.fingerprint(),
+                Timestamp::from_unix_seconds(now),
+            )
+            .str_err()?
+            .ok_or_else(|| {
+                format!(
+                    "{} holds no record for {}",
+                    me.fingerprint(),
+                    peer.fingerprint()
+                )
+            })?;
+        for handle in [rendezvous.own[0], rendezvous.own_tunnel[0]] {
+            match registrations.iter().find(|(id, _)| *id == handle) {
+                Some((_, found)) if *found == me.addr() => {}
+                Some((_, found)) => {
+                    return Err(format!(
+                        "the beacon holds {} at {found}, not at {}",
+                        me.fingerprint(),
+                        me.addr()
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "the beacon holds no registration for {}",
+                        me.fingerprint()
+                    ));
+                }
             }
         }
     }
@@ -304,11 +348,6 @@ pub(super) async fn pair_with_delay(
     let right = sim.machine().map_err(io_error)?;
     let left_presence = keep_findable(sim, beacon, &left).await?;
     let right_presence = keep_findable(sim, beacon, &right).await?;
-    let expected = [
-        (left.fingerprint(), left.addr()),
-        (right.fingerprint(), right.addr()),
-    ];
-    held(beacon, &expected, moment_now(sim))?;
     let (left_outcome, right_outcome) = pair_together(
         sim,
         Pairing {
@@ -323,8 +362,18 @@ pub(super) async fn pair_with_delay(
             "{what} did not pair: {left_outcome:?} / {right_outcome:?}"
         ));
     }
+    within(sim, BUDGET, async {
+        loop {
+            let now = moment_now(sim);
+            if held(beacon, &[(&left, &right), (&right, &left)], now).is_ok() {
+                return Ok::<(), String>(());
+            }
+            sim.clock().advance(Duration::from_millis(100)).await;
+        }
+    })
+    .await??;
     sim.clock().advance(Duration::from_secs(2)).await;
-    held(beacon, &expected, moment_now(sim))?;
+    held(beacon, &[(&left, &right), (&right, &left)], moment_now(sim))?;
     Ok((left, right, left_presence, right_presence))
 }
 
@@ -1127,6 +1176,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
 
         let address = SocketAddr::from(([10, 0, 0, 1], 4_111));
         let other = SocketAddr::from(([10, 0, 0, 2], 4_112));
+        let rendezvous = [0u8; mahbot_peers::internals::peer::rendezvous::RATCHET_BYTES];
         type Case = (&'static str, Vec<u8>, fn(&RecordMalformed) -> bool);
         let cases: Vec<Case> = vec![
             ("an empty file", Vec::new(), |reason| {
@@ -1182,6 +1232,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                         (0x02, &NOW.unix_seconds().to_be_bytes()),
                         (0x03, &[0]),
                         (0x0e, machine.identity.public_key().as_bytes()),
+                        (0x0f, &rendezvous),
                         (0x05, &NOW.unix_seconds().to_be_bytes()),
                     ])
                 },
@@ -1195,6 +1246,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                         (0x02, &NOW.unix_seconds().to_be_bytes()),
                         (0x03, &[0]),
                         (0x0e, machine.identity.public_key().as_bytes()),
+                        (0x0f, &rendezvous),
                         (0x08, &[0; 10]),
                     ])
                 },
@@ -1215,6 +1267,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                         (0x02, &NOW.unix_seconds().to_be_bytes()),
                         (0x03, &[0]),
                         (0x0e, machine.identity.public_key().as_bytes()),
+                        (0x0f, &rendezvous),
                         (0x09, right.as_slice()),
                     ])
                 },
@@ -1229,6 +1282,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                     record_field(&mut bytes, 0x02, &NOW.unix_seconds().to_be_bytes());
                     record_field(&mut bytes, 0x03, &[0]);
                     record_field(&mut bytes, 0x0e, machine.identity.public_key().as_bytes());
+                    record_field(&mut bytes, 0x0f, &rendezvous);
                     record_field(&mut bytes, 0x05, &NOW.unix_seconds().to_be_bytes());
                     record_field(&mut bytes, 0x0a, &NOW.unix_seconds().to_be_bytes());
                     let mut right = Vec::new();
@@ -1270,6 +1324,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                     record_field(&mut bytes, 0x02, &NOW.unix_seconds().to_be_bytes());
                     record_field(&mut bytes, 0x03, &[0]);
                     record_field(&mut bytes, 0x0e, machine.identity.public_key().as_bytes());
+                    record_field(&mut bytes, 0x0f, &rendezvous);
                     record_field(&mut bytes, 0x05, &NOW.unix_seconds().to_be_bytes());
                     let earlier = NOW.unix_seconds() - 1;
                     record_field(&mut bytes, 0x0a, &earlier.to_be_bytes());
@@ -1406,6 +1461,71 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 }
             }
             other => return Err(format!("an uppercase name was reported as `{other:?}`")),
+        }
+        Ok(())
+    })
+}
+
+/// A paired record without its rendezvous chain is refused: a pairing moment stands without tag
+/// 0x0f.
+pub(crate) fn a_paired_record_without_its_rendezvous_is_refused() -> Result<(), String> {
+    block_on(async {
+        let root = super::support::temp_root()?;
+        let store = RecordStore::open(root.path(), Limits::default()).str_err()?;
+        let machine = Sim::new().map_err(io_error)?.machine().map_err(io_error)?;
+        let peer = machine.fingerprint();
+        let path = mahbot_peers::peer::paths::record(root.path(), &peer);
+        drop(store);
+        let mut bytes = b"mahbot-peer-record".to_vec();
+        bytes.push(1);
+        record_field(&mut bytes, 0x01, peer.as_bytes());
+        record_field(&mut bytes, 0x02, &NOW.unix_seconds().to_be_bytes());
+        record_field(&mut bytes, 0x03, &[0]);
+        record_field(&mut bytes, 0x0e, machine.identity.public_key().as_bytes());
+        crate::root::write_private(&path, &bytes).map_err(io_error)?;
+        let store = RecordStore::open(root.path(), Limits::default()).str_err()?;
+        if store.get(&peer).is_some() {
+            return Err("a paired record without its rendezvous chain was loaded".to_owned());
+        }
+        let Err(error) = store.reread(&peer) else {
+            return Err("a paired record without its rendezvous chain was read".to_owned());
+        };
+        match &error {
+            RecordError::Malformed {
+                reason: RecordMalformed::Field { tag: 0x0f, .. },
+                ..
+            } => {}
+            _ => {
+                return Err(format!(
+                    "a paired record without its rendezvous chain was refused as `{error}`"
+                ));
+            }
+        }
+        // A rendezvous state whose step is the last u64 cannot have a next step: it is damage,
+        // not an overflow.
+        let mut limitless = vec![0u8; RATCHET_BYTES];
+        limitless[SECRET_LEN..SECRET_LEN + 8].copy_from_slice(&u64::MAX.to_be_bytes());
+        let mut bytes = b"mahbot-peer-record".to_vec();
+        bytes.push(1);
+        record_field(&mut bytes, 0x01, peer.as_bytes());
+        record_field(&mut bytes, 0x02, &NOW.unix_seconds().to_be_bytes());
+        record_field(&mut bytes, 0x03, &[0]);
+        record_field(&mut bytes, 0x0e, machine.identity.public_key().as_bytes());
+        record_field(&mut bytes, 0x0f, &limitless);
+        crate::root::write_private(&path, &bytes).map_err(io_error)?;
+        let Err(error) = store.reread(&peer) else {
+            return Err("a paired record with a last-step rendezvous chain was read".to_owned());
+        };
+        match &error {
+            RecordError::Malformed {
+                reason: RecordMalformed::Field { tag: 0x0f, .. },
+                ..
+            } => {}
+            _ => {
+                return Err(format!(
+                    "a last-step rendezvous chain was refused as `{error}`"
+                ));
+            }
         }
         Ok(())
     })
@@ -1817,12 +1937,15 @@ pub(crate) fn pairing_refuses_own_identity() -> Result<(), String> {
         let machine = sim.machine().map_err(io_error)?;
         let store = machine.records();
         let presence = keep_findable(&sim, &beacon, &machine).await?;
+        let invitation = within(&sim, BUDGET, make_invitation(&presence))
+            .await?
+            .str_err()?;
         let outcome = run_one(
             &sim,
             BUDGET,
             &presence,
             &machine,
-            Opening::Initiate(machine.fingerprint()),
+            Opening::Initiate(invitation),
         )
         .await?
         .str_err();
@@ -1889,10 +2012,13 @@ pub(crate) fn pairing_closes_after_three_rejections() -> Result<(), String> {
             return Err("a rejected stranger ceremony left a record file".to_owned());
         }
         let moment = crate::messages::layer_moment(left.clock.clone());
+        let invitation = within(&sim, BUDGET, make_invitation(&right_presence))
+            .await?
+            .str_err()?;
         match pair::run(
             &left_presence,
             &left.identity,
-            Opening::Initiate(right.fingerprint()),
+            Opening::Initiate(invitation),
             &left_store,
             &*moment,
             Shown::accepting(),
@@ -2215,13 +2341,17 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
         let right = sim.machine().map_err(io_error)?;
         let left_store = left.records();
         let dead_presence = keep_findable(&sim, &dead, &left).await?;
+        let dead_right_presence = keep_findable(&sim, &dead, &right).await?;
+        let dead_invitation = within(&sim, BUDGET, make_invitation(&dead_right_presence))
+            .await?
+            .str_err()?;
         dead.close();
         let failed = run_one(
             &sim,
             Duration::from_secs(60),
             &dead_presence,
             &left,
-            Opening::Initiate(right.fingerprint()),
+            Opening::Initiate(dead_invitation),
         )
         .await?
         .str_err();
@@ -2235,6 +2365,7 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
             return Err("a failure before the first flight left an attempt behind".to_owned());
         }
         drop(dead_presence);
+        drop(dead_right_presence);
         let left_presence = keep_findable(&sim, &live, &left).await?;
         let right_presence = keep_findable(&sim, &live, &right).await?;
         let (left_outcome, right_outcome) = pair_together(
@@ -2260,10 +2391,13 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
         let (left_person, left_asked) = Waiting::new();
         let (right_person, right_asked) = Waiting::new();
         let moment = FixedMoment(NOW);
+        let invitation = within(&sim, BUDGET, make_invitation(&right_presence))
+            .await?
+            .str_err()?;
         let mut left_pair = Box::pin(pair::run(
             &left_presence,
             &left.identity,
-            Opening::Initiate(right.fingerprint()),
+            Opening::Initiate(invitation.clone()),
             &left_store,
             &moment,
             left_person,
@@ -2271,7 +2405,7 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
         let mut right_pair = Box::pin(pair::run(
             &right_presence,
             &right.identity,
-            Opening::Respond,
+            Opening::Respond(invitation),
             &right_store,
             &moment,
             right_person,
@@ -2318,22 +2452,37 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
         let responder_store = responder.records();
         record_pair(&responder_store, &opener)?;
         let responder_presence = keep_findable(&sim, &live, &responder).await?;
+        let invitation = within(&sim, BUDGET, make_invitation(&responder_presence))
+            .await?
+            .str_err()?;
+        let opener_session = open_session(&sim, &live, &opener).await?;
+        register_reply(&sim, &opener_session, &invitation, &opener).await?;
         let opening = initiate_opening(&opener, &responder, None, NOW)?;
-        route_push(
-            &responder_presence,
-            signed_introduction(&opener, &responder, opening)?,
-        );
+        let introduction = signed_introduction(&opener, &responder, opening)?;
         let live_claim = responder_store
             .begin_attempt(&opener.fingerprint(), NOW)
             .str_err()?;
-        let outcome = run_one(
-            &sim,
-            BUDGET,
-            &responder_presence,
-            &responder,
-            Opening::Respond,
-        )
+        let (outcome, pushed) = within(&sim, BUDGET, async {
+            tokio::join!(
+                pair::run(
+                    &responder_presence,
+                    &responder.identity,
+                    Opening::Respond(invitation),
+                    &responder_store,
+                    &moment,
+                    Shown::accepting(),
+                ),
+                async {
+                    for _ in 0..8 {
+                        tokio::task::yield_now().await;
+                    }
+                    route_push(&responder_presence, introduction);
+                    Ok::<(), String>(())
+                },
+            )
+        })
         .await?;
+        pushed?;
         if !matches!(
             outcome,
             Err(PairError::Record(RecordError::AttemptInProgress { .. }))
@@ -2353,29 +2502,37 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
             .end_attempt(&opener.fingerprint(), live_claim)
             .str_err()?;
 
-        // Dropping a responder after its attempt began but before its answer flight was sent
+        // Dropping a responder after its attempt began but before its answer flight returned
         // clears the attempt and returns the opening.
+        let invitation = within(&sim, BUDGET, make_invitation(&responder_presence))
+            .await?
+            .str_err()?;
+        register_reply(&sim, &opener_session, &invitation, &opener).await?;
         let opening = initiate_opening(&opener, &responder, None, NOW)?;
-        route_push(
-            &responder_presence,
-            signed_introduction(&opener, &responder, opening)?,
-        );
-        sim.link().blocks(responder.addr(), live.address());
+        let introduction = signed_introduction(&opener, &responder, opening)?;
         let mut responder_pair = Box::pin(pair::run(
             &responder_presence,
             &responder.identity,
-            Opening::Respond,
+            Opening::Respond(invitation),
             &responder_store,
             &moment,
             Shown::accepting(),
         ));
         within(&sim, Duration::from_secs(60), async {
+            let mut pushed = false;
             tokio::select! {
                 outcome = &mut responder_pair => Err(format!(
                     "the responder ended before it could be cancelled: {outcome:?}"
                 )),
                 () = async {
                     loop {
+                        if !pushed {
+                            for _ in 0..4 {
+                                tokio::task::yield_now().await;
+                            }
+                            route_push(&responder_presence, introduction.clone());
+                            pushed = true;
+                        }
                         if responder_store
                             .get(&opener.fingerprint())
                             .is_some_and(|record| record.attempt().is_some())
@@ -2389,7 +2546,6 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
         })
         .await??;
         drop(responder_pair);
-        sim.link().unblocks(responder.addr(), live.address());
         if responder_store
             .get(&opener.fingerprint())
             .is_some_and(|record| record.attempt().is_some())
@@ -2462,10 +2618,13 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
         for rejection in 1..=3 {
             let left_person = Shown::rejecting_cut(live.address(), left.addr(), sim.link());
             let left_seen = left_person.clone();
+            let invitation = within(&sim, BUDGET, make_invitation(&right_presence))
+                .await?
+                .str_err()?;
             let mut left_pair = Box::pin(pair::run(
                 &left_presence,
                 &left.identity,
-                Opening::Initiate(right.fingerprint()),
+                Opening::Initiate(invitation.clone()),
                 &left_store,
                 &moment,
                 left_person,
@@ -2473,7 +2632,7 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
             let mut right_pair = Box::pin(pair::run(
                 &right_presence,
                 &right.identity,
-                Opening::Respond,
+                Opening::Respond(invitation),
                 &right_store,
                 &moment,
                 Shown::accepting(),
@@ -2534,13 +2693,16 @@ pub(crate) fn pairing_flight_timeout_is_not_a_beacon_outage() -> Result<(), Stri
         let right = sim.machine().map_err(io_error)?;
         let left_store = left.records();
         let left_presence = keep_findable(&sim, &beacon, &left).await?;
-        let _right_presence = keep_findable(&sim, &beacon, &right).await?;
+        let right_presence = keep_findable(&sim, &beacon, &right).await?;
+        let invitation = within(&sim, BUDGET, make_invitation(&right_presence))
+            .await?
+            .str_err()?;
         let failed = run_one(
             &sim,
             Duration::from_secs(120),
             &left_presence,
             &left,
-            Opening::Initiate(right.fingerprint()),
+            Opening::Initiate(invitation),
         )
         .await?
         .str_err();
@@ -2847,13 +3009,16 @@ pub(crate) fn a_stranger_cannot_evict_a_known_peer_at_the_beacon() -> Result<(),
         let mut strangers = Vec::new();
         for index in 0..9 {
             let stranger = sim.machine().map_err(io_error)?;
-            if index < 4 {
-                let opening = initiate_opening(&stranger, &left, None, NOW)?;
-                send_via_beacon(&sim, &beacon, &stranger, &left, &opening).await?;
-            }
             let coordinated = coordination_payload(&[stranger.addr()])
                 .ok_or("a stranger candidate did not encode")?;
-            send_via_beacon(&sim, &beacon, &stranger, &left, &coordinated).await?;
+            route_push(
+                &presence,
+                signed_introduction(&stranger, &left, coordinated)?,
+            );
+            if index < 4 {
+                let opening = initiate_opening(&stranger, &left, None, NOW)?;
+                route_push(&presence, signed_introduction(&stranger, &left, opening)?);
+            }
             strangers.push(stranger);
         }
         let last = strangers.last().ok_or("no strangers were made")?;
@@ -3057,6 +3222,9 @@ pub(crate) fn a_replayed_opening_does_not_end_the_responders_wait() -> Result<()
         let opener = sim.machine().map_err(io_error)?;
         let waiter_presence = keep_findable(&sim, &beacon, &waiter).await?;
         let waiter_store = waiter.records();
+        let invitation = within(&sim, BUDGET, make_invitation(&waiter_presence))
+            .await?
+            .str_err()?;
         let moment = FixedMoment(NOW);
         let start = sim.clock().elapsed();
         let (pairing, pushed) = within_by(
@@ -3068,7 +3236,7 @@ pub(crate) fn a_replayed_opening_does_not_end_the_responders_wait() -> Result<()
                     pair::run(
                         &waiter_presence,
                         &waiter.identity,
-                        Opening::Respond,
+                        Opening::Respond(invitation),
                         &waiter_store,
                         &moment,
                         Shown::accepting(),
@@ -3148,7 +3316,6 @@ pub(crate) fn the_confirmation_names_the_asker_and_its_grant() -> Result<(), Str
             &scaffold.sim,
             &left_runner,
             &right_runner,
-            &scaffold.right,
             left_shown,
             right_shown,
         )
@@ -3219,7 +3386,6 @@ pub(crate) fn the_confirmation_names_the_asker_and_its_grant() -> Result<(), Str
             &scaffold.sim,
             &left_runner,
             &right_runner,
-            &scaffold.right,
             left_shown,
             Shown::accepting(),
         )
@@ -3299,26 +3465,38 @@ pub(crate) fn a_flight_this_build_cannot_parse_is_not_an_opening() -> Result<(),
         let right_presence = keep_findable(&sim, &beacon, &right).await?;
         let mut unparseable = initiate_opening(&left, &right, None, NOW)?;
         unparseable[1] = 0x7f;
-        route_push(
-            &right_presence,
-            signed_introduction(&left, &right, unparseable)?,
-        );
+        let introduction = signed_introduction(&left, &right, unparseable)?;
         let store = right.records();
         let moment = FixedMoment(NOW);
-        let outcome = within_by(
+        let invitation = within(&sim, BUDGET, make_invitation(&right_presence))
+            .await?
+            .str_err()?;
+        let (outcome, pushed) = within_by(
             &sim,
             PAIR_OPENING_WAIT + Duration::from_secs(10),
             Duration::from_secs(10),
-            pair::run(
-                &right_presence,
-                &right.identity,
-                Opening::Respond,
-                &store,
-                &moment,
-                Shown::accepting(),
-            ),
+            async {
+                tokio::join!(
+                    pair::run(
+                        &right_presence,
+                        &right.identity,
+                        Opening::Respond(invitation),
+                        &store,
+                        &moment,
+                        Shown::accepting(),
+                    ),
+                    async {
+                        for _ in 0..4 {
+                            tokio::task::yield_now().await;
+                        }
+                        route_push(&right_presence, introduction);
+                        Ok::<(), String>(())
+                    },
+                )
+            },
         )
         .await?;
+        pushed?;
         match outcome {
             Err(PairError::OpeningTimeout { after }) if after == PAIR_OPENING_WAIT => {}
             other => {
@@ -3474,6 +3652,1148 @@ pub(crate) fn a_freshly_paired_sender_is_held_as_known() -> Result<(), String> {
             return Err(format!(
                 "a freshly paired sender's opening was held as a stranger's: {}",
                 first.from()
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// A pair's ratchet only moves forward: advancing overwrites the stored state, a clock that steps
+/// back does not rewind, and the previous and next step's handles stay around the high-water step.
+pub(crate) fn the_ratchet_never_rewinds_and_keeps_the_window() -> Result<(), String> {
+    let sim = Sim::new().map_err(io_error)?;
+    let me = sim.machine().map_err(io_error)?;
+    let peer_machine = sim.machine().map_err(io_error)?;
+    let store = me.records();
+    let secret = pair_secret(&me.fingerprint(), &peer_machine.fingerprint());
+    let anchor = NOW;
+    store
+        .record_pairing(peer_machine.identity.public_key(), anchor, &secret)
+        .str_err()?;
+    let peer = peer_machine.fingerprint();
+    let me_fp = me.fingerprint();
+    let at = |steps: u64| {
+        Timestamp::from_unix_seconds(anchor.unix_seconds() + steps * HANDLE_EPOCH_SECS)
+    };
+    let key_of = |state: &[u8; SECRET_LEN]| -> Result<[u8; SECRET_LEN], String> {
+        blob_key(state).ok_or_else(|| "HKDF did not derive a blob key".to_owned())
+    };
+
+    let step0 = store
+        .rendezvous(&peer, &me_fp, at(0))
+        .str_err()?
+        .ok_or("the record had no rendezvous state at step zero")?;
+    let state1 = next_secret(&secret);
+    if step0.own
+        != [
+            peer_handle(&secret, 0, &me_fp),
+            peer_handle(&secret, 0, &me_fp),
+            peer_handle(&state1, 1, &me_fp),
+        ]
+        || step0.peer
+            != [
+                peer_handle(&secret, 0, &peer),
+                peer_handle(&secret, 0, &peer),
+                peer_handle(&state1, 1, &peer),
+            ]
+        || step0.own_tunnel[0] != tunnel_handle(&secret, 0, &me_fp)
+        || step0.peer_tunnel[0] != tunnel_handle(&secret, 0, &peer)
+    {
+        return Err("the step-zero handles do not follow the secret and the step".to_owned());
+    }
+    if step0.keys != [key_of(&secret)?, key_of(&secret)?, key_of(&state1)?] {
+        return Err("the step-zero blob keys do not follow the secret".to_owned());
+    }
+
+    let step2 = store
+        .rendezvous(&peer, &me_fp, at(2))
+        .str_err()?
+        .ok_or("the record lost its rendezvous state when it advanced")?;
+    let state2 = next_secret(&state1);
+    let state3 = next_secret(&state2);
+    if step2.own
+        != [
+            peer_handle(&state2, 2, &me_fp),
+            peer_handle(&state1, 1, &me_fp),
+            peer_handle(&state3, 3, &me_fp),
+        ]
+        || step2.peer
+            != [
+                peer_handle(&state2, 2, &peer),
+                peer_handle(&state1, 1, &peer),
+                peer_handle(&state3, 3, &peer),
+            ]
+        || step2.own_tunnel
+            != [
+                tunnel_handle(&state2, 2, &me_fp),
+                tunnel_handle(&state1, 1, &me_fp),
+                tunnel_handle(&state3, 3, &me_fp),
+            ]
+        || step2.peer_tunnel
+            != [
+                tunnel_handle(&state2, 2, &peer),
+                tunnel_handle(&state1, 1, &peer),
+                tunnel_handle(&state3, 3, &peer),
+            ]
+    {
+        return Err(
+            "the high-water step did not keep the previous and next step's handles".to_owned(),
+        );
+    }
+    let key1 = key_of(&state1)?;
+    let key2 = key_of(&state2)?;
+    let key3 = key_of(&state3)?;
+    if step2.keys != [key2, key1, key3] {
+        return Err("the high-water step did not keep the neighbouring blob keys".to_owned());
+    }
+
+    let record = store.get(&peer).ok_or("the record vanished")?;
+    let ratchet = record.ratchet().ok_or("a paired record has no ratchet")?;
+    if ratchet.step() != 2 {
+        return Err(format!(
+            "the stored ratchet sits at step {}, not 2",
+            ratchet.step()
+        ));
+    }
+    let body = ratchet.encode_body();
+    if body[..SECRET_LEN] != state2[..] || body[..SECRET_LEN] == secret[..] {
+        return Err("advancing did not overwrite the stored state with the new step".to_owned());
+    }
+    if body[SECRET_LEN..SECRET_LEN + 8] != 2u64.to_be_bytes() {
+        return Err("the stored ratchet did not write its step".to_owned());
+    }
+    if body[RATCHET_BYTES - SECRET_LEN..] != key1[..] {
+        return Err("the stored ratchet did not keep the previous step's key".to_owned());
+    }
+
+    let back = store
+        .rendezvous(&peer, &me_fp, at(0))
+        .str_err()?
+        .ok_or("a clock rollback lost the rendezvous state")?;
+    if back.own != step2.own || back.peer != step2.peer || back.keys != step2.keys {
+        return Err("a clock that stepped back rewound the ratchet".to_owned());
+    }
+    let record = store
+        .get(&peer)
+        .ok_or("the record vanished after a rollback")?;
+    if record.ratchet().is_none_or(|ratchet| ratchet.step() != 2) {
+        return Err("a clock that stepped back lowered the stored high-water step".to_owned());
+    }
+
+    let step3 = store
+        .rendezvous(&peer, &me_fp, at(3))
+        .str_err()?
+        .ok_or("advancing from step two lost the state")?;
+    let state4 = next_secret(&state3);
+    if step3.own
+        != [
+            peer_handle(&state3, 3, &me_fp),
+            peer_handle(&state2, 2, &me_fp),
+            peer_handle(&state4, 4, &me_fp),
+        ]
+        || step3.own[0] == step2.own[0]
+    {
+        return Err("advancing past the high-water step did not replace the state".to_owned());
+    }
+    let record = store
+        .get(&peer)
+        .ok_or("the record vanished at step three")?;
+    if record.ratchet().is_none_or(|ratchet| ratchet.step() != 3) {
+        return Err("the stored high-water step did not reach three".to_owned());
+    }
+
+    // A wildly future clock is caught up in bounded steps rather than unbounded work.
+    let far = store
+        .rendezvous(&peer, &me_fp, Timestamp::from_unix_seconds(u64::MAX))
+        .str_err()?
+        .ok_or("a wildly future clock lost the rendezvous state")?;
+    let record = store
+        .get(&peer)
+        .ok_or("the record vanished after a wild clock")?;
+    let step = record
+        .ratchet()
+        .ok_or("a paired record has no ratchet after a wild clock")?
+        .step();
+    if step <= 3 || step == u64::MAX || far.own == step3.own {
+        return Err(format!(
+            "a wildly future clock did not advance the ratchet to a bounded step (step {step})"
+        ));
+    }
+    Ok(())
+}
+
+/// A multi-step catch-up whose publish fails still answers the advanced step's handles; removing
+/// the record leaves no handles even from a stale in-memory copy.
+#[cfg(unix)]
+pub(crate) fn a_deferred_ratchet_write_keeps_the_advanced_handles() -> Result<(), String> {
+    let sim = Sim::new().map_err(io_error)?;
+    let me = sim.machine().map_err(io_error)?;
+    let peer_machine = sim.machine().map_err(io_error)?;
+    let store = me.records();
+    let secret = pair_secret(&me.fingerprint(), &peer_machine.fingerprint());
+    let anchor = NOW;
+    store
+        .record_pairing(peer_machine.identity.public_key(), anchor, &secret)
+        .str_err()?;
+    let peer = peer_machine.fingerprint();
+    let me_fp = me.fingerprint();
+    let at = |steps: u64| {
+        Timestamp::from_unix_seconds(anchor.unix_seconds() + steps * HANDLE_EPOCH_SECS)
+    };
+    let state1 = next_secret(&secret);
+    let state2 = next_secret(&state1);
+    let state3 = next_secret(&state2);
+    let state4 = next_secret(&state3);
+
+    me.storage().set_records_dir_mode(0o500).map_err(io_error)?;
+    let deferred = store.rendezvous(&peer, &me_fp, at(3));
+    me.storage().set_records_dir_mode(0o700).map_err(io_error)?;
+    let deferred = deferred
+        .str_err()?
+        .ok_or("a deferred write lost the rendezvous state")?;
+    let expected = [
+        peer_handle(&state3, 3, &me_fp),
+        peer_handle(&state2, 2, &me_fp),
+        peer_handle(&state4, 4, &me_fp),
+    ];
+    if deferred.own != expected {
+        return Err("a deferred write answered handles from before the catch-up".to_owned());
+    }
+    let stored = store.get(&peer).ok_or("the record vanished")?;
+    if stored.ratchet().is_none_or(|ratchet| ratchet.step() != 0) {
+        return Err("the failed publish still moved the stored ratchet".to_owned());
+    }
+    let recovered = store
+        .rendezvous(&peer, &me_fp, at(3))
+        .str_err()?
+        .ok_or("the retried advance lost the rendezvous state")?;
+    if recovered.own != expected || recovered.keys != deferred.keys {
+        return Err("the retried advance did not reach the same step".to_owned());
+    }
+    let stored = store
+        .get(&peer)
+        .ok_or("the record vanished after the retry")?;
+    if stored.ratchet().is_none_or(|ratchet| ratchet.step() != 3) {
+        return Err("the retried advance did not publish step three".to_owned());
+    }
+
+    me.storage().remove_record(&peer).map_err(io_error)?;
+    if store.rendezvous(&peer, &me_fp, at(4)).str_err()?.is_some() {
+        return Err("a removed record still answered rendezvous handles".to_owned());
+    }
+    store.reload().str_err()?;
+    if store.rendezvous(&peer, &me_fp, at(4)).str_err()?.is_some() {
+        return Err("a reloaded store answered handles for a removed record".to_owned());
+    }
+    Ok(())
+}
+
+/// A removed record answers no rendezvous handles for its current step or later, from a stale
+/// in-memory map or after a reload.
+pub(crate) fn a_removed_pair_record_has_no_rendezvous() -> Result<(), String> {
+    let (_sim, machine, peer, store) = recorded_pair()?;
+    let me_fp = machine.fingerprint();
+    let peer_id = peer.fingerprint();
+    let at =
+        |steps: u64| Timestamp::from_unix_seconds(NOW.unix_seconds() + steps * HANDLE_EPOCH_SECS);
+    if store
+        .rendezvous(&peer_id, &me_fp, at(1))
+        .str_err()?
+        .is_none()
+    {
+        return Err("the paired record had no rendezvous before removal".to_owned());
+    }
+    machine
+        .storage()
+        .remove_record(&peer_id)
+        .map_err(io_error)?;
+    for steps in [0, 1, 2] {
+        if store
+            .rendezvous(&peer_id, &me_fp, at(steps))
+            .str_err()?
+            .is_some()
+        {
+            return Err(format!(
+                "a removed record still answered rendezvous handles at step {steps}"
+            ));
+        }
+    }
+    store.reload().str_err()?;
+    for steps in [0, 1, 2] {
+        if store
+            .rendezvous(&peer_id, &me_fp, at(steps))
+            .str_err()?
+            .is_some()
+        {
+            return Err(format!(
+                "a reloaded store answered handles for a removed record at step {steps}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// An invitation is one ceremony's: claiming it spends it, and one shown past its lifetime is
+/// refused as expired.
+pub(crate) fn an_invitation_is_one_time_and_expires() -> Result<(), String> {
+    block_on(async {
+        let (sim, beacon) = world()?;
+        let machine = sim.machine().map_err(io_error)?;
+        let presence = keep_findable(&sim, &beacon, &machine).await?;
+        let store = machine.records();
+        let moment = FixedMoment(NOW);
+        let invitation = within(&sim, BUDGET, make_invitation(&presence))
+            .await?
+            .str_err()?;
+        let mut first = Box::pin(pair::run(
+            &presence,
+            &machine.identity,
+            Opening::Respond(invitation.clone()),
+            &store,
+            &moment,
+            Shown::accepting(),
+        ));
+        if within(&sim, Duration::from_millis(200), &mut first)
+            .await
+            .is_ok()
+        {
+            return Err("a responder with no opening ended before its wait".to_owned());
+        }
+        drop(first);
+        let spent = within(
+            &sim,
+            BUDGET,
+            pair::run(
+                &presence,
+                &machine.identity,
+                Opening::Respond(invitation),
+                &store,
+                &moment,
+                Shown::accepting(),
+            ),
+        )
+        .await?;
+        match spent {
+            Err(PairError::InvitationSpent) => {}
+            other => {
+                return Err(format!(
+                    "a claimed invitation ended {other:?}, not as spent"
+                ));
+            }
+        }
+        let expiring = within(&sim, BUDGET, make_invitation(&presence))
+            .await?
+            .str_err()?;
+        let created_at = moment_now(&sim);
+        // Let a presence refresh prune the expired invitation before the Respond call sees it: an
+        // expired invitation is still reported as expired, not as one already used.
+        sim.clock()
+            .advance(INVITATION_LIFETIME + Duration::from_secs(120))
+            .await;
+        let after = FixedMoment(Timestamp::from_unix_seconds(
+            created_at + INVITATION_LIFETIME.as_secs() + 1,
+        ));
+        let expired = within(
+            &sim,
+            BUDGET,
+            pair::run(
+                &presence,
+                &machine.identity,
+                Opening::Respond(expiring),
+                &store,
+                &after,
+                Shown::accepting(),
+            ),
+        )
+        .await?;
+        match expired {
+            Err(PairError::InvitationExpired) => {}
+            other => {
+                return Err(format!(
+                    "an expired invitation ended {other:?}, not as expired"
+                ));
+            }
+        }
+        if !PairError::InvitationExpired.person_can_help()
+            || !PairError::InvitationSpent.person_can_help()
+        {
+            return Err("an invitation refusal said a person cannot help".to_owned());
+        }
+        if !PairError::InvitationExpired
+            .to_string()
+            .contains("invitation")
+            || !PairError::InvitationSpent
+                .to_string()
+                .contains("invitation")
+        {
+            return Err("an invitation refusal does not name the invitation".to_owned());
+        }
+
+        // A joiner whose clock runs close to the invitation's expiry, within the clock-skew allowance
+        // the opening tolerates, still pairs while both clocks are before expiry: the waiting
+        // machine owns the expiry.
+        let (sim, beacon) = world()?;
+        let waiter = sim.machine().map_err(io_error)?;
+        let joiner = sim.machine().map_err(io_error)?;
+        let waiter_presence = keep_findable(&sim, &beacon, &waiter).await?;
+        let joiner_presence = keep_findable(&sim, &beacon, &joiner).await?;
+        let invitation = within(&sim, BUDGET, make_invitation(&waiter_presence))
+            .await?
+            .str_err()?;
+        let expires = invitation_expiry(&invitation);
+        let waiter_moment = FixedMoment(Timestamp::from_unix_seconds(
+            expires - PAIR_CLOCK_SKEW.as_secs(),
+        ));
+        let joiner_moment = FixedMoment(Timestamp::from_unix_seconds(expires - 1));
+        let joiner_store = joiner.records();
+        let waiter_store = waiter.records();
+        let (joiner_outcome, waiter_outcome) = within(&sim, PAIRING_BUDGET, async {
+            tokio::join!(
+                pair::run(
+                    &joiner_presence,
+                    &joiner.identity,
+                    Opening::Initiate(invitation.clone()),
+                    &joiner_store,
+                    &joiner_moment,
+                    Shown::accepting(),
+                ),
+                pair::run(
+                    &waiter_presence,
+                    &waiter.identity,
+                    Opening::Respond(invitation),
+                    &waiter_store,
+                    &waiter_moment,
+                    Shown::accepting(),
+                ),
+            )
+        })
+        .await?;
+        if !matches!(joiner_outcome, Ok(Outcome::Paired { .. }))
+            || !matches!(waiter_outcome, Ok(Outcome::Paired { .. }))
+        {
+            return Err(format!(
+                "a clock-skewed joiner did not pair: {joiner_outcome:?} / {waiter_outcome:?}"
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// A full ceremony over an invitation leaves both machines with the same rendezvous secret: their
+/// ratchets and the handles each sees for the other agree.
+pub(crate) fn a_pairing_by_invitation_shares_the_record_secret() -> Result<(), String> {
+    block_on(async {
+        let (sim, beacon) = world()?;
+        let left = sim.machine().map_err(io_error)?;
+        let right = sim.machine().map_err(io_error)?;
+        let left_presence = keep_findable(&sim, &beacon, &left).await?;
+        let right_presence = keep_findable(&sim, &beacon, &right).await?;
+        let (left_outcome, right_outcome) = pair_together(
+            &sim,
+            Pairing::new(&left, &right, &left_presence, &right_presence),
+        )
+        .await?;
+        if !paired(&left_outcome) || !paired(&right_outcome) {
+            return Err(format!(
+                "a ceremony over an invitation did not pair: {left_outcome:?} / {right_outcome:?}"
+            ));
+        }
+        let left_store = left.records();
+        let right_store = right.records();
+        let left_record = left_store
+            .get(&right.fingerprint())
+            .ok_or("the initiator wrote no record")?;
+        let right_record = right_store
+            .get(&left.fingerprint())
+            .ok_or("the responder wrote no record")?;
+        let left_ratchet = left_record
+            .ratchet()
+            .ok_or("the initiator's record has no ratchet")?;
+        let right_ratchet = right_record
+            .ratchet()
+            .ok_or("the responder's record has no ratchet")?;
+        if left_ratchet.step() != 0 || right_ratchet.step() != 0 {
+            return Err("a fresh pairing anchored a ratchet away from step zero".to_owned());
+        }
+        if left_ratchet.encode_body()[..] != right_ratchet.encode_body()[..] {
+            return Err("the two sides of one pairing recorded different secrets".to_owned());
+        }
+        let left_view = left_store
+            .rendezvous(&right.fingerprint(), &left.fingerprint(), NOW)
+            .str_err()?
+            .ok_or("the initiator's rendezvous state is missing")?;
+        let right_view = right_store
+            .rendezvous(&left.fingerprint(), &right.fingerprint(), NOW)
+            .str_err()?
+            .ok_or("the responder's rendezvous state is missing")?;
+        if left_view.own != right_view.peer
+            || left_view.peer != right_view.own
+            || left_view.own_tunnel != right_view.peer_tunnel
+            || left_view.peer_tunnel != right_view.own_tunnel
+            || left_view.keys != right_view.keys
+        {
+            return Err(
+                "the two sides of one pairing derive different handles or keys from the secret"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    })
+}
+
+/// An opening that arrives after the invitation is shown but before the responder starts waiting
+/// is kept for that wait instead of being discarded.
+pub(crate) fn an_invitation_keeps_an_opening_that_came_before_respond() -> Result<(), String> {
+    block_on(async {
+        let (sim, beacon) = world()?;
+        let left = sim.machine().map_err(io_error)?;
+        let right = sim.machine().map_err(io_error)?;
+        let left_presence = keep_findable(&sim, &beacon, &left).await?;
+        let right_presence = keep_findable(&sim, &beacon, &right).await?;
+        let invitation = within(&sim, BUDGET, make_invitation(&right_presence))
+            .await?
+            .str_err()?;
+        let moment = FixedMoment(NOW);
+        let left_store = left.records();
+        let right_store = right.records();
+        let runtime = sim.clock().runtime();
+        let (left_outcome, right_outcome) = within(&sim, PAIRING_BUDGET, async {
+            let initiator = pair::run(
+                &left_presence,
+                &left.identity,
+                Opening::Initiate(invitation.clone()),
+                &left_store,
+                &moment,
+                Shown::accepting(),
+            );
+            let responder = async {
+                sleep(&*runtime, Duration::from_millis(500)).await;
+                pair::run(
+                    &right_presence,
+                    &right.identity,
+                    Opening::Respond(invitation),
+                    &right_store,
+                    &moment,
+                    Shown::accepting(),
+                )
+                .await
+            };
+            tokio::join!(initiator, responder)
+        })
+        .await?;
+        if !matches!(left_outcome, Ok(Outcome::Paired { .. }))
+            || !matches!(right_outcome, Ok(Outcome::Paired { .. }))
+        {
+            return Err(format!(
+                "an opening before Respond did not pair: {left_outcome:?} / {right_outcome:?}"
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// A simultaneous opening that cannot be answered because the larger side has no waiting
+/// invitation is put back into the mail instead of being lost.
+pub(crate) fn an_unanswerable_simultaneous_opening_is_restored() -> Result<(), String> {
+    block_on(async {
+        let (sim, beacon) = world()?;
+        let first = sim.machine().map_err(io_error)?;
+        let second = sim.machine().map_err(io_error)?;
+        let (left, right) = if first.fingerprint() < second.fingerprint() {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let left_presence = keep_findable(&sim, &beacon, &left).await?;
+        let right_presence = keep_findable(&sim, &beacon, &right).await?;
+        let left_invitation = within(&sim, BUDGET, make_invitation(&left_presence))
+            .await?
+            .str_err()?;
+        let right_invitation = within(&sim, BUDGET, make_invitation(&right_presence))
+            .await?
+            .str_err()?;
+        let left_store = left.records();
+        let right_store = right.records();
+        let moment = FixedMoment(NOW);
+        // Take the larger machine's waiting invitation away so it has nothing to answer with.
+        let mut consumed = Box::pin(pair::run(
+            &right_presence,
+            &right.identity,
+            Opening::Respond(right_invitation.clone()),
+            &right_store,
+            &moment,
+            Shown::accepting(),
+        ));
+        if within(&sim, Duration::from_millis(500), &mut consumed)
+            .await
+            .is_ok()
+        {
+            return Err("a responder with no opening ended before its wait".to_owned());
+        }
+        drop(consumed);
+        let mut left_pair = Box::pin(pair::run(
+            &left_presence,
+            &left.identity,
+            Opening::Initiate(right_invitation),
+            &left_store,
+            &moment,
+            Shown::accepting(),
+        ));
+        let mut right_pair = Box::pin(pair::run(
+            &right_presence,
+            &right.identity,
+            Opening::Initiate(left_invitation),
+            &right_store,
+            &moment,
+            Shown::accepting(),
+        ));
+        let openings = right_presence.openings();
+        let restored = within(&sim, Duration::from_secs(5), async {
+            tokio::select! {
+                outcome = &mut left_pair => Err(format!(
+                    "the smaller initiator ended early: {outcome:?}"
+                )),
+                outcome = &mut right_pair => Err(format!(
+                    "the larger initiator ended early: {outcome:?}"
+                )),
+                opening = openings.next() => Ok(opening),
+            }
+        })
+        .await??;
+        if restored.from() != left.fingerprint() {
+            return Err(format!(
+                "the restored opening came from {}, not the smaller initiator",
+                restored.from()
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// Presence registers two handles per pair and nothing at all when a machine has no pair and no
+/// invitation; removing the pairs stops the registration once the beacon's TTL runs out.
+pub(crate) fn presence_registers_per_pair_handles_and_nothing_when_idle() -> Result<(), String> {
+    block_on(async {
+        let (sim, beacon) = world()?;
+        let machine = sim.machine().map_err(io_error)?;
+        let one = sim.machine().map_err(io_error)?;
+        let two = sim.machine().map_err(io_error)?;
+        let store = machine.records();
+        record_pair(&store, &one)?;
+        record_pair(&store, &two)?;
+        let presence = keep_findable(&sim, &beacon, &machine).await?;
+        let now = moment_now(&sim);
+        let held = snapshot(&beacon);
+        for peer in [&one, &two] {
+            let rendezvous = store
+                .rendezvous(
+                    &peer.fingerprint(),
+                    &machine.fingerprint(),
+                    Timestamp::from_unix_seconds(now),
+                )
+                .str_err()?
+                .ok_or("a paired record lost its rendezvous state")?;
+            for handle in [rendezvous.own[0], rendezvous.own_tunnel[0]] {
+                if !held.iter().any(|(id, _)| *id == handle) {
+                    return Err(format!(
+                        "the beacon does not hold {}'s pair handle for {}",
+                        machine.fingerprint(),
+                        peer.fingerprint()
+                    ));
+                }
+            }
+        }
+        if held.len() != 4 {
+            return Err(format!(
+                "two pairs registered {} handles, not two per pair",
+                held.len()
+            ));
+        }
+
+        let idle = sim.machine().map_err(io_error)?;
+        let idle_presence = keep_findable(&sim, &beacon, &idle).await?;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        sim.clock().advance(Duration::from_secs(1)).await;
+        if idle_presence.state() != Registration::Registered {
+            return Err(format!(
+                "an unpaired machine reads `{}` instead of registered",
+                idle_presence.state()
+            ));
+        }
+        if snapshot(&beacon).len() != 4 {
+            return Err(format!(
+                "an unpaired machine registered a handle: the beacon holds {}",
+                snapshot(&beacon).len()
+            ));
+        }
+
+        machine
+            .storage()
+            .remove_record(&one.fingerprint())
+            .map_err(io_error)?;
+        machine
+            .storage()
+            .remove_record(&two.fingerprint())
+            .map_err(io_error)?;
+        store.reload().str_err()?;
+        sim.clock()
+            .advance(REGISTRATION_TTL + Duration::from_secs(60))
+            .await;
+        if !snapshot(&beacon).is_empty() {
+            return Err(format!(
+                "the beacon still holds {} handles after every pair was removed and the TTL ran out",
+                snapshot(&beacon).len()
+            ));
+        }
+        if presence.state() != Registration::Registered {
+            return Err(format!(
+                "a machine with no pairs and no invitation reads `{}` instead of registered",
+                presence.state()
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// Both machines start at once, each buying the other's invitation: the smaller fingerprint's
+/// attempt wins, the larger claims its own waiting invitation and answers as the responder, and
+/// the pair completes on one shared secret.
+pub(crate) fn a_simultaneous_start_lets_the_smaller_fingerprint_win() -> Result<(), String> {
+    block_on(async {
+        let (sim, beacon) = world()?;
+        let first = sim.machine().map_err(io_error)?;
+        let second = sim.machine().map_err(io_error)?;
+        let (left, right) = if first.fingerprint() < second.fingerprint() {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        if left.fingerprint() >= right.fingerprint() {
+            return Err("the smaller fingerprint was not ordered first".to_owned());
+        }
+        let left_presence = keep_findable(&sim, &beacon, &left).await?;
+        let right_presence = keep_findable(&sim, &beacon, &right).await?;
+        let left_invitation = within(&sim, BUDGET, make_invitation(&left_presence))
+            .await?
+            .str_err()?;
+        let right_invitation = within(&sim, BUDGET, make_invitation(&right_presence))
+            .await?
+            .str_err()?;
+        let left_store = left.records();
+        let right_store = right.records();
+        let moment = FixedMoment(NOW);
+        let (left_outcome, right_outcome) = within(&sim, PAIRING_BUDGET, async {
+            tokio::join!(
+                pair::run(
+                    &left_presence,
+                    &left.identity,
+                    Opening::Initiate(right_invitation),
+                    &left_store,
+                    &moment,
+                    Shown::accepting(),
+                ),
+                pair::run(
+                    &right_presence,
+                    &right.identity,
+                    Opening::Initiate(left_invitation),
+                    &right_store,
+                    &moment,
+                    Shown::accepting(),
+                ),
+            )
+        })
+        .await?;
+        if !matches!(left_outcome, Ok(Outcome::Paired { .. }))
+            || !matches!(right_outcome, Ok(Outcome::Paired { .. }))
+        {
+            return Err(format!(
+                "a simultaneous start ended {left_outcome:?} / {right_outcome:?}"
+            ));
+        }
+        if !left_store.is_paired(&right.fingerprint())
+            || !right_store.is_paired(&left.fingerprint())
+        {
+            return Err("a simultaneous start did not pair both machines".to_owned());
+        }
+        let left_view = left_store
+            .rendezvous(&right.fingerprint(), &left.fingerprint(), NOW)
+            .str_err()?
+            .ok_or("the smaller fingerprint's record lost its rendezvous state")?;
+        let right_view = right_store
+            .rendezvous(&left.fingerprint(), &right.fingerprint(), NOW)
+            .str_err()?
+            .ok_or("the larger fingerprint's record lost its rendezvous state")?;
+        if left_view.keys != right_view.keys {
+            return Err(
+                "the two machines of a simultaneous start hold different rendezvous secrets"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    })
+}
+
+/// A machine shows one waiting invitation at a time: repeating `invitation()` returns the same
+/// invitation and registers one handle each, and a simultaneous start between two such machines
+/// still pairs both on one shared secret.
+pub(crate) fn a_machine_shows_one_invitation_and_simultaneous_starts_use_it() -> Result<(), String>
+{
+    block_on(async {
+        let (sim, beacon) = world()?;
+        let first = sim.machine().map_err(io_error)?;
+        let second = sim.machine().map_err(io_error)?;
+        let (left, right) = if first.fingerprint() < second.fingerprint() {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let left_presence = keep_findable(&sim, &beacon, &left).await?;
+        let right_presence = keep_findable(&sim, &beacon, &right).await?;
+        let left_invitation = within(&sim, BUDGET, make_invitation(&left_presence))
+            .await?
+            .str_err()?;
+        let right_invitation = within(&sim, BUDGET, make_invitation(&right_presence))
+            .await?
+            .str_err()?;
+        let repeated = within(&sim, BUDGET, make_invitation(&right_presence))
+            .await?
+            .str_err()?;
+        if repeated != right_invitation {
+            return Err("a machine waiting to pair showed a second invitation".to_owned());
+        }
+        let held = snapshot(&beacon);
+        if held.len() != 2 {
+            return Err(format!(
+                "two waiting machines registered {} handles, not one invitation each",
+                held.len()
+            ));
+        }
+        let left_store = left.records();
+        let right_store = right.records();
+        let moment = FixedMoment(NOW);
+        let (left_outcome, right_outcome) = within(&sim, PAIRING_BUDGET, async {
+            tokio::join!(
+                pair::run(
+                    &left_presence,
+                    &left.identity,
+                    Opening::Initiate(right_invitation),
+                    &left_store,
+                    &moment,
+                    Shown::accepting(),
+                ),
+                pair::run(
+                    &right_presence,
+                    &right.identity,
+                    Opening::Initiate(left_invitation),
+                    &right_store,
+                    &moment,
+                    Shown::accepting(),
+                ),
+            )
+        })
+        .await?;
+        if !matches!(left_outcome, Ok(Outcome::Paired { .. }))
+            || !matches!(right_outcome, Ok(Outcome::Paired { .. }))
+        {
+            return Err(format!(
+                "a simultaneous start with one invitation each ended {left_outcome:?} / \
+                 {right_outcome:?}"
+            ));
+        }
+        let left_view = left_store
+            .rendezvous(&right.fingerprint(), &left.fingerprint(), NOW)
+            .str_err()?
+            .ok_or("the smaller fingerprint's record lost its rendezvous state")?;
+        let right_view = right_store
+            .rendezvous(&left.fingerprint(), &right.fingerprint(), NOW)
+            .str_err()?
+            .ok_or("the larger fingerprint's record lost its rendezvous state")?;
+        if left_view.keys != right_view.keys {
+            return Err(
+                "the two machines of a simultaneous start hold different rendezvous secrets"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    })
+}
+
+/// A joining machine that enters an invitation it already used is refused at once instead of
+/// waiting for a flight timeout.
+pub(crate) fn a_used_invitation_is_refused_at_once_by_its_joiner() -> Result<(), String> {
+    block_on(async {
+        let (sim, beacon) = world()?;
+        let left = sim.machine().map_err(io_error)?;
+        let right = sim.machine().map_err(io_error)?;
+        let left_presence = keep_findable(&sim, &beacon, &left).await?;
+        let right_presence = keep_findable(&sim, &beacon, &right).await?;
+        let invitation = within(&sim, BUDGET, make_invitation(&right_presence))
+            .await?
+            .str_err()?;
+        let moment = FixedMoment(NOW);
+        let left_store = left.records();
+        let right_store = right.records();
+        let (left_outcome, right_outcome) = within(&sim, PAIRING_BUDGET, async {
+            tokio::join!(
+                pair::run(
+                    &left_presence,
+                    &left.identity,
+                    Opening::Initiate(invitation.clone()),
+                    &left_store,
+                    &moment,
+                    Shown::accepting(),
+                ),
+                pair::run(
+                    &right_presence,
+                    &right.identity,
+                    Opening::Respond(invitation.clone()),
+                    &right_store,
+                    &moment,
+                    Shown::accepting(),
+                ),
+            )
+        })
+        .await?;
+        if !matches!(left_outcome, Ok(Outcome::Paired { .. }))
+            || !matches!(right_outcome, Ok(Outcome::Paired { .. }))
+        {
+            return Err(format!(
+                "the invitation did not pair: {left_outcome:?} / {right_outcome:?}"
+            ));
+        }
+        let reentry = within(
+            &sim,
+            Duration::from_secs(1),
+            pair::run(
+                &left_presence,
+                &left.identity,
+                Opening::Initiate(invitation),
+                &left_store,
+                &moment,
+                Shown::accepting(),
+            ),
+        )
+        .await;
+        match reentry {
+            Ok(Err(PairError::InvitationSpent)) => Ok(()),
+            Ok(other) => Err(format!(
+                "a joiner re-entering a used invitation ended {other:?}"
+            )),
+            Err(_) => Err(
+                "a joiner re-entering a used invitation waited instead of refusing at once"
+                    .to_owned(),
+            ),
+        }
+    })
+}
+
+/// A joiner that already holds the pair record but finds no invitation registration on the beacon
+/// is answered "no registration", not told the invitation was spent: only a known-spent
+/// invitation is spent.
+pub(crate) fn a_paired_joiner_without_invitation_registration_is_not_spent() -> Result<(), String> {
+    block_on(async {
+        let (sim, beacon) = world()?;
+        let left = sim.machine().map_err(io_error)?;
+        let right = sim.machine().map_err(io_error)?;
+        let left_presence = keep_findable(&sim, &beacon, &left).await?;
+        let right_presence = keep_findable(&sim, &beacon, &right).await?;
+        let invitation = within(&sim, BUDGET, make_invitation(&right_presence))
+            .await?
+            .str_err()?;
+        let moment = FixedMoment(NOW);
+        let left_store = left.records();
+        let right_store = right.records();
+        let (left_outcome, right_outcome) = within(&sim, PAIRING_BUDGET, async {
+            tokio::join!(
+                pair::run(
+                    &left_presence,
+                    &left.identity,
+                    Opening::Initiate(invitation.clone()),
+                    &left_store,
+                    &moment,
+                    Shown::accepting(),
+                ),
+                pair::run(
+                    &right_presence,
+                    &right.identity,
+                    Opening::Respond(invitation.clone()),
+                    &right_store,
+                    &moment,
+                    Shown::accepting(),
+                ),
+            )
+        })
+        .await?;
+        if !matches!(left_outcome, Ok(Outcome::Paired { .. }))
+            || !matches!(right_outcome, Ok(Outcome::Paired { .. }))
+        {
+            return Err(format!(
+                "the invitation did not pair: {left_outcome:?} / {right_outcome:?}"
+            ));
+        }
+        // The waiting invitation was discarded at pairing; its registration lingers on the beacon
+        // only until the beacon's TTL, while the invitation text is still unexpired.
+        sim.clock()
+            .advance(REGISTRATION_TTL + Duration::from_secs(5))
+            .await;
+        drop(left_presence);
+        let left_presence = keep_findable(&sim, &beacon, &left).await?;
+        let now = moment_now(&sim);
+        let after = FixedMoment(Timestamp::from_unix_seconds(now));
+        let reentry = within(
+            &sim,
+            Duration::from_secs(5),
+            pair::run(
+                &left_presence,
+                &left.identity,
+                Opening::Initiate(invitation),
+                &left_store,
+                &after,
+                Shown::accepting(),
+            ),
+        )
+        .await;
+        match reentry {
+            Ok(Err(PairError::Beacon(refusal))) => {
+                let said = refusal.to_string();
+                if said.contains("no registration") && !said.contains("already used") {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "a paired joiner without an invitation registration ended `{said}`"
+                    ))
+                }
+            }
+            Ok(other) => Err(format!(
+                "a paired joiner without an invitation registration ended {other:?}"
+            )),
+            Err(_) => Err(
+                "a paired joiner without an invitation registration waited instead of answering \
+                 no registration"
+                    .to_owned(),
+            ),
+        }
+    })
+}
+
+/// An invitation at its expiry moment is refused at once even while the waiting machine's
+/// registration still lingers on the beacon.
+pub(crate) fn an_expired_invitation_is_refused_at_once_by_its_joiner() -> Result<(), String> {
+    block_on(async {
+        let (sim, beacon) = world()?;
+        let left = sim.machine().map_err(io_error)?;
+        let right = sim.machine().map_err(io_error)?;
+        let left_presence = keep_findable(&sim, &beacon, &left).await?;
+        let right_presence = keep_findable(&sim, &beacon, &right).await?;
+        let invitation = within(&sim, BUDGET, make_invitation(&right_presence))
+            .await?
+            .str_err()?;
+        let expiry = invitation_expiry(&invitation);
+        sim.clock()
+            .advance(INVITATION_LIFETIME + Duration::from_secs(1))
+            .await;
+        if snapshot(&beacon).is_empty() {
+            return Err(
+                "the expired invitation's registration did not linger on the beacon".to_owned(),
+            );
+        }
+        let after = FixedMoment(Timestamp::from_unix_seconds(expiry));
+        let left_store = left.records();
+        let refused = within(
+            &sim,
+            Duration::from_secs(2),
+            pair::run(
+                &left_presence,
+                &left.identity,
+                Opening::Initiate(invitation),
+                &left_store,
+                &after,
+                Shown::accepting(),
+            ),
+        )
+        .await;
+        match refused {
+            Ok(Err(PairError::InvitationExpired)) => Ok(()),
+            Ok(other) => Err(format!(
+                "an expired invitation with a lingering registration ended {other:?}"
+            )),
+            Err(_) => Err(
+                "an expired invitation with a lingering registration waited instead of refusing \
+                 at once"
+                    .to_owned(),
+            ),
+        }
+    })
+}
+
+/// A leftover opening from an expired invitation is ignored by a fresh invitation's wait instead
+/// of aborting it with a beacon error, even when the waiter already holds a record for the stale
+/// sender.
+pub(crate) fn a_fresh_invitation_ignores_a_previous_invitations_opening() -> Result<(), String> {
+    block_on(async {
+        let (sim, beacon) = world()?;
+        let waiter = sim.machine().map_err(io_error)?;
+        let joiner = sim.machine().map_err(io_error)?;
+        let stale = sim.machine().map_err(io_error)?;
+        let waiter_presence = keep_findable(&sim, &beacon, &waiter).await?;
+        let joiner_presence = keep_findable(&sim, &beacon, &joiner).await?;
+        // The stale sender already holds a record with the waiter: its leftover opening must be
+        // probed like any other, not trusted because the two are paired.
+        pair_both(&waiter, &stale)?;
+        let old = within(&sim, BUDGET, make_invitation(&waiter_presence))
+            .await?
+            .str_err()?;
+        let old_expiry = invitation_expiry(&old);
+        let stale_at = Timestamp::from_unix_seconds(old_expiry.saturating_sub(1));
+        sim.clock()
+            .advance(INVITATION_LIFETIME + Duration::from_secs(1))
+            .await;
+        let fresh = within(&sim, BUDGET, make_invitation(&waiter_presence))
+            .await?
+            .str_err()?;
+        let (_, payload) = Ceremony::initiate(
+            stale.identity.public_key(),
+            waiter.fingerprint(),
+            None,
+            true,
+            stale_at,
+        )
+        .str_err()?;
+        let introduction = signed_introduction(&stale, &waiter, payload)?;
+        route_push(&waiter_presence, introduction);
+        let now = moment_now(&sim);
+        let moment = FixedMoment(Timestamp::from_unix_seconds(now));
+        let waiter_store = waiter.records();
+        let joiner_store = joiner.records();
+        let (joiner_outcome, waiter_outcome) = within(&sim, PAIRING_BUDGET, async {
+            tokio::join!(
+                pair::run(
+                    &joiner_presence,
+                    &joiner.identity,
+                    Opening::Initiate(fresh.clone()),
+                    &joiner_store,
+                    &moment,
+                    Shown::accepting(),
+                ),
+                pair::run(
+                    &waiter_presence,
+                    &waiter.identity,
+                    Opening::Respond(fresh),
+                    &waiter_store,
+                    &moment,
+                    Shown::accepting(),
+                ),
+            )
+        })
+        .await?;
+        if !matches!(joiner_outcome, Ok(Outcome::Paired { .. }))
+            || !matches!(waiter_outcome, Ok(Outcome::Paired { .. }))
+        {
+            return Err(format!(
+                "a fresh invitation was disturbed by a leftover opening: \
+                 {joiner_outcome:?} / {waiter_outcome:?}"
             ));
         }
         Ok(())

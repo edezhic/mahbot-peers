@@ -1437,7 +1437,6 @@ pub(crate) fn a_right_for_an_unknown_capability_is_refused() -> Result<(), Strin
             &scaffold.sim,
             &left_runner,
             &right_runner,
-            &scaffold.right,
             Shown::accepting(),
             Shown::accepting(),
         )

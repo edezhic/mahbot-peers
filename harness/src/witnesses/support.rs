@@ -7,16 +7,19 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use aws_lc_rs::digest;
+use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::internals::beacon::{
-    Handle, Introduction, Session, Tunnel, handle_of, handles_for,
+    Handle, Introduction, Session, Tunnel, epoch_of, peer_handle, tunnel_handle,
 };
-use mahbot_peers::internals::identity::PeerId;
+use mahbot_peers::internals::identity::{PeerId, PublicKey, blob_key, open_sealed_key, sealed_key};
 #[cfg(unix)]
 pub(crate) use mahbot_peers::internals::peer::pair::PAIR_RECORD_PAUSE;
 use mahbot_peers::internals::peer::presence::open as open_presence;
+use mahbot_peers::internals::peer::rendezvous::SECRET_LEN;
 use mahbot_peers::internals::peer::{
     ConnectFailure, Connections, MAX_EXCHANGE_BYTES, NoFloor, Presence, RecordStore, Recovery,
-    Route, StopCause,
+    Route, StopCause, Timestamp,
 };
 use mahbot_peers::peer::Moment;
 use mahbot_peers::peer::{Binding, Floor, Label, Pair, PersonName, Registration};
@@ -132,11 +135,101 @@ pub(super) fn messaging_pair() -> Result<(Sim, Machine, Machine, Messaging), Str
     Ok((sim, main, laptop, messaging))
 }
 
-/// Record the pairing of `peer` in `store`.
+/// The secret the rig's raw-session and one-sided pair records use. It is the test's own; the
+/// library never derives a handle from a fingerprint alone.
+pub(crate) const TEST_SECRET: [u8; SECRET_LEN] = [0x5a; SECRET_LEN];
+
+/// The base secret the rig derives per-pair secrets from.
+pub(crate) const PAIR_SECRET: [u8; SECRET_LEN] = [0x6b; SECRET_LEN];
+
+/// Derive a per-pair secret from the base and distinguishing bytes, so two pairs in one store do
+/// not share their own handles.
+fn derive_secret(parts: &[&[u8]]) -> [u8; SECRET_LEN] {
+    let mut input = Vec::new();
+    for part in parts {
+        input.extend_from_slice(part);
+    }
+    let hashed = digest::digest(&digest::SHA256, &input);
+    hashed
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 is one secret long")
+}
+
+/// The secret both sides of a pair record, derived from both fingerprints so each side agrees and
+/// every pair has its own.
+pub(super) fn pair_secret(left: &Fingerprint, right: &Fingerprint) -> [u8; SECRET_LEN] {
+    let (first, second) = if left.as_bytes() <= right.as_bytes() {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    derive_secret(&[&PAIR_SECRET, first.as_bytes(), second.as_bytes()])
+}
+
+fn one_sided_secret(peer: &Fingerprint) -> [u8; SECRET_LEN] {
+    derive_secret(&[&PAIR_SECRET, b"one-sided", peer.as_bytes()])
+}
+
+/// The blob key a test-secret registration seals its key material under.
+pub(crate) fn test_key() -> [u8; SECRET_LEN] {
+    blob_key(&TEST_SECRET).expect("HKDF-SHA256 derives a 32-byte key")
+}
+
+/// The peer handle a fingerprint has at `unix_seconds` under [`TEST_SECRET`].
+pub(crate) fn test_peer_handle(fingerprint: &Fingerprint, unix_seconds: u64) -> Handle {
+    peer_handle(&TEST_SECRET, epoch_of(unix_seconds), fingerprint)
+}
+
+/// The tunnel handle a fingerprint has at `unix_seconds` under [`TEST_SECRET`].
+pub(crate) fn test_tunnel_handle(fingerprint: &Fingerprint, unix_seconds: u64) -> Handle {
+    tunnel_handle(&TEST_SECRET, epoch_of(unix_seconds), fingerprint)
+}
+
+/// A public key sealed under [`test_key`].
+pub(crate) fn test_sealed_key(public: &PublicKey) -> Option<Vec<u8>> {
+    sealed_key(&test_key(), public)
+}
+
+/// A key blob opened under [`test_key`] and checked against `fingerprint`.
+pub(crate) fn test_open_key(fingerprint: &Fingerprint, blob: &[u8]) -> Option<PublicKey> {
+    open_sealed_key(&test_key(), blob, fingerprint)
+}
+
+/// Record the pairing of `peer` in `store` with a secret derived for that peer.
 pub(super) fn record_pair(store: &RecordStore, peer: &Machine) -> Result<(), String> {
+    record_pair_with_secret(store, peer, &one_sided_secret(&peer.fingerprint()))
+}
+
+/// Record the pairing of `peer` in `store` with a secret of the case's own.
+pub(super) fn record_pair_with_secret(
+    store: &RecordStore,
+    peer: &Machine,
+    secret: &[u8; SECRET_LEN],
+) -> Result<(), String> {
     store
-        .record_pairing(peer.identity.public_key(), NOW)
+        .record_pairing(peer.identity.public_key(), NOW, secret)
         .str_err()
+}
+
+/// Record the pairing on both machines with one secret derived from the pair.
+pub(super) fn record_pair_both(left: &Machine, right: &Machine) -> Result<(), String> {
+    let secret = pair_secret(&left.fingerprint(), &right.fingerprint());
+    record_pair_with_secret(&left.records(), right, &secret)?;
+    record_pair_with_secret(&right.records(), left, &secret)
+}
+
+/// Record the pairing on one side with the secret the pair's two fingerprints derive.
+pub(super) fn record_pair_side(
+    store: &RecordStore,
+    me: &Machine,
+    peer: &Machine,
+) -> Result<(), String> {
+    record_pair_with_secret(
+        store,
+        peer,
+        &pair_secret(&me.fingerprint(), &peer.fingerprint()),
+    )
 }
 
 /// A fresh simulation, two machines, and the first's one-way pairing with the second recorded.
@@ -151,20 +244,17 @@ pub(super) fn recorded_pair() -> Result<(Sim, Machine, Machine, RecordStore), St
 
 /// Record the pairing on both machines, without an address in either record.
 pub(super) fn pair_without_address(left: &Machine, right: &Machine) -> Result<(), String> {
-    record_pair(&left.records(), right)?;
-    record_pair(&right.records(), left)?;
-    Ok(())
+    record_pair_both(left, right)
 }
 
 /// Record the pairing and each machine's address in the other's record.
 pub(super) fn pair_both(left: &Machine, right: &Machine) -> Result<(), String> {
     let left_store = left.records();
     let right_store = right.records();
-    record_pair(&left_store, right)?;
+    record_pair_both(left, right)?;
     left_store
         .record_address(&right.fingerprint(), right.addr(), NOW)
         .str_err()?;
-    record_pair(&right_store, left)?;
     right_store
         .record_address(&left.fingerprint(), left.addr(), NOW)
         .str_err()?;
@@ -217,17 +307,8 @@ pub(super) async fn keep_findable(
 ) -> Result<Presence, String> {
     let moment: Arc<dyn Moment> = crate::messages::layer_moment(machine.clock.clone());
     let presence = open_presence(beacon.client(machine)?, machine.records(), moment);
-    let registry = beacon.registry();
-    let peer = machine.fingerprint();
     poll_until(sim, Duration::from_secs(120), || {
-        let now = moment_now(sim);
-        let held = registry
-            .lock()
-            .expect("the beacon registry is not poisoned")
-            .snapshot()
-            .iter()
-            .any(|(id, _)| handles_for(&peer, now).contains(id));
-        Ok((held && presence.state() == Registration::Registered).then_some(()))
+        Ok((presence.state() == Registration::Registered).then_some(()))
     })
     .await?;
     Ok(presence)
@@ -238,10 +319,19 @@ pub(crate) fn moment_now(sim: &Sim) -> u64 {
     crate::messages::NOW.unix_seconds() + sim.clock().elapsed().as_secs()
 }
 
-/// Whether the beacon holds any of the handles a fingerprint has around `now`.
-pub(crate) fn registered_at(beacon: &TestBeacon, peer: &PeerId, now: u64) -> bool {
+/// Whether the beacon holds a pair handle this machine registered for `peer` around `now`.
+pub(crate) fn registered_at(
+    beacon: &TestBeacon,
+    store: &RecordStore,
+    me: &Fingerprint,
+    peer: &Fingerprint,
+    now: u64,
+) -> bool {
+    let Ok(Some(rendezvous)) = store.rendezvous(peer, me, Timestamp::from_unix_seconds(now)) else {
+        return false;
+    };
     let held = snapshot(beacon);
-    handles_for(peer, now)
+    [rendezvous.own[0], rendezvous.own_tunnel[0]]
         .iter()
         .any(|handle| held.iter().any(|(id, _)| id == handle))
 }
@@ -288,8 +378,8 @@ pub(super) async fn register(
     session: &Session,
     machine: &Machine,
 ) -> Result<(Handle, Duration), String> {
-    let handle = handle_of(&machine.fingerprint(), moment_now(sim));
-    let lifetime = within(sim, BUDGET, session.register(handle))
+    let handle = test_peer_handle(&machine.fingerprint(), moment_now(sim));
+    let lifetime = within(sim, BUDGET, session.register(handle, &test_key()))
         .await?
         .str_err()?;
     Ok((handle, lifetime))
@@ -754,17 +844,31 @@ pub(crate) async fn send_via_beacon(
     payload: &[u8],
 ) -> Result<(), String> {
     let session = open_session(sim, beacon, from).await?;
-    let blob = Introduction::sealed(
-        &from.identity,
-        to.fingerprint(),
-        to.identity.public_key(),
-        payload.to_vec(),
-    )
-    .str_err()?;
+    let now = moment_now(sim);
+    let rendezvous = to
+        .records()
+        .rendezvous(
+            &from.fingerprint(),
+            &to.fingerprint(),
+            Timestamp::from_unix_seconds(now),
+        )
+        .str_err()?
+        .ok_or_else(|| {
+            format!(
+                "{} holds no pair record for {}",
+                to.fingerprint(),
+                from.fingerprint()
+            )
+        })?;
     within(
         sim,
         BUDGET,
-        session.introduce(handle_of(&to.fingerprint(), moment_now(sim)), &blob),
+        session.introduce_sealed_to(
+            to.fingerprint(),
+            to.identity.public_key(),
+            payload,
+            &rendezvous.own,
+        ),
     )
     .await?
     .str_err()
