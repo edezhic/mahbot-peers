@@ -1492,7 +1492,7 @@ impl Inner {
     }
 
     /// A sender with a trusted record is a known peer; every other key is a stranger. The record is
-    /// read outside the rate lock so no disk I/O happens under it.
+    /// read outside the rate lock so no storage I/O happens under it.
     fn admit_push(&self, from: PeerId, now: Instant) -> Option<bool> {
         let known = self.store.trusted(&from);
         let mut rate = self

@@ -4,17 +4,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::io;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use quinn::{AsyncUdpSocket, Endpoint, Runtime};
 
-use crate::durable;
-use crate::identity::access::{DirectoryKind, ResolvedDirectory, RootRefusal, resolve_judged};
+use crate::identity::access::DirectoryKind;
 use crate::identity::{Fingerprint, Identity, KeyFileError};
 use crate::net::Transport;
 use crate::peer::access::{Binding, Claim, Label, Right};
@@ -28,6 +26,7 @@ use crate::peer::folder::{
 };
 use crate::peer::held::HeldRight;
 use crate::peer::inbox::Inbox;
+use crate::peer::keys;
 use crate::peer::listings::Listings;
 use crate::peer::messages::{Deliveries, Envelope, MessageDraft, MessageError, Messages};
 use crate::peer::moment::Moment;
@@ -35,12 +34,12 @@ use crate::peer::pair::{Invitation, Opening, Outcome, PairError, Person};
 use crate::peer::presence::{Presence, Registration};
 use crate::peer::record::{Limits, LimitsError, PeerRecord, RecordError, RecordStore};
 use crate::peer::recovery::Recovery as Pacing;
-use crate::peer::refusal::Refusal;
+use crate::peer::refusal::{Failure, FailureId, Refusal, merge_sightings};
 use crate::peer::rights::{Floor, Rights, RightsConfig, RightsConfigError, RightsError, Supplies};
+use crate::peer::storage::{DirectoryError, Storage, StorageFinding, resolve_configured_directory};
 use crate::peer::streams::{Stream, StreamError, StreamHandler, Streams};
 use crate::peer::wake::Gate;
-use crate::private::Staging;
-use crate::retry::{Retry, io_retry};
+use crate::retry::Retry;
 
 /// How often the cadence runs: thirty seconds, so a stopped peer's queue and a lapsed right are
 /// noticed within half a minute.
@@ -72,8 +71,7 @@ impl BeaconConfig {
 /// The supplies a machine cannot run without, plus a named method for everything else; the fields
 /// are private, so a field added later breaks nobody and no host can forget a mandatory supply.
 pub struct MachineConfig {
-    root: PathBuf,
-    temp_dir: Option<PathBuf>,
+    storage: Arc<dyn Storage>,
     attachments: Option<PathBuf>,
     socket: Arc<dyn AsyncUdpSocket>,
     runtime: Arc<dyn Runtime>,
@@ -94,23 +92,21 @@ pub struct MachineConfig {
 }
 
 impl MachineConfig {
-    /// `root` must already exist — the crate never creates it — and no account but its owner may
-    /// create, remove or rename what is inside it or the directory that holds it. A root that is a
-    /// symbolic link is judged at its target. `Machine::open` resolves the path once and uses the
-    /// resolved directory for the machine's life, so retargeting a symbolic link or renaming the
-    /// resolved directory needs a restart. A configured temporary directory is validated at the
-    /// same point, before anything is created or the key is minted.
+    /// The storage supplies every durable record the machine keeps: the identity, one record per
+    /// peer, the message queue and its taken identifiers, and the action memories. One storage
+    /// belongs to one running machine at a time; the library locks nothing on a product-supplied
+    /// storage. A configured attachments directory is validated at open, before the identity is
+    /// minted.
     #[must_use]
     pub fn new(
-        root: impl Into<PathBuf>,
+        storage: Arc<dyn Storage>,
         socket: Arc<dyn AsyncUdpSocket>,
         runtime: Arc<dyn Runtime>,
         moment: Arc<dyn Moment>,
         floor: Arc<dyn Floor>,
     ) -> Self {
         Self {
-            root: root.into(),
-            temp_dir: None,
+            storage,
             attachments: None,
             socket,
             runtime,
@@ -214,23 +210,9 @@ impl MachineConfig {
         self
     }
 
-    /// The directory for the library's own temporary files — the identity key, peer records,
-    /// message queues and action memories. It must already exist (the crate never
-    /// creates it), is resolved once at open before the key is minted or any state is written, is
-    /// judged like the root, and must be on the same filesystem as the root, checked once at open
-    /// by comparing the resolved directories' device identity. Resolution is of the pathname, so
-    /// retargeting a link or renaming the resolved directory needs a restart. Absent means a
-    /// temporary beside its destination. A directory shared by several roots is safe: staged names
-    /// carry a token derived from the resolved root, and each open sweeps only its own.
-    #[must_use]
-    pub fn temp_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.temp_dir = Some(dir.into());
-        self
-    }
-
     /// The one directory where received message attachments land. It must already exist (the
-    /// crate never creates it), is resolved once at open before the key is minted or any state is
-    /// written, and is judged like the storage root. Resolution is of the pathname, so retargeting
+    /// crate never creates it), is resolved once at open before the identity is minted or any state
+    /// is written, and is judged like a storage root. Resolution is of the pathname, so retargeting
     /// a link or renaming the resolved directory needs a restart. Absent means this machine takes
     /// no message attachments.
     #[must_use]
@@ -243,8 +225,6 @@ impl MachineConfig {
 impl fmt::Debug for MachineConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MachineConfig")
-            .field("root", &self.root)
-            .field("temp_dir", &self.temp_dir)
             .field("attachments", &self.attachments)
             .field("beacon", &self.beacon)
             .field("declared", &self.declared)
@@ -252,81 +232,10 @@ impl fmt::Debug for MachineConfig {
     }
 }
 
-/// Why a configured directory — the temporary directory or the attachments directory — was refused
-/// at `Machine::open`; nothing was created or minted when one of these is returned.
-#[derive(Debug)]
-#[non_exhaustive]
-pub enum DirectoryError {
-    /// The directory does not exist or is not a directory; the crate never creates it.
-    Missing { path: PathBuf },
-    /// Judged like the storage root, and refused for the same reason.
-    Refused(RootRefusal),
-    /// The directory or its filesystem identity could not be read.
-    Io { path: PathBuf, source: io::Error },
-}
-
-impl DirectoryError {
-    /// Whether trying the same operation again later, with nobody changing anything, may succeed,
-    /// and the shortest relative wait the library knows.
-    #[must_use]
-    pub fn retry(&self) -> Retry {
-        match self {
-            Self::Missing { .. } => Retry::Never,
-            Self::Refused(refusal) => refusal.retry(),
-            Self::Io { source, .. } => io_retry(source),
-        }
-    }
-
-    #[must_use]
-    pub fn person_can_help(&self) -> bool {
-        match self {
-            Self::Missing { .. } => false,
-            Self::Refused(refusal) => refusal.person_can_help(),
-            Self::Io { source, .. } => matches!(io_retry(source), Retry::Never),
-        }
-    }
-
-    /// Write the refusal naming the configured directory as `label`.
-    fn fmt_named(&self, f: &mut fmt::Formatter<'_>, label: &str) -> fmt::Result {
-        match self {
-            Self::Missing { path } => write!(
-                f,
-                "{}: the {label} does not exist or is not a directory; it is never created",
-                path.display()
-            ),
-            Self::Refused(refusal) => fmt::Display::fmt(refusal, f),
-            Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
-        }
-    }
-}
-
-impl fmt::Display for DirectoryError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.fmt_named(f, "configured directory")
-    }
-}
-
-impl std::error::Error for DirectoryError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io { source, .. } => Some(source),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum MachineError {
     Identity(KeyFileError),
-    Root(RootRefusal),
-    TempDir(DirectoryError),
-    /// One rename could not publish a finished write from the temporary directory to the storage
-    /// root.
-    TempDirDifferentFilesystem {
-        root: PathBuf,
-        temporary: PathBuf,
-    },
     Attachments(DirectoryError),
     Limits(LimitsError),
     Record(RecordError),
@@ -342,15 +251,6 @@ impl fmt::Display for MachineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Identity(error) => error.fmt(f),
-            Self::Root(error) => error.fmt(f),
-            Self::TempDir(error) => error.fmt_named(f, "temporary directory"),
-            Self::TempDirDifferentFilesystem { root, temporary } => write!(
-                f,
-                "the temporary directory {} is on a different filesystem from the storage root \
-                 {}; a finished write could not be published there by one rename",
-                temporary.display(),
-                root.display()
-            ),
             Self::Attachments(error) => error.fmt_named(f, "attachments directory"),
             Self::Limits(error) => error.fmt(f),
             Self::Record(error) => error.fmt(f),
@@ -368,28 +268,7 @@ impl std::error::Error for MachineError {}
 
 impl From<KeyFileError> for MachineError {
     fn from(error: KeyFileError) -> Self {
-        // The root is judged at the start of the key step, before the key file is read or minted.
-        match error {
-            KeyFileError::Root(refusal) => Self::Root(refusal),
-            other => Self::Identity(other),
-        }
-    }
-}
-
-fn resolve_configured_directory(
-    path: &Path,
-    kind: DirectoryKind,
-) -> Result<PathBuf, DirectoryError> {
-    match resolve_judged(path, kind) {
-        Ok(ResolvedDirectory::Directory(resolved)) => Ok(resolved),
-        Ok(ResolvedDirectory::Missing) => Err(DirectoryError::Missing {
-            path: path.to_owned(),
-        }),
-        Ok(ResolvedDirectory::Refused(refusal)) => Err(DirectoryError::Refused(refusal)),
-        Err(source) => Err(DirectoryError::Io {
-            path: path.to_owned(),
-            source,
-        }),
+        Self::Identity(error)
     }
 }
 
@@ -450,10 +329,13 @@ pub struct Machine {
 pub struct MachineState {
     pub registration: Option<Registration>,
     pub peers: Vec<PairedPeer>,
-    /// What this machine's own work could not do; a record it could not read is also on the peer
-    /// it belongs to. A badly named record file has no peer of its own and is reported here,
-    /// naming the file and its repair, until the file is gone.
+    /// What belongs to the machine rather than one peer: a failure without a peer's record key or
+    /// peer-scoped prefix — an unknown record key (including a badly named peer-record key), a
+    /// storage finding, a store failure naming no peer, or a root listing failure. Peer-owned
+    /// failures and damage are on that peer's own `trouble`; a peer-family listing failure is on
+    /// `unread`.
     pub trouble: Option<Refusal>,
+    /// The peer records could not be listed: the peer-family listing failure.
     pub unread: Option<Refusal>,
 }
 
@@ -517,6 +399,7 @@ pub struct PeerState {
 struct Inner {
     identity: Identity,
     endpoint: Endpoint,
+    storage: Arc<dyn Storage>,
     store: RecordStore,
     rights: Arc<Rights>,
     messages: Arc<Messages>,
@@ -531,9 +414,10 @@ struct Inner {
     runtime: Arc<dyn Runtime>,
     moment: Arc<dyn Moment>,
     peers: Mutex<BTreeMap<Fingerprint, Weak<Peer>>>,
-    /// What this machine's own work could not do, including damaged durable files with no peer of
-    /// their own; kept across cadence rounds until the file is gone.
-    trouble: Arc<Mutex<Option<Refusal>>>,
+    /// What this machine's own work could not do — a cadence round's failed sweep or expiry —
+    /// beside the damage and findings `Machine::state` recomputes from storage. A peer-owned fault
+    /// is cached under that peer and joins its trouble; everything else joins the machine's.
+    trouble: Arc<Mutex<CachedTrouble>>,
     stopped: AtomicBool,
     // One accept loop and one cadence per endpoint: a second concurrent run answers at once.
     running: AtomicBool,
@@ -542,7 +426,7 @@ struct Inner {
 impl fmt::Debug for Inner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Machine")
-            .field("identity", &self.identity)
+            .field("fingerprint", &self.identity.fingerprint())
             .field("beacon", &self.presence.is_some())
             .finish_non_exhaustive()
     }
@@ -563,73 +447,203 @@ impl Drop for Machine {
     }
 }
 
-fn cadence_trouble(record: Option<RecordError>, expired: Option<RightsError>) -> Option<Refusal> {
-    record
-        .map(Refusal::from)
-        .or_else(|| expired.map(Refusal::from))
+/// What the cadence and startup keep from the last failure round: the machine's failures and
+/// each peer's own. A failure is identified by its source, so one reported twice is kept once with
+/// the conservative classification merged; a peer-owned failure is shown on that peer, never
+/// repeated at the machine level.
+#[derive(Clone, Default)]
+struct CachedTrouble {
+    machine: Trouble,
+    peers: BTreeMap<Fingerprint, Trouble>,
 }
 
-fn join_trouble(previous: Option<Refusal>, error: Refusal) -> Refusal {
-    let Some(previous) = previous else {
-        return error;
-    };
-    let retry = previous.retry().merge(error.retry());
-    let can_help = previous.person_can_help() || error.person_can_help();
-    let detail = |refusal: Refusal| match refusal {
-        Refusal::Layer { detail, .. } | Refusal::Momentary { detail, .. } => detail,
-        other => other.to_string(),
-    };
-    let detail = format!("{}; {}", detail(previous), detail(error));
-    crate::peer::refusal::split(retry, can_help, &detail)
-}
-
-fn join_reports(
-    mut failed: Option<Refusal>,
-    reports: impl IntoIterator<Item = Refusal>,
-) -> Option<Refusal> {
-    for report in reports {
-        failed = Some(join_trouble(failed, report));
-    }
-    failed
-}
-
-/// A damaged durable file with no peer of its own: a badly named record. Each report names the
-/// file and its repair, and is re-read so deleting the file clears it. The peers are returned so
-/// the cadence sweeps their action memories without listing the directory twice.
-fn file_damage(store: &RecordStore) -> (Vec<Fingerprint>, Option<Refusal>) {
-    match store.listing() {
-        Ok(listing) => (
-            listing.peers,
-            join_reports(None, listing.malformed.into_iter().map(Refusal::from)),
-        ),
-        Err(error) => (Vec::new(), Some(Refusal::from(error))),
+impl CachedTrouble {
+    fn add(&mut self, owner: Option<Fingerprint>, failure: Failure) {
+        match owner {
+            Some(peer) => self.peers.entry(peer).or_default().add(failure),
+            None => self.machine.add(failure),
+        }
     }
 }
 
-/// A startup fault is shown in the machine's state rather than dropped: the cadence's first round
-/// may be thirty seconds away. A later startup fault is joined to the earlier one, never hidden.
-fn note_startup_fault(trouble: &Mutex<Option<Refusal>>, error: Refusal) {
-    let mut slot = trouble.lock().expect("the trouble slot is not poisoned");
-    *slot = Some(join_trouble(slot.take(), error));
+/// The failures one trouble surface gathers by source identity, merged conservatively and rendered
+/// in canonical text order when the state is read.
+#[derive(Clone, Default)]
+struct Trouble {
+    failures: BTreeMap<FailureId, Refusal>,
 }
 
-fn sweep_trouble(failures: Vec<crate::private::SweepFailure>) -> Option<Refusal> {
-    if failures.is_empty() {
+impl Trouble {
+    fn add(&mut self, failure: Failure) {
+        match self.failures.entry(failure.id) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(failure.refusal);
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                let merged = merge_sightings(slot.get(), &failure.refusal);
+                slot.insert(merged);
+            }
+        }
+    }
+
+    fn extend(&mut self, other: Self) {
+        for (id, refusal) in other.failures {
+            self.add(Failure { id, refusal });
+        }
+    }
+
+    fn remove(&mut self, id: &FailureId) -> Option<Refusal> {
+        self.failures.remove(id)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.failures.is_empty()
+    }
+
+    fn into_refusal(self) -> Option<Refusal> {
+        Refusal::several(self.failures.into_values().collect())
+    }
+}
+
+/// A failure and the peer its record key or listing prefix names, if any.
+type Fault = (Option<Fingerprint>, Failure);
+
+/// A record failure worth caching: damage is reported live by the state scan and in-process
+/// contention clears on the next round, so neither is cached.
+fn record_fault(error: RecordError) -> Option<Fault> {
+    if error.is_damage() || matches!(error, RecordError::Busy { .. }) {
         return None;
     }
-    let retry = failures
-        .iter()
-        .map(crate::private::SweepFailure::retry)
-        .fold(Retry::Now, Retry::merge);
-    let can_help = failures
-        .iter()
-        .any(crate::private::SweepFailure::person_can_help);
-    let detail = failures
-        .into_iter()
-        .map(|failure| failure.to_string())
-        .collect::<Vec<_>>()
-        .join("; ");
-    Some(crate::peer::refusal::split(retry, can_help, &detail))
+    let owner = error.peer();
+    Some((owner, Failure::from(error)))
+}
+
+fn rights_fault(error: RightsError) -> Option<Fault> {
+    match error {
+        RightsError::Paced(_) => None,
+        RightsError::Record(record) => record_fault(record),
+        other => Some((None, Failure::from(other))),
+    }
+}
+
+fn message_fault(error: MessageError) -> Option<Fault> {
+    match error {
+        MessageError::Malformed { .. } => None,
+        MessageError::Record(record) => record_fault(record),
+        MessageError::Rights(rights) => rights_fault(rights),
+        other => {
+            let owner = other.owner();
+            Some((owner, Failure::from(other)))
+        }
+    }
+}
+
+fn action_fault(error: ActionError) -> Option<Fault> {
+    match error {
+        ActionError::Malformed { .. } => None,
+        ActionError::Record(record) => record_fault(record),
+        ActionError::Rights(rights) => rights_fault(rights),
+        other => {
+            let owner = other.owner();
+            Some((owner, Failure::from(other)))
+        }
+    }
+}
+
+/// A startup fault is shown in the state rather than dropped: the cadence's first round may be
+/// thirty seconds away. A later startup fault is joined to the earlier one, never hidden, and is
+/// routed by its owner exactly as a cadence fault is.
+fn note_startup_fault(
+    trouble: &Mutex<CachedTrouble>,
+    owner: Option<Fingerprint>,
+    failure: Failure,
+) {
+    let mut slot = trouble
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    slot.add(owner, failure);
+}
+
+fn findings_trouble(findings: Vec<StorageFinding>) -> Trouble {
+    let mut trouble = Trouble::default();
+    for finding in findings {
+        trouble.add(Failure::from(finding));
+    }
+    trouble
+}
+
+/// Records whose keys this build does not recognise are reported as trouble, each naming its own
+/// key, and count as state for the identity check.
+fn unknown_trouble(storage: &dyn Storage) -> Trouble {
+    let mut trouble = Trouble::default();
+    let keys = match storage.list("") {
+        Ok(keys) => keys,
+        Err(error) => {
+            trouble.add(Failure::from(error));
+            return trouble;
+        }
+    };
+    for key in keys {
+        if keys::recognised(&key) {
+            continue;
+        }
+        trouble.add(Failure::unknown_record(
+            key.clone(),
+            crate::peer::refusal::split(
+                Retry::Never,
+                true,
+                &format!(
+                    "the record `{key}` is not one this build recognises; the repair is deleting \
+                     the record `{key}` to clear it"
+                ),
+            ),
+        ));
+    }
+    trouble
+}
+
+/// The live family scans: unknown keys and per-peer message and action record trouble routed to
+/// the peer they belong to.
+fn record_scans(inner: &Inner, listed: &mut BTreeMap<Fingerprint, Trouble>, machine: &mut Trouble) {
+    machine.extend(unknown_trouble(&*inner.storage));
+    match inner.messages.damage() {
+        Ok(damage) => {
+            for damage in damage {
+                let peer = keys::peer_of(&damage.key);
+                route_failure(listed, machine, peer, Failure::from(damage));
+            }
+        }
+        Err(error) => {
+            let owner = error.owner();
+            route_failure(listed, machine, owner, Failure::from(error));
+        }
+    }
+    match inner.actions.damage() {
+        Ok(damage) => {
+            for damage in damage {
+                let peer = keys::peer_of(&damage.key);
+                route_failure(listed, machine, peer, Failure::from(damage));
+            }
+        }
+        Err(error) => {
+            let owner = error.owner();
+            route_failure(listed, machine, owner, Failure::from(error));
+        }
+    }
+}
+
+/// One failure joins `owner`'s own trouble when that peer is listed here, and the machine's
+/// otherwise.
+fn route_failure(
+    listed: &mut BTreeMap<Fingerprint, Trouble>,
+    machine: &mut Trouble,
+    owner: Option<Fingerprint>,
+    failure: Failure,
+) {
+    match owner.and_then(|peer| listed.get_mut(&peer)) {
+        Some(entry) => entry.add(failure),
+        None => machine.add(failure),
+    }
 }
 
 struct Layers {
@@ -677,15 +691,11 @@ fn machine_supplies(config: &MachineConfig) -> Supplies {
         .union(Supplies::streams(config.streams.is_some()))
 }
 
-fn open_layers(
-    config: &MachineConfig,
-    store: &RecordStore,
-    staging: &Staging,
-) -> Result<Layers, MachineError> {
+fn open_layers(config: &MachineConfig, store: &RecordStore, storage: &Arc<dyn Storage>) -> Layers {
     let budget = Arc::new(Budget::new());
     let rights = config.rights.clone();
-    let messages = Arc::new(Messages::open_staged(
-        &config.root,
+    let messages = Arc::new(Messages::open(
+        Arc::clone(storage),
         store.clone(),
         Arc::clone(&config.floor),
         Arc::clone(&config.moment),
@@ -693,20 +703,18 @@ fn open_layers(
         config.attachments.clone(),
         Arc::clone(&config.runtime),
         Arc::clone(&budget),
-        staging,
         rights.clone(),
-    )?);
-    let actions = Arc::new(Actions::open_staged(
-        &config.root,
+    ));
+    let actions = Arc::new(Actions::open(
+        Arc::clone(storage),
         store.clone(),
         Arc::clone(&config.floor),
         Arc::clone(&config.moment),
         config.executor.clone(),
         Arc::clone(&config.runtime),
         Arc::clone(&budget),
-        staging,
         rights.clone(),
-    )?);
+    ));
     let mut inbox = Inbox::new(
         Arc::clone(&messages),
         Arc::clone(&actions),
@@ -733,57 +741,56 @@ fn open_layers(
     ));
     inbox = inbox.with_folders(Arc::clone(&folders));
     inbox = inbox.with_streams(Arc::clone(&streams));
-    Ok(Layers {
+    Layers {
         messages,
         actions,
         folders,
         streams,
         budget,
         inbox: Arc::new(inbox),
-    })
-}
-
-fn identity_state(root: &Path) -> Result<Vec<String>, KeyFileError> {
-    let mut found = Vec::new();
-    let records_dir = RecordStore::dir_in(root);
-    let records = probe(RecordStore::state_in(root), records_dir.clone())?;
-    note_state(&mut found, records, "peer record(s) under", &records_dir);
-    let messages_dir = Messages::dir_in(root);
-    let messages = probe(Messages::state_in(root), messages_dir.clone())?;
-    note_state(
-        &mut found,
-        messages,
-        "message queue file(s) with records under",
-        &messages_dir,
-    );
-    let actions_dir = Actions::dir_in(root);
-    let actions = probe(Actions::state_in(root), actions_dir.clone())?;
-    note_state(
-        &mut found,
-        actions,
-        "action memory file(s) with records under",
-        &actions_dir,
-    );
-    Ok(found)
-}
-
-fn probe<T>(result: io::Result<T>, path: PathBuf) -> Result<T, KeyFileError> {
-    result.map_err(|source| KeyFileError::Io { path, source })
-}
-
-fn note_state(found: &mut Vec<String>, count: usize, what: &str, path: &Path) {
-    if count > 0 {
-        found.push(format!("{count} {what} {}", path.display()));
     }
+}
+
+fn identity_state(storage: &dyn Storage) -> Result<Vec<String>, KeyFileError> {
+    let mut keys = storage
+        .list("")
+        .map_err(|source| KeyFileError::Listing { source })?;
+    keys.sort_unstable();
+    let mut peers = 0usize;
+    let mut messages = 0usize;
+    let mut actions = 0usize;
+    let mut unknown = Vec::new();
+    for key in keys {
+        if key == keys::IDENTITY {
+            continue;
+        }
+        match keys::kind(&key) {
+            Some(keys::Kind::Peer) => peers += 1,
+            Some(keys::Kind::Message) => messages += 1,
+            Some(keys::Kind::Action) => actions += 1,
+            None => unknown.push(format!("record `{key}`")),
+        }
+    }
+    let mut found = Vec::new();
+    if peers > 0 {
+        found.push(format!("{peers} peer record(s)"));
+    }
+    if messages > 0 {
+        found.push(format!("{messages} message record(s)"));
+    }
+    if actions > 0 {
+        found.push(format!("{actions} action record(s)"));
+    }
+    found.extend(unknown);
+    Ok(found)
 }
 
 impl Machine {
     /// Builds the machine runner over `config` and answers the handle the product keeps: the only
     /// way into a machine. Every check that reads nothing but the configuration — limits,
-    /// transport, folders, storage root, temporary directory and attachments directory — comes
-    /// first, so a machine refused for one leaves nothing behind. The storage root and configured
-    /// temporary and attachments directories are resolved once here and used for the machine's
-    /// life.
+    /// transport, folders and the attachments directory — comes first, so a machine refused for
+    /// one leaves nothing behind. The storage supplies every durable record; a configured
+    /// attachments directory is resolved once here and used for the machine's life.
     #[expect(
         clippy::too_many_lines,
         reason = "the one place the machine's startup order is written; splitting it would hide that order"
@@ -793,87 +800,31 @@ impl Machine {
         config.transport.validate()?;
         config.rights.validate()?;
         validate_folders(&config.folders, &config.fetch_sinks)?;
-        let root = match resolve_judged(&config.root, DirectoryKind::StorageRoot) {
-            Ok(ResolvedDirectory::Directory(root)) => root,
-            Ok(ResolvedDirectory::Missing) => {
-                return Err(KeyFileError::RootMissing {
-                    path: config.root.clone(),
-                }
-                .into());
-            }
-            Ok(ResolvedDirectory::Refused(refusal)) => return Err(MachineError::Root(refusal)),
-            Err(source) => {
-                return Err(KeyFileError::Io {
-                    path: config.root.clone(),
-                    source,
-                }
-                .into());
-            }
-        };
-        config.root = root;
-        if let Some(path) = config.temp_dir.clone() {
-            let resolved = resolve_configured_directory(&path, DirectoryKind::Temporary)
-                .map_err(MachineError::TempDir)?;
-            match durable::same_filesystem(&config.root, &resolved) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Err(MachineError::TempDirDifferentFilesystem {
-                        root: config.root.clone(),
-                        temporary: resolved,
-                    });
-                }
-                Err(source) => {
-                    return Err(MachineError::TempDir(DirectoryError::Io {
-                        path: resolved.clone(),
-                        source,
-                    }));
-                }
-            }
-            config.temp_dir = Some(resolved);
-        }
         if let Some(path) = config.attachments.clone() {
             config.attachments = Some(
                 resolve_configured_directory(&path, DirectoryKind::Attachments)
                     .map_err(MachineError::Attachments)?,
             );
         }
-        let staging = match &config.temp_dir {
-            Some(dir) => Staging::in_dir(&config.root, dir.clone()),
-            None => Staging::sibling(),
-        };
-        let trouble = Arc::new(Mutex::new(None));
-        let mut sweep_failures = Vec::new();
-        let identity = if let (Some(identity), failures) =
-            crate::identity::keyfile::load_staged(&config.root, &staging)?
-        {
-            sweep_failures.extend(failures);
+        let trouble = Arc::new(Mutex::new(CachedTrouble::default()));
+        let storage = Arc::clone(&config.storage);
+        let identity = if let Some(identity) = crate::identity::keyfile::load(&*storage)? {
             identity
         } else {
-            let found = identity_state(&config.root)?;
+            let found = identity_state(&*storage)?;
             if found.is_empty() {
-                crate::identity::keyfile::create_staged(&config.root, &staging)?
+                crate::identity::keyfile::create(&*storage)?
             } else {
-                match crate::identity::keyfile::load_staged(&config.root, &staging)? {
-                    (Some(identity), failures) => {
-                        sweep_failures.extend(failures);
-                        identity
-                    }
-                    (None, _) => {
-                        return Err(KeyFileError::StateWithoutKey {
-                            root: config.root.clone(),
-                            found,
-                        }
-                        .into());
-                    }
-                }
+                return Err(KeyFileError::StateWithoutKey { found }.into());
             }
         };
-        let store = RecordStore::open_staged(&config.root, config.limits, &staging)?;
-        sweep_failures.extend(store.take_sweep_failures());
+        let store = RecordStore::open(Arc::clone(&storage), config.limits)?;
         let now = config.moment.now();
         if let Err(error) = store.prune_expired(now) {
             if error.deferrable() {
-                note_startup_fault(&trouble, Refusal::from(error));
+                if let Some((owner, failure)) = record_fault(error) {
+                    note_startup_fault(&trouble, owner, failure);
+                }
             } else {
                 return Err(error.into());
             }
@@ -891,11 +842,9 @@ impl Machine {
             if !error.deferrable() {
                 return Err(error.into());
             }
-            note_startup_fault(&trouble, Refusal::from(error));
-        }
-        let (_, reports) = file_damage(&store);
-        if let Some(reports) = reports {
-            note_startup_fault(&trouble, reports);
+            if let Some((owner, failure)) = rights_fault(error) {
+                note_startup_fault(&trouble, owner, failure);
+            }
         }
         let Layers {
             messages,
@@ -904,12 +853,7 @@ impl Machine {
             streams,
             budget,
             inbox,
-        } = open_layers(&config, &store, &staging)?;
-        sweep_failures.extend(messages.take_sweep_failures());
-        sweep_failures.extend(actions.take_sweep_failures());
-        if let Some(sweep) = sweep_trouble(sweep_failures) {
-            note_startup_fault(&trouble, sweep);
-        }
+        } = open_layers(&config, &store, &storage);
         let endpoint = config.transport.endpoint(
             Arc::clone(&config.socket),
             Arc::clone(&config.runtime),
@@ -959,6 +903,7 @@ impl Machine {
             inner: Arc::new(Inner {
                 identity,
                 endpoint,
+                storage,
                 store,
                 rights,
                 messages,
@@ -992,31 +937,77 @@ impl Machine {
         self.inner.connections.projection_sends()
     }
 
-    /// Reads the records directory rather than this handle's copy, so one record this machine
-    /// cannot read is listed with its peer's trouble instead of hiding the peers after it, and a
-    /// record another process wrote is seen here.
+    /// Reads the storage rather than this handle's copy, so one record this machine cannot read
+    /// is listed with its peer's trouble instead of hiding the peers after it, and a record
+    /// written since the last round is seen here.
     #[must_use]
     pub fn state(&self) -> MachineState {
-        let (listed, unread) = match self.inner.store.listed() {
+        let (listed, unread_failure) = match self.inner.store.listed() {
             Ok(listed) => (listed, None),
-            Err(error) => (Vec::new(), Some(Refusal::from(error))),
+            Err(error) => (Vec::new(), Some(Failure::from(error))),
         };
+        let mut unread = unread_failure
+            .as_ref()
+            .map(|failure| failure.refusal.clone());
         let mut peers = Vec::new();
+        let mut listed_trouble: BTreeMap<Fingerprint, Trouble> = BTreeMap::new();
         for peer in listed {
             match self.inner.connections.record(&peer) {
-                Ok(Some(record)) if record.is_paired() => peers.push(PairedPeer {
-                    peer,
-                    label: record
-                        .binding()
-                        .map(|binding| binding.fact().label().clone()),
-                    trouble: None,
-                }),
+                Ok(Some(record)) if record.is_paired() => {
+                    peers.push(PairedPeer {
+                        peer,
+                        label: record
+                            .binding()
+                            .map(|binding| binding.fact().label().clone()),
+                        trouble: None,
+                    });
+                    listed_trouble.insert(peer, Trouble::default());
+                }
                 Ok(_) => {}
-                Err(fault) => peers.push(PairedPeer {
-                    peer,
-                    label: None,
-                    trouble: Some(fault.into()),
-                }),
+                Err(fault) => {
+                    let mut trouble = Trouble::default();
+                    trouble.add(Failure::from(fault));
+                    listed_trouble.insert(peer, trouble);
+                    peers.push(PairedPeer {
+                        peer,
+                        label: None,
+                        trouble: None,
+                    });
+                }
+            }
+        }
+        let CachedTrouble {
+            machine,
+            peers: cached_peers,
+        } = self
+            .inner
+            .trouble
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut trouble = machine;
+        for (peer, cached) in cached_peers {
+            match listed_trouble.get_mut(&peer) {
+                Some(entry) => entry.extend(cached),
+                None => trouble.extend(cached),
+            }
+        }
+        trouble.extend(findings_trouble(self.inner.storage.findings()));
+        // Each record scan lists its own family and the root independently: a failure to list the
+        // peer records does not hide damage under another prefix, and a failure with the same
+        // source identity as `unread` is merged into it below.
+        record_scans(&self.inner, &mut listed_trouble, &mut trouble);
+        // The live listing names a root failure the cached cadence or a storage finding may still
+        // hold under the same source identity; the conservative classification from every sighting
+        // stays on `unread` and the earlier sighting leaves the machine's trouble.
+        if let Some(failure) = unread_failure
+            && let Some(earlier) = trouble.remove(&failure.id)
+        {
+            unread = Some(merge_sightings(&earlier, &failure.refusal));
+        }
+        for entry in &mut peers {
+            if let Some(entry_trouble) = listed_trouble.remove(&entry.peer) {
+                entry.trouble = entry_trouble.into_refusal();
             }
         }
         MachineState {
@@ -1026,12 +1017,7 @@ impl Machine {
                 .as_ref()
                 .map(|presence| presence.state()),
             peers,
-            trouble: self
-                .inner
-                .trouble
-                .lock()
-                .expect("the trouble slot is not poisoned")
-                .clone(),
+            trouble: trouble.into_refusal(),
             unread,
         }
     }
@@ -1115,23 +1101,40 @@ impl Machine {
                 loop {
                     crate::beacon::sleep(&*runtime, CADENCE).await;
                     let now = moment.now();
-                    let record = store.prune_expired(now).err();
-                    let expired = rights.end_expired(now).err();
-                    let mut failed = cadence_trouble(record, expired);
+                    let mut failed = CachedTrouble::default();
+                    if let Some((owner, failure)) =
+                        store.prune_expired(now).err().and_then(record_fault)
+                    {
+                        failed.add(owner, failure);
+                    }
+                    if let Some((owner, failure)) =
+                        rights.end_expired(now).err().and_then(rights_fault)
+                    {
+                        failed.add(owner, failure);
+                    }
                     // A peer whose runner ended has nobody else to expire its queue and its action
                     // memory; the directory is the set of peers, and one peer's refusal does not
                     // stop the round for the rest.
-                    if let Err(error) = messages.sweep() {
-                        failed.get_or_insert_with(|| Refusal::from(error));
+                    if let Some((owner, failure)) = messages.sweep().err().and_then(message_fault) {
+                        failed.add(owner, failure);
                     }
-                    let (peers, reports) = file_damage(&store);
+                    let peers = match store.listed() {
+                        Ok(peers) => peers,
+                        Err(error) => {
+                            failed.add(None, Failure::from(error));
+                            Vec::new()
+                        }
+                    };
                     for peer in &peers {
-                        if let Err(error) = actions.sweep(peer) {
-                            failed.get_or_insert_with(|| Refusal::from(error));
+                        if let Some((owner, failure)) =
+                            actions.sweep(peer).err().and_then(action_fault)
+                        {
+                            failed.add(owner, failure);
                         }
                     }
-                    failed = join_reports(failed, reports);
-                    *trouble.lock().expect("the trouble slot is not poisoned") = failed;
+                    *trouble
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = failed;
                 }
             };
             crate::peer::stream::either(accept, cadence).await;
@@ -1213,8 +1216,8 @@ impl Machine {
         Ok(outcome)
     }
 
-    /// `None` when no claim has arrived. A claim on file always reads: it is decoded before it is
-    /// stored, so bytes this build cannot read are refused then rather than kept.
+    /// `None` when no claim has arrived. A claim in the record always reads: it is decoded before
+    /// it is stored, so bytes this build cannot read are refused then rather than kept.
     pub fn claim(&self, peer: &Fingerprint) -> Result<Option<Claim>, Refusal> {
         match self.inner.connections.record(peer) {
             Ok(record) => Ok(record.and_then(|record| record.claim())),
@@ -1431,6 +1434,39 @@ impl fmt::Debug for Peer {
     }
 }
 
+/// Peer-owned message and action record trouble: the damage scans' reports and a store failure
+/// on that peer's own record keys or prefixes. A family-wide store failure names no peer and is
+/// reported by the machine's own state instead.
+fn peer_damage_trouble(inner: &Inner, peer: &Fingerprint) -> Trouble {
+    let mut trouble = Trouble::default();
+    let add = |damage: crate::peer::store::Damage, trouble: &mut Trouble| {
+        // A key under the peer's prefix that is not a recognised record key belongs to the
+        // machine's unknown-key scan, not to this peer.
+        if keys::peer_of(&damage.key) == Some(*peer) {
+            trouble.add(Failure::from(damage));
+        }
+    };
+    match inner.messages.damage_for(peer) {
+        Ok(damage) => {
+            for entry in damage {
+                add(entry, &mut trouble);
+            }
+        }
+        Err(error) if error.owner() == Some(*peer) => trouble.add(Failure::from(error)),
+        Err(_) => {}
+    }
+    match inner.actions.damage_for(peer) {
+        Ok(damage) => {
+            for entry in damage {
+                add(entry, &mut trouble);
+            }
+        }
+        Err(error) if error.owner() == Some(*peer) => trouble.add(Failure::from(error)),
+        Err(_) => {}
+    }
+    trouble
+}
+
 impl Peer {
     /// `None` when the machine this runner belongs to has been dropped.
     #[must_use]
@@ -1444,19 +1480,19 @@ impl Peer {
 
     fn state_of(inner: &Inner, peer: &Fingerprint) -> PeerState {
         let (recovery, route) = inner.connections.recovery_and_route(peer);
-        let mut trouble = None;
+        let mut trouble = Trouble::default();
         let looked = match inner.connections.record(peer) {
             Ok(Some(record)) if record.is_paired() => Looked::Paired(Box::new(record)),
             Ok(Some(record)) => {
-                trouble = Some(Refusal::NotPaired);
+                trouble.add(Failure::peer(*peer, "not-paired", Refusal::NotPaired));
                 Looked::Unpaired(Box::new(record))
             }
             Ok(None) => {
-                trouble = Some(Refusal::NotPaired);
+                trouble.add(Failure::peer(*peer, "not-paired", Refusal::NotPaired));
                 Looked::Missing
             }
             Err(fault) => {
-                trouble = Some(fault.into());
+                trouble.add(Failure::from(fault));
                 Looked::Unreadable
             }
         };
@@ -1474,10 +1510,13 @@ impl Peer {
         };
         let waiting = match inner.messages.pending_count(peer) {
             Ok(waiting) => waiting,
-            Err(error) => {
-                trouble.get_or_insert_with(|| Refusal::from(error));
+            // A store failure on this peer's queue prefix is this peer's own trouble; a failure
+            // naming no peer is reported by the machine's state instead.
+            Err(error) if error.owner() == Some(*peer) => {
+                trouble.add(Failure::from(error));
                 0
             }
+            Err(_) => 0,
         };
         let mut public = progress(
             &recovery,
@@ -1511,11 +1550,24 @@ impl Peer {
                 }),
         };
         let held_rights = inner.connections.held_rights(peer);
-        if trouble.is_none() {
-            trouble = inner
+        trouble.extend(peer_damage_trouble(inner, peer));
+        if let Some(cached) = inner
+            .trouble
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .peers
+            .get(peer)
+            .cloned()
+        {
+            trouble.extend(cached);
+        }
+        if trouble.is_empty()
+            && let Some(refusal) = inner
                 .presence
                 .as_ref()
-                .and_then(|presence| presence.peer_trouble(peer));
+                .and_then(|presence| presence.peer_trouble(peer))
+        {
+            trouble.add(Failure::peer(*peer, "presence", refusal));
         }
         PeerState {
             peer: *peer,
@@ -1526,7 +1578,7 @@ impl Peer {
             live_rights,
             held_rights,
             waiting,
-            trouble,
+            trouble: trouble.into_refusal(),
         }
     }
 
@@ -1720,7 +1772,7 @@ impl Drop for Running {
                     Ok(record) => machine.store.verdict(&peer.id, record).is_some(),
                     // A fault of the moment leaves a connection a request adopted alone; a
                     // record this machine cannot read is a decision and closes it.
-                    Err(RecordFault::Deferred(_)) => false,
+                    Err(RecordFault::Deferred(..)) => false,
                     Err(RecordFault::Unusable(_)) => true,
                 };
             if close_live {
@@ -1835,9 +1887,7 @@ impl MachineError {
     pub fn retry(&self) -> Retry {
         match self {
             Self::Identity(error) => error.retry(),
-            Self::Root(error) => error.retry(),
-            Self::TempDir(error) | Self::Attachments(error) => error.retry(),
-            Self::TempDirDifferentFilesystem { .. } => Retry::Never,
+            Self::Attachments(error) => error.retry(),
             Self::Limits(error) => error.retry(),
             Self::Record(error) => error.retry(),
             Self::Messages(error) => error.retry(),
@@ -1853,9 +1903,7 @@ impl MachineError {
     pub fn person_can_help(&self) -> bool {
         match self {
             Self::Identity(error) => error.person_can_help(),
-            Self::Root(error) => error.person_can_help(),
-            Self::TempDir(error) | Self::Attachments(error) => error.person_can_help(),
-            Self::TempDirDifferentFilesystem { .. } => false,
+            Self::Attachments(error) => error.person_can_help(),
             Self::Limits(error) => error.person_can_help(),
             Self::Record(error) => error.person_can_help(),
             Self::Messages(error) => error.person_can_help(),

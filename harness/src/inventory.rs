@@ -551,12 +551,10 @@ impl ClosedSurface {
                         self.items.insert(name);
                     }
                     Visibility::Public => {
-                        if module != "peer::paths" {
-                            self.exposed
-                                .entry(name.clone())
-                                .or_default()
-                                .insert(module.to_owned());
-                        }
+                        self.exposed
+                            .entry(name.clone())
+                            .or_default()
+                            .insert(module.to_owned());
                         self.public_items.insert(name);
                     }
                     Visibility::Crate => {
@@ -584,20 +582,14 @@ impl ClosedSurface {
         for reexport in reexports(text, module) {
             match reexport {
                 Reexport::Named { name, .. } => {
-                    // `peer::paths` is the one public module whose function names collide with
-                    // the modules they name.
-                    if module != "peer::paths" {
-                        self.exposed
-                            .entry(name.clone())
-                            .or_default()
-                            .insert(module.to_owned());
-                    }
+                    self.exposed
+                        .entry(name.clone())
+                        .or_default()
+                        .insert(module.to_owned());
                     self.public_items.insert(name);
                 }
                 Reexport::Glob { path } => {
-                    if module != "peer::paths" {
-                        self.globs.insert((module.to_owned(), path));
-                    }
+                    self.globs.insert((module.to_owned(), path));
                 }
             }
         }
@@ -1183,7 +1175,7 @@ pub(crate) fn module_of_source(path: &str) -> Option<String> {
 fn platform_capabilities() -> Vec<Capability> {
     let insecure_file = host_dependent(
         "library.identity.key_file.insecure_file",
-        "the case is unix-only: this host has none of the facts it is built on — no mode bits, no ownership numbers, and no second account. A link or a directory at the key's path is refused by the Windows reader as well, but no case here builds those states for it — creating a link needs an elevated prompt or Developer Mode — and the access-list states have their own entry (`library.identity.key_file.windows_dacl`)",
+        "the case is unix-only: this host has none of the facts it is built on — no mode bits, no ownership numbers, and no second account. A link or a directory at the identity record's file is refused by the Windows reader as well, but no case here builds those states for it — creating a link needs an elevated prompt or Developer Mode — and the access-list states have their own entry (`library.identity.key_file.windows_dacl`)",
         UNIX_MODE_HOW,
     );
     // `host_dependent` branches on `cfg!(unix)`, so the three macOS entries stay inline.
@@ -1229,32 +1221,32 @@ fn platform_capabilities() -> Vec<Capability> {
     );
     let peer_record_private_dir = host_dependent(
         "library.peer.record.private_directory",
-        "the case reads the created directory's unix mode: this host has no mode bits, and the access list a created directory is given instead is covered by `library.peer.record.windows_dacl`",
+        "the case reads the created records directory's unix mode: this host has no mode bits, and the access list a created directory is given instead is covered by `library.peer.record.windows_dacl`",
         PEER_RECORD_PRIVATE_DIR_HOW,
     );
     let peer_record_symlink = host_dependent(
         "library.peer.record.symlinked_directory",
-        "the case replaces `peers/` with a symbolic link: this host has no unix links, and the access-list state it would need instead has its own entry (`library.peer.record.windows_dacl`)",
+        "the case replaces the `records/` directory with a symbolic link: this host has no unix links, and the access-list state it would need instead has its own entry (`library.peer.record.windows_dacl`)",
         PEER_RECORD_SYMLINK_HOW,
     );
     let unreadable_record = host_dependent(
         "library.peer.connect.unreadable_record",
-        "the case makes a record unreadable by loosening its unix mode: this host has no mode bits, and the access-list state it would need instead has its own entry (`library.peer.record.windows_dacl`)",
+        "the case is unix-only on this host: the damaged bytes are a malformed record the reader names by its key and repairs by deletion, and the refusal is the same rule on every host, but the check needs a peer record stored under the file-backed store's privacy modes",
         UNREADABLE_RECORD_HOW,
     );
     let messages_private = host_dependent(
         "library.peer.messages.private",
-        "the case sets a unix mode on the messages directory and on one queue file: this host has no mode bits, and the access-list state it would need instead is the one `library.peer.record.windows_dacl` records, which no case builds here",
+        "the case sets a unix mode on the records directory and on one queue record: this host has no mode bits, and the access-list state it would need instead is the one `library.peer.record.windows_dacl` records, which no case builds here",
         MESSAGES_PRIVATE_HOW,
     );
     let actions_private = host_dependent(
         "library.peer.actions.private",
-        "the case sets a unix mode on the actions directory and on one action memory: this host has no mode bits, and the access-list state it would need instead is the one `library.peer.record.windows_dacl` records, which no case builds here",
+        "the case sets a unix mode on the records directory and on one action-memory bucket record: this host has no mode bits, and the access-list state it would need instead is the one `library.peer.record.windows_dacl` records, which no case builds here",
         ACTIONS_PRIVATE_HOW,
     );
     let actions_untraced = host_dependent(
         "library.peer.actions.untraced",
-        "the case makes the actions directory readable but not writable with a unix mode: this host has no mode bits, and the access-list state it would need instead is the one `library.peer.record.windows_dacl` records, which no case builds here",
+        "the case makes the records directory readable but not writable with a unix mode: this host has no mode bits, and the access-list state it would need instead is the one `library.peer.record.windows_dacl` records, which no case builds here",
         ACTIONS_UNTRACED_HOW,
     );
     let root_write = host_dependent(
@@ -1274,7 +1266,7 @@ fn platform_capabilities() -> Vec<Capability> {
     );
     let root_owner = Capability::unproducible(
         "library.identity.key_file.root_owner",
-        "the case needs a directory owned by a second account, and the suite runs as one unprivileged account that spawns no process; the same fact for the key file is `library.identity.key_file.foreign_owner`",
+        "the case needs a directory owned by a second account, and the suite runs as one unprivileged account that spawns no process; the same fact for the identity record is `library.identity.key_file.foreign_owner`",
         ROOT_OWNER_HOW,
     );
     let non_utf8_folder = if cfg!(all(unix, not(target_os = "macos"))) {
@@ -1358,6 +1350,7 @@ fn platform_capabilities() -> Vec<Capability> {
             BROKEN_QUEUE_HOW,
         ),
         Capability::witnessed("library.peer.seam.trouble_momentary"),
+        Capability::witnessed("library.peer.seam.combined_refusal"),
         host_dependent(
             "library.peer.seam.momentary_fault",
             UNIX_STATE_WHY,
@@ -1383,43 +1376,43 @@ fn host_dependent(id: &'static str, why: &'static str, how: &'static str) -> Cap
 
 const UNIX_STATE_WHY: &str = "each case puts a directory into a state the operating system refuses — hidden, unreadable, or closed to writes — and the harness builds that state with a unix mode or a directory replaced by a link. Whether another host reports those states as the same refusal is unverified: this workspace has no Windows host, and the Windows reader and writer are only type-checked, by `windows-check`, for both Windows targets. The crate's own rule is the same on every host; what is unproduced here is the fault the case makes";
 
-const MOMENTARY_RUNNER_HOW: &str = "In a scratch root, run the case `a_momentary_fault_does_not_end_the_runner` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, starts both runners, moves one machine's `peers/` directory aside for ten clock seconds, and asserts that neither runner has ended; it then puts the directory back and waits for the pair to be live again. Nothing in the scratch root is kept";
+const MOMENTARY_RUNNER_HOW: &str = "In a scratch root, run the case `a_momentary_fault_does_not_end_the_runner` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, starts both runners, hides one machine's `records/` directory for ten clock seconds, and asserts that neither runner has ended; it then restores the records directory and waits for the pair to be live again. Nothing in the scratch root is kept";
 
-const CEREMONY_DEFAULT_HOW: &str = "In a scratch root, run the case `the_ceremony_leaves_a_working_pair` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines through their machine runners, requires both to hold a right, and sends a message that the far side's delivery sink receives; then, in a fresh pair, it hides the initiating machine's `peers/` directory after both people have answered the comparison and restores it while the ceremony's record write is still ahead, and requires the same `Paired` outcome and the same delivery. Nothing in the scratch root is kept";
+const CEREMONY_DEFAULT_HOW: &str = "In a scratch root, run the case `the_ceremony_leaves_a_working_pair` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines through their machine runners, requires both to hold a right, and sends a message that the far side's delivery sink receives; then, in a fresh pair, it hides the initiating machine's `records/` directory after both people have answered the comparison and restores it while the ceremony's record write is still ahead, and requires the same `Paired` outcome and the same delivery. Nothing in the scratch root is kept";
 
-const BROKEN_QUEUE_HOW: &str = "In a scratch root, run the case `a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot_be_read_ends` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it makes one peer's queue file read-only with `chmod 400` and the service keeps running, then writes bytes that are not a record and the service returns that refusal. Nothing in the scratch root is kept";
+const BROKEN_QUEUE_HOW: &str = "In a scratch root, run the case `a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot_be_read_ends` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it makes the records directory read-only with `chmod 500` after a message is queued so the taken message's record cannot be deleted and the service keeps running, then restores the directory and writes bytes that are not a record under a peer's record key, which the service returns as a refusal naming that key. Nothing in the scratch root is kept";
 
 const NON_UTF8_FOLDER_HOW: &str = "On a Linux host, where a directory name may hold bytes that are not UTF-8, run the case `the_receivers_memory_survives_its_restart` (`cargo test -p mahbot-peers-harness`): it configures one machine's attachments directory with a non-UTF-8 final component, sends a message with one attachment, and requires a refusal event with reason attachment naming the sender's file, the message still queued, no delivered document and no file published in the folder. Nothing in the scratch root is kept";
 
 const WINDOWS_ATTACHMENT_PUBLISH_HOW: &str = "On a Windows host, run the case `the_receivers_memory_survives_its_restart` (`cargo test -p mahbot-peers-harness`) in a scratch root: it publishes received attachments through `tempfile::persist_noclobber` (MoveFileExW without replace), records the copy's volume serial and file index from GetFileInformationByHandle in the `.published` marker and reuses that copy by identity and digest. The Windows sources it exercises — the file-identity reader and the directory flush in `src/durable.rs` — are compiled for both Windows targets by windows-check on any host. Nothing in the scratch root is kept";
 
-const PEER_RECORD_INSECURE_HOW: &str = "In a scratch root, run the case `peer_record_refuses_other_readers` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it writes one record, `chmod 644` on that record file in the scratch root, and opens the store again, which refuses with `is not private`. `chmod 600` on the same file in the same scratch root makes the same store open and the pairing readable.";
+const PEER_RECORD_INSECURE_HOW: &str = "In a scratch root, run the case `peer_record_refuses_other_readers` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it records a pair, `chmod 644` on that record file in the scratch root, and re-reads the record: the store failure names the record key and path, reports group or other permission bits, is a person's repair with no automatic retry, and does not load the record. `chmod 600` on the same file in the same scratch root makes the same store read the pairing.";
 
-const PEER_RECORD_PRIVATE_DIR_HOW: &str = "In a scratch root, run the case `peer_record_creates_a_private_directory` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it opens the store on an empty root, which creates `peers/`, and reads the directory's mode — it is 0700.";
+const PEER_RECORD_PRIVATE_DIR_HOW: &str = "In a scratch root, run the case `peer_record_creates_a_private_directory` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it opens the store on an empty root, which creates `records/`, and reads the directory's mode — it is 0700.";
 
-const PEER_RECORD_INSECURE_DIR_HOW: &str = "In a scratch root, run the case `peer_record_refuses_other_writers` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it writes one record, `chmod 777` on the `peers/` directory in the scratch root, and opens the store again, which refuses with `is not private`. `chmod 700` on the same directory makes the same store open and the pairing readable.";
+const PEER_RECORD_INSECURE_DIR_HOW: &str = "In a scratch root, run the case `peer_record_refuses_other_writers` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it records a pair, `chmod 777` on the `records/` directory in the scratch root, and opens the storage again, which refuses with `is not private`. `chmod 700` on the same directory makes the same storage open and the pairing readable.";
 
-const DEFERRED_RATCHET_HOW: &str = "In a scratch root, run the case `a_deferred_ratchet_write_keeps_the_advanced_handles` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it records a pair, makes `peers/` read-only with `chmod 500`, and asks the store for the rendezvous handles three steps ahead. The publish fails, while the answer is the advanced step's handles and the stored ratchet stays at step zero; `chmod 700` on the directory makes the next call publish step three, and removing the record file makes the store answer no handles from the stale map or after a reload. Nothing in the scratch root is kept";
+const DEFERRED_RATCHET_HOW: &str = "In a scratch root, run the case `a_deferred_ratchet_write_keeps_the_advanced_handles` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it records a pair, makes the `records/` directory read-only with `chmod 500`, and asks the store for the rendezvous handles three steps ahead. The publish fails, while the answer is the advanced step's handles and the stored ratchet stays at step zero; `chmod 700` on the directory makes the next call publish step three, and deleting the record makes the store answer no handles from the stale map or after a reload. Nothing in the scratch root is kept";
 
-const PEER_RECORD_SYMLINK_HOW: &str = "In a scratch root, run the case `peer_record_refuses_a_symlinked_directory` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it writes one record, renames `peers/` aside and puts a symbolic link in its place, then opens the store again, which refuses with `it is a symbolic link, which is never followed`. Replacing the link with the real directory makes the same store open and the pairing readable.";
+const PEER_RECORD_SYMLINK_HOW: &str = "In a scratch root, run the case `peer_record_refuses_a_symlinked_directory` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it records a pair, renames the `records/` directory aside and puts a symbolic link in its place, then opens the storage again, which refuses with an insecure-directory refusal naming the symbolic link, which is never followed. Replacing the link with the real directory makes the same storage open and the pairing readable.";
 
-const MESSAGES_PRIVATE_HOW: &str = "In a scratch root, run the case `a_message_file_is_private_to_the_account` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it opens the message layer on an empty root, which creates `messages/` mode 0700, and queues one message; `chmod 777` on the `messages/` directory in the scratch root makes the next open refuse with `is not private`, and `chmod 700` on the same directory opens it again; `chmod 644` on the queue file makes `pending` refuse with `is not private`, and `chmod 600` on the same file reads the queue.";
+const MESSAGES_PRIVATE_HOW: &str = "In a scratch root, run the case `a_message_file_is_private_to_the_account` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it opens the machine over a `FileStorage` root, which creates `records/` mode 0700, and queues one message; `chmod 777` on the `records/` directory in the scratch root makes the next `FileStorage::open` refuse with `is not private`, and `chmod 700` on the same directory opens it again; `chmod 644` on the queued message's record file makes `head` return a store failure naming the record key, its path and its permission bits, a person's repair with no automatic retry, and `chmod 600` on the same file reads the message; replacing `records/` with a symbolic link makes the storage open refuse it as not private and a symbolic link.";
 
-const ACTIONS_PRIVATE_HOW: &str = "In a scratch root, run the case `an_action_file_is_private_to_the_account` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it opens the action layer on an empty root, which creates `actions/` mode 0700, and records one identifier; `chmod 777` on the `actions/` directory in the scratch root makes the next open refuse with `is not private`, and `chmod 700` on the same directory opens it again; `chmod 644` on the memory file makes `unknown` refuse with `is not private`, and `chmod 600` on the same file reads it.";
+const ACTIONS_PRIVATE_HOW: &str = "In a scratch root, run the case `an_action_file_is_private_to_the_account` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it opens the machine over a `FileStorage` root, which creates `records/` mode 0700, and records one identifier; `chmod 777` on the `records/` directory in the scratch root makes the next `FileStorage::open` refuse with `is not private`, and `chmod 700` on the same directory opens it again; `chmod 644` on one action-memory bucket record makes `unknown` return a store failure naming the record key and its permission bits, a person's repair with no automatic retry, and `chmod 600` on the same file reads the marks; replacing `records/` with a symbolic link makes the storage open refuse it as not private.";
 
-const ACTIONS_UNTRACED_HOW: &str = "In a scratch root, run the case `an_untraceable_unknown_names_both_outcomes` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, holds the receiving machine's execution past its 60-minute budget, makes the sender's `actions/` directory readable but not writable with `chmod 500`, and asks one action; the call answers a fault naming both outcomes, and `chmod 700` on the same directory lets a repeat be answered as already executed.";
+const ACTIONS_UNTRACED_HOW: &str = "In a scratch root, run the case `an_untraceable_unknown_names_both_outcomes` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, holds the receiving machine's execution past its 60-minute budget, makes the sender's `records/` directory readable but not writable with `chmod 500`, and asks one action; the call answers a fault naming both outcomes because the unknown mark's record cannot be written, and `chmod 700` on the same directory lets a repeat be answered as already executed.";
 
-const UNREADABLE_RECORD_HOW: &str = "In a scratch root, run the case `an_unreadable_record_is_not_an_unpaired_machine` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, `chmod 644` on the peer's record file in the scratch root, and dials, which refuses with `not trusted: its record cannot be read` and names the record. `chmod 600` on the same file in the same scratch root makes the same dial connect.";
+const UNREADABLE_RECORD_HOW: &str = "In a scratch root, run the case `an_unreadable_record_is_not_an_unpaired_machine` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, overwrites the peer's record with bytes that are not a peer record, and dials, which refuses as not trusted with an unreadable record naming the record key and the deletion repair. Restoring a valid record makes the same dial connect.";
 
-const RECORD_FAULT_WHY: &str = "the case produces the fault by putting an empty directory where the records directory belongs and closing it to every account, so a record read through it is refused by the operating system before a byte is seen. A unix host answers that as an I/O fault. Whether a Windows host does the same is unverified: this workspace has no Windows host, and the reader answers only a missing path as \"no record\", so a host that reports this path as one that does not resolve would see a refusal instead of the record fault. The directory that carries the fault is `peers/` itself, not a record's own path: a directory at a record's path is a different state — the reader refuses a non-regular file as insecure before it reads a byte, on every platform, and that is a decision rather than a record fault. The fault cannot be arranged on such a host without an access-list edit, and this suite builds none. The Windows reader and writer are type-checked for both Windows targets by `windows-check`, which any host builds";
+const RECORD_FAULT_WHY: &str = "the case produces the fault by moving the `records/` directory aside and putting an empty directory of mode 000 in its place, so every record read through it is refused by the operating system before a byte is seen; the store reports that as a store failure on the records directory, classified by the I/O error as a person's repair with no automatic retry, the same classification its finding carries on the machine's surface. A unix host answers that as an I/O fault. Whether a Windows host reports the state the same way is unverified: this workspace has no Windows host, and the fault needs a unix mode, which the harness builds only on unix. The directory that carries the fault is `records/` itself, not a record's own path: a directory at a record's path is a different state — the store refuses a non-regular file as insecure before it reads a byte, on every platform, and that is a refusal rather than a record fault. The Windows reader and writer are type-checked for both Windows targets by `windows-check`, which any host builds";
 
-const LATE_DECISION_HOW: &str = "In a scratch root, run the case `a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot_be_read_ends` (`cargo test -p mahbot-peers-harness -- --ignored` on a unix host runs it): it pairs two machines with a folder exposed; it hides the receiving machine's `peers/` directory so a first folder request's stream task meets a deferrable record fault and files that fault of the moment; it restores the directory, lets the record-fault wait pass, and overwrites the receiving machine's record for the sender with bytes that are not a record, so a second folder request's stream task meets the rights layer's malformed-record decision and files it in the same cell; the next round takes the decision the one cell holds and the receiving peer runner ends with the refusal naming that record. A cell per round would have carried both faults into the round that started the reader, and the service would never end. Nothing in the scratch root is kept";
+const LATE_DECISION_HOW: &str = "In a scratch root, run the case `a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot_be_read_ends` (`cargo test -p mahbot-peers-harness -- --ignored` on a unix host runs it): it pairs two machines with a folder exposed; it hides the receiving machine's `records/` directory so a first folder request's stream task meets a record store fault on the records directory, a person's repair with no automatic retry; it restores the directory, lets the record-fault wait pass, and overwrites the receiving machine's record key for the sender with bytes that are not a peer record, so a second folder request's stream task meets the rights layer's malformed-record decision and files it in the same cell; the next round takes the decision the one cell holds and the receiving peer runner ends with the refusal naming that record key. A cell per round would have carried both faults into the round that started the reader, and the service would never end. Nothing in the scratch root is kept";
 
-const TRANSIENT_RECORD_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_defers_the_dial` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, replaces the `peers` directory of one machine's scratch root with an empty directory no account may enter, and dials — the answer is `Refusal::RecordUnusable` naming the record file, the keeper keeps running, each failed read spends a dial and waits the growing gap until the episode's sparse re-check, the pair is never stopped, and the directory is put back when the case ends. Nothing in the scratch root is kept.";
+const TRANSIENT_RECORD_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_defers_the_dial` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, hides one machine's `records/` directory by replacing it with an empty directory no account may enter, and dials — the answer is a record unreadable fault naming the unreadable records directory, which becomes a person's record repair with no automatic retry, the keeper keeps running, each failed read spends a dial and waits the growing gap until the episode's sparse re-check, the pair is never stopped, and the records directory is restored when the case ends. Nothing in the scratch root is kept.";
 
-const TRANSIENT_RECORD_LIVE_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_keeps_the_connection`: it pairs two machines, connects them, replaces the `peers` directory of one machine's scratch root with an empty directory no account may enter, and asks for a dial — the answer is the connection the pair already holds, the pair keeps it and still carries on it, no stop is written, and once the directory is back the same connection still carries. Nothing in the scratch root is kept.";
+const TRANSIENT_RECORD_LIVE_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_keeps_the_connection`: it pairs two machines, connects them, hides one machine's `records/` directory by replacing it with an empty directory no account may enter, and asks for a dial — the answer is the connection the pair already holds, the pair keeps it and still carries on it, no stop is written, and once the records directory is restored the same connection still carries. Nothing in the scratch root is kept.";
 
-const DEFERRED_RECORD_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_defers_an_action`: it pairs two machines and replaces the laptop's `peers` directory with an empty directory no account may enter — an ask whose record fault is still unread after its 30-second record-read window is answered `ActionError::Refused` with `Refusal::RecordUnusable` naming the record file and does not stop the pair; a second ask whose deadline falls inside the episode's backoff answers the same refusal without moving the episode's next read; when the directory is put back before the policy's next read, a third ask reads trust again and the link shows its own dial; a one-shot message send over the same unreadable record names the record to a person rather than a momentary fault; and after a dial that met a silent peer, a later record fault is reported as the record's own failure naming the file rather than the dial's. Nothing in the scratch root is kept.";
+const DEFERRED_RECORD_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_defers_an_action`: it pairs two machines and hides the laptop's `records/` directory by replacing it with an empty directory no account may enter — an ask whose record store fault is still unread after its 30-second record-read window is answered as a record repair naming the unreadable records directory and does not stop the pair; a second ask whose deadline falls inside the episode's backoff answers the same refusal without moving the episode's next read; when the records directory is put back before the policy's next read, a third ask reads trust again and the link shows its own dial; a one-shot message send over the same unreadable records directory names it with the same person-can-help repair; and after a dial that met a silent peer, a later record fault is reported as the record's own failure naming the unreadable records directory rather than the dial's. Nothing in the scratch root is kept.";
 
 // The paragraphs every procedure shares, written once and spliced in with `concat!` so the
 // sentence most likely to drift is not repeated.
@@ -1645,12 +1638,41 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.record.damage"),
     Capability::witnessed("library.peer.record.never_unpairs"),
     Capability::witnessed("library.peer.record.survives_restart"),
-    Capability::witnessed("library.peer.record.lock"),
-    Capability::witnessed("library.peer.record.person_write_locked_writes_nothing"),
+    Capability::witnessed("library.peer.record.store_failure"),
+    Capability::witnessed("library.peer.record.person_write_failed_writes_nothing"),
     Capability::witnessed("library.peer.record.disproved"),
     Capability::witnessed("library.peer.record.proof_beats_a_disproof"),
     Capability::witnessed("library.peer.record.address_moment"),
     Capability::witnessed("library.peer.record.oversized_write"),
+    Capability::witnessed("library.peer.storage.interface"),
+    Capability::witnessed("library.peer.storage.interface_durable"),
+    Capability::witnessed("library.peer.storage.exclusive_section"),
+    Capability::witnessed("library.peer.storage.old_layout"),
+    Capability::witnessed("library.peer.storage.old_layout_untouched"),
+    Capability::witnessed("library.peer.storage.inert_leftovers"),
+    Capability::witnessed("library.peer.storage.file_store"),
+    Capability::witnessed("library.peer.storage.path_helpers"),
+    Capability::witnessed("library.peer.storage.file_store_privacy"),
+    Capability::witnessed("library.peer.storage.file_store_bounds"),
+    Capability::witnessed("library.peer.storage.temp_sweep_findings"),
+    Capability::witnessed("library.peer.storage.temp_sweep_scope"),
+    Capability::witnessed("library.peer.storage.findings_trouble"),
+    Capability::witnessed("library.peer.storage.failure_retryable"),
+    Capability::witnessed("library.peer.storage.identity_failure_no_mint"),
+    Capability::witnessed("library.peer.storage.write_not_success"),
+    Capability::witnessed("library.peer.storage.record_failure"),
+    Capability::witnessed("library.peer.storage.message_failure"),
+    Capability::witnessed("library.peer.storage.action_failure"),
+    Capability::witnessed("library.peer.storage.taken_failure"),
+    Capability::witnessed("library.peer.storage.damaged_report"),
+    Capability::witnessed("library.peer.storage.damage_scope"),
+    Capability::witnessed("library.peer.storage.damage_untouched"),
+    Capability::witnessed("library.peer.storage.damage_delete_clears"),
+    Capability::witnessed("library.peer.storage.cursor_deleted"),
+    Capability::witnessed("library.peer.storage.trouble_once"),
+    Capability::witnessed("library.peer.storage.identity_state_without_key"),
+    Capability::witnessed("library.peer.storage.identity_never_replaced"),
+    Capability::witnessed("library.peer.storage.record_bound"),
     Capability::witnessed("library.peer.pairing.same_string"),
     Capability::witnessed("library.peer.pairing.both_confirm"),
     Capability::witnessed("library.peer.pairing.one_sided"),
@@ -1810,9 +1832,10 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.messages.no_delivery_sink"),
     Capability::witnessed("library.peer.messages.sinkless_can_send"),
     Capability::witnessed("library.peer.messages.refusal_is_final"),
-    Capability::witnessed("library.peer.messages.held_queue"),
+    Capability::witnessed("library.peer.messages.failing_queue_store"),
     Capability::witnessed("library.peer.messages.taken_is_not_a_drop"),
     Capability::witnessed("library.peer.messages.service_sweeps"),
+    Capability::witnessed("library.peer.messages.service_survives_damaged_record"),
     Capability::witnessed("library.peer.messages.throttle"),
     Capability::witnessed("library.peer.messages.offering_is_not_traffic"),
     Capability::witnessed("library.peer.messages.format"),
@@ -1837,7 +1860,7 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.messages.attachment_resume"),
     Capability::witnessed("library.peer.messages.attachment_restart"),
     Capability::witnessed("library.peer.messages.attachment_changed_restart"),
-    Capability::witnessed("library.peer.messages.attachment_busy_accept"),
+    Capability::witnessed("library.peer.messages.attachment_failed_accept_keeps_published_copy"),
     Capability::witnessed("library.peer.messages.damaged_document"),
     Capability::witnessed("library.peer.messages.attachments_directory"),
     Capability::witnessed("library.identity.access.attachments_directory"),
@@ -1856,9 +1879,14 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.actions.active_agent_week"),
     Capability::witnessed("library.peer.actions.unknown_cap"),
     Capability::witnessed("library.peer.actions.unknown_trimmed"),
-    Capability::witnessed("library.peer.actions.journal_boundary"),
-    Capability::witnessed("library.peer.actions.journal_torn_tail"),
-    Capability::witnessed("library.peer.actions.journal_rewrite_at_ceiling"),
+    Capability::witnessed("library.peer.actions.bucket_replacement"),
+    Capability::witnessed("library.peer.actions.torn_bucket_refused"),
+    Capability::witnessed("library.peer.actions.only_changed_bucket"),
+    Capability::witnessed("library.peer.actions.empty_bucket_deleted"),
+    Capability::witnessed("library.peer.actions.cap_insert_persisted"),
+    Capability::witnessed("library.peer.actions.family_validation"),
+    Capability::witnessed("library.peer.actions.damage_isolation"),
+    Capability::witnessed("library.peer.actions.oversized_store_fault"),
     Capability::witnessed("library.peer.actions.result_bounded"),
     Capability::witnessed("library.peer.actions.body_stored_as_written"),
     Capability::witnessed("library.peer.actions.body_bounded"),
@@ -1886,7 +1914,7 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.actions.slow_down_not_traffic"),
     Capability::witnessed("library.peer.actions.execution_bounded"),
     Capability::witnessed("library.peer.actions.one_pair_at_a_time"),
-    Capability::witnessed("library.peer.actions.service_reports_a_broken_memory"),
+    Capability::witnessed("library.peer.actions.damage_blocks_actions_and_service_continues"),
     Capability::witnessed("library.peer.actions.identifier_hex"),
     Capability::witnessed("library.peer.actions.not_sent_not_spent"),
     Capability::unproducible(
@@ -1897,12 +1925,12 @@ const CAPABILITIES: &[Capability] = &[
     Capability::unproducible(
         "library.peer.record.crash_mid_publish",
         "the suite starts no process, so it cannot kill one at the instant between the write and the rename, and cannot observe a directory flush; every publish flushes the file before the rename and the record's directory after it, so a crash leaves the previous record or the new one, and the leftover temporary is swept when the store next opens",
-        "in a scratch root, run a process that rewrites one peer record in a loop and kill it with SIGKILL at a random instant; reopen the store — the record is the previous one or the new one, never a partial file, and the leftover `.peer.` temporary is swept by the open under the record lock (or left when another live instance holds it), never read as a record",
+        "in a scratch root, run a process that rewrites one peer record in a loop and kill it with SIGKILL at a random instant; reopen the same storage — the record is the previous one or the new one, never a partial file, and any leftover `.record.` temporary in `records/` or the configured temporary directory is swept by the open under the root lock, never read as a record",
     ),
     Capability::unproducible(
         "library.peer.record.windows_dacl",
-        "no case builds the access-list state the Windows reader refuses: granting a second account read access needs an elevated prompt and a second account, and the suite spawns no process and holds one account; the rule is type-checked for both Windows targets, and the first run on Windows is the operator's. The first open on an empty root is not a refusal: the store gives the `peers/` directory it creates the explicit three-account list, with inheritance switched off, before it reads it",
-        "in a scratch root on Windows, open the store once on an empty root — it creates `peers/`, and `icacls \"%peers%\"` shows the owner, SYSTEM and Administrators with no `(I)` entries — then run `icacls` to grant a second account read access to one `*.record` file and reopen the store: the refusal names the file and the account; repeat on the `peers/` directory itself, which the store checks on every open; `icacls \"%record%\" /inheritance:r /grant:r \"%USERNAME%\":F` restores it and the same store opens",
+        "no case builds the access-list state the Windows reader refuses: granting a second account read access needs an elevated prompt and a second account, and the suite spawns no process and holds one account; the rule is type-checked for both Windows targets, and the first run on Windows is the operator's. The first open on an empty root is not a refusal: the store gives the `records/` directory it creates the explicit three-account list, with inheritance switched off, before it reads it",
+        "in a scratch root on Windows, open the storage once on an empty root — it creates `records/`, and `icacls \"%records%\"` shows the owner, SYSTEM and Administrators with no `(I)` entries — then run `icacls` to grant a second account read access to one `records\\*.record` file and reopen the storage: the refusal names the file's record key and the account; repeat on the `records/` directory itself, which the storage checks on every open and which `FileStorage::records_dir(root)` names; `icacls \"%record%\" /inheritance:r /grant:r \"%USERNAME%\":F` restores it and the same storage opens",
     ),
     Capability::witnessed("harness.machine.restart"),
     Capability::unproducible(
@@ -1911,6 +1939,13 @@ const CAPABILITIES: &[Capability] = &[
         "read `harness/Cargo.toml` for the absent `time` feature, and run the default suite; a change that adds the feature or a driver fails the review of that file, and a thread sleep or a real-time wait anywhere outside `harness/src/clock.rs` fails `workspace.single_source_of_time`",
     ),
     Capability::witnessed("library.identity.key_file.one_identity_per_root"),
+    Capability::witnessed("library.identity.key_file.old_layout"),
+    Capability::witnessed("library.identity.key_file.inert_leftovers"),
+    Capability::witnessed("library.identity.key_file.sweep_temporaries"),
+    Capability::witnessed("library.identity.key_file.root_missing"),
+    Capability::witnessed("library.identity.key_file.path_helpers"),
+    Capability::witnessed("library.identity.key_file.identity_state_without_key"),
+    Capability::witnessed("library.identity.key_file.identity_never_replaced"),
     Capability::witnessed("library.identity.key_file.created_once"),
     Capability::witnessed("library.identity.key_file.malformed"),
     Capability::unproducible(
@@ -1920,7 +1955,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::unproducible(
         "library.identity.key_file.windows_dacl",
-        "no case produces a refusing access-list state: an inherited list, an absent list and an allowed fourth account each needs an access-list edit, a foreign owner needs another account or a privileged write, and this suite spawns no process and holds one account. Two shapes the procedure cannot show being produced — a file with no owner and an entry this reader cannot attribute — are named as unproducible beside the rule that decides them. The rule those states feed is witnessed on every host as data, and the writer and reader are exercised by the all-host key-file cases wherever the harness runs: the key file's writer sets the protected list, sets the owner and reads both back before a key byte is written. The Windows reader and writer are type-checked for both Windows targets by `windows-check`, which any host builds; the first run of this harness on Windows is the operator's, and its output is not recorded here",
+        "no case produces a refusing access-list state: an inherited list, an absent list and an allowed fourth account each needs an access-list edit, a foreign owner needs another account or a privileged write, and this suite spawns no process and holds one account. Two shapes the procedure cannot show being produced — a file with no owner and an entry this reader cannot attribute — are named as unproducible beside the rule that decides them. The rule those states feed is witnessed on every host as data, and the writer and reader are exercised by the all-host record cases wherever the harness runs: the identity record's writer sets the protected list, sets the owner and reads both back before a key byte is written. The Windows reader and writer are type-checked for both Windows targets by `windows-check`, which any host builds; the first run of this harness on Windows is the operator's, and its output is not recorded here",
         WINDOWS_DACL_HOW,
     ),
     Capability::witnessed("library.tls.own_identity_refused"),
@@ -2014,8 +2049,19 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.streams.backpressure"),
     Capability::witnessed("library.peer.streams.connection_lost"),
     Capability::witnessed("library.peer.messages.product_refusal"),
-    Capability::witnessed("library.peer.messages.journal"),
-    Capability::witnessed("library.peer.messages.journal_compaction"),
+    Capability::witnessed("library.peer.messages.queue_records"),
+    Capability::witnessed("library.peer.messages.meta_record"),
+    Capability::witnessed("library.peer.messages.taken_buckets"),
+    Capability::witnessed("library.peer.messages.queue_damage_skipped"),
+    Capability::witnessed("library.peer.messages.meta_damage_refused"),
+    Capability::witnessed("library.peer.messages.taken_damage_refused"),
+    Capability::witnessed("library.peer.messages.record_damage_delete_repairs"),
+    Capability::witnessed("library.peer.messages.queue_reopen_counts"),
+    Capability::witnessed("library.peer.messages.queue_record_per_message"),
+    Capability::witnessed("library.peer.messages.queue_cap_records"),
+    Capability::witnessed("library.peer.messages.taken_bucket_rewrite"),
+    Capability::witnessed("library.peer.messages.deleted_record_gone"),
+    Capability::witnessed("library.peer.messages.record_oversized_store"),
     Capability::witnessed("library.peer.folder.product_refusal"),
     Capability::witnessed("library.peer.folder.panic_store_failure"),
     Capability::witnessed("library.peer.folder.failed_store_failure"),

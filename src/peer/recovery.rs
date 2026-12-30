@@ -14,11 +14,19 @@ use std::time::{Duration, Instant};
 
 use crate::identity::{Fingerprint, PeerId};
 use crate::peer::connect::TRUST_POLL;
-use crate::peer::record::Untrusted;
+use crate::peer::record::{RecordTroubleKind, Untrusted};
+use crate::peer::refusal::FailureId;
 use crate::retry::Retry;
 
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "internals",
+    allow(
+        private_interfaces,
+        reason = "the record failure's identity is crate-internal"
+    )
+)]
 pub enum ConnectFailure {
     BeaconUnreachable {
         peer: Fingerprint,
@@ -47,18 +55,27 @@ pub enum ConnectFailure {
         peer: Fingerprint,
         cause: NotTrustedCause,
     },
-    /// A fault of the moment while reading the record; it is paced like any other failure and a
-    /// live connection stands.
+    /// A fault of the moment while reading the record — never a person's to repair, so its refusal
+    /// never answers `person_can_help`; it is paced like any other failure and a live connection
+    /// stands. `id` is the source identity of the record failure it carries.
     Deferred {
         peer: Fingerprint,
         detail: String,
+        retry: Retry,
+        /// Boxed so the variant stays small enough for a `Result` error.
+        id: Box<FailureId>,
     },
-    /// The pair's record file cannot be read and is a person's to repair; the pair is not stopped
-    /// and the read is retried with the episode's backoff.
+    /// The pair's record cannot be read and is a person's to repair; the pair is not stopped
+    /// and the read is retried with the episode's backoff. `id` is the source identity of the
+    /// record failure it carries.
     RecordUnreadable {
         peer: Fingerprint,
         detail: String,
         retry: Retry,
+        person_can_help: bool,
+        kind: RecordTroubleKind,
+        /// Boxed so the variant stays small enough for a `Result` error.
+        id: Box<FailureId>,
     },
     /// A connection the peer closed at once, inside `KEEPER_SETTLE` and not by a timeout, and one
     /// this machine closed itself, spend a dial; a timeout and one that outlived the window spend
@@ -142,7 +159,7 @@ impl fmt::Display for ConnectFailure {
             Self::NotTrusted { peer, cause } => {
                 write!(f, "{peer} is not trusted: {cause}")
             }
-            Self::Deferred { peer, detail } => write!(
+            Self::Deferred { peer, detail, .. } => write!(
                 f,
                 "this machine could not read {peer}'s record this instant — {detail}; \
                  nothing is decided about the peer, and the pair is not refused"
@@ -338,7 +355,7 @@ impl Recovery {
         match self {
             Self::Exhausted { until, dials, last } => {
                 *until = now + recheck;
-                // The read that began this re-check succeeded, so a record fault on file is
+                // The read that began this re-check succeeded, so a recorded record fault is
                 // disproved and the wait is the re-check's own, not a record read's.
                 if last.as_ref().is_some_and(ConnectFailure::is_record_fault) {
                     *last = None;

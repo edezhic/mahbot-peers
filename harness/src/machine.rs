@@ -113,6 +113,11 @@ impl Machine {
         Storage { root: &self.root }
     }
 
+    #[must_use]
+    pub(crate) fn storage_handle(&self) -> Arc<dyn mahbot_peers::peer::Storage> {
+        self.root.storage()
+    }
+
     /// Every clone shares one map, and the machine's endpoint trusts what it says.
     #[must_use]
     pub fn records(&self) -> RecordStore {
@@ -283,11 +288,52 @@ pub struct Storage<'a> {
 }
 
 impl<'a> Storage<'a> {
+    pub fn fail_reads(&self, prefix: &str) {
+        self.root.faults().fail_reads(prefix);
+    }
+
+    pub fn fail_writes(&self, prefix: &str) {
+        self.root.faults().fail_writes(prefix);
+    }
+
+    pub fn fail_deletes(&self, prefix: &str) {
+        self.root.faults().fail_deletes(prefix);
+    }
+
+    pub fn fail_all(&self, prefix: &str) {
+        self.root.faults().fail_all(prefix);
+    }
+
+    pub fn allow_all(&self) {
+        self.root.faults().allow_all();
+    }
+
     pub fn records_typed(&self) -> Result<RecordStore, RecordError> {
         self.root.records_typed()
     }
 
+    pub fn read_key(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+        self.root.read_key(key)
+    }
+
+    pub fn write_key(&self, key: &str, bytes: &[u8]) -> io::Result<()> {
+        self.root.write_key(key, bytes)
+    }
+
+    pub fn delete_key(&self, key: &str) -> io::Result<()> {
+        self.root.delete_key(key)
+    }
+
+    pub fn list_keys(&self, prefix: &str) -> io::Result<Vec<String>> {
+        self.root.list_keys(prefix)
+    }
+
     /// The record's own module names the file, so a case never spells a record's path.
+    #[cfg(unix)]
+    pub fn set_key_mode(&self, key: &str, mode: u32) -> io::Result<()> {
+        self.root.set_key_mode(key, mode)
+    }
+
     #[cfg(unix)]
     pub fn set_record_mode(&self, peer: &PeerId, mode: u32) -> io::Result<()> {
         self.root.set_record_mode(peer, mode)
@@ -336,60 +382,21 @@ impl<'a> Storage<'a> {
         self.root.record_name(peer)
     }
 
-    /// A name, not a path, so a case can compare it with what a refusal says.
-    pub fn message_name(&self, peer: &PeerId) -> io::Result<String> {
-        self.root.message_name(peer)
+    pub fn lock_storage(&self) -> io::Result<std::fs::File> {
+        self.root.lock_storage()
     }
 
-    pub fn read_message(&self, peer: &PeerId) -> io::Result<Vec<u8>> {
-        self.root.read_message(peer)
-    }
-
-    pub fn write_message(&self, peer: &PeerId, bytes: &[u8]) -> io::Result<()> {
-        self.root.write_message(peer, bytes)
-    }
-
-    pub fn remove_message(&self, peer: &PeerId) -> io::Result<()> {
-        self.root.remove_message(peer)
-    }
-
-    pub fn lock_message(&self, peer: &PeerId) -> io::Result<std::fs::File> {
-        self.root.lock_message(peer)
-    }
-
-    /// It is one lock for the directory, not one per peer.
     pub fn lock_record(&self) -> io::Result<std::fs::File> {
         self.root.lock_record()
     }
 
-    /// Whether any entry in the records directory has this peer's record file stem: other peers'
-    /// records have other stems, and the shared lock file is the one name unrelated to any peer.
+    /// Whether any stored key names this peer.
     pub fn names_record_file(&self, peer: &PeerId) -> io::Result<bool> {
         self.root.names_record_file(peer)
     }
 
     pub fn remove_records_dir(&self) -> io::Result<Hidden<'a>> {
         self.root.remove_records_dir()
-    }
-
-    #[cfg(unix)]
-    pub fn set_message_mode(&self, peer: &PeerId, mode: u32) -> io::Result<()> {
-        self.root.set_message_file_mode(peer, mode)
-    }
-
-    #[cfg(unix)]
-    pub fn message_dir_mode(&self) -> io::Result<u32> {
-        self.root.message_dir_mode()
-    }
-
-    #[cfg(unix)]
-    pub fn set_message_dir_mode(&self, mode: u32) -> io::Result<()> {
-        self.root.set_message_dir_mode(mode)
-    }
-
-    #[cfg(unix)]
-    pub fn replace_message_dir_with_a_link(&self) -> io::Result<()> {
-        self.root.replace_message_dir_with_a_link()
     }
 }
 

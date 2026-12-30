@@ -2111,7 +2111,7 @@ fn open_with_config(sim: &Sim, machine: &Machine, supplies: Supplies) -> Result<
         sim,
         None,
         machine,
-        machine.root.path().to_owned(),
+        machine.storage_handle(),
         supplies,
         None,
         None,

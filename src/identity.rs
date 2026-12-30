@@ -1,5 +1,4 @@
-//! The instance identity: one ML-DSA-44 signing key and one hybrid encryption key per storage
-//! root.
+//! The instance identity: one ML-DSA-44 signing key and one hybrid encryption key per storage.
 //!
 //! The machine presents the composite public key — a tag byte, the 1334-byte signing
 //! SubjectPublicKeyInfo and the 1216-byte encryption key — on every connection; the fingerprint is

@@ -1,12 +1,13 @@
-//! The peer layer: one machine runner and one runner per paired peer. Every public name has exactly
-//! one public path — `paths` is the one public submodule and every other is private. `Refusal` is
-//! the one vocabulary for a pair that is not working, and every public failure answers the two
-//! independent questions `person_can_help` and `retry`; `Step` answers `person_can_help` alone,
-//! because the precise `Retry` travels beside it in every answer that carries a step, and
+//! The peer layer: one machine runner and one runner per paired peer, durable records behind the
+//! [`Storage`] interface, and the file-backed implementation [`FileStorage`]. Every public name has
+//! exactly one public path — the modules are private and their public names are re-exported here.
+//! `Refusal` is the one vocabulary for a pair that is not working, and every public failure answers
+//! the two independent questions `person_can_help` and `retry`; `Step` answers `person_can_help`
+//! alone, because the precise `Retry` travels beside it in every answer that carries a step, and
 //! `FramingFault` answers neither. Every format and protocol is version one: the placeholder byte
-//! each carries is written as 1; the protocol and queue format version bytes are never read, while
-//! the attachment state file and publish marker check their own and ignore a file naming another.
-//! A thing this build cannot read is damaged or malformed rather than a different edition.
+//! each record, frame and attachment file carries is written as 1 and never read, while the
+//! attachment state file and publish marker check their own and ignore a file naming another. A
+//! thing this build cannot read is damaged or malformed rather than a different edition.
 
 use std::time::Duration;
 
@@ -20,11 +21,11 @@ pub(crate) mod file;
 pub(crate) mod folder;
 pub(crate) mod held;
 pub(crate) mod inbox;
+pub(crate) mod keys;
 pub(crate) mod listings;
 pub(crate) mod messages;
 pub(crate) mod moment;
 pub(crate) mod pair;
-pub mod paths;
 pub(crate) mod presence;
 pub(crate) mod rate;
 pub(crate) mod record;
@@ -33,6 +34,7 @@ pub(crate) mod refusal;
 pub(crate) mod rendezvous;
 pub(crate) mod rights;
 pub(crate) mod runner;
+pub(crate) mod storage;
 pub(crate) mod store;
 pub(crate) mod stream;
 pub(crate) mod streams;
@@ -67,7 +69,7 @@ const _: () = {
 };
 
 /// How often a service sweeps the durable state it serves: the message queue's withdrawn drop and
-/// taken-identifier ageing and the action memory's compaction.
+/// taken-identifier ageing and the action memory's trimming.
 pub(crate) const SWEEP_EVERY: Duration = Duration::from_secs(30);
 
 pub use crate::net::{TlsError, Transport, TransportError};
@@ -111,8 +113,12 @@ pub use record::{
 pub use refusal::{Refusal, Step, TunnelReason};
 pub use rights::{Floor, NoFloor, Operation, Rights, RightsConfig, RightsConfigError, RightsError};
 pub use runner::{
-    BeaconConfig, DirectoryError, Machine, MachineConfig, MachineError, MachineState, PairedPeer,
-    Peer, PeerState, Recovery, Route,
+    BeaconConfig, Machine, MachineConfig, MachineError, MachineState, PairedPeer, Peer, PeerState,
+    Recovery, Route,
+};
+pub use storage::{
+    DirectoryError, FileStorage, FileStorageError, MAX_RECORD_VALUE_BYTES, Storage, StorageError,
+    StorageFinding, StorageGuard,
 };
 pub use streams::{MAX_LIVE_STREAMS, STREAM_BUDGET, Stream, StreamError, StreamHandler};
 // The transport crate's own types, named here so a product does not add that crate to name them.

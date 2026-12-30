@@ -236,7 +236,7 @@ pub const EXEMPT: &[Exemption] = &[
             "workspace.no_real_sockets",
             "workspace.single_source_of_time",
         ],
-        reason: "the process entry point: it binds the UDP socket, reads the listening address and the directory holding its key from the command line, owns the executor and the monotonic clock. Everything else is scanned here like anywhere: how the command line is read, what it means and how the server is configured are pure functions in `mahbot-beacon`, and the key file is the peer library's `identity.key`, reached only through `keyfile::load_or_create` — so it stays under `identity.key_is_never_replaced`, `identity.key_file_name_is_one_place` and `identity.key_is_minted_in_one_place`, as a machine's identity is.",
+        reason: "the process entry point: it binds the UDP socket, reads the listening address and the directory holding its key from the command line, owns the executor and the monotonic clock. Everything else is scanned here like anywhere: how the command line is read, what it means and how the server is configured are pure functions in `mahbot-beacon`, and the key file is the peer library's `identity.key` name and container, reached through the `keyfile` internals — so it stays under `identity.key_file_name_is_one_place` and `identity.key_is_minted_in_one_place`, and is never replaced once there.",
     },
     Exemption {
         path: CLIENT_FILE,
@@ -245,7 +245,7 @@ pub const EXEMPT: &[Exemption] = &[
             "workspace.no_real_sockets",
             "workspace.single_source_of_time",
         ],
-        reason: "the client's process entry point: the operator's tool, which binds the UDP socket it declares, reads the storage root, the attachments directory, the listening address, the beacon and the pair label from the command line, owns the wall clock and the display's pacing, and fetches the published document over HTTPS — the one HTTP connection the client makes, issued from this file through the HTTP client. It is not the library and not a product: every other invariant scans it, so it keeps no process-global state and spawns no process, and it reaches the key only through `Machine::open`, which mints `identity.key` when the root has none — so it is not a second mint site.",
+        reason: "the client's process entry point: the operator's tool, which binds the UDP socket it declares, reads the storage root, the attachments directory, the listening address, the beacon and the pair label from the command line, owns the wall clock and the display's pacing, and fetches the published document over HTTPS — the one HTTP connection the client makes, issued from this file through the HTTP client. It is not the library and not a product: every other invariant scans it, so it keeps no process-global state and spawns no process, and it reaches the key only through the file-backed storage passed to `Machine::open`, which mints the identity record when the storage has none — so it is not a second mint site.",
     },
     Exemption {
         path: BINDING_FILE,
@@ -260,7 +260,7 @@ pub const EXEMPT: &[Exemption] = &[
     Exemption {
         path: UNIX_ACCESS_FILE,
         exempt_from: &["identity.key_is_never_replaced"],
-        reason: "the crate's one private-file creator on unix: it asks the creating call for mode 0600 and `create_new` is the one write it performs, so it never opens a file that is already there. It cannot reach the key by name — `identity.key_file_name_is_one_place` keeps the name in the key file's own module — and every other invariant scans it like any other source.",
+        reason: "the crate's one private-file creator on unix: it asks the creating call for mode 0600 and `create_new` is the one write it performs, so it never opens a file that is already there. It cannot reach the key by name — `identity.key_file_name_is_one_place` keeps the name in the identity module — and every other invariant scans it like any other source.",
     },
 ];
 
@@ -275,7 +275,7 @@ pub const MACHINE_FILE: &str = "harness/src/machine.rs";
 
 pub const KEY_FILE_SOURCE: &str = "src/identity/keyfile.rs";
 
-pub const KEY_PATH_SOURCE: &str = "src/peer/paths.rs";
+pub const ROOT_LOCK_FILE: &str = "src/peer/storage.rs";
 
 pub const IDENTITY_SCOPE: &[&str] = &["src/identity.rs", "src/identity/"];
 
@@ -300,6 +300,8 @@ pub const KEY_PAIR: &str = "PqdsaKeyPair::from_seed";
 
 pub const KEY_MINT: &str = "Identity::mint";
 
+pub const KEY_MINT_HELPER: &str = "mint_identity(";
+
 pub const MINT_FORMS: &[&str] = &[KEY_PAIR, KEY_MINT];
 
 pub const MINT_RANDOM: &str = "SystemRandom::new()";
@@ -307,7 +309,7 @@ pub const MINT_RANDOM: &str = "SystemRandom::new()";
 pub const INVARIANTS: &[Invariant] = &[
     Invariant {
         id: "workspace.no_ambient_configuration",
-        claim: "no source performs a runtime environment lookup — a variable, an argument, the working, home or temporary directory, or the executable's own path — apart from the two exempt process entry points, `beacon-server/src/main.rs` and `client/src/main.rs`, which read their command line, and two library exceptions: `Machine::open` resolves three directories once when it opens the machine — the storage root, the configured temporary directory and the configured attachments directory — and the access rule resolves the storage root when judging it, each reading the working directory for a relative path; what is resolved is the pathname, so retargeting a link or renaming the resolved directory needs a restart",
+        claim: "no source performs a runtime environment lookup — a variable, an argument, the working, home or temporary directory, or the executable's own path — apart from the two exempt process entry points, `beacon-server/src/main.rs` and `client/src/main.rs`, which read their command line, and two library exceptions: `FileStorage::open` resolves the storage root and the configured temporary directory once when it opens the storage, `Machine::open` resolves the configured attachments directory once, and the access rule resolves a directory when judging it, each reading the working directory for a relative path; what is resolved is the pathname, so retargeting a link or renaming the resolved directory needs a restart",
         scope: &[],
         control: r#"let root = std::env::var("MAHBOT_ROOT").unwrap();"#,
         check: no_ambient_configuration,
@@ -321,7 +323,7 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "workspace.single_source_of_time",
-        claim: "time comes from the injected clock: no wall-clock instant, no sleep, no runtime timer, no real-time wait, apart from the two exempt process entry points, `beacon-server/src/main.rs` and `client/src/main.rs`",
+        claim: "time comes from the injected clock: no wall-clock instant, no sleep, no runtime timer, no real-time wait, apart from the two exempt process entry points, `beacon-server/src/main.rs` and `client/src/main.rs`; only the file-backed store's root lock (`src/peer/storage.rs`) may wait on an untimed condition variable for another writer's lock, and a timed wait is forbidden everywhere",
         scope: &[],
         control: "let started = std::time::Instant::now();",
         check: single_source_of_time,
@@ -363,21 +365,21 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "identity.key_is_never_replaced",
-        claim: "no shipped source removes a directory, copies a path or calls `fs::rename` — any can take the key with the path it lives in or clone the identity; the peer record's, message queues' and action memories' publishes rename a temporary file of their own into place through `tempfile`, from the configured temporary directory when one is set and beside the destination otherwise, which moves no key and replaces no file but the record, queue or memory they just wrote; and no source of the identity module outside its access module truncates, deletes, copies onto or overwrites the key file: the one write path publishes a new file through a temporary — in the configured temporary directory when one is set, beside the destination otherwise — and a publish that would clobber an existing key is not on this list. The access module is where a private file is created, which needs a writable handle, and it cannot reach the key by name",
+        claim: "no shipped source removes a directory, copies a path or calls `fs::rename` — any can take the key with the path it lives in or clone the identity; the peer record storage's publishes rename a temporary file of its own into place through `tempfile`, from the configured temporary directory when one is set and beside the destination otherwise, which moves no key and replaces no file but the record it just wrote; and no source of the identity module outside its access module truncates, deletes, copies onto or overwrites the identity key: the one write path records a freshly minted identity only when the identity record is absent and the storage holds no other record, and a present or damaged identity record is never replaced. The access module is where a private file is created, which needs a writable handle, and it cannot reach the key by name",
         scope: SHIPPED_SCOPE,
         control: "std::fs::remove_dir_all(&root)?;",
         check: no_key_replacement,
     },
     Invariant {
         id: "identity.key_file_name_is_one_place",
-        claim: "the quoted literal `\"identity.key\"` appears in one source file the crates ship, the key file's own module, and the bare name `file_in` — the function that builds the key's path — appears only there and in the seam's path module, which calls it and builds nothing. Prose that mentions the name reaches no file, and `file_in` is matched at identifier boundaries, so a longer name that ends in it does not count",
+        claim: "the quoted literal `\"identity.key\"` appears in one source file the crates ship, the identity module that owns the key's file name; the storage's old-layout check and the beacon server name the file through that one constant, and the identity record's storage key is built only in the keys module",
         scope: SHIPPED_SCOPE,
         control: r#"let key = root.join("identity.key");"#,
         check: key_file_name_is_one_place,
     },
     Invariant {
         id: "identity.key_is_minted_in_one_place",
-        claim: "a key is minted in exactly one place — `Identity::mint`, in the module that owns the key, from the system's randomness: one `SystemRandom::new()` draw for the signing seed and X25519 secret and one ML-KEM key generation — and reached from exactly one place, the key file's create path, which runs only when no key file is there; no other source, the test rig included, builds a signing key pair or names the mint at all",
+        claim: "a key is minted in exactly one place — `Identity::mint`, in the module that owns the key, from the system's randomness: one `SystemRandom::new()` draw for the signing seed and X25519 secret and one ML-KEM key generation — and reached through one helper, `mint_identity`, from the identity module's two creation paths only: storing a fresh identity record when none is present and creating the beacon's own key file when none is present; no other source, the test rig included, builds a signing key pair or calls `Identity::mint` at all",
         scope: &[],
         control: "let pair = PqdsaKeyPair::from_seed(&signature::ML_DSA_44_SIGNING, &seed)?;",
         check: key_is_minted_in_one_place,
@@ -609,20 +611,24 @@ fn single_source_of_time(source: &Source) -> Vec<Finding> {
     if source.path == CLOCK_FILE {
         return Vec::new();
     }
-    forbidden(
-        source,
-        &[
-            "Instant::now",
-            "SystemTime::now",
-            "thread::sleep",
-            "tokio::time",
-            "recv_timeout",
-            ".recv()",
-            "::recv()",
-            "thread::park",
-            "Condvar",
-        ],
-    )
+    let mut forms = vec![
+        "Instant::now",
+        "SystemTime::now",
+        "thread::sleep",
+        "tokio::time",
+        "recv_timeout",
+        ".recv()",
+        "::recv()",
+        "thread::park",
+    ];
+    if source.path == ROOT_LOCK_FILE {
+        // The file-backed store's root lock waits for another writer on its condition variable,
+        // never on a clock: a timed wait would be a retry policy by the back door.
+        forms.extend_from_slice(&["wait_timeout", "wait_until", "park_timeout"]);
+        return forbidden(source, &forms);
+    }
+    forms.push("Condvar");
+    forbidden(source, &forms)
 }
 
 fn no_real_sockets(source: &Source) -> Vec<Finding> {
@@ -825,25 +831,7 @@ fn key_file_name_is_one_place(source: &Source) -> Vec<Finding> {
     if source.path == KEY_FILE_SOURCE {
         return Vec::new();
     }
-    let mut findings = forbidden(source, &[KEY_FILE_NAME]);
-    if source.path == KEY_PATH_SOURCE {
-        return findings;
-    }
-    for (line, text) in code_lines(&source.text) {
-        if names_file_in(text) {
-            findings.push(source.finding(line, format!("uses `file_in`: {}", text.trim())));
-        }
-    }
-    findings
-}
-
-fn names_file_in(text: &str) -> bool {
-    let ident = |character: char| character.is_alphanumeric() || character == '_';
-    text.match_indices("file_in").any(|(at, _)| {
-        let before = text[..at].chars().next_back();
-        let after = text[at + "file_in".len()..].chars().next();
-        !before.is_some_and(ident) && !after.is_some_and(ident)
-    })
+    forbidden(source, &[KEY_FILE_NAME])
 }
 
 fn occurrences(source: &Source, forms: &[&str]) -> Vec<usize> {
@@ -859,12 +847,15 @@ fn occurrences(source: &Source, forms: &[&str]) -> Vec<usize> {
 }
 
 fn key_is_minted_in_one_place(source: &Source) -> Vec<Finding> {
+    if source.path != KEY_MINT_SOURCE && source.path != KEY_FILE_SOURCE {
+        let mut findings = forbidden(source, MINT_FORMS);
+        findings.extend(forbidden(source, &[KEY_MINT_HELPER]));
+        return findings;
+    }
     let allowed: &[&str] = if source.path == KEY_MINT_SOURCE {
         &[KEY_PAIR]
-    } else if source.path == KEY_FILE_SOURCE {
-        &[KEY_MINT]
     } else {
-        return forbidden(source, MINT_FORMS);
+        &[KEY_MINT]
     };
     let elsewhere: Vec<&str> = MINT_FORMS
         .iter()
@@ -901,18 +892,42 @@ fn key_is_minted_in_one_place(source: &Source) -> Vec<Finding> {
                 ),
             )),
         }
-    } else {
-        match found.as_slice() {
-            [_] => {}
-            [] => findings.push(source.finding(1, "the key file's module never reaches the mint")),
-            [_, second, ..] => findings.push(source.finding(
-                *second,
-                format!(
-                    "the key file's module mints a key {} times; there must be one",
-                    found.len()
-                ),
-            )),
-        }
+        return findings;
+    }
+    match found.as_slice() {
+        [_] => {}
+        [] => findings.push(source.finding(1, "the identity module never reaches the mint")),
+        [_, second, ..] => findings.push(source.finding(
+            *second,
+            format!(
+                "the identity module mints a key {} times; there must be one",
+                found.len()
+            ),
+        )),
+    }
+    let calls: Vec<usize> = code_lines(&source.text)
+        .filter(|(_, text)| text.contains(KEY_MINT_HELPER) && !text.contains("fn mint_identity"))
+        .map(|(line, _)| line)
+        .collect();
+    match calls.as_slice() {
+        [_, _] => {}
+        [] => findings.push(source.finding(
+            1,
+            "the identity module never calls its mint helper from either creation path",
+        )),
+        [only] => findings.push(source.finding(
+            *only,
+            "the identity module calls its mint helper once; the record create and the beacon's \
+             key create are its two creation paths",
+        )),
+        [_, _, extra, ..] => findings.push(source.finding(
+            *extra,
+            format!(
+                "the identity module calls its mint helper {} times; only the record create and \
+                 the beacon's key create may",
+                calls.len()
+            ),
+        )),
     }
     findings
 }

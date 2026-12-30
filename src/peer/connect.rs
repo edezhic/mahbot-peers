@@ -42,7 +42,7 @@ use crate::peer::record::{
 use crate::peer::recovery::{
     ConnectFailure, NotTrustedCause, RECOVERY_FIRST_GAP, Recovery, StopCause, recheck,
 };
-use crate::peer::refusal::Refusal;
+use crate::peer::refusal::{FailureId, Refusal};
 use crate::peer::rights::Rights;
 use crate::peer::stream::{self, either};
 use crate::peer::traverse::{self, Candidates, PUNCH_DIAL_BUDGET, PUNCH_REARM, PUNCH_WINDOW};
@@ -556,7 +556,7 @@ impl Leg<'_> {
 /// Why a paced read of the pair's record did not answer the record; see [`Connections::record`].
 pub(crate) enum RecordFault {
     /// A read that failed in a way that may pass, or a read the policy says is not due yet: the
-    /// fault to answer until the next read is due.
+    /// fault to answer until the next read is due, carrying its own source identity.
     Deferred(ConnectFailure),
     /// A record a person must look at: it never becomes trust, and it is not a network state.
     Unusable(RecordError),
@@ -990,7 +990,7 @@ impl Connections {
         retry.get(peer)?.record_wait(now)
     }
 
-    /// The wait a record fault on file leaves, or `fallback` when the policy holds none.
+    /// The wait a recorded record fault leaves, or `fallback` when the policy holds none.
     pub(crate) fn record_pause(&self, peer: &PeerId, fallback: Duration) -> Duration {
         self.record_wait(peer).map_or(fallback, |(until, _)| {
             until.saturating_duration_since(self.runtime.now())
@@ -1001,8 +1001,8 @@ impl Connections {
     ///
     /// This is the one place the record is read for the pair: a failed read is folded into the
     /// pair's episode, so a fault that persists backs off with the episode and is retried at the
-    /// sparse re-check, and a read the policy says is not due yet answers the fault on file without
-    /// touching the disk and without moving the episode. A pair stopped by a decision has no
+    /// sparse re-check, and a read the policy says is not due yet answers the recorded fault without
+    /// touching the storage and without moving the episode. A pair stopped by a decision has no
     /// episode, so its record is read on demand.
     pub(crate) fn record(&self, peer: &PeerId) -> Result<Option<PeerRecord>, RecordFault> {
         if let Some((_, failure)) = self.record_wait(peer) {
@@ -1011,7 +1011,8 @@ impl Connections {
         match self.store.reread(peer) {
             Ok(record) => Ok(record),
             Err(error) if error.deferrable() => {
-                Err(RecordFault::Deferred(self.record_failure(peer, &error)))
+                let failure = self.record_failure(peer, &error);
+                Err(RecordFault::Deferred(failure))
             }
             Err(error) => Err(RecordFault::Unusable(error)),
         }
@@ -1553,9 +1554,11 @@ impl Connections {
                 peer: *peer,
                 reason,
             }),
-            Err(tunnel::Unavailable::Record(error)) => {
-                Err(record_trouble_failure(*peer, &RecordTrouble::of(&error)))
-            }
+            Err(tunnel::Unavailable::Record(error)) => Err(record_trouble_failure(
+                *peer,
+                &RecordTrouble::of(&error),
+                crate::peer::refusal::record_failure_id(&error),
+            )),
             Err(tunnel::Unavailable::Carried) => Err(ConnectFailure::Carried),
         }
     }
@@ -1927,7 +1930,7 @@ impl Connections {
             // runs is not missed.
             let generation = self.coordination_generation(peer);
             // A pair whose trust is gone is not one to keep: close what is live and stop. A read
-            // that failed backs off like any other failure, so the file is not read again until
+            // that failed backs off like any other failure, so the record is not read again until
             // the policy's wait is over; a live connection is still watched in the meantime.
             let mut record_fault = self.record_wait(peer).is_some();
             if !record_fault {
@@ -2588,8 +2591,8 @@ impl Connections {
     }
 
     /// The record that vouches for `peer`, asked of the one paced read and waited out until
-    /// `reading` says otherwise: the file is read again when the policy's wait is over, and a
-    /// request that meets the fault on file answers it at `reading` without reading the file again.
+    /// `reading` says otherwise: the record is read again when the policy's wait is over, and a
+    /// request that meets the recorded fault answers it at `reading` without reading the record again.
     pub(crate) async fn vouched(
         &self,
         peer: &PeerId,
@@ -2607,7 +2610,7 @@ impl Connections {
                 RecordRead::Deferred(failure) => {
                     let Some((until, _)) = self.record_wait(peer) else {
                         // A stopped pair has no episode to back off in: its record is read on
-                        // demand, and the fault on file is the answer now.
+                        // demand, and the recorded fault is the answer now.
                         return Err(Unvouched::Refused(crate::peer::refusal::from_connect(
                             failure,
                         )));
@@ -2626,7 +2629,11 @@ impl Connections {
     /// Fold a deferrable record-read failure into the pair's recovery policy and name it: a
     /// record a person repairs is named as such, a fault of the moment stays momentary.
     fn record_failure(&self, peer: &PeerId, error: &RecordError) -> ConnectFailure {
-        let failure = record_trouble_failure(*peer, &RecordTrouble::of(error));
+        let failure = record_trouble_failure(
+            *peer,
+            &RecordTrouble::of(error),
+            crate::peer::refusal::record_failure_id(error),
+        );
         let now = self.runtime.now();
         self.adjust(*peer, now, |watched| {
             watched.record_fault(now, failure.clone(), self.recheck);
@@ -2894,7 +2901,7 @@ impl Connections {
         self.start_liveness();
         let preferred = self.preferred_starter(&peer);
         // The record is read before the connection lock: `standing` may fold a failed read into
-        // the recovery map and read the file. A trust stop bumps the pair's generation under the
+        // the recovery map and read the record. A trust stop bumps the pair's generation under the
         // connection lock, so a stop between the read and the insert makes the read repeat rather
         // than adopting after it.
         let mut pairs = loop {
@@ -3106,7 +3113,7 @@ impl Watched {
     }
 
     /// The wait a failed record read earned while it lasts: the record is read again at `until`,
-    /// and until then the fault on file is the answer. The episode is the one wait: a record
+    /// and until then the recorded fault is the answer. The episode is the one wait: a record
     /// fault is folded into it, so a pair that is stopped or connected has none of its own.
     fn record_wait(&self, now: Instant) -> Option<(Instant, ConnectFailure)> {
         match &self.state {
@@ -3423,7 +3430,11 @@ fn cause(tried: &[(SocketAddr, AddressError)], detail: &str) -> String {
 
 /// One classification of a record fault for a dial: a record a person repairs or that can never
 /// pass is named as unreadable, and a fault of the moment is deferred.
-fn record_trouble_failure(peer: Fingerprint, trouble: &RecordTrouble) -> ConnectFailure {
+fn record_trouble_failure(
+    peer: Fingerprint,
+    trouble: &RecordTrouble,
+    id: FailureId,
+) -> ConnectFailure {
     match trouble.kind {
         RecordTroubleKind::TrustWithdrawn => ConnectFailure::NotTrusted {
             peer,
@@ -3437,10 +3448,15 @@ fn record_trouble_failure(peer: Fingerprint, trouble: &RecordTrouble) -> Connect
             peer,
             detail: trouble.detail.clone(),
             retry: trouble.retry,
+            person_can_help: trouble.person_can_help,
+            kind: trouble.kind,
+            id: Box::new(id),
         },
         _ => ConnectFailure::Deferred {
             peer,
             detail: trouble.detail.clone(),
+            retry: trouble.retry,
+            id: Box::new(id),
         },
     }
 }
@@ -3456,7 +3472,11 @@ fn beacon_failure(
             peer,
             cause: cause(tried, &error.to_string()),
         },
-        BeaconError::Record(error) => record_trouble_failure(peer, &RecordTrouble::of(error)),
+        BeaconError::Record(error) => record_trouble_failure(
+            peer,
+            &RecordTrouble::of(error),
+            crate::peer::refusal::record_failure_id(error),
+        ),
         _ => ConnectFailure::BeaconUnreachable {
             peer,
             cause: cause(tried, &unreachable(error)),

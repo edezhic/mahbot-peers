@@ -3,7 +3,7 @@
 //! An action is `mahbot-peer-action`, one form byte, the body's four-byte length, then `0x01` the
 //! identifier (16 bytes) and `0x03` the body; tags `0x02` (kind) and `0x04` (tool name) are
 //! retired. An answer is `mahbot-peer-action-answer` with the same header: `0x01` the status
-//! (1-6, 8-10, 12-13; statuses 7, 11 and 14 are retired), `0x02` the step, `0x03` the result, `0x04`
+//! (1-6, 8-10, 13; statuses 7, 11, 12 and 14 are retired), `0x02` the step, `0x03` the result, `0x04`
 //! the delay in seconds and `0x05` the five-byte retry (a refusal carries it). Fields
 //! are `[tag][len u32 big-endian][body]`, wide enough for a four-mebibyte body or result; unknown
 //! tags refused. Elsewhere on the peer wire, fields keep the short `u16` framing.
@@ -105,7 +105,6 @@ pub(super) fn encode_answer(answer: &ActionAnswer) -> Vec<u8> {
             (9, None, None, Some(seconds.to_be_bytes()), None)
         }
         ActionAnswer::MemoryFull => (10, None, None, None, None),
-        ActionAnswer::Busy => (12, None, None, None, None),
         ActionAnswer::Unreadable => (13, None, None, None, None),
     };
     let mut bytes = Vec::with_capacity(ANSWER_OVERHEAD + result.map_or(0, <[u8]>::len) + 1 + 1 + 5);
@@ -186,7 +185,6 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<ActionAnswer, ActionError> {
                 .clamp(MIN_THROTTLE_WAIT, ACTION_WINDOW),
         }),
         10 => Ok(ActionAnswer::MemoryFull),
-        12 => Ok(ActionAnswer::Busy),
         13 => Ok(ActionAnswer::Unreadable),
         other => Err(field_fault(
             answer_tag::STATUS,

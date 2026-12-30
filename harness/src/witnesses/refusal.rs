@@ -3,7 +3,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use mahbot_peers::identity::{Fingerprint, KeyFileError, PeerId};
+use mahbot_peers::identity::{Fingerprint, KeyFileError, KeyFileMalformed, PeerId};
 use mahbot_peers::internals::beacon::{BeaconError, Refusal as BeaconRefusal};
 use mahbot_peers::internals::identity::access::{symbolic_link, unreadable_access};
 use mahbot_peers::internals::peer::ConnectFailure;
@@ -11,8 +11,8 @@ use mahbot_peers::peer::{
     ActionAnswer, ActionError, ActionMalformed, AttachmentError, DirectoryError, EnvelopeId,
     ExtraFieldsError, FactError, FolderError, FramingFault, Label, LabelError, MAX_FOLDER_ENTRIES,
     MAX_LIVE_STREAMS, MessageError, MessageIdError, MessageMalformed, Pair, PairError, RecordError,
-    RecordMalformed, Refusal, Retry, RightName, RightsError, Step, StreamError, Timestamp,
-    TransportError, TunnelReason,
+    RecordMalformed, Refusal, Retry, RightName, RightsError, Step, StorageError, StreamError,
+    Timestamp, TransportError, TunnelReason,
 };
 
 use super::support::StrErr;
@@ -30,9 +30,14 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
     let refused = || Refusal::NotPaired;
     let privacy = symbolic_link();
     let unjudged = || unreadable_access(io::Error::other("the access list could not be read"));
-    let io_error = || io::Error::other("the operating system refused");
 
-    let record = || RecordError::RootMissing { path: path() };
+    let key = || "peer/record".to_owned();
+    let store_error = || StorageError::new("the storage refused");
+
+    let record = || RecordError::Store {
+        key: key(),
+        source: store_error(),
+    };
     let rights = || RightsError::NotSupplied {
         right: RightName::new("work on me").expect("a valid right name"),
     };
@@ -40,31 +45,20 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
     agrees(
         "RecordError",
         vec![
-            RecordError::RootMissing { path: path() },
-            RecordError::Unreadable {
-                path: path(),
-                source: io_error(),
+            RecordError::Store {
+                key: key(),
+                source: store_error(),
             },
-            RecordError::Gone { path: path() },
+            RecordError::Listing {
+                source: store_error(),
+            },
             RecordError::Busy { peer: id },
-            RecordError::Insecure {
-                path: path(),
-                reason: privacy.clone(),
-            },
-            RecordError::Insecure {
-                path: path(),
-                reason: unjudged(),
-            },
             RecordError::Malformed {
-                path: path(),
+                key: key(),
                 reason: RecordMalformed::Magic,
             },
-            RecordError::Io {
-                path: path(),
-                source: io_error(),
-            },
             RecordError::TooLarge {
-                path: path(),
+                key: key(),
                 bytes: 1 << 30,
             },
             RecordError::AttemptInProgress {
@@ -91,46 +85,27 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
     agrees(
         "MessageError",
         vec![
-            MessageError::RootMissing { path: path() },
-            MessageError::Io {
-                path: path(),
-                source: io_error(),
-            },
-            MessageError::Insecure {
-                path: path(),
-                reason: privacy.clone(),
-            },
-            MessageError::Insecure {
-                path: path(),
-                reason: unjudged(),
+            MessageError::Store {
+                key: key(),
+                source: store_error(),
             },
             MessageError::Malformed {
-                path: path(),
+                key: key(),
                 reason: MessageMalformed::Framing(FramingFault::Magic),
             },
             MessageError::Malformed {
-                path: path(),
+                key: key(),
                 reason: MessageMalformed::Empty,
             },
             MessageError::Malformed {
-                path: path(),
-                reason: MessageMalformed::Name {
-                    name: "not-a-queue".to_owned(),
-                },
-            },
-            MessageError::Malformed {
-                path: path(),
+                key: key(),
                 reason: MessageMalformed::TooLarge { bytes: 1 << 30 },
             },
             MessageError::Malformed {
-                path: path(),
+                key: key(),
                 reason: MessageMalformed::Document {
                     detail: "the record body is not a message document".to_owned(),
                 },
-            },
-            MessageError::TooLarge {
-                path: path(),
-                bytes: 1 << 30,
             },
             MessageError::Full { peer, limit: 64 },
             MessageError::Refused(refused()),
@@ -138,11 +113,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
                 bytes: 5_000,
                 limit: 4_096,
             },
-            MessageError::Missing {
-                journal: path(),
-                lock: path(),
-            },
-            MessageError::Busy { peer },
             MessageError::Delivery { peer },
             MessageError::Record(record()),
             MessageError::Rights(rights()),
@@ -204,41 +174,28 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
     agrees(
         "ActionError",
         vec![
-            ActionError::RootMissing { path: path() },
-            ActionError::Io {
-                path: path(),
-                source: io_error(),
-            },
-            ActionError::Insecure {
-                path: path(),
-                reason: privacy.clone(),
-            },
-            ActionError::Insecure {
-                path: path(),
-                reason: unjudged(),
+            ActionError::Store {
+                key: key(),
+                source: store_error(),
             },
             ActionError::Malformed {
-                path: path(),
+                key: key(),
                 reason: ActionMalformed::Framing(FramingFault::Magic),
             },
             ActionError::Malformed {
-                path: path(),
+                key: key(),
                 reason: ActionMalformed::Empty,
             },
             ActionError::Malformed {
-                path: path(),
+                key: key(),
                 reason: ActionMalformed::TooLarge { bytes: 1 << 30 },
             },
             ActionError::Malformed {
-                path: path(),
+                key: key(),
                 reason: ActionMalformed::TooMany {
                     entries: 65_537,
                     limit: 65_536,
                 },
-            },
-            ActionError::Missing {
-                journal: path(),
-                lock: path(),
             },
             ActionError::Refused(refused()),
             ActionError::Refused(Refusal::Momentary {
@@ -251,10 +208,12 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             },
             ActionError::NotSent { peer },
             ActionError::Unprepared { peer },
-            ActionError::Busy { peer },
             ActionError::Untraced {
                 peer,
-                source: Box::new(ActionError::RootMissing { path: path() }),
+                source: Box::new(ActionError::Store {
+                    key: key(),
+                    source: store_error(),
+                }),
             },
             ActionError::Execution { peer },
             ActionError::Record(record()),
@@ -376,24 +335,45 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
     )?;
 
     for refusal in [
-        Refusal::from(MessageError::Missing {
-            journal: path(),
-            lock: path(),
+        Refusal::from(MessageError::Store {
+            key: key(),
+            source: store_error(),
         }),
-        Refusal::from(ActionError::Missing {
-            journal: path(),
-            lock: path(),
+        Refusal::from(ActionError::Store {
+            key: key(),
+            source: store_error(),
         }),
     ] {
-        if !matches!(refusal, Refusal::Layer { .. }) {
+        if !matches!(refusal, Refusal::Momentary { .. }) {
             return Err(format!(
-                "a missing journal is answered as `{refusal}`, not as a layer fault"
+                "a queue store failure is answered as `{refusal}`, not as a fault of the moment"
             ));
         }
     }
+    let damaged = Refusal::from(RecordError::Malformed {
+        key: key(),
+        reason: RecordMalformed::Magic,
+    });
+    match &damaged {
+        Refusal::RecordUnusable { detail }
+            if detail.contains(&key()) && detail.contains("deleting the record") => {}
+        other => {
+            return Err(format!(
+                "a damaged record is answered as `{other}`, not as an unusable record naming its \
+                 key and the deletion repair"
+            ));
+        }
+    }
+    if damaged.retry() != Retry::Never || !damaged.person_can_help() {
+        return Err(format!(
+            "a damaged record answers person {} and retry {:?}, not true and never",
+            damaged.person_can_help(),
+            damaged.retry()
+        ));
+    }
 
     for (what, answer) in [
-        ("a missing storage root", record().person_can_help()),
+        ("a record store failure", record().person_can_help()),
         (
             "a body past the cap",
             MessageError::Body {
@@ -445,28 +425,12 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             full_refusal.retry()
         ));
     }
-    // A busy file is both a person's to clear and worth trying again now.
+    // A busy record lock is both a person's to clear and worth trying again now.
     answers(
         "a busy record",
         RecordError::Busy { peer: id },
         RecordError::retry,
         RecordError::person_can_help,
-        Retry::Now,
-        Some(true),
-    )?;
-    answers(
-        "a busy action file",
-        ActionError::Busy { peer },
-        ActionError::retry,
-        ActionError::person_can_help,
-        Retry::Now,
-        Some(true),
-    )?;
-    answers(
-        "a busy message queue",
-        MessageError::Busy { peer },
-        MessageError::retry,
-        MessageError::person_can_help,
         Retry::Now,
         Some(true),
     )?;
@@ -827,59 +791,58 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
     ] {
         let io_of = || io::Error::new(kind, "the operating system refused");
         answers(
-            "a record the OS would not read",
-            RecordError::Unreadable {
-                path: path(),
-                source: io_of(),
+            "a record store failure",
+            RecordError::Store {
+                key: key(),
+                source: StorageError::new(io_of().to_string()),
             },
             RecordError::retry,
             RecordError::person_can_help,
-            Retry::Never,
-            Some(true),
+            Retry::Now,
+            Some(false),
         )?;
         answers(
-            "a record write the OS refused",
-            RecordError::Io {
-                path: path(),
-                source: io_of(),
-            },
-            RecordError::retry,
-            RecordError::person_can_help,
-            Retry::Never,
-            Some(true),
-        )?;
-        answers(
-            "a message write the OS refused",
-            MessageError::Io {
-                path: path(),
-                source: io_of(),
+            "a message record store failure",
+            MessageError::Store {
+                key: key(),
+                source: StorageError::new(io_of().to_string()),
             },
             MessageError::retry,
             MessageError::person_can_help,
-            Retry::Never,
-            Some(true),
+            Retry::Now,
+            Some(false),
         )?;
         answers(
-            "an action write the OS refused",
-            ActionError::Io {
-                path: path(),
-                source: io_of(),
+            "an action record store failure",
+            ActionError::Store {
+                key: key(),
+                source: StorageError::new(io_of().to_string()),
             },
             ActionError::retry,
             ActionError::person_can_help,
-            Retry::Never,
-            Some(true),
+            Retry::Now,
+            Some(false),
         )?;
         answers(
-            "a key file write the OS refused",
-            KeyFileError::Io {
-                path: path(),
-                source: io_of(),
+            "an identity record store failure",
+            KeyFileError::Store {
+                key: key(),
+                source: StorageError::new(io_of().to_string()),
             },
             KeyFileError::retry,
             KeyFileError::person_can_help,
-            Retry::Never,
-            Some(true),
+            Retry::Now,
+            Some(false),
+        )?;
+        answers(
+            "an identity state listing store failure",
+            KeyFileError::Listing {
+                source: StorageError::new(io_of().to_string()),
+            },
+            KeyFileError::retry,
+            KeyFileError::person_can_help,
+            Retry::Now,
+            Some(false),
         )?;
         answers(
             "a temporary directory the OS would not read",
@@ -909,10 +872,10 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
     ] {
         let io_of = || io::Error::new(kind, "the operating system is busy");
         answers(
-            "a record write that was busy",
-            RecordError::Io {
-                path: path(),
-                source: io_of(),
+            "a record store failure that was busy",
+            RecordError::Store {
+                key: key(),
+                source: StorageError::new(io_of().to_string()),
             },
             RecordError::retry,
             RecordError::person_can_help,
@@ -920,15 +883,26 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             Some(false),
         )?;
         answers(
-            "a record read that was busy",
-            RecordError::Unreadable {
-                path: path(),
-                source: io_of(),
+            "a message record store failure that was busy",
+            MessageError::Store {
+                key: key(),
+                source: StorageError::new(io_of().to_string()),
             },
-            RecordError::retry,
-            RecordError::person_can_help,
+            MessageError::retry,
+            MessageError::person_can_help,
             Retry::Now,
-            Some(true),
+            Some(false),
+        )?;
+        answers(
+            "an action record store failure that was busy",
+            ActionError::Store {
+                key: key(),
+                source: StorageError::new(io_of().to_string()),
+            },
+            ActionError::retry,
+            ActionError::person_can_help,
+            Retry::Now,
+            Some(false),
         )?;
         answers(
             "a busy transport socket",
@@ -939,16 +913,48 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             Some(false),
         )?;
     }
-    // A rule the platform would not let look is a moment, not a fault nobody can change.
-    if !matches!(
-        Refusal::from(record_with(unjudged())),
-        Refusal::Momentary { .. }
-    ) {
-        return Err(
-            "a record whose access list could not be read is not answered as a fault of the moment"
-                .to_owned(),
-        );
+    // A store failure is a moment a retry may pass, not a person's repair.
+    let store = Refusal::from(RecordError::Store {
+        key: key(),
+        source: store_error(),
+    });
+    if !matches!(store, Refusal::Momentary { .. }) {
+        return Err("a record store failure is not answered as a fault of the moment".to_owned());
     }
+    if store.retry() != Retry::Now || store.person_can_help() {
+        return Err(format!(
+            "a record store failure answers person {} and retry {:?}, not false and now",
+            store.person_can_help(),
+            store.retry()
+        ));
+    }
+    answers(
+        "a damaged identity record",
+        KeyFileError::Malformed {
+            key: key(),
+            reason: KeyFileMalformed::Empty,
+        },
+        KeyFileError::retry,
+        KeyFileError::person_can_help,
+        Retry::Never,
+        Some(true),
+    )?;
+    answers(
+        "a missing identity record over existing state",
+        KeyFileError::StateWithoutKey { found: vec![key()] },
+        KeyFileError::retry,
+        KeyFileError::person_can_help,
+        Retry::Never,
+        Some(true),
+    )?;
+    answers(
+        "an identity the system could not mint",
+        KeyFileError::Mint,
+        KeyFileError::retry,
+        KeyFileError::person_can_help,
+        Retry::Now,
+        Some(false),
+    )?;
     let slow = Refusal::from(BeaconError::Refused(BeaconRefusal::Slow {
         retry_after: Duration::from_secs(1),
     }));
@@ -1091,11 +1097,134 @@ pub(crate) fn a_full_beacon_is_a_capacity_fact() -> Result<(), String> {
     Ok(())
 }
 
-fn record_with(reason: mahbot_peers::identity::Insecurity) -> RecordError {
-    RecordError::Insecure {
-        path: PathBuf::from("/root/peers"),
-        reason,
+/// A combined refusal is canonical: exact equal sightings collapse to one, distinct failures that
+/// share prose stay distinct each in its own spelling, the order is independent of input order,
+/// and the combined retry and person-can-help answer is the conservative merge.
+pub(crate) fn a_combined_refusal_lists_each_failure_once() -> Result<(), String> {
+    if Refusal::combine(&[]).is_some() {
+        return Err("combining no failures produced a refusal".to_owned());
     }
+    let single = Refusal::NotPaired;
+    if Refusal::combine(std::slice::from_ref(&single)) != Some(single.clone()) {
+        return Err("combining one failure did not answer that failure itself".to_owned());
+    }
+    if single.failures() != vec![single.clone()] {
+        return Err("a single refusal's failures() did not answer itself alone".to_owned());
+    }
+
+    let detail = "the record store refused the listing";
+    let layer = Refusal::Layer {
+        detail: detail.to_owned(),
+        retry: Retry::After(Duration::from_secs(5)),
+    };
+    let moment = Refusal::Momentary {
+        detail: detail.to_owned(),
+        retry: Retry::Now,
+    };
+    let failed = Refusal::Failed {
+        detail: detail.to_owned(),
+    };
+    if Refusal::combine(&[layer.clone(), layer.clone()]) != Some(layer.clone()) {
+        return Err("an exact duplicate sighting did not collapse to one failure".to_owned());
+    }
+    let distinct = Refusal::combine(&[layer.clone(), moment.clone(), failed.clone()])
+        .ok_or("combining three failures answered nothing")?;
+    if distinct.failures().len() != 3 {
+        return Err(format!(
+            "three distinct failures sharing prose were merged: `{distinct}` {:?}",
+            distinct.failures()
+        ));
+    }
+    let text = distinct.to_string();
+    for expected in [
+        "a layer of this machine refused: the record store refused the listing",
+        "a fault of the moment: the record store refused the listing",
+        "a fault no person's act changes: the record store refused the listing",
+    ] {
+        if !text.contains(expected) {
+            return Err(format!(
+                "a constituent lost its own spelling `{expected}` in the combined trouble: {text}"
+            ));
+        }
+    }
+    if !distinct.person_can_help() || distinct.retry() != Retry::Never {
+        return Err(format!(
+            "the combined trouble did not merge conservatively: `{distinct}` retry {:?} person {}",
+            distinct.retry(),
+            distinct.person_can_help()
+        ));
+    }
+
+    let structured = Refusal::NoPath {
+        candidates: Vec::new(),
+        cause: "none".to_owned(),
+    };
+    let colliding = Refusal::Layer {
+        detail: structured.to_string(),
+        retry: Retry::Never,
+    };
+    let forward = Refusal::combine(&[structured.clone(), colliding.clone()])
+        .ok_or("combining a structured failure with a colliding split answered nothing")?;
+    let backward = Refusal::combine(&[colliding, structured.clone()])
+        .ok_or("combining a colliding split with a structured failure answered nothing")?;
+    if forward != backward
+        || !forward.person_can_help()
+        || forward.retry() != Retry::Never
+        || forward.failures().len() != 2
+    {
+        return Err(format!(
+            "a structured failure colliding with a split stayed order-dependent or merged: \
+             `{forward}` / `{backward}` retry {:?} person {}",
+            forward.retry(),
+            forward.person_can_help()
+        ));
+    }
+    let collision_text = forward.to_string();
+    if collision_text
+        .matches(structured.to_string().as_str())
+        .count()
+        != 2
+        || !collision_text.contains(&format!("a layer of this machine refused: {structured}"))
+    {
+        return Err(format!(
+            "a collision did not render each failure in its own spelling: {collision_text}"
+        ));
+    }
+    let alpha = Refusal::Layer {
+        detail: "alpha failure".to_owned(),
+        retry: Retry::Now,
+    };
+    let beta = Refusal::Failed {
+        detail: "beta failure".to_owned(),
+    };
+    let in_order = Refusal::combine(&[alpha.clone(), beta.clone()])
+        .ok_or("combining two distinct failures answered nothing")?;
+    let reversed = Refusal::combine(&[beta.clone(), alpha.clone()])
+        .ok_or("combining two distinct failures reversed answered nothing")?;
+    if in_order != reversed {
+        return Err(format!(
+            "the combined refusal depends on input order: `{in_order}` / `{reversed}`"
+        ));
+    }
+    if in_order.failures() != vec![beta.clone(), alpha.clone()] {
+        return Err(format!(
+            "the combined failure list is not in canonical text order: {:?}",
+            in_order.failures()
+        ));
+    }
+    if !matches!(in_order, Refusal::Several { .. }) {
+        return Err(format!(
+            "two distinct failures did not combine as several: {in_order:?}"
+        ));
+    }
+    let nested = Refusal::combine(&[in_order.clone(), alpha.clone(), beta.clone()])
+        .ok_or("combining a combined refusal with its parts answered nothing")?;
+    if nested != in_order {
+        return Err(format!(
+            "combining a combined refusal with its own parts changed it: `{nested}` / `{in_order}`"
+        ));
+    }
+    Ok(())
 }
 
 fn agrees<T: Into<Refusal> + std::fmt::Display>(

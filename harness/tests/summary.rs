@@ -327,10 +327,9 @@ fn the_rig_mechanism_is_one() {
         !platform.is_empty(),
         "the platform gates were not found, so the pin proves nothing"
     );
-    const ACCESS_FILES: [&str; 3] = [
+    const ACCESS_FILES: [&str; 2] = [
         "src/identity/access/mod.rs",
         "src/identity/access/windows.rs",
-        "src/identity/keyfile.rs",
     ];
     for (path, _, item) in &platform {
         assert!(

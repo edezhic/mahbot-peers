@@ -13,7 +13,7 @@ use mahbot_peers::peer::Transport;
 use mahbot_peers::peer::{
     BeaconConfig, Binding, Deliveries, Executor, Floor, Folder, FolderName, FolderSink, Limits,
     Listings, Machine as Seam, MachineConfig, MachineState, Moment, NoFloor, Peer, PeerState,
-    Refusal, RightsConfig, Runtime, StreamHandler,
+    Refusal, RightsConfig, Runtime, Storage, StreamHandler,
 };
 use quinn::AsyncUdpSocket;
 
@@ -96,7 +96,7 @@ impl Runner {
         let config = Self::config_with_moment(
             beacon,
             machine,
-            machine.root.path().to_owned(),
+            machine.storage_handle(),
             supplies,
             executor,
             binding,
@@ -122,7 +122,7 @@ impl Runner {
         sim: &Sim,
         beacon: Option<&TestBeacon>,
         machine: &Machine,
-        root: std::path::PathBuf,
+        storage: Arc<dyn Storage>,
         supplies: Supplies,
         executor: Option<Arc<dyn Executor>>,
         binding: Option<Binding>,
@@ -132,7 +132,8 @@ impl Runner {
     ) -> MachineConfig {
         let moment = Arc::new(SimMoment::new(sim.clock().clone(), NOW));
         Self::config_with_moment(
-            beacon, machine, root, supplies, executor, binding, limits, transport, runtime, moment,
+            beacon, machine, storage, supplies, executor, binding, limits, transport, runtime,
+            moment,
         )
     }
 
@@ -143,7 +144,7 @@ impl Runner {
     fn config_with_moment(
         beacon: Option<&TestBeacon>,
         machine: &Machine,
-        root: std::path::PathBuf,
+        storage: Arc<dyn Storage>,
         supplies: Supplies,
         executor: Option<Arc<dyn Executor>>,
         binding: Option<Binding>,
@@ -162,7 +163,7 @@ impl Runner {
             rights,
         } = supplies;
         let mut config = MachineConfig::new(
-            root,
+            storage,
             Arc::clone(&machine.socket) as Arc<dyn AsyncUdpSocket>,
             runtime,
             Arc::clone(&moment) as Arc<dyn Moment>,

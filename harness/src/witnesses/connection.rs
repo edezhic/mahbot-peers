@@ -14,9 +14,9 @@ use mahbot_peers::internals::peer::{
     ActionError, ActionId, ConnectFailure, Connections, HANDSHAKE_BURST, HANDSHAKE_SOURCE_BURST,
     KEEPER_SETTLE, MAX_EXCHANGE_BYTES, Moment, NoFloor, NotTrustedCause, PROTOCOL_VERSION,
     PersonName, Presence, REACH_BUDGET, RECOVERY_DIALS, RECOVERY_FIRST_GAP, RECOVERY_FORGET,
-    RECOVERY_RECHECK, RecordStore, Recovery, Refusal, Registration, Rights, Started, StopCause,
-    TRUST_POLL, Timestamp, TunnelReason, VANISH_BOUND, coordination_payload, handshake_rate,
-    rearmed_at,
+    RECOVERY_RECHECK, RecordStore, Recovery, Refusal, Registration, Retry, Rights, Started,
+    StopCause, TRUST_POLL, Timestamp, TunnelReason, VANISH_BOUND, coordination_payload,
+    handshake_rate, rearmed_at,
 };
 
 use crate::beacon::TestBeacon;
@@ -823,7 +823,7 @@ pub(crate) fn an_unreadable_record_is_not_an_unpaired_machine() -> Result<(), St
             .record_name(&right.fingerprint())
             .map_err(io_error)?;
         left.storage()
-            .set_record_mode(&right.fingerprint(), 0o644)
+            .write_record(&right.fingerprint(), b"not a peer record")
             .map_err(io_error)?;
         let endpoint = left.endpoint().str_err()?;
         let manager = Connections::new(
@@ -846,13 +846,16 @@ pub(crate) fn an_unreadable_record_is_not_an_unpaired_machine() -> Result<(), St
                 cause: NotTrustedCause::Unreadable { detail, .. },
                 ..
             }) => {
-                if !detail.contains(&record) {
-                    return Err(format!("the refusal does not name the record: {detail}"));
+                if !detail.contains(&record) || !detail.contains("deleting the record") {
+                    return Err(format!(
+                        "the refusal does not name the record key `{record}` and the deletion \
+                         repair: {detail}"
+                    ));
                 }
             }
             other => {
                 return Err(format!(
-                    "an unreadable record was reported as {other:?}, not as unreadable"
+                    "a damaged record was reported as {other:?}, not as an unusable record"
                 ));
             }
         }
@@ -1744,10 +1747,6 @@ pub(crate) fn a_transient_record_fault_defers_the_dial() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
         let (left, right, left_store, _right_store) = paired_machines(&sim)?;
-        let record = left
-            .storage()
-            .record_name(&right.fingerprint())
-            .map_err(io_error)?;
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
         let hidden = left.storage().hide_records_dir().map_err(io_error)?;
         let failure = match within(
@@ -1763,33 +1762,48 @@ pub(crate) fn a_transient_record_fault_defers_the_dial() -> Result<(), String> {
         .await?
         {
             Err(failure @ ConnectFailure::RecordUnreadable { .. }) => {
-                let ConnectFailure::RecordUnreadable { peer, detail, .. } = &failure else {
-                    unreachable!("the arm matched a record fault")
+                let ConnectFailure::RecordUnreadable {
+                    peer,
+                    detail,
+                    retry,
+                    ..
+                } = &failure
+                else {
+                    unreachable!("the arm matched an unreadable record fault")
                 };
                 if *peer != right.fingerprint() {
                     return Err(format!(
                         "a record fault names {peer}, not the peer that was dialled"
                     ));
                 }
-                if !detail.contains(&record) {
+                if !detail.contains("could not be read") {
                     return Err(format!(
-                        "the record fault does not name the record: {detail}"
+                        "the record fault does not name the unreadable records directory: {detail}"
+                    ));
+                }
+                if *retry != Retry::Never {
+                    return Err(format!(
+                        "a permission-denied records directory retries {retry:?}, not `Never`"
                     ));
                 }
                 failure
             }
             other => {
                 return Err(format!(
-                    "a record the OS refused was reported as {other:?}, not as an unreadable \
-                     record"
+                    "a hidden records directory was reported as {other:?}, not as an unreadable \
+                     record fault"
                 ));
             }
         };
         match mahbot_peers::internals::peer::refusal::from_connect(failure) {
-            Refusal::RecordUnusable { detail } if detail.contains(&record) => {}
+            refusal @ Refusal::Layer { .. }
+                if refusal.to_string().contains("could not be read")
+                    && refusal.retry() == Retry::Never
+                    && refusal.person_can_help() => {}
             other => {
                 return Err(format!(
-                    "a record the OS refused is refused as `{other:?}`, not as a record to repair"
+                    "a hidden records directory is refused as `{other:?}`, not as a person's \
+                     record repair naming the unreadable directory"
                 ));
             }
         }
@@ -1808,8 +1822,10 @@ pub(crate) fn a_transient_record_fault_defers_the_dial() -> Result<(), String> {
                     last: Some(ConnectFailure::RecordUnreadable { detail, .. }),
                     until,
                 } => {
-                    if !detail.contains(&record) {
-                        return Err(format!("the state does not name the record: {detail}"));
+                    if !detail.contains("could not be read") {
+                        return Err(format!(
+                            "the state does not name the unreadable directory: {detail}"
+                        ));
                     }
                     if *dial < seen {
                         return Err(format!(
@@ -1839,8 +1855,10 @@ pub(crate) fn a_transient_record_fault_defers_the_dial() -> Result<(), String> {
                     last: Some(ConnectFailure::RecordUnreadable { detail, .. }),
                     until,
                 } => {
-                    if !detail.contains(&record) {
-                        return Err(format!("the state does not name the record: {detail}"));
+                    if !detail.contains("could not be read") {
+                        return Err(format!(
+                            "the state does not name the unreadable directory: {detail}"
+                        ));
                     }
                     if *dials != RECOVERY_DIALS {
                         return Err(format!(
@@ -1927,9 +1945,9 @@ pub(crate) fn a_transient_record_fault_defers_the_dial() -> Result<(), String> {
                 "a failed record read did not name the record in the state: it reads `{state}`"
             ));
         };
-        if !detail.contains(&record) {
+        if !detail.contains("could not be read") {
             return Err(format!(
-                "the record fault does not name the record: {detail}"
+                "the record fault does not name the unreadable directory: {detail}"
             ));
         }
         if named.as_ref() != Some(&record_failure) {

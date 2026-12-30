@@ -41,6 +41,7 @@ mod refusal;
 mod rights;
 mod seam;
 mod seam_rig;
+mod storage;
 mod support;
 mod transport;
 mod tunnel;
@@ -220,6 +221,99 @@ const RECEIVER_MEMORY_CAPABILITIES: &[&str] = &[
 
 const WITNESSES: &[Witness] = &[
     witness!(
+        "a_machine_runs_end_to_end_over_memory_storage",
+        [
+            "library.peer.storage.interface",
+            "library.peer.storage.interface_durable",
+            "library.peer.storage.exclusive_section"
+        ],
+        storage::a_machine_runs_end_to_end_over_memory_storage
+    ),
+    witness!(
+        "a_file_store_refuses_an_old_layout_root_and_names_it",
+        [
+            "library.peer.storage.old_layout",
+            "library.peer.storage.old_layout_untouched"
+        ],
+        storage::a_file_store_refuses_an_old_layout_root_and_names_it
+    ),
+    witness!(
+        "a_file_store_opens_over_inert_old_leftovers",
+        ["library.peer.storage.inert_leftovers"],
+        storage::a_file_store_opens_over_inert_old_leftovers
+    ),
+    witness!(
+        "the_file_storage_keeps_contract_semantics",
+        [
+            "library.peer.storage.file_store",
+            "library.peer.storage.path_helpers",
+            "library.peer.storage.file_store_privacy",
+            "library.peer.storage.file_store_bounds"
+        ],
+        storage::the_file_storage_keeps_contract_semantics
+    ),
+    witness!(
+        "the_file_storage_sweeps_its_own_temporaries_and_reports_findings",
+        [
+            "library.peer.storage.temp_sweep_findings",
+            "library.peer.storage.temp_sweep_scope",
+            "library.peer.storage.findings_trouble"
+        ],
+        storage::the_file_storage_sweeps_its_own_temporaries_and_reports_findings
+    ),
+    witness!(
+        "storage_failures_on_identity_are_reported_and_retryable",
+        [
+            "library.peer.storage.failure_retryable",
+            "library.peer.storage.identity_failure_no_mint"
+        ],
+        storage::storage_failures_on_identity_are_reported_and_retryable
+    ),
+    witness!(
+        "storage_failures_on_records_messages_and_actions_never_pose_as_success",
+        [
+            "library.peer.storage.write_not_success",
+            "library.peer.storage.record_failure",
+            "library.peer.storage.message_failure",
+            "library.peer.storage.action_failure",
+            "library.peer.storage.taken_failure"
+        ],
+        storage::storage_failures_on_records_messages_and_actions_never_pose_as_success
+    ),
+    witness!(
+        "a_failure_reported_by_cadence_and_state_is_shown_once",
+        ["library.peer.storage.trouble_once"],
+        storage::a_failure_reported_by_cadence_and_state_is_shown_once
+    ),
+    witness!(
+        "damaged_records_are_all_reported_and_deleting_one_clears_it",
+        [
+            "library.peer.storage.damaged_report",
+            "library.peer.storage.damage_scope",
+            "library.peer.storage.damage_untouched",
+            "library.peer.storage.damage_delete_clears"
+        ],
+        storage::damaged_records_are_all_reported_and_deleting_one_clears_it
+    ),
+    witness!(
+        "the_round_robin_scan_continues_past_a_deleted_cursor_record",
+        ["library.peer.storage.cursor_deleted"],
+        storage::the_round_robin_scan_continues_past_a_deleted_cursor_record
+    ),
+    witness!(
+        "the_identity_record_is_never_minted_over_state_or_replaced",
+        [
+            "library.peer.storage.identity_state_without_key",
+            "library.peer.storage.identity_never_replaced"
+        ],
+        storage::the_identity_record_is_never_minted_over_state_or_replaced
+    ),
+    witness!(
+        "a_record_value_never_exceeds_the_record_bound",
+        ["library.peer.storage.record_bound"],
+        storage::a_record_value_never_exceeds_the_record_bound
+    ),
+    witness!(
         "a_missing_records_directory_is_a_fault_not_a_decision",
         ["library.peer.record.missing_directory"],
         peer::a_missing_records_directory_is_a_fault_not_a_decision
@@ -265,9 +359,9 @@ const WITNESSES: &[Witness] = &[
         seam::a_claim_read_over_an_unreadable_record_is_the_reads_fault
     ),
     witness!(
-        "a_claim_a_held_record_kept_out_is_carried_by_the_next_connection",
+        "a_claim_whose_write_failed_is_carried_by_the_next_connection",
         ["library.peer.seam.claim_redelivered"],
-        seam::a_claim_a_held_record_kept_out_is_carried_by_the_next_connection
+        seam::a_claim_whose_write_failed_is_carried_by_the_next_connection
     ),
     witness!(
         "a_pair_named_before_its_default_is_issued_refuses_a_message",
@@ -398,6 +492,11 @@ const WITNESSES: &[Witness] = &[
         "a_failure_answers_as_the_refusal_it_converts_to",
         ["library.peer.seam.one_answer"],
         refusal::a_failure_answers_as_the_refusal_it_converts_to
+    ),
+    witness!(
+        "a_combined_refusal_lists_each_failure_once",
+        ["library.peer.seam.combined_refusal"],
+        refusal::a_combined_refusal_lists_each_failure_once
     ),
     witness!(
         "a_full_beacon_is_a_capacity_fact",
@@ -620,6 +719,13 @@ const WITNESSES: &[Witness] = &[
         "key_file_is_one_identity_per_root",
         [
             "library.identity.key_file.one_identity_per_root",
+            "library.identity.key_file.old_layout",
+            "library.identity.key_file.inert_leftovers",
+            "library.identity.key_file.sweep_temporaries",
+            "library.identity.key_file.root_missing",
+            "library.identity.key_file.path_helpers",
+            "library.identity.key_file.identity_state_without_key",
+            "library.identity.key_file.identity_never_replaced",
             "library.peer.messages.attachments_directory",
             "library.identity.access.attachments_directory"
         ],
@@ -686,14 +792,14 @@ const WITNESSES: &[Witness] = &[
         peer::peer_record_survives_restart
     ),
     witness!(
-        "a_held_record_lock_is_a_fault_not_a_decision",
-        ["library.peer.record.lock"],
-        peer::a_held_record_lock_is_retryable_and_a_person_helps
+        "a_record_store_failure_is_a_fault_not_a_decision",
+        ["library.peer.record.store_failure"],
+        peer::a_record_store_failure_is_retryable_and_a_person_helps
     ),
     witness!(
-        "a_person_write_that_cannot_have_the_lock_writes_nothing",
-        ["library.peer.record.person_write_locked_writes_nothing"],
-        rights::a_person_write_that_cannot_have_the_lock_writes_nothing
+        "a_person_write_that_cannot_land_writes_nothing",
+        ["library.peer.record.person_write_failed_writes_nothing"],
+        rights::a_person_write_that_cannot_land_writes_nothing
     ),
     witness!(
         "a_record_keeps_which_address_answered_with_another_key",
@@ -1136,6 +1242,7 @@ const WITNESSES: &[Witness] = &[
         [
             "library.peer.messages.compose",
             "library.peer.messages.body_stored_as_written",
+            "library.peer.messages.queue_records",
             "library.peer.messages.document",
             "library.peer.messages.document_id",
             "library.peer.messages.document_extra",
@@ -1153,7 +1260,10 @@ const WITNESSES: &[Witness] = &[
     ),
     witness!(
         "a_queue_that_cannot_grow_is_refused",
-        ["library.peer.messages.too_large"],
+        [
+            "library.peer.messages.too_large",
+            "library.peer.messages.record_oversized_store"
+        ],
         messages::a_queue_that_cannot_grow_is_refused
     ),
     witness!(
@@ -1216,7 +1326,7 @@ const WITNESSES: &[Witness] = &[
             "library.peer.messages.attachment_collision",
             "library.peer.messages.attachment_content_rewrite",
             "library.peer.messages.attachment_read_at_delivery",
-            "library.peer.messages.attachment_busy_accept"
+            "library.peer.messages.attachment_failed_accept_keeps_published_copy"
         ],
         messages::the_queue_waits_for_the_pair_and_a_message_composed_while_away_arrives
     ),
@@ -1231,9 +1341,9 @@ const WITNESSES: &[Witness] = &[
         messages::a_dropped_message_is_declared_as_a_gap
     ),
     witness!(
-        "a_queue_that_cannot_be_read_ends_the_service",
-        ["library.peer.messages.service_reports_a_broken_queue"],
-        messages::a_queue_that_cannot_be_read_ends_the_service
+        "a_damaged_record_blocks_its_operation_and_the_service_continues",
+        ["library.peer.messages.service_survives_damaged_record"],
+        messages::a_damaged_record_blocks_its_operation_and_the_service_continues
     ),
     witness!(
         "the_hosts_floor_refuses_a_message_and_its_words_stay_local",
@@ -1265,9 +1375,9 @@ const WITNESSES: &[Witness] = &[
         messages::the_service_sweeps_its_own_queue
     ),
     witness!(
-        slow: "a_held_queue_does_not_stop_the_service",
-        ["library.peer.messages.held_queue"],
-        messages::a_held_queue_does_not_stop_the_service
+        slow: "a_failing_queue_store_does_not_stop_the_service",
+        ["library.peer.messages.failing_queue_store"],
+        messages::a_failing_queue_store_does_not_stop_the_service
     ),
     witness!(
         "a_message_the_receiver_took_is_never_recorded_as_a_drop",
@@ -1279,18 +1389,31 @@ const WITNESSES: &[Witness] = &[
         [
             "library.peer.messages.format",
             "library.peer.messages.malformed",
-            "library.peer.messages.damaged_document"
+            "library.peer.messages.damaged_document",
+            "library.peer.messages.queue_records",
+            "library.peer.messages.meta_record",
+            "library.peer.messages.taken_buckets",
+            "library.peer.messages.queue_damage_skipped",
+            "library.peer.messages.meta_damage_refused",
+            "library.peer.messages.taken_damage_refused",
+            "library.peer.messages.record_damage_delete_repairs"
         ],
         messages::a_message_file_writes_version_one_and_damage_is_refused
     ),
     witness!(
-        "an_alternating_journal_keeps_only_live_messages",
-        ["library.peer.messages.format"],
-        messages::an_alternating_journal_keeps_only_live_messages
+        "deleted_queue_records_leave_only_live_messages",
+        [
+            "library.peer.messages.deleted_record_gone",
+            "library.peer.messages.queue_record_per_message"
+        ],
+        messages::deleted_queue_records_leave_only_live_messages
     ),
     witness!(
         "a_taken_identifier_ages_out_after_the_week_even_when_withdrawn",
-        ["library.peer.messages.taken_backstop"],
+        [
+            "library.peer.messages.taken_backstop",
+            "library.peer.messages.taken_buckets"
+        ],
         messages::a_taken_identifier_ages_out_after_the_week_even_when_withdrawn
     ),
     witness!(
@@ -1353,13 +1476,15 @@ const WITNESSES: &[Witness] = &[
         actions::memory::a_week_of_active_agents_calls_fits_and_unknown_marks_are_capped
     ),
     witness!(
-        "the_action_journal_cuts_a_torn_tail_and_rewrites_at_its_ceiling",
+        "an_action_bucket_rewrites_changed_records_and_a_torn_bucket_is_refused",
         [
-            "library.peer.actions.journal_boundary",
-            "library.peer.actions.journal_torn_tail",
-            "library.peer.actions.journal_rewrite_at_ceiling"
+            "library.peer.actions.bucket_replacement",
+            "library.peer.actions.torn_bucket_refused",
+            "library.peer.actions.only_changed_bucket",
+            "library.peer.actions.empty_bucket_deleted",
+            "library.peer.actions.cap_insert_persisted"
         ],
-        actions::memory::the_action_journal_cuts_a_torn_tail_and_rewrites_at_its_ceiling
+        actions::memory::an_action_bucket_rewrites_changed_records_and_a_torn_bucket_is_refused
     ),
     witness!(
         "a_result_too_large_to_carry_is_answered_and_remembered",
@@ -1378,7 +1503,10 @@ const WITNESSES: &[Witness] = &[
         "an_action_file_writes_version_one_and_damage_is_refused",
         [
             "library.peer.actions.format",
-            "library.peer.actions.malformed"
+            "library.peer.actions.malformed",
+            "library.peer.actions.family_validation",
+            "library.peer.actions.damage_isolation",
+            "library.peer.actions.oversized_store_fault"
         ],
         actions::memory::an_action_file_writes_version_one_and_damage_is_refused
     ),
@@ -1442,9 +1570,9 @@ const WITNESSES: &[Witness] = &[
         actions::link::a_slow_execution_is_unknown_and_another_pair_is_unaffected
     ),
     witness!(
-        "an_action_memory_that_cannot_be_read_ends_the_service",
-        ["library.peer.actions.service_reports_a_broken_memory"],
-        actions::link::an_action_memory_that_cannot_be_read_ends_the_service
+        "a_damaged_action_memory_blocks_actions_and_the_service_continues",
+        ["library.peer.actions.damage_blocks_actions_and_service_continues"],
+        actions::link::a_damaged_action_memory_blocks_actions_and_the_service_continues
     ),
     witness!(
         "an_identifier_round_trips_through_its_hex",
@@ -1841,37 +1969,51 @@ const WITNESSES: &[Witness] = &[
         messages::a_product_refuses_a_message_and_the_sender_drops_it
     ),
     witness!(
-        "the_queue_appends_and_cuts_a_torn_tail",
-        ["library.peer.messages.journal"],
-        messages::the_queue_appends_and_cuts_a_torn_tail
+        "the_queue_keeps_one_record_per_message_and_skips_damage",
+        [
+            "library.peer.messages.queue_records",
+            "library.peer.messages.queue_damage_skipped",
+            "library.peer.messages.queue_record_per_message"
+        ],
+        messages::the_queue_keeps_one_record_per_message_and_skips_damage
     ),
     witness!(
         "a_taken_list_keeps_the_newest_65536",
         [
-            "library.peer.messages.journal",
+            "library.peer.messages.taken_buckets",
+            "library.peer.messages.taken_bucket_rewrite",
             "library.peer.messages.taken_backstop"
         ],
         messages::a_taken_list_keeps_the_newest_65536
     ),
     witness!(
-        "the_queue_compacts_under_the_next_generation",
-        ["library.peer.messages.journal_compaction"],
-        messages::the_queue_compacts_under_the_next_generation
+        "the_queue_keeps_its_counts_and_survivors_across_a_reopen",
+        [
+            "library.peer.messages.queue_reopen_counts",
+            "library.peer.messages.queue_record_per_message"
+        ],
+        messages::the_queue_keeps_its_counts_and_survivors_across_a_reopen
     ),
     witness!(
-        "the_queue_compacts_at_its_ceiling",
-        ["library.peer.messages.journal_compaction"],
-        messages::the_queue_compacts_at_its_ceiling
+        "the_queue_refuses_at_its_cap_leaving_every_record",
+        ["library.peer.messages.queue_cap_records"],
+        messages::the_queue_refuses_at_its_cap_leaving_every_record
     ),
     witness!(
         "a_full_queue_churns_without_rewriting_every_message",
-        ["library.peer.messages.journal_compaction"],
+        [
+            "library.peer.messages.queue_record_per_message",
+            "library.peer.messages.queue_cap_records"
+        ],
         messages::a_full_queue_churns_without_rewriting_every_message
     ),
     witness!(
-        "the_queue_compacts_its_tombstones",
-        ["library.peer.messages.journal_compaction"],
-        messages::the_queue_compacts_its_tombstones
+        "taken_expiry_rewrites_only_changed_buckets",
+        [
+            "library.peer.messages.taken_buckets",
+            "library.peer.messages.taken_bucket_rewrite"
+        ],
+        messages::taken_expiry_rewrites_only_changed_buckets
     ),
     witness!(
         "a_product_refuses_folder_requests_and_streams",

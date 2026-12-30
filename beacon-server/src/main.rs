@@ -16,7 +16,7 @@ compile_error!(
     "the beacon server is a service for the owner's Unix host; it is built for that host and nowhere else"
 );
 
-use std::io::Write;
+use std::io::Write as _;
 use std::net::UdpSocket;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -31,7 +31,7 @@ use mahbot_peers::internals::keyfile;
 use quinn::{Endpoint, EndpointConfig};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
-/// The small shared host this service is written for; `--memory` supplies a lower limit.
+// The small shared host this service is written for; `--memory` supplies a lower limit.
 const DEFAULT_MEMORY: u64 = 512 * 1024 * 1024;
 
 fn main() -> ExitCode {
@@ -76,7 +76,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!("serving {} connections", capacity.connections());
     // The key is configuration, not state: a restart must keep the same identity or every pin
     // breaks.
-    let (identity, sweep_failures) = keyfile::load_or_create_reporting(&config.root)?;
+    let (identity, sweep_failures) = keyfile::file_load_or_create(&config.root)?;
     for failure in &sweep_failures {
         eprintln!("mahbot-beacon-server: {failure}");
     }

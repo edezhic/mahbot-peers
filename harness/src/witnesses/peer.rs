@@ -26,9 +26,9 @@ use mahbot_peers::internals::peer::{
     MAX_RIGHT_NAME_BYTES, MAX_STRANGER_HELD, NotTrustedCause, PROTOCOL_VERSION, Pair, Person,
     Presence, RecordError, RecordMalformed, RecordStore, Recovery, Registration, Retry,
     SENDER_PUSH_BURST, STRANGER_PUSH_BURST, StopCause, Timestamp, coordination_payload,
-    held_candidates,
+    held_candidates, keys,
 };
-use mahbot_peers::peer::{INVITATION_LIFETIME, Refusal};
+use mahbot_peers::peer::{FileStorage, FileStorageError, INVITATION_LIFETIME, Refusal, Storage};
 
 use crate::beacon::TestBeacon;
 use crate::clock::{MockClock, block_on};
@@ -495,9 +495,41 @@ pub(crate) fn peer_record_refuses_other_readers() -> Result<(), String> {
             .storage()
             .set_record_mode(&peer.fingerprint(), 0o644)
             .map_err(io_error)?;
+        let key = machine
+            .storage()
+            .record_name(&peer.fingerprint())
+            .map_err(io_error)?;
+        let path = FileStorage::record_file(machine.root.path(), &key);
         let store = machine.reopen_records()?;
         match store.reread(&peer.fingerprint()) {
-            Err(error) if error.to_string().contains("not private") => {}
+            Err(error @ RecordError::Store { .. }) => {
+                let said = error.to_string();
+                if !said.contains(&key) || !said.contains(&path.display().to_string()) {
+                    return Err(format!(
+                        "the insecure record did not name its key and path: {said}"
+                    ));
+                }
+                if !said.contains("permission bits") {
+                    return Err(format!("the insecure record gave no mode reason: {said}"));
+                }
+                if error.retry() != Retry::Never || !error.person_can_help() {
+                    return Err(format!(
+                        "an insecure record was not a person's repair with no automatic retry: \
+                         retry {:?} person {}",
+                        error.retry(),
+                        error.person_can_help()
+                    ));
+                }
+                match Refusal::from(error) {
+                    Refusal::Layer {
+                        retry: Retry::Never,
+                        ..
+                    } => {}
+                    other => {
+                        return Err(format!("an insecure record converted to {other:?}"));
+                    }
+                }
+            }
             Err(error) => return Err(format!("the insecure record reads `{error}`")),
             Ok(_) => return Err("a record readable by others was accepted".to_owned()),
         }
@@ -524,8 +556,9 @@ pub(crate) fn peer_record_refuses_other_writers() -> Result<(), String> {
             .storage()
             .set_records_dir_mode(0o777)
             .map_err(io_error)?;
-        match machine.reopen_records() {
-            Err(error) if error.contains("not private") => {}
+        match FileStorage::open(machine.root.path()) {
+            Err(error @ FileStorageError::Insecure { .. })
+                if error.to_string().contains("not private") => {}
             Err(error) => return Err(format!("the insecure directory reads `{error}`")),
             Ok(_) => return Err("a record directory writable by others was accepted".to_owned()),
         }
@@ -533,9 +566,14 @@ pub(crate) fn peer_record_refuses_other_writers() -> Result<(), String> {
             .storage()
             .set_records_dir_mode(0o700)
             .map_err(io_error)?;
-        match machine.reopen_records() {
-            Ok(store) if store.is_paired(&peer.fingerprint()) => Ok(()),
-            Ok(_) => Err("a repaired directory lost its pairing".to_owned()),
+        match FileStorage::open(machine.root.path()) {
+            Ok(storage) => {
+                let store = RecordStore::open(Arc::new(storage), Limits::default()).str_err()?;
+                if !store.is_paired(&peer.fingerprint()) {
+                    return Err("a repaired directory lost its pairing".to_owned());
+                }
+                Ok(())
+            }
             Err(error) => Err(format!("a repaired directory reads `{error}`")),
         }
     })
@@ -639,7 +677,7 @@ pub(crate) fn a_missing_records_directory_is_a_fault_not_a_decision() -> Result<
     })
 }
 
-pub(crate) fn a_held_record_lock_is_retryable_and_a_person_helps() -> Result<(), String> {
+pub(crate) fn a_record_store_failure_is_retryable_and_a_person_helps() -> Result<(), String> {
     block_on(async {
         let (_sim, machine, peer, first) = recorded_pair()?;
         let second = machine.reopen_records()?;
@@ -648,41 +686,55 @@ pub(crate) fn a_held_record_lock_is_retryable_and_a_person_helps() -> Result<(),
         first
             .record_address(&peer.fingerprint(), wrong, NOW)
             .str_err()?;
-        let held = machine.storage().lock_record().map_err(io_error)?;
+        machine.storage().fail_writes(keys::peer_prefix());
+        let key = machine
+            .storage()
+            .record_name(&peer.fingerprint())
+            .map_err(io_error)?;
         match second.record_address(&peer.fingerprint(), address, NOW) {
-            Err(error @ RecordError::Busy { peer: busy }) => {
-                if busy != peer.fingerprint() {
-                    return Err("a busy refusal named another peer".to_owned());
+            Ok(()) => return Err("a failing record store accepted a write".to_owned()),
+            Err(error) => {
+                let RecordError::Store { key: refused, .. } = &error else {
+                    return Err(format!("a failing record store answers {error:?}"));
+                };
+                if refused != &key {
+                    return Err(format!(
+                        "a failed record write named `{refused}`, not `{key}`"
+                    ));
                 }
                 if error.retry() != Retry::Now {
-                    return Err("a held record lock was not retryable now".to_owned());
+                    return Err("a failing record store was not retryable now".to_owned());
                 }
-                if !error.person_can_help() {
-                    return Err("a held record lock was not person-helpable".to_owned());
+                if error.person_can_help() {
+                    return Err("a failing record store said a person can help".to_owned());
                 }
                 match Refusal::from(error) {
-                    Refusal::Layer {
+                    Refusal::Momentary {
                         retry: Retry::Now, ..
                     } => {}
                     other => {
-                        return Err(format!("a held record lock converted to {other:?}"));
+                        return Err(format!("a failing record store converted to {other:?}"));
                     }
                 }
             }
-            other => return Err(format!("a held record lock answers {other:?}")),
         }
         match second.forget_address(&peer.fingerprint(), wrong, NOW.plus(Duration::from_secs(1))) {
-            Err(error @ RecordError::Busy { .. }) => {
+            Err(error @ RecordError::Store { .. }) => {
                 if error.retry() != Retry::Now {
-                    return Err("a disproof a held lock delayed was not retryable now".to_owned());
+                    return Err(
+                        "a disproof a failed write delayed was not retryable now".to_owned()
+                    );
+                }
+                if error.person_can_help() {
+                    return Err("a failing record store said a person can help".to_owned());
                 }
             }
-            other => return Err(format!("a held record lock answers {other:?}")),
+            other => return Err(format!("a failing record store answers {other:?}")),
         }
         let read = second
             .reread(&peer.fingerprint())
             .str_err()?
-            .ok_or("the record is gone while the lock is held")?;
+            .ok_or("the record is gone while the write fails")?;
         if read.addresses().contains(&wrong) {
             return Err(format!(
                 "{wrong} is still in the list a dial reads while its disproof is unpublished"
@@ -691,16 +743,16 @@ pub(crate) fn a_held_record_lock_is_retryable_and_a_person_helps() -> Result<(),
         if !read.disproved().contains(&wrong) {
             return Err(format!("{wrong} is not held as disproved by the read"));
         }
-        drop(held);
+        machine.storage().allow_all();
         second
             .record_address(&peer.fingerprint(), address, NOW)
             .str_err()?;
         let record = second
             .reread(&peer.fingerprint())
             .str_err()?
-            .ok_or("the record is gone after the lock was released")?;
+            .ok_or("the record is gone after the store recovered")?;
         if !record.is_paired() || record.last_address() != Some(address) {
-            return Err("the write after the lock did not land intact".to_owned());
+            return Err("the write after the store recovered did not land intact".to_owned());
         }
         let reopened = machine.reopen_records()?;
         let record = reopened
@@ -724,27 +776,29 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
             .str_err()?;
         let disproved_at = NOW.plus(Duration::from_secs(10));
         let proved_at = NOW.plus(Duration::from_secs(20));
-        let held = machine.storage().lock_record().map_err(io_error)?;
+        machine.storage().fail_writes(keys::peer_prefix());
         match store.forget_address(&peer.fingerprint(), worked, disproved_at) {
-            Err(error @ RecordError::Busy { .. }) => {
+            Err(error @ RecordError::Store { .. }) => {
                 if error.retry() != Retry::Now {
-                    return Err("a disproof a held lock delayed was not retryable now".to_owned());
+                    return Err(
+                        "a disproof a failed write delayed was not retryable now".to_owned()
+                    );
                 }
             }
-            other => return Err(format!("a held record lock answers {other:?}")),
+            other => return Err(format!("a failing record store answers {other:?}")),
         }
         match store.record_address(&peer.fingerprint(), worked, proved_at) {
-            Err(RecordError::Busy { .. }) => {}
-            other => return Err(format!("a held record lock answers {other:?}")),
+            Err(RecordError::Store { .. }) => {}
+            other => return Err(format!("a failing record store answers {other:?}")),
         }
-        drop(held);
+        machine.storage().allow_all();
         store
             .record_address(&peer.fingerprint(), worked, proved_at)
             .str_err()?;
         let record = store
             .reread(&peer.fingerprint())
             .str_err()?
-            .ok_or("the record is gone after the lock was released")?;
+            .ok_or("the record is gone after the store recovered")?;
         if record.disproved().contains(&worked) {
             return Err(format!(
                 "{worked} answered with the peer's key at {proved_at} and was still published as \
@@ -779,12 +833,12 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         store
             .record_address(&peer.fingerprint(), carried, NOW)
             .str_err()?;
-        let held = machine.storage().lock_record().map_err(io_error)?;
+        machine.storage().fail_writes(keys::peer_prefix());
         match store.record_address(&peer.fingerprint(), carried, carried_at) {
-            Err(RecordError::Busy { .. }) => {}
-            other => return Err(format!("a held record lock answers {other:?}")),
+            Err(RecordError::Store { .. }) => {}
+            other => return Err(format!("a failing record store answers {other:?}")),
         }
-        drop(held);
+        machine.storage().allow_all();
         store
             .forget_address(&peer.fingerprint(), worked, disproved_at)
             .str_err()?;
@@ -859,18 +913,18 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         store
             .record_address(&peer.fingerprint(), held_proof, NOW)
             .str_err()?;
-        let held = machine.storage().lock_record().map_err(io_error)?;
+        machine.storage().fail_writes(keys::peer_prefix());
         let proof_at = NOW.plus(Duration::from_secs(20));
         let disproof_at = NOW.plus(Duration::from_secs(10));
         match store.record_address(&peer.fingerprint(), held_proof, proof_at) {
-            Err(RecordError::Busy { .. }) => {}
-            other => return Err(format!("a held record lock answers {other:?}")),
+            Err(RecordError::Store { .. }) => {}
+            other => return Err(format!("a failing record store answers {other:?}")),
         }
         match store.forget_address(&peer.fingerprint(), held_proof, disproof_at) {
-            Err(RecordError::Busy { .. }) => {}
-            other => return Err(format!("a held record lock answers {other:?}")),
+            Err(RecordError::Store { .. }) => {}
+            other => return Err(format!("a failing record store answers {other:?}")),
         }
-        drop(held);
+        machine.storage().allow_all();
         store.record_failure(&peer.fingerprint()).str_err()?;
         let record = store
             .reread(&peer.fingerprint())
@@ -908,16 +962,16 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         store
             .record_address(&peer.fingerprint(), landed, NOW)
             .str_err()?;
-        let held = machine.storage().lock_record().map_err(io_error)?;
+        machine.storage().fail_writes(keys::peer_prefix());
         match store.record_address(
             &peer.fingerprint(),
             landed,
             NOW.plus(Duration::from_secs(10)),
         ) {
-            Err(RecordError::Busy { .. }) => {}
-            other => return Err(format!("a held record lock answers {other:?}")),
+            Err(RecordError::Store { .. }) => {}
+            other => return Err(format!("a failing record store answers {other:?}")),
         }
-        drop(held);
+        machine.storage().allow_all();
         store
             .forget_address(
                 &peer.fingerprint(),
@@ -965,12 +1019,12 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         let guarded = SocketAddr::from(([10, 0, 0, 55], 4_515));
         let guarded_at = NOW.plus(Duration::from_secs(30));
         let older = NOW.plus(Duration::from_secs(25));
-        let held = machine.storage().lock_record().map_err(io_error)?;
+        machine.storage().fail_writes(keys::peer_prefix());
         match store.record_address(&peer.fingerprint(), guarded, guarded_at) {
-            Err(RecordError::Busy { .. }) => {}
-            other => return Err(format!("a held record lock answers {other:?}")),
+            Err(RecordError::Store { .. }) => {}
+            other => return Err(format!("a failing record store answers {other:?}")),
         }
-        drop(held);
+        machine.storage().allow_all();
         store
             .forget_address(&peer.fingerprint(), guarded, older)
             .str_err()?;
@@ -993,14 +1047,14 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         let earlier = SocketAddr::from(([10, 0, 0, 57], 4_517));
         let later = SocketAddr::from(([10, 0, 0, 58], 4_518));
         let tied_at = NOW.plus(Duration::from_secs(40));
-        let held = machine.storage().lock_record().map_err(io_error)?;
+        machine.storage().fail_writes(keys::peer_prefix());
         match store.record_address(&peer.fingerprint(), earlier, tied_at) {
-            Err(RecordError::Busy { .. }) => {}
-            other => return Err(format!("a held record lock answers {other:?}")),
+            Err(RecordError::Store { .. }) => {}
+            other => return Err(format!("a failing record store answers {other:?}")),
         }
         match store.record_address(&peer.fingerprint(), later, tied_at) {
-            Err(RecordError::Busy { .. }) => {}
-            other => return Err(format!("a held record lock answers {other:?}")),
+            Err(RecordError::Store { .. }) => {}
+            other => return Err(format!("a failing record store answers {other:?}")),
         }
         let record = store
             .reread(&peer.fingerprint())
@@ -1013,7 +1067,7 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
                 record.last_address()
             ));
         }
-        drop(held);
+        machine.storage().allow_all();
         store.record_failure(&peer.fingerprint()).str_err()?;
         let record = store
             .reread(&peer.fingerprint())
@@ -1168,11 +1222,10 @@ pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
 pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
     block_on(async {
         let root = super::support::temp_root()?;
-        let store = RecordStore::open(root.path(), Limits::default()).str_err()?;
+        let storage: Arc<dyn Storage> = Arc::new(FileStorage::open(root.path()).str_err()?);
         let machine = Sim::new().map_err(io_error)?.machine().map_err(io_error)?;
         let peer = machine.fingerprint();
-        let path = mahbot_peers::peer::paths::record(root.path(), &peer);
-        drop(store);
+        let key = keys::peer(&peer);
 
         let address = SocketAddr::from(([10, 0, 0, 1], 4_111));
         let other = SocketAddr::from(([10, 0, 0, 2], 4_112));
@@ -1412,8 +1465,8 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
             ),
         ];
         for (what, bytes, expected) in cases {
-            crate::root::write_private(&path, &bytes).map_err(io_error)?;
-            let store = RecordStore::open(root.path(), Limits::default())
+            storage.write(&key, &bytes).str_err()?;
+            let store = RecordStore::open(Arc::clone(&storage), Limits::default())
                 .map_err(|error| format!("{what} stopped the store from opening: {error}"))?;
             if store.get(&peer).is_some() {
                 return Err(format!("{what} was loaded into the store"));
@@ -1422,46 +1475,24 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 return Err(format!("{what} was read as a record"));
             };
             match &error {
-                RecordError::Malformed { reason, .. } if expected(reason) => {}
+                RecordError::Malformed {
+                    key: refused,
+                    reason,
+                } if refused == &key && expected(reason) => {}
                 _ => return Err(format!("{what} was refused as `{error}`")),
             }
             let said = error.to_string();
-            if !said.contains(&path.display().to_string()) {
+            if !said.contains(&key) {
                 return Err(format!(
-                    "{what} was refused without naming the file: {said}"
+                    "{what} was refused without naming the record: {said}"
                 ));
             }
-            let repair = "the repair is deleting this file";
+            let repair = "the repair is deleting the record";
             if !said.contains(repair) {
                 return Err(format!("{what} was refused without `{repair}`: {said}"));
             }
         }
-        std::fs::remove_file(&path).map_err(io_error)?;
-        let upper = path.with_file_name(format!("{}.record", "AB".repeat(32)));
-        crate::root::write_private(&upper, b"not a record").map_err(io_error)?;
-        let store = RecordStore::open(root.path(), Limits::default()).map_err(|error| {
-            format!("an uppercase name stopped the store from opening: {error}")
-        })?;
-        let malformed = mahbot_peers::internals::peer::record_malformed(&store).str_err()?;
-        match malformed.as_slice() {
-            [
-                RecordError::Malformed {
-                    path: refused,
-                    reason: RecordMalformed::Name { .. },
-                },
-            ] if refused == &upper => {
-                if !malformed[0]
-                    .to_string()
-                    .contains("the repair is deleting this file")
-                {
-                    return Err(format!(
-                        "an uppercase name was refused without its repair: {}",
-                        malformed[0]
-                    ));
-                }
-            }
-            other => return Err(format!("an uppercase name was reported as `{other:?}`")),
-        }
+        storage.delete(&key).str_err()?;
         Ok(())
     })
 }
@@ -1471,19 +1502,18 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
 pub(crate) fn a_paired_record_without_its_rendezvous_is_refused() -> Result<(), String> {
     block_on(async {
         let root = super::support::temp_root()?;
-        let store = RecordStore::open(root.path(), Limits::default()).str_err()?;
+        let storage: Arc<dyn Storage> = Arc::new(FileStorage::open(root.path()).str_err()?);
         let machine = Sim::new().map_err(io_error)?.machine().map_err(io_error)?;
         let peer = machine.fingerprint();
-        let path = mahbot_peers::peer::paths::record(root.path(), &peer);
-        drop(store);
+        let key = keys::peer(&peer);
         let mut bytes = b"mahbot-peer-record".to_vec();
         bytes.push(1);
         record_field(&mut bytes, 0x01, peer.as_bytes());
         record_field(&mut bytes, 0x02, &NOW.unix_seconds().to_be_bytes());
         record_field(&mut bytes, 0x03, &[0]);
         record_field(&mut bytes, 0x0e, machine.identity.public_key().as_bytes());
-        crate::root::write_private(&path, &bytes).map_err(io_error)?;
-        let store = RecordStore::open(root.path(), Limits::default()).str_err()?;
+        storage.write(&key, &bytes).str_err()?;
+        let store = RecordStore::open(Arc::clone(&storage), Limits::default()).str_err()?;
         if store.get(&peer).is_some() {
             return Err("a paired record without its rendezvous chain was loaded".to_owned());
         }
@@ -1512,7 +1542,7 @@ pub(crate) fn a_paired_record_without_its_rendezvous_is_refused() -> Result<(), 
         record_field(&mut bytes, 0x03, &[0]);
         record_field(&mut bytes, 0x0e, machine.identity.public_key().as_bytes());
         record_field(&mut bytes, 0x0f, &limitless);
-        crate::root::write_private(&path, &bytes).map_err(io_error)?;
+        storage.write(&key, &bytes).str_err()?;
         let Err(error) = store.reread(&peer) else {
             return Err("a paired record with a last-step rendezvous chain was read".to_owned());
         };
@@ -1543,7 +1573,10 @@ pub(crate) fn a_record_writes_version_one_and_damage_is_refused() -> Result<(), 
                 written.get(magic)
             ));
         }
-        let path = mahbot_peers::peer::paths::record(machine.root.path(), &peer.fingerprint());
+        let key = machine
+            .storage()
+            .record_name(&peer.fingerprint())
+            .map_err(io_error)?;
         let mut newer = written.clone();
         newer[magic] = 3;
         let mut stranger = written.clone();
@@ -1607,17 +1640,15 @@ pub(crate) fn a_record_writes_version_one_and_damage_is_refused() -> Result<(), 
                     if !said.contains(named.as_str()) {
                         return Err(format!("{what} was refused as `{said}`, not `{named}`"));
                     }
-                    if !said.contains("the repair is deleting this file") {
+                    if !said.contains("the repair is deleting the record") {
                         return Err(format!("{what} was refused without its repair: {said}"));
                     }
-                    let RecordError::Malformed { path: refused, .. } = &error else {
+                    let RecordError::Malformed { key: refused, .. } = &error else {
                         unreachable!("the pattern above matched Malformed");
                     };
-                    if refused != &path {
+                    if refused != &key {
                         return Err(format!(
-                            "{what} was refused naming {}, not {}",
-                            refused.display(),
-                            path.display()
+                            "{what} was refused naming `{refused}`, not `{key}`"
                         ));
                     }
                 }
@@ -1687,20 +1718,38 @@ pub(crate) fn peer_record_survives_restart() -> Result<(), String> {
             .str_err()?;
         let attempt = store.begin_attempt(&peer.fingerprint(), NOW).str_err()?;
         drop(store);
-        let leftover = "peers/.peer.a1B2c3";
+        let leftover = "records/.record.a1B2c3";
         let held = machine.root.lock_record().str_err()?;
         machine.root.write(leftover, b"partial record").str_err()?;
         machine.restart().await?;
         if machine.root.read(leftover).is_err() {
             return Err(
-                "a record temporary was swept while a live writer held the record lock".to_owned(),
+                "a record temporary was swept while a live writer held the storage lock".to_owned(),
             );
         }
+        let under_lock = FileStorage::open(machine.root.path()).str_err()?;
+        if !under_lock.findings().is_empty() {
+            return Err(format!(
+                "an open under a held storage lock reported findings: {:?}",
+                under_lock.findings()
+            ));
+        }
+        drop(under_lock);
+        if machine.root.read(leftover).is_err() {
+            return Err("a fresh open swept a record temporary under a held lock".to_owned());
+        }
         drop(held);
-        drop(machine.root.records()?);
+        let swept = FileStorage::open(machine.root.path()).str_err()?;
         if machine.root.read(leftover).is_ok() {
             return Err("the leftover record temporary survived the open".to_owned());
         }
+        if !swept.findings().is_empty() {
+            return Err(format!(
+                "a fresh open still reported findings: {:?}",
+                swept.findings()
+            ));
+        }
+        drop(swept);
         if machine.fingerprint() != fingerprint {
             return Err("a restart changed the machine's identity".to_owned());
         }
@@ -2107,7 +2156,7 @@ pub(crate) fn pairing_attempt_expires() -> Result<(), String> {
             &sim,
             None,
             &machine,
-            machine.root.path().to_owned(),
+            machine.storage_handle(),
             Supplies::default(),
             None,
             None,
@@ -2825,8 +2874,12 @@ pub(crate) fn peer_record_refuses_a_symlinked_directory() -> Result<(), String> 
             .storage()
             .replace_records_dir_with_a_link()
             .map_err(io_error)?;
-        match machine.reopen_records() {
-            Err(error) if error.contains("symbolic link") => Ok(()),
+        match FileStorage::open(machine.root.path()) {
+            Err(FileStorageError::Insecure { reason, .. })
+                if reason.to_string().contains("symbolic link") =>
+            {
+                Ok(())
+            }
             Err(error) => Err(format!("the symlinked directory reads `{error}`")),
             Ok(_) => Err("a symlinked record directory was accepted".to_owned()),
         }
@@ -2837,10 +2890,10 @@ pub(crate) fn peer_record_refuses_a_symlinked_directory() -> Result<(), String> 
 pub(crate) fn peer_record_requires_its_root() -> Result<(), String> {
     let root = super::support::temp_root()?;
     let missing = root.path().join("no-such-dir").join("not-a-root");
-    match RecordStore::open(&missing, Limits::default()) {
-        Err(RecordError::RootMissing { path }) if path == missing => {}
+    match FileStorage::open(&missing) {
+        Err(FileStorageError::RootMissing { path }) if path == missing => {}
         Err(error) => return Err(format!("a missing root was refused as `{error}`")),
-        Ok(_) => return Err("a missing root answered an empty store".to_owned()),
+        Ok(_) => return Err("a missing root answered a store".to_owned()),
     }
     if missing.exists() {
         return Err("opening the store created the root".to_owned());

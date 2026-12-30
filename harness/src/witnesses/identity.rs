@@ -1,8 +1,8 @@
-//! Identity cases: the fingerprint, two roots, the key file created once and who may read it.
+//! Identity cases: the fingerprint, two roots, the key record created once and who may read it.
 
 use std::fs;
-use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mahbot_peers::identity::Fingerprint;
@@ -10,20 +10,21 @@ use mahbot_peers::internals::beacon::Introduction;
 use mahbot_peers::internals::identity::{
     ENCRYPTION_SECRET_LEN, Identity, PUBLIC_KEY_LEN, PeerId, PublicKey, SEED_LEN,
 };
-use mahbot_peers::internals::keyfile::{self, KeyFileError, Malformed};
-use mahbot_peers::internals::peer::{RecordStore, staging_scope};
-use mahbot_peers::peer::paths;
+use mahbot_peers::internals::keyfile::{self, IDENTITY_KEY, KeyFileError, Malformed};
+use mahbot_peers::internals::peer::{RecordStore, keys, staging_scope};
 use mahbot_peers::peer::{
-    Binding, DirectoryError, Label, Limits, Machine, MachineError, Timestamp, Transport,
+    Binding, DirectoryError, FileStorage, FileStorageError, Label, Limits, Machine, MachineError,
+    Retry, Storage, Timestamp, Transport,
 };
 
 use crate::clock::block_on;
+use crate::machine::RootId;
 use crate::root;
 use crate::runner::{Runner, Supplies};
 use crate::sim::Sim;
 use crate::witnesses::support::{PAIR_SECRET, StrErr, io_error, temp_root, test_sealed_key};
 
-/// The key file's permanent length: the magic, one tag byte, the signing seed, the encryption
+/// The key record's permanent length: the magic, one tag byte, the signing seed, the encryption
 /// secret and the composite public key.
 const KEY_FILE_BYTES: usize =
     KEY_FILE_MAGIC.len() + 1 + SEED_LEN + ENCRYPTION_SECRET_LEN + PUBLIC_KEY_LEN;
@@ -39,6 +40,31 @@ fn key_file_name(bytes: &[u8]) -> Option<Fingerprint> {
         return None;
     }
     PublicKey::from_bytes(&rest[SEED_LEN + ENCRYPTION_SECRET_LEN..]).map(|key| key.fingerprint())
+}
+
+fn resolved(path: &Path) -> Result<PathBuf, String> {
+    fs::canonicalize(path).str_err()
+}
+
+/// One machine opened over a supplied storage, with the default supplies.
+fn open_machine_on(
+    sim: &Sim,
+    template: &crate::machine::Machine,
+    storage: Arc<dyn Storage>,
+) -> Result<Arc<Machine>, MachineError> {
+    let config = Runner::config(
+        sim,
+        None,
+        template,
+        storage,
+        Supplies::default(),
+        None,
+        None,
+        Limits::default(),
+        Transport::default(),
+        sim.clock().runtime(),
+    );
+    block_on(async { Machine::open(config) })
 }
 
 pub(crate) fn identity_fingerprint_is_the_digest() -> Result<(), String> {
@@ -95,272 +121,407 @@ pub(crate) fn identity_fingerprint_is_the_digest() -> Result<(), String> {
 }
 
 pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
-    let first_root = temp_root()?;
-    let second_root = temp_root()?;
-    let first = load(first_root.path())?;
-    if load(first_root.path())?.fingerprint() != first.fingerprint() {
+    let parent = temp_root()?;
+    let first_root = root::Root::create(RootId::new(0, 0), parent.path()).str_err()?;
+    let second_root = root::Root::create(RootId::new(0, 1), parent.path()).str_err()?;
+    let first = first_root.load_identity().str_err()?;
+    if first_root.load_identity().str_err()?.fingerprint() != first.fingerprint() {
         return Err("loading one root twice gave two identities".to_owned());
     }
-    if load(second_root.path())?.fingerprint() == first.fingerprint() {
+    if second_root.load_identity().str_err()?.fingerprint() == first.fingerprint() {
         return Err("two roots gave one identity".to_owned());
     }
-    crate::root::copy_key(first_root.path(), second_root.path()).str_err()?;
-    if load(second_root.path())?.fingerprint() != first.fingerprint() {
+    let copy_root = root::Root::create(RootId::new(0, 2), parent.path()).str_err()?;
+    first_root.copy_key_into(&copy_root).str_err()?;
+    if copy_root.load_identity().str_err()?.fingerprint() != first.fingerprint() {
         return Err("a copy of a root did not give back the same identity".to_owned());
     }
-    // Deleting the root is the one deliberate way to become a new machine, and it is the
-    // operator's act.
-    fs::remove_dir_all(first_root.path()).str_err()?;
-    fs::create_dir(first_root.path()).str_err()?;
-    let replaced = load(first_root.path())?;
-    if replaced.fingerprint() == first.fingerprint() {
-        return Err("a re-created root kept its identity".to_owned());
+    let original = copy_root
+        .read_key(IDENTITY_KEY)
+        .str_err()?
+        .ok_or("the copied root has no identity record")?;
+    let loaded = keyfile::load_or_create(&*copy_root.storage()).str_err()?;
+    if loaded.fingerprint() != first.fingerprint()
+        || copy_root.read_key(IDENTITY_KEY).str_err()?.as_deref() != Some(original.as_slice())
+    {
+        return Err("load_or_create replaced an existing identity record".to_owned());
     }
-    let bytes = fs::read(paths::identity(first_root.path())).str_err()?;
+    if copy_root.read_key(IDENTITY_KEY).str_err()? != Some(original) {
+        return Err("refusing to replace the identity record rewrote it".to_owned());
+    }
+    if copy_root.load_identity().str_err()?.fingerprint() != first.fingerprint() {
+        return Err("an identity record that refused replacement gave another machine".to_owned());
+    }
+    // Deleting the identity record and all other state is the one deliberate way to become a
+    // new machine; it is the operator's act and a fresh record is minted only when nothing else
+    // remains.
+    first_root.delete_key(IDENTITY_KEY).str_err()?;
+    let replaced = first_root.load_identity().str_err()?;
+    if replaced.fingerprint() == first.fingerprint() {
+        return Err("a re-created identity record kept its identity".to_owned());
+    }
+    let first_resolved = resolved(first_root.path())?;
+    let bytes = fs::read(FileStorage::identity_file(&first_resolved)).str_err()?;
     // The format is the permanent contract: the 20-byte magic, one tag byte, the signing seed,
     // the encryption secret and the composite public key.
     if bytes.len() != KEY_FILE_BYTES {
         return Err(format!(
-            "the key file is {} bytes, not the {KEY_FILE_BYTES} of the container",
+            "the key record is {} bytes, not the {KEY_FILE_BYTES} of the container",
             bytes.len()
         ));
     }
     if bytes.get(KEY_FILE_MAGIC.len()) != Some(&2) {
         return Err(format!(
-            "the key file's tag byte is {:?}, not 2",
+            "the key record's tag byte is {:?}, not 2",
             bytes.get(KEY_FILE_MAGIC.len())
         ));
     }
     if key_file_name(&bytes) != Some(replaced.fingerprint()) {
-        return Err("the file written for a new identity is not that identity's key".to_owned());
+        return Err("the record written for a new identity is not that identity's key".to_owned());
     }
-    let missing = first_root.path().join("no-such-root");
-    match keyfile::load_or_create(&missing) {
-        Err(KeyFileError::RootMissing { path }) if path == missing => {}
-        other => return Err(format!("a missing storage root was answered {other:?}")),
+    let missing = parent.path().join("no-such-root");
+    match FileStorage::open(&missing) {
+        Err(FileStorageError::RootMissing { path }) if path == missing => {}
+        other => {
+            return Err(format!(
+                "a missing storage root was answered {other:?}, not as root-missing"
+            ));
+        }
     }
     if missing.exists() {
         return Err("the library created a storage root of its own".to_owned());
     }
+    let helper_root = temp_root()?;
+    let helper_resolved = resolved(helper_root.path())?;
+    let helper_records = FileStorage::records_dir(&helper_resolved);
+    let helper_record = FileStorage::record_file(&helper_resolved, IDENTITY_KEY);
+    let helper_lock = FileStorage::lock_file(&helper_resolved);
+    let helper_identity = FileStorage::identity_file(&helper_resolved);
+    if helper_records != helper_resolved.join("records")
+        || helper_record != helper_identity
+        || helper_record.parent() != Some(helper_records.as_path())
+        || FileStorage::record_key(&helper_record).as_deref() != Some(IDENTITY_KEY)
+        || helper_lock != helper_resolved.join("lock")
+        || helper_records.exists()
+        || helper_record.exists()
+        || helper_lock.exists()
+        || fs::read_dir(helper_root.path()).str_err()?.next().is_some()
+    {
+        return Err(
+            "the storage path helpers named the wrong files or created something".to_owned(),
+        );
+    }
+
     let sim = Sim::new().map_err(io_error)?;
     let template = sim.machine().map_err(io_error)?;
-    let open = |root: &Path| {
-        block_on(async {
-            let config = Runner::config(
-                &sim,
-                None,
-                &template,
-                root.to_owned(),
-                Supplies::default(),
-                None,
-                None,
-                Limits::default(),
-                Transport::default(),
-                sim.clock().runtime(),
-            );
-            Machine::open(config)
-        })
-    };
-    let open_with_temp = |root: &Path, temp: &Path| {
-        block_on(async {
-            let config = Runner::config(
-                &sim,
-                None,
-                &template,
-                root.to_owned(),
-                Supplies::default(),
-                None,
-                None,
-                Limits::default(),
-                Transport::default(),
-                sim.clock().runtime(),
-            )
-            .temp_dir(temp.to_owned());
-            Machine::open(config)
-        })
-    };
     let state_root = temp_root()?;
-    let peer = "1".repeat(64);
-    for (dir, name, bytes) in [
+    let state_resolved = resolved(state_root.path())?;
+    let state_storage: Arc<dyn Storage> = Arc::new(
+        FileStorage::open(&state_resolved)
+            .map_err(|error| format!("a state-without-key root did not open: {error}"))?,
+    );
+    let peer_hex = "1".repeat(64);
+    let peer_id = PeerId::from_hex(&peer_hex).ok_or("a peer id is 64 hex digits")?;
+    let state_records = [
+        (keys::peer(&peer_id), b"a peer record".as_slice()),
+        (keys::message_meta(&peer_id), b"a queued message".as_slice()),
         (
-            "peers",
-            format!("{peer}.record"),
-            b"a peer record".as_slice(),
-        ),
-        (
-            "messages",
-            format!("{peer}.messages"),
-            b"a queued message".as_slice(),
-        ),
-        (
-            "actions",
-            format!("{peer}.actions"),
+            keys::action_executed(&peer_id, 0),
             b"a remembered action".as_slice(),
         ),
-    ] {
-        fs::create_dir_all(state_root.path().join(dir)).str_err()?;
-        fs::write(state_root.path().join(dir).join(name), bytes).str_err()?;
+        ("unknown-record".to_owned(), b"an unknown record".as_slice()),
+    ];
+    for (key, bytes) in &state_records {
+        state_storage.write(key, bytes).str_err()?;
     }
-    // An audit log left behind by an older build is inert and is not identity-owned state.
-    fs::write(state_root.path().join("audit.log"), b"an audit entry").str_err()?;
-    let refusal = match open(state_root.path()) {
+    let refusal = match open_machine_on(&sim, &template, Arc::clone(&state_storage)) {
         Err(error) => error,
         Ok(_) => {
             return Err(
-                "a root whose key was missing over existing state opened as a new machine"
+                "a root whose identity record was missing over existing state opened as a new \
+                 machine"
                     .to_owned(),
             );
         }
     };
-    let state_resolved = fs::canonicalize(state_root.path()).str_err()?;
     let found = match &refusal {
-        MachineError::Identity(KeyFileError::StateWithoutKey { root, found })
-            if *root == state_resolved && found.len() == 3 =>
-        {
+        MachineError::Identity(KeyFileError::StateWithoutKey { found }) if found.len() == 4 => {
             found.clone()
         }
         other => {
             return Err(format!(
-                "a missing key over existing state was refused as {other:?}, not as \
-                 identity-owned state without its key"
+                "a missing identity record over existing state was refused as {other:?}, not as \
+                 state without its identity"
             ));
         }
     };
     let message = refusal.to_string();
-    let key_name = paths::identity(&state_resolved).display().to_string();
-    if !message.contains(&key_name)
+    if !message.contains(&format!("`{IDENTITY_KEY}`"))
         || !message.contains(&found.join("; "))
         || !message.contains("restore")
-        || !message.contains("clear")
+        || !message.contains("delete")
     {
         return Err(format!(
-            "the missing-key refusal does not name the key, the found state and the next step: \
-             `{message}`"
+            "the missing-key refusal does not name the record key, the found state and the next \
+             step: `{message}`"
         ));
     }
-    if paths::identity(state_root.path()).exists() {
+    if found
+        .iter()
+        .filter(|entry| entry.contains("record(s)"))
+        .count()
+        != 3
+        || !found.iter().any(|entry| entry.contains("unknown-record"))
+    {
+        return Err(format!(
+            "the missing-key refusal found `{found:?}`, not each kind of state"
+        ));
+    }
+    if FileStorage::identity_file(&state_resolved).exists()
+        || state_storage.read(IDENTITY_KEY).str_err()?.is_some()
+    {
         return Err("a missing key over existing state still minted a second identity".to_owned());
     }
-    let fresh = temp_root()?;
-    fs::write(fresh.path().join("empty"), b"").str_err()?;
-    for dir in ["peers", "messages", "actions"] {
-        fs::create_dir_all(fresh.path().join(dir)).str_err()?;
+    for (key, _) in &state_records {
+        state_storage.delete(key).str_err()?;
     }
-    root::write_private(&fresh.path().join("peers/lock"), b"").str_err()?;
-    let peer = "1".repeat(64);
-    let live_peer = "2".repeat(64);
-    let orphan = "3".repeat(64);
-    let mut queue_header = b"mahbot-peer-messages".to_vec();
-    queue_header.push(1);
-    queue_header.extend_from_slice(&1u64.to_be_bytes());
-    queue_header.extend_from_slice(&1u64.to_be_bytes());
-    queue_header.extend_from_slice(&0u64.to_be_bytes());
-    queue_header.extend_from_slice(&0u64.to_be_bytes());
-    let mut action_header = b"mahbot-peer-actions".to_vec();
-    action_header.push(1);
-    action_header.extend_from_slice(&1u64.to_be_bytes());
-    for name in [&peer, &live_peer] {
-        root::write_private(
-            &fresh
-                .path()
-                .join("messages")
-                .join(format!("{name}.messages")),
-            &queue_header,
-        )
-        .str_err()?;
-        root::write_private(
-            &fresh.path().join("actions").join(format!("{name}.actions")),
-            &action_header,
-        )
-        .str_err()?;
+    if FileStorage::identity_file(&state_resolved).exists() {
+        return Err("deleting the other records minted a key before the open".to_owned());
     }
-    for dir in ["messages", "actions"] {
-        root::write_private(&fresh.path().join(dir).join(format!("{peer}.lock")), b"").str_err()?;
+    if open_machine_on(&sim, &template, Arc::clone(&state_storage)).is_err() {
+        return Err("a cleared storage did not mint its first identity".to_owned());
     }
-    let hold = |name: &str| -> Result<fs::File, String> {
-        root::write_private(&fresh.path().join(name), b"").str_err()?;
-        let file = fs::File::options()
-            .read(true)
-            .write(true)
-            .open(fresh.path().join(name))
-            .str_err()?;
-        file.lock().str_err()?;
-        Ok(file)
-    };
-    let live_message_lock = hold(&format!("messages/{live_peer}.lock"))?;
-    let live_action_lock = hold(&format!("actions/{live_peer}.lock"))?;
-    let creation_message_lock = hold("messages/lock")?;
-    let creation_action_lock = hold("actions/lock")?;
-    let always_swept = [
-        "peers/.peer.a1B2c3".to_owned(),
-        format!("messages/.messages.{peer}.a1B2c3"),
-        format!("actions/.actions.{peer}.d4E5f6"),
-    ];
-    let left_for_live_writers = [
-        format!("messages/.messages.{live_peer}.a1B2c3"),
-        format!("actions/.actions.{live_peer}.d4E5f6"),
-        format!("messages/.messages.{orphan}.a1B2c3"),
-        format!("actions/.actions.{orphan}.d4E5f6"),
-    ];
-    for temp in always_swept.iter().chain(&left_for_live_writers) {
-        root::write_private(&fresh.path().join(temp), b"temporary").str_err()?;
+    if !FileStorage::identity_file(&state_resolved).exists() {
+        return Err("a cleared storage opened without minting an identity record".to_owned());
     }
-    let identity_temp = ".identity.key.a1B2c3";
-    root::write_private(&fresh.path().join(identity_temp), b"temporary").str_err()?;
-    if let Err(error) = open(fresh.path()) {
-        return Err(format!(
-            "a root with no key and no identity-owned state did not mint a fresh machine: {error}"
-        ));
+
+    // A root left by the old journal layout is refused, naming what is there, and nothing is
+    // migrated or created.
+    let old_root = temp_root()?;
+    let old_resolved = resolved(old_root.path())?;
+    let old_peer = "2".repeat(64);
+    for (dir, name, bytes) in [
+        (
+            "peers",
+            format!("{old_peer}.record"),
+            b"a peer record".as_slice(),
+        ),
+        (
+            "messages",
+            format!("{old_peer}.messages"),
+            b"a queued message".as_slice(),
+        ),
+        (
+            "actions",
+            format!("{old_peer}.actions"),
+            b"a remembered action".as_slice(),
+        ),
+    ] {
+        fs::create_dir_all(old_root.path().join(dir)).str_err()?;
+        root::write_private(&old_root.path().join(dir).join(name), bytes).str_err()?;
     }
-    if !paths::identity(fresh.path()).exists() {
-        return Err("a fresh root did not mint its identity key".to_owned());
-    }
-    for temp in &always_swept {
-        if fresh.path().join(temp).exists() {
-            return Err(format!("the open left its {temp} temporary behind"));
-        }
-    }
-    for temp in &left_for_live_writers {
-        if !fresh.path().join(temp).exists() {
-            return Err(format!(
-                "the open swept {temp} while its writer still held the lock"
-            ));
-        }
-    }
-    if !fresh.path().join(identity_temp).exists() {
-        return Err("the identity temporary was swept before its key existed".to_owned());
-    }
-    drop(live_message_lock);
-    drop(live_action_lock);
-    drop(creation_message_lock);
-    drop(creation_action_lock);
-    if let Err(error) = open(fresh.path()) {
-        return Err(format!("a second open of the fresh root failed: {error}"));
-    }
-    for temp in left_for_live_writers
-        .iter()
-        .map(String::as_str)
-        .chain([identity_temp])
-    {
-        if fresh.path().join(temp).exists() {
-            return Err(format!("the temporary {temp} survived the next open"));
-        }
-    }
-    let missing_root = temp_root()?;
-    let missing_temp = missing_root.path().join("no-such-temp");
-    let refusal = match open_with_temp(missing_root.path(), &missing_temp) {
+    root::write_private(&old_root.path().join(keyfile::FILE_NAME), b"an old key").str_err()?;
+    let old_refusal = match FileStorage::open(old_root.path()) {
         Err(error) => error,
-        Ok(_) => return Err("a missing temporary directory was accepted".to_owned()),
+        Ok(_) => {
+            return Err("a root in the old journal layout was opened as this build's store".into());
+        }
     };
-    match &refusal {
-        MachineError::TempDir(DirectoryError::Missing { path }) if *path == missing_temp => {}
+    match &old_refusal {
+        FileStorageError::OldLayout { root: named, found }
+            if *named == old_resolved
+                && found.len() == 4
+                && found[0] == keyfile::FILE_NAME
+                && found[1].contains("1 peer record file(s)")
+                && found[2].contains("1 message queue file(s)")
+                && found[3].contains("1 action memory file(s)") => {}
         other => {
             return Err(format!(
-                "a missing temporary directory was answered {other:?}"
+                "an old-layout root was refused as {other:?}, not naming its old records"
             ));
         }
     }
-    if paths::identity(missing_root.path()).exists()
+    let old_message = old_refusal.to_string();
+    if !old_message.contains("old file layout")
+        || !old_message.contains(&old_resolved.display().to_string())
+        || !old_message.contains(keyfile::FILE_NAME)
+        || !old_message.contains("Delete")
+        || !old_refusal.person_can_help()
+        || old_refusal.retry() != Retry::Never
+    {
+        return Err(format!(
+            "the old-layout refusal does not name the root, what it found and the repair: \
+             `{old_message}`"
+        ));
+    }
+    if FileStorage::records_dir(old_root.path()).exists() {
+        return Err("refusing an old-layout root created the records directory".to_owned());
+    }
+
+    // Empty old directories, old locks and temporaries and an audit log are inert.
+    let inert_root = temp_root()?;
+    let inert_resolved = resolved(inert_root.path())?;
+    for dir in ["peers", "messages", "actions"] {
+        fs::create_dir_all(inert_root.path().join(dir)).str_err()?;
+    }
+    for lock in ["peers/lock", "messages/lock", "actions/lock"] {
+        root::write_private(&inert_root.path().join(lock), b"").str_err()?;
+    }
+    for temp in [
+        "peers/.peer.a1B2c3",
+        "messages/.messages.a1B2c3",
+        "actions/.actions.a1B2c3",
+    ] {
+        root::write_private(&inert_root.path().join(temp), b"temporary").str_err()?;
+    }
+    root::write_private(&inert_root.path().join("audit.log"), b"an audit entry").str_err()?;
+    let legacy_identity_temp = ".identity.key.a1B2c3";
+    root::write_private(&inert_root.path().join(legacy_identity_temp), b"temporary").str_err()?;
+    let inert_storage = match FileStorage::open(&inert_resolved) {
+        Ok(storage) => storage,
+        Err(error) => {
+            return Err(format!(
+                "a root with only inert old leftovers was refused: {error}"
+            ));
+        }
+    };
+    if open_machine_on(&sim, &template, Arc::new(inert_storage)).is_err() {
+        return Err("a root with only inert old leftovers did not open".to_owned());
+    }
+    if !FileStorage::identity_file(&inert_resolved).exists() {
+        return Err("an inert old root did not mint its identity record".to_owned());
+    }
+    if !inert_root.path().join(legacy_identity_temp).exists() {
+        return Err("a leftover old identity temporary was swept".to_owned());
+    }
+
+    // Leftover record temporaries are swept in the records directory and, when configured, in
+    // the shared temporary directory under this root's scope; another root's temporaries and
+    // old identity temporaries are left alone.
+    let swept_root = temp_root()?;
+    let swept_resolved = resolved(swept_root.path())?;
+    let swept_storage = FileStorage::open(&swept_resolved)
+        .map_err(|error| format!("a root for the sweep did not open: {error}"))?;
+    swept_storage
+        .write("seed", b"seed")
+        .map_err(|error| format!("seeding a root for the sweep failed: {error}"))?;
+    swept_storage
+        .delete("seed")
+        .map_err(|error| format!("clearing a root for the sweep failed: {error}"))?;
+    drop(swept_storage);
+    let swept_records = FileStorage::records_dir(&swept_resolved);
+    let own_sibling_temp = ".record.a1B2c3";
+    root::write_private(&swept_records.join(own_sibling_temp), b"temporary").str_err()?;
+    let temp_dir = temp_root()?;
+    let other_root = temp_root()?;
+    let other_resolved = resolved(other_root.path())?;
+    let own_scope = staging_scope(&swept_resolved);
+    let other_scope = staging_scope(&other_resolved);
+    let own_scoped_temp = format!(".record.{own_scope}.d4E5f6");
+    let foreign_scoped_temp = format!(".record.{other_scope}.x9Y8z7");
+    let unscoped_in_temp = ".record.z9Y8x7".to_owned();
+    for name in [&own_scoped_temp, &foreign_scoped_temp, &unscoped_in_temp] {
+        root::write_private(&temp_dir.path().join(name), b"temporary").str_err()?;
+    }
+    let swept_legacy_temp = ".identity.key.a1B2c3";
+    root::write_private(&swept_root.path().join(swept_legacy_temp), b"temporary").str_err()?;
+    let _swept_storage = FileStorage::open_with_temp_dir(&swept_resolved, temp_dir.path())
+        .map_err(|error| {
+            format!("an open with a configured temporary directory failed: {error}")
+        })?;
+    if swept_records.join(own_sibling_temp).exists() {
+        return Err("the open left a record temporary in the records directory".to_owned());
+    }
+    if temp_dir.path().join(&own_scoped_temp).exists() {
+        return Err("the open left this root's temporary in the temporary directory".to_owned());
+    }
+    for kept in [
+        temp_dir.path().join(&foreign_scoped_temp),
+        temp_dir.path().join(&unscoped_in_temp),
+        swept_root.path().join(swept_legacy_temp),
+    ] {
+        if !kept.exists() {
+            return Err(format!(
+                "the open swept {}, which is not this root's record temporary",
+                kept.display()
+            ));
+        }
+    }
+
+    // A temporary that cannot be removed is a startup finding and reaches the machine's trouble.
+    #[cfg(unix)]
+    {
+        let fault_root = temp_root()?;
+        let fault_resolved = resolved(fault_root.path())?;
+        {
+            let storage = FileStorage::open(&fault_resolved)
+                .map_err(|error| format!("a root for the sweep fault did not open: {error}"))?;
+            keyfile::load_or_create(&storage).str_err()?;
+        }
+        let fault_records = FileStorage::records_dir(&fault_resolved);
+        let fault_temp = ".record.q1W2e3";
+        root::write_private(&fault_records.join(fault_temp), b"temporary").str_err()?;
+        set_mode(&fault_records, 0o500)?;
+        let fault_storage = match FileStorage::open(&fault_resolved) {
+            Ok(storage) => storage,
+            Err(error) => {
+                set_mode(&fault_records, 0o700)?;
+                return Err(format!(
+                    "an open with an unsweepable temporary was refused: {error}"
+                ));
+            }
+        };
+        let fault_path = fault_records.join(fault_temp);
+        let findings = fault_storage.findings();
+        if findings.is_empty()
+            || !findings.iter().any(|finding| {
+                finding
+                    .to_string()
+                    .contains(&fault_path.display().to_string())
+                    && finding.to_string().contains("could not be removed")
+            })
+        {
+            set_mode(&fault_records, 0o700)?;
+            return Err(format!(
+                "an unsweepable temporary was not reported as a finding: {findings:?}"
+            ));
+        }
+        set_mode(&fault_records, 0o700)?;
+        let machine = match open_machine_on(&sim, &template, Arc::new(fault_storage)) {
+            Ok(machine) => machine,
+            Err(error) => {
+                return Err(format!(
+                    "a machine open with a startup finding was refused: {error}"
+                ));
+            }
+        };
+        let trouble = machine
+            .state()
+            .trouble
+            .ok_or("the startup finding was not reported in the machine's trouble")?
+            .to_string();
+        if !trouble.contains(&fault_path.display().to_string())
+            || !trouble.contains("could not be removed")
+        {
+            return Err(format!(
+                "the startup finding reached trouble as `{trouble}`, not naming the temporary"
+            ));
+        }
+    }
+
+    // The temporary directory must exist, is judged like the root and must share its filesystem.
+    let missing_root = temp_root()?;
+    let missing_temp = missing_root.path().join("no-such-temp");
+    match FileStorage::open_with_temp_dir(missing_root.path(), &missing_temp) {
+        Err(FileStorageError::TempDir(DirectoryError::Missing { path }))
+            if path == missing_temp => {}
+        other => {
+            return Err(format!(
+                "a missing temporary directory was answered {other:?}, not as missing"
+            ));
+        }
+    }
+    if FileStorage::records_dir(missing_root.path()).exists()
         || fs::read_dir(missing_root.path())
             .str_err()?
             .next()
@@ -368,7 +529,7 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
     {
         return Err("a missing temporary directory left state or minted a key".to_owned());
     }
-    let different = MachineError::TempDirDifferentFilesystem {
+    let different = FileStorageError::TempDirDifferentFilesystem {
         root: Path::new("/state").to_owned(),
         temporary: Path::new("/elsewhere").to_owned(),
     };
@@ -397,10 +558,10 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
                     .prefix("mahbot-other-fs")
                     .tempdir_in(shm)
                     .map_err(io_error)?;
-                let resolved_root = fs::canonicalize(root.path()).str_err()?;
-                let resolved_other = fs::canonicalize(other_fs.path()).str_err()?;
-                match open_with_temp(root.path(), other_fs.path()) {
-                    Err(MachineError::TempDirDifferentFilesystem {
+                let resolved_root = resolved(root.path())?;
+                let resolved_other = resolved(other_fs.path())?;
+                match FileStorage::open_with_temp_dir(root.path(), other_fs.path()) {
+                    Err(FileStorageError::TempDirDifferentFilesystem {
                         root: got_root,
                         temporary,
                     }) if got_root == resolved_root && temporary == resolved_other => {}
@@ -416,7 +577,7 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
                         );
                     }
                 }
-                if paths::identity(root.path()).exists()
+                if FileStorage::records_dir(&root.path()).exists()
                     || fs::read_dir(root.path()).str_err()?.next().is_some()
                 {
                     return Err(
@@ -427,99 +588,20 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
             }
         }
     }
-    let staged_root = temp_root()?;
-    let staging = temp_root()?;
-    let other_root = temp_root()?;
-    let staged_peer = "4".repeat(64);
-    let staged_scope = staging_scope(&fs::canonicalize(staged_root.path()).str_err()?);
-    let other_scope = staging_scope(&fs::canonicalize(other_root.path()).str_err()?);
-    for dir in ["peers", "messages", "actions"] {
-        fs::create_dir_all(staged_root.path().join(dir)).str_err()?;
-    }
-    for lock in ["messages/lock", "actions/lock"] {
-        root::write_private(&staged_root.path().join(lock), b"").str_err()?;
-    }
-    let staged_temps = [
-        format!(".peer.{staged_scope}.d4E5f6"),
-        format!(".messages.{staged_peer}.{staged_scope}.g7H8i9"),
-        format!(".actions.{staged_peer}.{staged_scope}.j1K2l3"),
-    ];
-    let foreign_temps = [
-        format!(".peer.{other_scope}.x9Y8z7"),
-        ".peer.z9Y8x7".to_owned(),
-    ];
-    for name in staged_temps.iter().chain(&foreign_temps) {
-        root::write_private(&staging.path().join(name), b"temporary").str_err()?;
-    }
-    let staged_identity_temp = format!(".identity.key.{staged_scope}.m4N5o6");
-    root::write_private(&staging.path().join(&staged_identity_temp), b"temporary").str_err()?;
-    root::write_private(
-        &staged_root.path().join("peers").join(".peer.p7Q8r9"),
-        b"temporary",
-    )
-    .str_err()?;
-    if let Err(error) = open_with_temp(staged_root.path(), staging.path()) {
-        return Err(format!(
-            "an open with a configured temporary directory failed: {error}"
-        ));
-    }
-    if !paths::identity(staged_root.path()).exists() {
-        return Err("an open with a temporary directory did not mint its key".to_owned());
-    }
-    for name in &staged_temps {
-        if staging.path().join(name).exists() {
-            return Err(format!(
-                "the open with a temporary directory left {name} behind"
-            ));
-        }
-    }
-    for name in &foreign_temps {
-        if !staging.path().join(name).exists() {
-            return Err(format!(
-                "the open swept {name}, another root's temporary in a shared directory"
-            ));
-        }
-    }
-    if staged_root
-        .path()
-        .join("peers")
-        .join(".peer.p7Q8r9")
-        .exists()
-    {
-        return Err(
-            "the open with a temporary directory stopped sweeping the default place".to_owned(),
-        );
-    }
-    if !staging.path().join(&staged_identity_temp).exists() {
-        return Err(
-            "the key temporary in the temporary directory was swept before its key existed"
-                .to_owned(),
-        );
-    }
-    if let Err(error) = open_with_temp(staged_root.path(), staging.path()) {
-        return Err(format!(
-            "a second open with a temporary directory failed: {error}"
-        ));
-    }
-    if staging.path().join(&staged_identity_temp).exists() {
-        return Err(
-            "the key temporary in the temporary directory survived the next open".to_owned(),
-        );
-    }
+
+    // A staged write lands in the configured temporary directory.
     let write_root = temp_root()?;
     let write_temp = temp_root()?;
-    let machine = match open_with_temp(write_root.path(), write_temp.path()) {
-        Ok(machine) => machine,
-        Err(error) => {
-            return Err(format!(
-                "an open for a staged write with a temporary directory failed: {error}"
-            ));
-        }
-    };
+    let write_storage: Arc<dyn Storage> = Arc::new(
+        FileStorage::open_with_temp_dir(write_root.path(), write_temp.path())
+            .map_err(|error| format!("a staged-write storage did not open: {error}"))?,
+    );
+    let machine = open_machine_on(&sim, &template, Arc::clone(&write_storage))
+        .map_err(|error| format!("an open for a staged write failed: {error}"))?;
     let detached = root::detached_identity().str_err()?;
     let peer_key = detached.public_key();
     let staged_peer_id = peer_key.fingerprint();
-    let records = RecordStore::open(write_root.path(), Limits::default())
+    let records = RecordStore::open(Arc::clone(&write_storage), Limits::default())
         .map_err(|error| format!("a record store for a staged write did not open: {error}"))?;
     records
         .record_pairing(peer_key, Timestamp::from_unix_seconds(1), &PAIR_SECRET)
@@ -543,22 +625,24 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
                 .to_owned(),
         );
     }
+
     #[cfg(unix)]
     {
         let private_root = temp_root()?;
         let sharing_temp = temp_root()?;
         set_mode(sharing_temp.path(), 0o775)?;
-        let refusal = match open_with_temp(private_root.path(), sharing_temp.path()) {
-            Err(error) => error,
-            Ok(_) => {
-                return Err(
-                    "a temporary directory other accounts can write in was accepted".to_owned(),
-                );
-            }
-        };
+        let refusal =
+            match FileStorage::open_with_temp_dir(private_root.path(), sharing_temp.path()) {
+                Err(error) => error,
+                Ok(_) => {
+                    return Err(
+                        "a temporary directory other accounts can write in was accepted".to_owned(),
+                    );
+                }
+            };
         match &refusal {
-            MachineError::TempDir(DirectoryError::Refused(inner))
-                if inner.path() == fs::canonicalize(sharing_temp.path()).str_err()?
+            FileStorageError::TempDir(DirectoryError::Refused(inner))
+                if inner.path() == resolved(sharing_temp.path())?
                     && inner
                         .reason()
                         .fact()
@@ -576,7 +660,7 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
                  `{message}`"
             ));
         }
-        if paths::identity(private_root.path()).exists()
+        if FileStorage::records_dir(private_root.path()).exists()
             || fs::read_dir(private_root.path())
                 .str_err()?
                 .next()
@@ -586,12 +670,21 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
         }
         set_mode(sharing_temp.path(), 0o700)?;
 
+        // The storage root is resolved once at open; retargeting the link does not move it.
         let target = temp_root()?;
         let elsewhere = temp_root()?;
         let holder = temp_root()?;
         let link = holder.path().join("machine");
         std::os::unix::fs::symlink(target.path(), &link).str_err()?;
-        let machine = match open(&link) {
+        let link_storage = match FileStorage::open(&link) {
+            Ok(storage) => storage,
+            Err(error) => {
+                return Err(format!(
+                    "a storage opened through a symlinked root was refused: {error}"
+                ));
+            }
+        };
+        let machine = match open_machine_on(&sim, &template, Arc::new(link_storage)) {
             Ok(machine) => machine,
             Err(error) => {
                 return Err(format!(
@@ -600,12 +693,14 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
             }
         };
         let fingerprint = machine.identity();
-        if !paths::identity(target.path()).exists() {
+        let target_resolved = resolved(target.path())?;
+        let elsewhere_resolved = resolved(elsewhere.path())?;
+        if !FileStorage::identity_file(&target_resolved).exists() {
             return Err(
                 "opening through a symlinked root did not mint the key in the target".to_owned(),
             );
         }
-        if paths::identity(elsewhere.path()).exists() {
+        if FileStorage::identity_file(&elsewhere_resolved).exists() {
             return Err("opening through a symlinked root wrote elsewhere".to_owned());
         }
         fs::remove_file(&link).str_err()?;
@@ -615,8 +710,7 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
         let probe_hex = "1".repeat(64);
         let probe_id = PeerId::from_hex(&probe_hex).ok_or("a peer id is 64 hex digits")?;
         let probe = Fingerprint::from_hex(&probe_hex).ok_or("a fingerprint is 64 hex digits")?;
-        fs::create_dir_all(paths::records(target.path())).str_err()?;
-        let record_at = paths::record(target.path(), &probe_id);
+        let record_at = FileStorage::record_file(&target_resolved, &keys::peer(&probe_id));
         root::write_private(&record_at, b"not a record").str_err()?;
         if machine.claim(&probe).is_ok() {
             return Err(
@@ -628,7 +722,15 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
         if machine.identity() != fingerprint {
             return Err("retargeting the link changed the running machine's identity".to_owned());
         }
-        let second = match open(&link) {
+        let second_storage = match FileStorage::open(&link) {
+            Ok(storage) => storage,
+            Err(error) => {
+                return Err(format!(
+                    "a storage opened through a retargeted symlink was refused: {error}"
+                ));
+            }
+        };
+        let second = match open_machine_on(&sim, &template, Arc::new(second_storage)) {
             Ok(machine) => machine,
             Err(error) => {
                 return Err(format!(
@@ -642,7 +744,9 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
                     .to_owned(),
             );
         }
-        if !paths::identity(elsewhere.path()).exists() || !paths::identity(target.path()).exists() {
+        if !FileStorage::identity_file(&elsewhere_resolved).exists()
+            || !FileStorage::identity_file(&target_resolved).exists()
+        {
             return Err(
                 "retargeting the link moved the key instead of resolving the new target".to_owned(),
             );
@@ -659,27 +763,36 @@ fn attachments_directory_is_judged(
     sim: &Sim,
     template: &crate::machine::Machine,
 ) -> Result<(), String> {
-    let open_with_attachments = |root: &Path, attachments: &Path| {
-        block_on(async {
-            let config = Runner::config(
-                sim,
-                None,
-                template,
-                root.to_owned(),
-                Supplies::default(),
-                None,
-                None,
-                Limits::default(),
-                Transport::default(),
-                sim.clock().runtime(),
-            )
-            .attachments(attachments.to_owned());
-            Machine::open(config)
-        })
+    let parent = temp_root()?;
+    let mut next = 0u64;
+    let mut fresh_storage = || -> Result<Arc<dyn Storage>, String> {
+        let root = root::Root::create_memory(RootId::new(0, next), parent.path()).str_err()?;
+        next += 1;
+        Ok(root.storage())
     };
-    let missing_attachments_root = temp_root()?;
-    let missing_attachments = missing_attachments_root.path().join("no-such-attachments");
-    match open_with_attachments(missing_attachments_root.path(), &missing_attachments) {
+    let open_with_attachments = |storage: Arc<dyn Storage>, attachments: &Path| {
+        let config = Runner::config(
+            sim,
+            None,
+            template,
+            storage,
+            Supplies::default(),
+            None,
+            None,
+            Limits::default(),
+            Transport::default(),
+            sim.clock().runtime(),
+        )
+        .attachments(attachments.to_owned());
+        block_on(async { Machine::open(config) })
+    };
+    let untouched = |storage: &Arc<dyn Storage>| -> Result<bool, String> {
+        Ok(storage.list("").str_err()?.is_empty()
+            && storage.read(IDENTITY_KEY).str_err()?.is_none())
+    };
+    let missing_attachments_root = fresh_storage()?;
+    let missing_attachments = parent.path().join("no-such-attachments");
+    match open_with_attachments(Arc::clone(&missing_attachments_root), &missing_attachments) {
         Err(MachineError::Attachments(DirectoryError::Missing { path }))
             if path == missing_attachments => {}
         Err(other) => {
@@ -689,18 +802,13 @@ fn attachments_directory_is_judged(
         }
         Ok(_) => return Err("a missing attachments directory was accepted".to_owned()),
     }
-    if paths::identity(missing_attachments_root.path()).exists()
-        || fs::read_dir(missing_attachments_root.path())
-            .str_err()?
-            .next()
-            .is_some()
-    {
+    if !untouched(&missing_attachments_root)? {
         return Err("a missing attachments directory left state or minted a key".to_owned());
     }
-    let file_attachments_root = temp_root()?;
-    let file_attachments = file_attachments_root.path().join("not-a-directory");
+    let file_attachments_root = fresh_storage()?;
+    let file_attachments = parent.path().join("not-a-directory");
     fs::write(&file_attachments, b"not a directory").str_err()?;
-    match open_with_attachments(file_attachments_root.path(), &file_attachments) {
+    match open_with_attachments(file_attachments_root, &file_attachments) {
         Err(MachineError::Attachments(DirectoryError::Missing { path }))
             if path == file_attachments => {}
         Err(other) => {
@@ -712,9 +820,12 @@ fn attachments_directory_is_judged(
             return Err("a file configured as the attachments directory was accepted".to_owned());
         }
     }
-    let valid_attachments_root = temp_root()?;
+    let valid_attachments_storage = fresh_storage()?;
     let valid_attachments = temp_root()?;
-    match open_with_attachments(valid_attachments_root.path(), valid_attachments.path()) {
+    match open_with_attachments(
+        Arc::clone(&valid_attachments_storage),
+        valid_attachments.path(),
+    ) {
         Ok(_) => {}
         Err(error) => {
             return Err(format!(
@@ -722,7 +833,10 @@ fn attachments_directory_is_judged(
             ));
         }
     }
-    if !paths::identity(valid_attachments_root.path()).exists()
+    if valid_attachments_storage
+        .read(IDENTITY_KEY)
+        .str_err()?
+        .is_none()
         || fs::read_dir(valid_attachments.path())
             .str_err()?
             .next()
@@ -734,20 +848,22 @@ fn attachments_directory_is_judged(
     }
     #[cfg(unix)]
     {
-        let sharing_root = temp_root()?;
+        let sharing_storage = fresh_storage()?;
         let sharing_attachments = temp_root()?;
         set_mode(sharing_attachments.path(), 0o775)?;
-        let refusal = match open_with_attachments(sharing_root.path(), sharing_attachments.path()) {
-            Err(error) => error,
-            Ok(_) => {
-                return Err(
-                    "an attachments directory other accounts can write in was accepted".to_owned(),
-                );
-            }
-        };
+        let refusal =
+            match open_with_attachments(Arc::clone(&sharing_storage), sharing_attachments.path()) {
+                Err(error) => error,
+                Ok(_) => {
+                    return Err(
+                        "an attachments directory other accounts can write in was accepted"
+                            .to_owned(),
+                    );
+                }
+            };
         match &refusal {
             MachineError::Attachments(DirectoryError::Refused(inner))
-                if inner.path() == fs::canonicalize(sharing_attachments.path()).str_err()?
+                if inner.path() == resolved(sharing_attachments.path())?
                     && inner
                         .reason()
                         .fact()
@@ -766,17 +882,12 @@ fn attachments_directory_is_judged(
                  directory: `{message}`"
             ));
         }
-        if paths::identity(sharing_root.path()).exists()
-            || fs::read_dir(sharing_root.path())
-                .str_err()?
-                .next()
-                .is_some()
-        {
+        if !untouched(&sharing_storage)? {
             return Err("a refused attachments directory left state or minted a key".to_owned());
         }
         set_mode(sharing_attachments.path(), 0o700)?;
 
-        let holder_root = temp_root()?;
+        let holder_storage = fresh_storage()?;
         let holder = temp_root()?;
         let shared_parent = holder.path().join("shared");
         fs::create_dir(&shared_parent).str_err()?;
@@ -784,7 +895,7 @@ fn attachments_directory_is_judged(
         let held_attachments = shared_parent.join("attachments");
         fs::create_dir(&held_attachments).str_err()?;
         set_mode(&held_attachments, 0o700)?;
-        let refusal = match open_with_attachments(holder_root.path(), &held_attachments) {
+        let refusal = match open_with_attachments(Arc::clone(&holder_storage), &held_attachments) {
             Err(error) => error,
             Ok(_) => {
                 return Err(
@@ -795,7 +906,7 @@ fn attachments_directory_is_judged(
         };
         match &refusal {
             MachineError::Attachments(DirectoryError::Refused(inner))
-                if inner.path() == fs::canonicalize(&shared_parent).str_err()? => {}
+                if inner.path() == resolved(&shared_parent)? => {}
             other => {
                 return Err(format!(
                     "an attachments directory under a writable parent was refused as {other:?}"
@@ -810,9 +921,7 @@ fn attachments_directory_is_judged(
                 "the attachments-holder refusal does not name the holder directory: `{message}`"
             ));
         }
-        if paths::identity(holder_root.path()).exists()
-            || fs::read_dir(holder_root.path()).str_err()?.next().is_some()
-        {
+        if !untouched(&holder_storage)? {
             return Err("a refused attachments holder left state or minted a key".to_owned());
         }
     }
@@ -822,15 +931,19 @@ fn attachments_directory_is_judged(
 pub(crate) fn key_file_is_created_once_under_race() -> Result<(), String> {
     for round in 0..8 {
         let root = temp_root()?;
-        let path = paths::identity(root.path());
+        let resolved_root = resolved(root.path())?;
+        let storage = FileStorage::open(&resolved_root)
+            .map_err(|error| format!("round {round}: the storage root did not open: {error}"))?;
+        let record_path = FileStorage::identity_file(&resolved_root);
         let finished = AtomicBool::new(false);
         let (outcomes, seen) = std::thread::scope(|scope| {
             let observer = scope.spawn(|| {
                 let mut seen: Option<Vec<u8>> = None;
-                let sample = |seen: &mut Option<Vec<u8>>| match fs::read(&path) {
-                    Ok(bytes) => match seen {
+                let sample = |seen: &mut Option<Vec<u8>>| match storage.read(IDENTITY_KEY) {
+                    Ok(Some(bytes)) => match seen {
                         Some(first) if *first != bytes => Err(format!(
-                            "round {round}: the file at the key's path changed while it was watched"
+                            "round {round}: the record at the key's path changed while it was \
+                             watched"
                         )),
                         Some(_) => Ok(()),
                         None => {
@@ -838,7 +951,7 @@ pub(crate) fn key_file_is_created_once_under_race() -> Result<(), String> {
                             Ok(())
                         }
                     },
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Ok(None) => Ok(()),
                     Err(error) => Err(error.to_string()),
                 };
                 while !finished.load(Ordering::Acquire) {
@@ -848,7 +961,9 @@ pub(crate) fn key_file_is_created_once_under_race() -> Result<(), String> {
                 sample(&mut seen)?;
                 Ok(seen)
             });
-            let creators: Vec<_> = (0..2).map(|_| scope.spawn(|| load(root.path()))).collect();
+            let creators: Vec<_> = (0..2)
+                .map(|_| scope.spawn(|| keyfile::load_or_create(&storage).str_err()))
+                .collect();
             let outcomes: Vec<Result<Identity, String>> = creators
                 .into_iter()
                 .map(|creator| match creator.join() {
@@ -877,18 +992,25 @@ pub(crate) fn key_file_is_created_once_under_race() -> Result<(), String> {
                 "round {round}: two racing creators minted two identities"
             ));
         }
-        if load(root.path())?.fingerprint() != fingerprints[0] {
+        if keyfile::load_or_create(&storage).str_err()?.fingerprint() != fingerprints[0] {
             return Err(format!(
                 "round {round}: the published key is not the one the creators hold"
             ));
         }
         if key_file_name(&observed) != Some(fingerprints[0]) {
             return Err(format!(
-                "round {round}: a reader observed something that is not the published key ({} bytes)",
+                "round {round}: a reader observed something that is not the published key ({} \
+                 bytes)",
                 observed.len()
             ));
         }
-        let left: Vec<String> = fs::read_dir(root.path())
+        if storage.list("").str_err()? != vec![IDENTITY_KEY.to_owned()] {
+            return Err(format!(
+                "round {round}: the storage holds {:?}, not one identity record",
+                storage.list("").str_err()?
+            ));
+        }
+        let left: Vec<String> = fs::read_dir(FileStorage::records_dir(&resolved_root))
             .str_err()?
             .map(|entry| {
                 entry
@@ -896,13 +1018,25 @@ pub(crate) fn key_file_is_created_once_under_race() -> Result<(), String> {
                     .str_err()
             })
             .collect::<Result<_, _>>()?;
-        let key_name = path
+        let key_name = record_path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
-            .ok_or("the key's path has no file name")?;
+            .ok_or("the identity record's path has no file name")?;
         if left != [key_name] {
             return Err(format!(
-                "round {round}: the root holds {left:?}, not one key file"
+                "round {round}: the records directory holds {left:?}, not one identity record"
+            ));
+        }
+        if storage.read(IDENTITY_KEY).str_err()?.as_deref() != Some(observed.as_slice()) {
+            return Err(format!(
+                "round {round}: the stored identity record is not the bytes a reader observed"
+            ));
+        }
+        if keyfile::load_or_create(&storage).str_err()?.fingerprint() != fingerprints[0]
+            || storage.read(IDENTITY_KEY).str_err()?.as_deref() != Some(observed.as_slice())
+        {
+            return Err(format!(
+                "round {round}: minting again replaced the existing identity record"
             ));
         }
     }
@@ -914,22 +1048,82 @@ pub(crate) fn key_file_is_created_once_under_race() -> Result<(), String> {
 #[cfg(unix)]
 pub(crate) fn key_file_refuses_other_readers() -> Result<(), String> {
     let root = temp_root()?;
-    let path = paths::identity(root.path());
-    let identity = load(root.path())?;
+    let resolved_root = resolved(root.path())?;
+    let path = FileStorage::identity_file(&resolved_root);
+    let storage = FileStorage::open(&resolved_root)
+        .map_err(|error| format!("the storage root did not open: {error}"))?;
+    let identity = keyfile::load_or_create(&storage).str_err()?;
     let key = fs::read(&path).str_err()?;
     if let Some(mode) = insecure_mode(&path) {
         return Err(format!(
-            "a fresh key file is readable by others (mode {mode:03o})"
+            "a fresh identity record is readable by others (mode {mode:03o})"
         ));
     }
+    let original_mode = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(&path).str_err()?.permissions().mode() & 0o777
+    };
+    let sim = Sim::new().map_err(io_error)?;
+    let template = sim.machine().map_err(io_error)?;
+    let path_text = path.display().to_string();
     for mode in [0o644, 0o640, 0o604, 0o700, 0o400] {
         set_mode(&path, mode)?;
+        // Opening the storage does not inspect an existing record's mode; reading it does.
+        let reopened = match FileStorage::open(&resolved_root) {
+            Ok(reopened) => reopened,
+            Err(error) => {
+                return Err(format!(
+                    "opening a storage beside a record of mode {mode:03o} failed: {error}"
+                ));
+            }
+        };
         let expected_refusal = mode & 0o077 != 0;
-        match (expected_refusal, keyfile::load_or_create(root.path())) {
-            (true, Err(KeyFileError::Insecure { .. })) => {
+        match (expected_refusal, keyfile::load_or_create(&reopened)) {
+            (true, Err(KeyFileError::Store { key: at, source })) if at == IDENTITY_KEY => {
+                if !source.detail().contains(&path_text)
+                    || !source.detail().contains("group or other permission bits")
+                {
+                    return Err(format!(
+                        "mode {mode:03o} was refused without naming the path and fact: `{}`",
+                        source.detail()
+                    ));
+                }
                 if fs::read(&path).str_err()? != key {
                     return Err(format!(
-                        "refusing mode {mode:03o} rewrote the key file; a refusal must never re-key"
+                        "refusing mode {mode:03o} rewrote the identity record; a refusal must \
+                         never re-key"
+                    ));
+                }
+                let storage_arc: Arc<dyn Storage> = Arc::new(reopened.clone());
+                match open_machine_on(&sim, &template, storage_arc) {
+                    Err(MachineError::Identity(KeyFileError::Store { key: at, source }))
+                        if at == IDENTITY_KEY =>
+                    {
+                        if !source.detail().contains(&path_text)
+                            || !source.detail().contains("group or other permission bits")
+                        {
+                            return Err(format!(
+                                "a machine open over mode {mode:03o} was refused without naming \
+                                 the path and fact: `{}`",
+                                source.detail()
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        return Err(format!(
+                            "a machine opened over an identity record of mode {mode:03o} answered \
+                             {error}, not a store refusal"
+                        ));
+                    }
+                    Ok(_) => {
+                        return Err(format!(
+                            "a machine opened over an identity record of mode {mode:03o}"
+                        ));
+                    }
+                }
+                if fs::read(&path).str_err()? != key {
+                    return Err(format!(
+                        "a machine refusing mode {mode:03o} minted or replaced the identity"
                     ));
                 }
             }
@@ -941,47 +1135,62 @@ pub(crate) fn key_file_refuses_other_readers() -> Result<(), String> {
             }
             (true, other) => {
                 return Err(format!(
-                    "mode {mode:03o} was not refused as insecure: {other:?}"
+                    "mode {mode:03o} was not refused as a store failure: {other:?}"
                 ));
             }
         }
     }
+    set_mode(&path, original_mode)?;
 
     let elsewhere = temp_root()?;
-    let target = paths::identity(elsewhere.path());
+    let target = elsewhere.path().join("identity-record.backup");
     fs::copy(&path, &target).str_err()?;
     fs::remove_file(&path).str_err()?;
     symlink(&target, &path)?;
-    match keyfile::load_or_create(root.path()) {
-        Err(KeyFileError::Insecure { reason, .. })
-            if reason.fact() == "it is a symbolic link, which is never followed" => {}
-        other => return Err(format!("a symbolic link was not refused as one: {other:?}")),
+    match keyfile::load_or_create(&storage) {
+        Err(KeyFileError::Store { key: at, source })
+            if at == IDENTITY_KEY
+                && source
+                    .detail()
+                    .contains("it is a symbolic link, which is never followed") => {}
+        other => {
+            return Err(format!(
+                "a symbolic link at the identity record was answered {other:?}, not a store \
+                 refusal naming the link"
+            ));
+        }
     }
     fs::remove_file(&path).str_err()?;
 
-    let target = elsewhere.path().join("never-written");
-    symlink(&target, &path)?;
-    match keyfile::load_or_create(root.path()) {
-        Err(KeyFileError::Insecure { reason, .. })
-            if reason.fact() == "it is a symbolic link, which is never followed"
-                && !target.exists() => {}
+    let never_written = elsewhere.path().join("never-written");
+    symlink(&never_written, &path)?;
+    match keyfile::load_or_create(&storage) {
+        Err(KeyFileError::Store { key: at, source })
+            if at == IDENTITY_KEY
+                && source
+                    .detail()
+                    .contains("it is a symbolic link, which is never followed")
+                && !never_written.exists() => {}
         other => {
             return Err(format!(
-                "a key was written through a link, or the link was read as a key: {other:?}"
+                "a record was written through a link, or the link was read as a record: {other:?}"
             ));
         }
     }
     fs::remove_file(&path).str_err()?;
 
     fs::create_dir(&path).str_err()?;
-    match keyfile::load_or_create(root.path()) {
-        Err(KeyFileError::Insecure { reason, .. })
-            if reason.fact() == "it is not a regular file" =>
-        {
-            Ok(())
+    match keyfile::load_or_create(&storage) {
+        Err(KeyFileError::Store { key: at, source })
+            if at == IDENTITY_KEY && source.detail().contains("it is not a regular file") => {}
+        other => {
+            return Err(format!(
+                "a directory at the identity record was answered {other:?}, not a store refusal"
+            ));
         }
-        other => Err(format!("a directory was not refused as no key: {other:?}")),
     }
+    fs::remove_dir(&path).str_err()?;
+    Ok(())
 }
 
 /// Writing is what lets another account delete the key or a record; reading takes no pair away.
@@ -992,9 +1201,9 @@ pub(crate) fn a_root_others_can_write_is_refused() -> Result<(), String> {
     let root = holder.path().join("root");
     fs::create_dir(&root).str_err()?;
     set_mode(&root, 0o775)?;
-    let resolved_root = fs::canonicalize(&root).str_err()?;
-    let refusal = match keyfile::load_or_create(&root) {
-        Err(error @ KeyFileError::Root(_)) => error,
+    let resolved_root = resolved(&root)?;
+    let refusal = match FileStorage::open(&root) {
+        Err(error @ FileStorageError::Root(_)) => error,
         other => {
             return Err(format!(
                 "a root group or other accounts can write in was not refused: {other:?}"
@@ -1002,9 +1211,9 @@ pub(crate) fn a_root_others_can_write_is_refused() -> Result<(), String> {
         }
     };
     match &refusal {
-        KeyFileError::Root(refusal)
-            if refusal.path() == resolved_root
-                && refusal.reason().fact()
+        FileStorageError::Root(inner)
+            if inner.path() == resolved_root
+                && inner.reason().fact()
                     == "group or other permission bits let another account write in it (mode 0775)" =>
             {}
         other => {
@@ -1034,16 +1243,63 @@ pub(crate) fn a_root_others_can_write_is_refused() -> Result<(), String> {
         ));
     }
     set_mode(&root, 0o755)?;
-    let identity = load(&root)?;
-    if fs::read_dir(&root).str_err()?.count() != 1 {
-        return Err("an accepted root did not gain exactly the key file".to_owned());
+    let storage = FileStorage::open(&root)
+        .map_err(|error| format!("an accepted root did not open: {error}"))?;
+    let identity = keyfile::load_or_create(&storage).str_err()?;
+    if storage.list("").str_err()? != vec![IDENTITY_KEY.to_owned()]
+        || !FileStorage::identity_file(&resolved_root).exists()
+    {
+        return Err("an accepted root did not gain exactly the identity record".to_owned());
+    }
+
+    // A records directory that another account can write in is refused at open.
+    let insecure_holder = temp_root()?;
+    let insecure_root = insecure_holder.path().join("root");
+    fs::create_dir(&insecure_root).str_err()?;
+    set_mode(&insecure_root, 0o700)?;
+    let insecure_root_resolved = resolved(&insecure_root)?;
+    let insecure_records = FileStorage::records_dir(&insecure_root_resolved);
+    fs::create_dir(&insecure_records).str_err()?;
+    set_mode(&insecure_records, 0o775)?;
+    let refusal = match FileStorage::open(&insecure_root) {
+        Err(error @ FileStorageError::Insecure { .. }) => error,
+        other => {
+            return Err(format!(
+                "a records directory other accounts can write in was not refused: {other:?}"
+            ));
+        }
+    };
+    match &refusal {
+        FileStorageError::Insecure { path, reason }
+            if *path == insecure_records
+                && reason.fact()
+                    == "group or other permission bits let another account write in it (mode 0775)" =>
+            {}
+        other => {
+            return Err(format!(
+                "a writable records directory was refused as {other:?}"
+            ));
+        }
+    }
+    let message = refusal.to_string();
+    if !message.contains(&insecure_records.display().to_string())
+        || !message.contains("is not private")
+        || !message.contains("group or other permission bits")
+    {
+        return Err(format!(
+            "the records-directory refusal does not name it and the fact: `{message}`"
+        ));
+    }
+    set_mode(&insecure_records, 0o700)?;
+    if FileStorage::open(&insecure_root).is_err() {
+        return Err("a records directory made private again was still refused".to_owned());
     }
 
     set_mode(&root, 0o700)?;
-    let holder_path = fs::canonicalize(holder.path()).str_err()?;
+    let holder_resolved = resolved(holder.path())?;
     set_mode(holder.path(), 0o777)?;
-    let refusal = match keyfile::load_or_create(&root) {
-        Err(error @ KeyFileError::Root(_)) => error,
+    let refusal = match FileStorage::open(&root) {
+        Err(error @ FileStorageError::Root(_)) => error,
         other => {
             return Err(format!(
                 "a root held by a directory any account can write in was not refused: {other:?}"
@@ -1051,9 +1307,9 @@ pub(crate) fn a_root_others_can_write_is_refused() -> Result<(), String> {
         }
     };
     match &refusal {
-        KeyFileError::Root(refusal)
-            if refusal.path() == holder_path
-                && refusal.reason().fact()
+        FileStorageError::Root(inner)
+            if inner.path() == holder_resolved
+                && inner.reason().fact()
                     == "an account other than its owner may create, remove or rename what is \
                         inside it (mode 0777)" => {}
         other => {
@@ -1063,10 +1319,10 @@ pub(crate) fn a_root_others_can_write_is_refused() -> Result<(), String> {
         }
     }
     let message = refusal.to_string();
-    let command = format!("chmod go-w '{}'", holder_path.display());
+    let command = format!("chmod go-w '{}'", holder_resolved.display());
     if !message.starts_with(&format!(
         "the directory that holds the storage root {} is not private: ",
-        holder_path.display()
+        holder_resolved.display()
     )) || !message.contains("an account other than its owner may create, remove or rename")
         || !message.contains(&command)
     {
@@ -1076,7 +1332,9 @@ pub(crate) fn a_root_others_can_write_is_refused() -> Result<(), String> {
         ));
     }
     set_mode(holder.path(), 0o1777)?;
-    if load(&root)?.fingerprint() != identity.fingerprint() {
+    let unchanged = FileStorage::open(&root)
+        .map_err(|error| format!("a root under a sticky holder did not open: {error}"))?;
+    if keyfile::load_or_create(&unchanged).str_err()?.fingerprint() != identity.fingerprint() {
         return Err(
             "a root under a sticky holder did not read back as the same machine".to_owned(),
         );
@@ -1086,123 +1344,115 @@ pub(crate) fn a_root_others_can_write_is_refused() -> Result<(), String> {
 
 pub(crate) fn key_file_refuses_a_broken_key() -> Result<(), String> {
     let root = temp_root()?;
-    let path = paths::identity(root.path());
-    let identity = load(root.path())?;
+    let resolved_root = resolved(root.path())?;
+    let path = FileStorage::identity_file(&resolved_root);
+    let storage = FileStorage::open(&resolved_root)
+        .map_err(|error| format!("the storage root did not open: {error}"))?;
+    let identity = keyfile::load_or_create(&storage).str_err()?;
     let intact = fs::read(&path).str_err()?;
-    for (bytes, expected) in [
-        (Vec::new(), Malformed::Empty),
-        (vec![0u8; 48], Malformed::NotAKey { bytes: 48 }),
-        (b"not a key".to_vec(), Malformed::NotAKey { bytes: 9 }),
-    ] {
-        fs::write(&path, &bytes).str_err()?;
-        match keyfile::load_or_create(root.path()) {
-            Err(KeyFileError::Malformed { reason, .. }) if reason == expected => {}
+    let sim = Sim::new().map_err(io_error)?;
+    let template = sim.machine().map_err(io_error)?;
+    let storage: Arc<dyn Storage> = Arc::new(storage);
+    let check = |bytes: &[u8], expected: Malformed, what: &str| -> Result<(), String> {
+        root::write_private(&path, bytes).str_err()?;
+        match keyfile::load_or_create(&*storage) {
+            Err(KeyFileError::Malformed { key, reason })
+                if key == IDENTITY_KEY && reason == expected => {}
             other => {
                 return Err(format!(
-                    "{} bytes of nonsense were not refused as {expected:?}: {other:?}",
-                    bytes.len()
+                    "{what} was answered {other:?}, not as malformed {expected:?}"
                 ));
             }
         }
         if fs::read(&path).str_err()? != bytes {
-            return Err("refusing a broken key file rewrote it".to_owned());
+            return Err(format!("refusing {what} rewrote the identity record"));
         }
-    }
+        let refused = match open_machine_on(&sim, &template, Arc::clone(&storage)) {
+            Err(error) => error,
+            Ok(_) => return Err(format!("a machine opened over {what}")),
+        };
+        let text = refused.to_string();
+        match refused {
+            MachineError::Identity(KeyFileError::Malformed { key, reason })
+                if key == IDENTITY_KEY && reason == expected => {}
+            other => {
+                return Err(format!(
+                    "a machine open over {what} answered {other:?}, not a malformed identity"
+                ));
+            }
+        }
+        if !text.contains(&format!("`{IDENTITY_KEY}`")) {
+            return Err(format!(
+                "the refusal of {what} does not name the identity record: `{text}`"
+            ));
+        }
+        if fs::read(&path).str_err()? != bytes {
+            return Err(format!(
+                "a machine refusing {what} minted or replaced the identity"
+            ));
+        }
+        Ok(())
+    };
+    check(&[], Malformed::Empty, "an empty identity record")?;
+    check(
+        &[0u8; 48],
+        Malformed::NotAKey { bytes: 48 },
+        "48 bytes of nonsense",
+    )?;
+    check(
+        b"not a key",
+        Malformed::NotAKey { bytes: 9 },
+        "nine nonsense bytes",
+    )?;
     if intact.len() != KEY_FILE_BYTES {
         return Err(format!(
-            "the key file is {} bytes, not the {KEY_FILE_BYTES} of the container",
+            "the identity record is {} bytes, not the {KEY_FILE_BYTES} of the container",
             intact.len()
         ));
     }
     let mut trailing = intact.clone();
     trailing.extend_from_slice(b"and then some");
-    fs::write(&path, &trailing).str_err()?;
-    match keyfile::load_or_create(root.path()) {
-        Err(KeyFileError::Malformed {
-            reason: Malformed::NotAKey { bytes },
-            ..
-        }) if bytes == trailing.len() => {}
-        other => {
-            return Err(format!(
-                "a key file with bytes after the container was answered {other:?}, not as a file \
-                 that is not this machine's key"
-            ));
-        }
-    }
+    check(
+        &trailing,
+        Malformed::NotAKey {
+            bytes: trailing.len(),
+        },
+        "an identity record with bytes after the container",
+    )?;
     let mut newer = intact.clone();
     newer[KEY_FILE_MAGIC.len()] = 3;
-    fs::write(&path, &newer).str_err()?;
-    match keyfile::load_or_create(root.path()) {
-        Err(KeyFileError::Malformed {
-            reason: Malformed::NotAKey { bytes },
-            ..
-        }) if bytes == newer.len() => {}
-        other => {
-            return Err(format!(
-                "a key file with tag byte 3 was answered {other:?}, not as a damaged key file"
-            ));
-        }
-    }
-    if fs::read(&path).str_err()? != newer {
-        return Err("refusing a key file with tag byte 3 rewrote it".to_owned());
-    }
+    check(
+        &newer,
+        Malformed::NotAKey { bytes: newer.len() },
+        "an identity record with tag byte 3",
+    )?;
     let short = intact[..intact.len() - 1].to_vec();
-    fs::write(&path, &short).str_err()?;
-    match keyfile::load_or_create(root.path()) {
-        Err(KeyFileError::Malformed {
-            reason: Malformed::Truncated { bytes },
-            ..
-        }) if bytes == short.len() => {}
-        other => {
-            return Err(format!(
-                "a truncated key file was answered {other:?}, not as a container short of its \
-                 length"
-            ));
-        }
-    }
-    if fs::read(&path).str_err()? != short {
-        return Err("refusing a truncated key file rewrote it".to_owned());
-    }
+    check(
+        &short,
+        Malformed::Truncated { bytes: short.len() },
+        "a truncated identity record",
+    )?;
     let seed_at = KEY_FILE_MAGIC.len() + 1;
     for at in [seed_at, seed_at + SEED_LEN + 1, intact.len() - 1] {
         let mut damaged = intact.clone();
         damaged[at] ^= 0x01;
-        fs::write(&path, &damaged).str_err()?;
-        match keyfile::load_or_create(root.path()) {
-            Err(KeyFileError::Malformed {
-                reason: Malformed::Mismatched,
-                ..
-            }) => {}
-            other => {
-                return Err(format!(
-                    "a key file damaged at byte {at} was answered {other:?}, not as a file whose \
-                     secrets and public key disagree"
-                ));
-            }
-        }
-        if fs::read(&path).str_err()? != damaged {
-            return Err("refusing a damaged key file rewrote it".to_owned());
-        }
+        check(
+            &damaged,
+            Malformed::Mismatched,
+            &format!("an identity record damaged at byte {at}"),
+        )?;
     }
     let key_at = seed_at + SEED_LEN + ENCRYPTION_SECRET_LEN;
     let mut damaged = intact.clone();
     damaged[key_at] ^= 0x01;
-    fs::write(&path, &damaged).str_err()?;
-    match keyfile::load_or_create(root.path()) {
-        Err(KeyFileError::Malformed {
-            reason: Malformed::DamagedKey,
-            ..
-        }) => {}
-        other => {
-            return Err(format!(
-                "a key file whose public key does not parse was answered {other:?}, not as a \
-                 container with an unreadable key"
-            ));
-        }
-    }
-    fs::write(&path, &intact).str_err()?;
-    if load(root.path())?.fingerprint() != identity.fingerprint() {
-        return Err("a restored key file is not the machine it was".to_owned());
+    check(
+        &damaged,
+        Malformed::DamagedKey,
+        "an identity record whose public key does not parse",
+    )?;
+    root::write_private(&path, &intact).str_err()?;
+    if keyfile::load_or_create(&*storage).str_err()?.fingerprint() != identity.fingerprint() {
+        return Err("a restored identity record is not the machine it was".to_owned());
     }
     Ok(())
 }
@@ -1211,8 +1461,11 @@ pub(crate) fn key_file_refuses_a_broken_key() -> Result<(), String> {
 #[cfg(target_os = "macos")]
 pub(crate) fn key_file_refuses_an_extended_entry() -> Result<(), String> {
     let root = temp_root()?;
-    let path = paths::identity(root.path());
-    let identity = load(root.path())?;
+    let resolved_root = resolved(root.path())?;
+    let path = FileStorage::identity_file(&resolved_root);
+    let storage = FileStorage::open(&resolved_root)
+        .map_err(|error| format!("the storage root did not open: {error}"))?;
+    let identity = keyfile::load_or_create(&storage).str_err()?;
     let key = fs::read(&path).str_err()?;
 
     acl::set(
@@ -1222,7 +1475,7 @@ pub(crate) fn key_file_refuses_an_extended_entry() -> Result<(), String> {
             everyone: false,
         },
     )?;
-    if load(root.path())?.fingerprint() != identity.fingerprint() {
+    if keyfile::load_or_create(&storage).str_err()?.fingerprint() != identity.fingerprint() {
         return Err("an access entry naming the owner was refused".to_owned());
     }
     acl::set(
@@ -1232,7 +1485,7 @@ pub(crate) fn key_file_refuses_an_extended_entry() -> Result<(), String> {
             everyone: true,
         },
     )?;
-    if load(root.path())?.fingerprint() != identity.fingerprint() {
+    if keyfile::load_or_create(&storage).str_err()?.fingerprint() != identity.fingerprint() {
         return Err("an access entry that denies everyone was refused".to_owned());
     }
     acl::set(
@@ -1242,19 +1495,21 @@ pub(crate) fn key_file_refuses_an_extended_entry() -> Result<(), String> {
             everyone: true,
         },
     )?;
-    match keyfile::load_or_create(root.path()) {
-        Err(KeyFileError::Insecure { reason, .. })
-            if reason
-                .fact()
-                .starts_with("extended access entries allow an account other than the owner") => {}
+    match keyfile::load_or_create(&storage) {
+        Err(KeyFileError::Store { key: at, source })
+            if at == IDENTITY_KEY
+                && source.detail().contains(&path.display().to_string())
+                && source
+                    .detail()
+                    .contains("extended access entries allow an account other than the owner") => {}
         other => {
             return Err(format!(
-                "a 0600 key file with an extended allow entry was not refused: {other:?}"
+                "a 0600 identity record with an extended allow entry was not refused: {other:?}"
             ));
         }
     }
     if fs::read(&path).str_err()? != key {
-        return Err("refusing an extended access entry rewrote the key file".to_owned());
+        return Err("refusing an extended access entry rewrote the identity record".to_owned());
     }
     Ok(())
 }
@@ -1266,51 +1521,44 @@ pub(crate) fn key_file_refuses_a_sharing_root() -> Result<(), String> {
     acl::inherit_read_for_everyone(parent.path())?;
     let root = parent.path().join("sharing");
     fs::create_dir(&root).str_err()?;
-    let refusal = match keyfile::load_or_create(&root) {
-        Err(error @ KeyFileError::RootNotPrivate { .. }) => error,
-        other => {
-            return Err(format!(
-                "a root that hands its list to another account was not refused at the create: \
-                 {other:?}"
-            ));
-        }
+    let resolved_root = resolved(&root)?;
+    let refusal = match FileStorage::open(&root) {
+        Err(error) => error.to_string(),
+        Ok(storage) => match keyfile::load_or_create(&storage) {
+            Err(error) => error.to_string(),
+            Ok(_) => {
+                return Err(
+                    "a root that gives new files to another account was accepted".to_owned(),
+                );
+            }
+        },
     };
-    match &refusal {
-        KeyFileError::RootNotPrivate {
-            root: named,
-            reason,
-        } if *named == root
-            && reason
-                .fact()
-                .starts_with("extended access entries allow an account other than the owner") => {}
-        other => {
-            return Err(format!(
-                "a root that hands its list was refused as {other:?}"
-            ));
-        }
-    }
-    let message = refusal.to_string();
-    let command = format!("chmod -N '{}'", root.display());
-    if !message.starts_with(&format!(
-        "the storage root {} gives a new key file an access that is not private: ",
-        root.display()
-    )) || !message.contains(&command)
+    if !refusal.contains("extended access entries allow an account other than the owner")
+        || !refusal.contains(&resolved_root.display().to_string())
     {
         return Err(format!(
-            "the sharing-root refusal does not name the root and its repair `{command}`: \
-             `{message}`"
+            "a root that gives new files another account's access was refused as `{refusal}`, \
+             not naming the root and the extended entry"
         ));
     }
-    let left = fs::read_dir(&root).str_err()?.count();
-    if left != 0 {
-        return Err(format!(
-            "a refused create left {left} entries under the root"
-        ));
+    if FileStorage::identity_file(&resolved_root).exists() {
+        return Err("a refused sharing root minted an identity".to_owned());
     }
-    acl::clear(&root)?;
+    for path in [
+        root.clone(),
+        FileStorage::records_dir(&resolved_root),
+        FileStorage::lock_file(&resolved_root),
+    ] {
+        if path.exists() {
+            acl::clear(&path)?;
+        }
+    }
     acl::clear(parent.path())?;
-    let identity = load(&root)?;
-    if load(&root)?.fingerprint() != identity.fingerprint() {
+    let storage = FileStorage::open(&resolved_root).map_err(|error| {
+        format!("a sharing root did not open once its list was cleared: {error}")
+    })?;
+    let identity = keyfile::load_or_create(&storage).str_err()?;
+    if keyfile::load_or_create(&storage).str_err()?.fingerprint() != identity.fingerprint() {
         return Err("the root gave two identities once its list was cleared".to_owned());
     }
     Ok(())
@@ -1324,7 +1572,10 @@ pub(crate) fn a_root_another_account_may_write_in_is_refused() -> Result<(), Str
     let root = holder.path().join("root");
     fs::create_dir(&root).str_err()?;
     set_mode(&root, 0o700)?;
-    let resolved_root = fs::canonicalize(&root).str_err()?;
+    let resolved_root = resolved(&root)?;
+    let storage = FileStorage::open(&root)
+        .map_err(|error| format!("the storage root did not open: {error}"))?;
+    let identity = keyfile::load_or_create(&storage).str_err()?;
     acl::set(
         &root,
         acl::Entry {
@@ -1332,10 +1583,12 @@ pub(crate) fn a_root_another_account_may_write_in_is_refused() -> Result<(), Str
             everyone: true,
         },
     )?;
-    let identity = load(&root)?;
+    if keyfile::load_or_create(&storage).str_err()?.fingerprint() != identity.fingerprint() {
+        return Err("a root with a read entry for another account was refused".to_owned());
+    }
     acl::write_for_everyone(&root)?;
-    let refusal = match keyfile::load_or_create(&root) {
-        Err(error @ KeyFileError::Root(_)) => error,
+    let refusal = match FileStorage::open(&root) {
+        Err(error @ FileStorageError::Root(_)) => error,
         other => {
             return Err(format!(
                 "a root another account may write in was answered {other:?}"
@@ -1343,9 +1596,9 @@ pub(crate) fn a_root_another_account_may_write_in_is_refused() -> Result<(), Str
         }
     };
     match &refusal {
-        KeyFileError::Root(refusal)
-            if refusal.path() == resolved_root
-                && refusal.reason().fact()
+        FileStorageError::Root(inner)
+            if inner.path() == resolved_root
+                && inner.reason().fact()
                     == "extended access entries let an account other than the owner write in the \
                         directory" => {}
         other => {
@@ -1366,14 +1619,12 @@ pub(crate) fn a_root_another_account_may_write_in_is_refused() -> Result<(), Str
         ));
     }
     acl::clear(&root)?;
-    if load(&root)?.fingerprint() != identity.fingerprint() {
+    let reopened = FileStorage::open(&root)
+        .map_err(|error| format!("the root did not open once its list was cleared: {error}"))?;
+    if keyfile::load_or_create(&reopened).str_err()?.fingerprint() != identity.fingerprint() {
         return Err("the root gave another machine once its list was cleared".to_owned());
     }
     Ok(())
-}
-
-fn load(root: &Path) -> Result<Identity, String> {
-    keyfile::load_or_create(root).str_err()
 }
 
 #[cfg(unix)]

@@ -5,11 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mahbot_peers::identity::PeerId;
-use mahbot_peers::internals::peer::refusal_step;
 use mahbot_peers::internals::peer::{
     Claim, Decision, Label, NoFloor, Operation, Pair, PersonName, Question, RecordError, Refusal,
     Rights, RightsConfig, RightsConfigError, RightsError, Speaker, Standing, Step,
 };
+use mahbot_peers::internals::peer::{keys, refusal_step};
 use mahbot_peers::peer::{
     ActionAnswer, ActionId, Floor, Folder, FolderError, FolderName, FolderPath,
     MAX_RIGHT_NAME_BYTES, MAX_RIGHTS, MachineError, Retry, RightName, RightNameError, StreamError,
@@ -307,7 +307,7 @@ pub(crate) fn the_two_file_permissions_are_distinct() -> Result<(), String> {
                 &sim,
                 None,
                 &machine,
-                machine.root.path().to_owned(),
+                machine.storage_handle(),
                 Supplies {
                     rights: Some(config),
                     ..Supplies::default()
@@ -705,7 +705,7 @@ pub(crate) fn a_right_that_ends_refuses_and_is_recorded_once() -> Result<(), Str
             &sim,
             None,
             &main,
-            main.root.path().to_owned(),
+            main.storage_handle(),
             crate::runner::Supplies::default(),
             None,
             None,
@@ -1572,7 +1572,7 @@ pub(crate) fn a_right_for_an_unknown_capability_is_refused() -> Result<(), Strin
     })
 }
 
-pub(crate) fn a_person_write_that_cannot_have_the_lock_writes_nothing() -> Result<(), String> {
+pub(crate) fn a_person_write_that_cannot_land_writes_nothing() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
@@ -1580,14 +1580,31 @@ pub(crate) fn a_person_write_that_cannot_have_the_lock_writes_nothing() -> Resul
         let rights = main.rights()?;
         let pair = pair(&laptop, &guest);
         let egor = person("egor")?;
-        let held = main.storage().lock_record().map_err(io_error)?;
+        main.storage().fail_writes(keys::peer_prefix());
         let refused = rights.grant(&pair, crate::rights::work(), egor.clone(), None);
-        drop(held);
+        main.storage().allow_all();
         match refused {
-            Err(RightsError::Record(RecordError::Busy { .. })) => {}
+            Err(RightsError::Record(error @ RecordError::Store { .. })) => {
+                if error.retry() != Retry::Now {
+                    return Err("a grant under a failing store was not retryable now".to_owned());
+                }
+                if error.person_can_help() {
+                    return Err("a grant under a failing store said a person can help".to_owned());
+                }
+                match Refusal::from(error) {
+                    Refusal::Momentary {
+                        retry: Retry::Now, ..
+                    } => {}
+                    other => {
+                        return Err(format!(
+                            "a grant under a failing store converted to {other:?}"
+                        ));
+                    }
+                }
+            }
             other => {
                 return Err(format!(
-                    "a grant under a held records lock answered {other:?}, not `Busy`"
+                    "a grant under a failing store answered {other:?}, not a store failure"
                 ));
             }
         }
@@ -1595,7 +1612,7 @@ pub(crate) fn a_person_write_that_cannot_have_the_lock_writes_nothing() -> Resul
             .iter()
             .any(|right| right.name() == &crate::rights::work())
         {
-            return Err("a grant that could not have the lock left the right on file".to_owned());
+            return Err("a grant over a failing store left the right on file".to_owned());
         }
         rights
             .grant(&pair, crate::rights::work(), egor, None)
@@ -1604,7 +1621,7 @@ pub(crate) fn a_person_write_that_cannot_have_the_lock_writes_nothing() -> Resul
             .iter()
             .any(|right| right.name() == &crate::rights::work())
         {
-            return Err("the same grant did not land once the lock was released".to_owned());
+            return Err("the same grant did not land once the store worked again".to_owned());
         }
         Ok(())
     })

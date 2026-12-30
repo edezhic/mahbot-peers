@@ -1,43 +1,43 @@
-//! The action memory: one execution per identifier, the week it is kept, the journal that refuses
-//! rather than forgets, and the file's own privacy and format.
+//! The action memory: one execution per identifier, the week it is kept, the bucket records that
+//! refuse rather than forget, and the records' own privacy and format.
 
-use std::fs;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(unix)]
-use mahbot_peers::internals::peer::ActionError;
+use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::internals::peer::actions;
+use mahbot_peers::internals::peer::codec;
+use mahbot_peers::internals::peer::keys;
 use mahbot_peers::internals::peer::{
-    ACTION_BUDGET, ACTION_MEMORY_RETENTION, ActionAnswer, ActionId, EXECUTION_BUDGET,
-    MAX_ACTION_BODY_BYTES, MAX_RESULT_BYTES, NoFloor, Timestamp,
+    ACTION_BUDGET, ACTION_MEMORY_RETENTION, ActionAnswer, ActionError, ActionId, EXECUTION_BUDGET,
+    MAX_ACTION_BODY_BYTES, MAX_RECORD_VALUE_BYTES, MAX_RESULT_BYTES, NoFloor, Retry, Timestamp,
 };
-use mahbot_peers::internals::peer::{MAX_ACTIONS_BYTES, MAX_EXECUTED, MAX_UNKNOWN, Remembered};
+use mahbot_peers::internals::peer::{MAX_EXECUTED, MAX_UNKNOWN, Remembered};
 use mahbot_peers::peer::Moment;
 
 use crate::clock::block_on;
 use crate::messages::Messaging;
+use crate::root::Root;
 use crate::sim::{within, within_by};
 
 use super::super::rights::{label, person};
 use super::super::support::{
-    Captured, CapturedEvent, StrErr, field, io_error, messaging_pair, pair, single_ending, world,
+    Captured, CapturedEvent, StrErr, io_error, messaging_pair, pair, world,
 };
 use super::{
     LONG, NOW, PROMPT, RUN_STEP, Ready, id, ran_with, ready, request, wait_for_executions,
 };
 
-const MAGIC: &[u8] = b"mahbot-peer-actions";
+const EXECUTED_MAGIC: &[u8] = b"mahbot-peer-executed";
 
+const UNKNOWN_MAGIC: &[u8] = b"mahbot-peer-unknown";
+
+/// Version one: the placeholder byte each bucket header carries, written and never read.
 const VERSION: u8 = 1;
 
-const GENERATION_BYTES: usize = 8;
-
-/// One executed or unknown record: its field header and the identifier and moment fields.
-const ENTRY_BYTES: usize = 3 + (3 + 16) + (3 + 8);
-
-/// One cut record: its field header and the moment it drops before.
-const CUT_BYTES: usize = 3 + 8;
+/// One identifier and its moment inside a bucket record.
+const ENTRY_BYTES: usize = 16 + 8;
 
 /// A recognisable marker placed in an action's body or result; no event may carry it.
 const MARKER: &str = "ACTION-CONTENT-NEVER-CARRIED";
@@ -57,63 +57,118 @@ fn no_event_carries_content(events: &[CapturedEvent]) -> Result<(), String> {
     Ok(())
 }
 
-fn entry(id: ActionId, at: Timestamp, extra: &[u8]) -> Vec<u8> {
-    let mut body = field(0x01, id.as_bytes());
-    body.extend_from_slice(&field(0x02, &at.unix_seconds().to_be_bytes()));
-    body.extend_from_slice(extra);
-    body
+/// One deterministic identifier in bucket `n % keys::BUCKETS`, distinct from `id(n)`.
+fn spread_id(n: u64) -> ActionId {
+    let mut bytes = [0u8; 16];
+    bytes[0] = u8::try_from(n % u64::from(keys::BUCKETS)).expect("a bucket fits a byte");
+    bytes[8..].copy_from_slice(&n.to_be_bytes());
+    ActionId::from_bytes(bytes)
 }
 
-fn memory_with_generation(
-    generation: u64,
-    executed: &[Vec<u8>],
-    unknown: &[Vec<u8>],
-    extra: &[Vec<u8>],
-) -> Vec<u8> {
-    let mut bytes = MAGIC.to_vec();
-    bytes.push(VERSION);
-    bytes.extend_from_slice(&generation.to_be_bytes());
-    for body in executed {
-        bytes.extend_from_slice(&field(0x01, body));
-    }
-    for body in unknown {
-        bytes.extend_from_slice(&field(0x02, body));
-    }
-    for each in extra {
-        bytes.extend_from_slice(each);
-    }
+fn raw_bucket(magic: &[u8], version: u8, count: u32, body: &[u8]) -> Vec<u8> {
+    let mut bytes = magic.to_vec();
+    bytes.push(version);
+    bytes.extend_from_slice(&count.to_be_bytes());
+    bytes.extend_from_slice(body);
     bytes
 }
 
-fn memory(executed: &[Vec<u8>], unknown: &[Vec<u8>], extra: &[Vec<u8>]) -> Vec<u8> {
-    memory_with_generation(1, executed, unknown, extra)
+fn raw_entry(id: ActionId, at: u64) -> Vec<u8> {
+    let mut bytes = id.as_bytes().to_vec();
+    bytes.extend_from_slice(&at.to_be_bytes());
+    bytes
 }
 
-fn journal(at: Timestamp, count: usize) -> Vec<Vec<u8>> {
-    (0..count)
-        .map(|n| entry(id(1000 + n as u64), at, &[]))
+fn bucket_records(
+    peer: &Fingerprint,
+    unknown: bool,
+    entries: &[(ActionId, u64)],
+) -> Vec<(String, Vec<u8>)> {
+    let mut buckets: BTreeMap<u8, Vec<([u8; 16], u64)>> = BTreeMap::new();
+    for &(id, at) in entries {
+        buckets
+            .entry(keys::bucket(id.as_bytes()))
+            .or_default()
+            .push((*id.as_bytes(), at));
+    }
+    buckets
+        .into_iter()
+        .map(|(bucket, entries)| {
+            let key = if unknown {
+                keys::action_unknown(peer, bucket)
+            } else {
+                keys::action_executed(peer, bucket)
+            };
+            (key, codec::action_bucket(unknown, &entries))
+        })
         .collect()
 }
 
-fn has_cut(bytes: &[u8], at: Timestamp) -> bool {
-    let Some(rest) = bytes.strip_prefix(MAGIC) else {
-        return false;
-    };
-    let Some(mut rest) = rest.get(1 + GENERATION_BYTES..) else {
-        return false;
-    };
-    while rest.len() >= 3 {
-        let tag = rest[0];
-        let len = usize::from(u16::from_be_bytes([rest[1], rest[2]]));
-        let Some((body, after)) = rest[3..].split_at_checked(len) else {
-            break;
-        };
-        if tag == 0x04 && body == at.unix_seconds().to_be_bytes().as_slice() {
-            return true;
+fn clear_peer(root: &Root, peer: &Fingerprint) -> Result<(), String> {
+    for prefix in [
+        keys::action_executed_prefix(peer),
+        keys::action_unknown_prefix(peer),
+    ] {
+        for key in root.list_keys(&prefix).map_err(io_error)? {
+            root.delete_key(&key).map_err(io_error)?;
         }
-        rest = after;
     }
-    false
+    Ok(())
+}
+
+fn plant(
+    root: &Root,
+    peer: &Fingerprint,
+    executed: &[(ActionId, u64)],
+    unknown: &[(ActionId, u64)],
+) -> Result<(), String> {
+    clear_peer(root, peer)?;
+    for (key, bytes) in bucket_records(peer, false, executed)
+        .into_iter()
+        .chain(bucket_records(peer, true, unknown))
+    {
+        root.write_key(&key, &bytes).map_err(io_error)?;
+    }
+    Ok(())
+}
+
+fn snapshot_peer(root: &Root, peer: &Fingerprint) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut keys_for_peer: Vec<String> = root
+        .list_keys(&keys::action_executed_prefix(peer))
+        .map_err(io_error)?
+        .into_iter()
+        .chain(
+            root.list_keys(&keys::action_unknown_prefix(peer))
+                .map_err(io_error)?,
+        )
+        .collect();
+    keys_for_peer.sort();
+    let mut records = BTreeMap::new();
+    for key in keys_for_peer {
+        if let Some(bytes) = root.read_key(&key).map_err(io_error)? {
+            records.insert(key, bytes);
+        }
+    }
+    Ok(records)
+}
+
+fn changed_keys(
+    before: &BTreeMap<String, Vec<u8>>,
+    after: &BTreeMap<String, Vec<u8>>,
+) -> Vec<String> {
+    let mut changed = Vec::new();
+    for (key, bytes) in before {
+        if after.get(key) != Some(bytes) {
+            changed.push(key.clone());
+        }
+    }
+    for key in after.keys() {
+        if !before.contains_key(key) {
+            changed.push(key.clone());
+        }
+    }
+    changed.sort();
+    changed
 }
 
 pub(crate) fn an_action_runs_once_when_the_operation_is_offered_three_times() -> Result<(), String>
@@ -248,60 +303,27 @@ pub(crate) fn an_action_remembers_across_the_receivers_restart() -> Result<(), S
             ));
         }
         let peer = ready.laptop.fingerprint();
-        let journal = mahbot_peers::peer::paths::action_memory(ready.main.root.path(), &peer);
-        let lock = mahbot_peers::peer::paths::action_lock(ready.main.root.path(), &peer);
-        fs::remove_file(&journal).map_err(io_error)?;
-        let open_refusal = match Messaging::open(&sim, &ready.main, Arc::new(NoFloor)) {
-            Err(error) => error,
-            Ok(_) => {
-                return Err(
-                    "a missing action journal beside its lock opened as an empty memory".to_owned(),
-                );
-            }
-        };
-        let journal_name = journal.display().to_string();
-        let lock_name = lock.display().to_string();
-        if !open_refusal.contains(&journal_name)
-            || !open_refusal.contains(&lock_name)
-            || !open_refusal.contains("delete")
-            || !open_refusal.contains("second time")
-        {
+        let key = keys::action_executed(&peer, keys::bucket(id(1).as_bytes()));
+        let stored = ready
+            .main
+            .root
+            .read_key(&key)
+            .map_err(io_error)?
+            .ok_or_else(|| format!("the remembered identifier left no record under {key}"))?;
+        if !stored.starts_with(EXECUTED_MAGIC) {
             return Err(format!(
-                "the open refusal for a missing action journal does not name the store, the repair \
-                 and its cost: `{open_refusal}`"
+                "the executed bucket `{key}` does not begin with the executed magic"
             ));
         }
-        let actions = Arc::clone(&ready.laptop_messages.actions);
-        let connections = Arc::clone(&ready.laptop_managed.connections);
-        let endpoint = ready.laptop_managed.endpoint.clone();
-        let target = ready.main.fingerprint();
-        let asked = tokio::spawn(async move {
-            actions::request(&actions, &connections, &endpoint, &target, id(2), b"echo")
-                .await
-                .str_err()
-        });
-        let ending = single_ending(&sim, &ready.main_messages, LONG).await?;
-        let Err(text) = ending else {
-            return Err("a missing action journal did not end the service".to_owned());
-        };
-        if !text.contains(&journal_name)
-            || !text.contains(&lock_name)
-            || !text.contains("delete")
-            || !text.contains("second time")
-        {
+        ready.main.root.delete_key(&key).map_err(io_error)?;
+        let reopened = Messaging::open(&sim, &ready.main, Arc::new(NoFloor))?;
+        let now = reopened.moment.now();
+        let seen = actions::remember(&reopened.actions, &peer, id(1), now, None).str_err()?;
+        if seen != Remembered::Inserted {
             return Err(format!(
-                "the service ending for a missing action journal does not name the store and the \
-                 repair: `{text}`"
+                "a missing bucket record was not an empty memory: `{seen:?}`"
             ));
         }
-        if ready.main_messages.executions.count() != 0 {
-            return Err(
-                "an action whose journal was missing was handed to the executor".to_owned(),
-            );
-        }
-        asked.abort();
-        fs::remove_file(&lock).map_err(io_error)?;
-        Messaging::open(&sim, &ready.main, Arc::new(NoFloor))?;
         Ok(())
     })
 }
@@ -487,19 +509,19 @@ pub(crate) fn a_repeat_while_the_first_runs_is_already_executed() -> Result<(), 
     })
 }
 
-/// Expired entries are cleared before the journal is called full.
+/// Expired entries are cleared before the memory is called full.
 pub(crate) fn a_full_memory_refuses_rather_than_forgetting() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"done");
         ready.serve_main();
-        let full = memory(&journal(NOW, MAX_EXECUTED), &[], &[]);
-        ready
-            .main
-            .root
-            .write_action(&ready.laptop.fingerprint(), &full)
-            .map_err(io_error)?;
+        let peer = ready.laptop.fingerprint();
+        let cap = u64::try_from(MAX_EXECUTED).expect("the cap is a length");
+        let base = NOW.unix_seconds() - 70_000;
+        let mut full: Vec<(ActionId, u64)> = (0..cap).map(|n| (spread_id(n), base + n)).collect();
+        full[0] = (id(1000), base);
+        plant(&ready.main.root, &peer, &full, &[])?;
         let refused = request(&ready, id(1), b"echo").await?;
         if refused != ActionAnswer::MemoryFull {
             return Err(format!(
@@ -520,17 +542,10 @@ pub(crate) fn a_full_memory_refuses_rather_than_forgetting() -> Result<(), Strin
             ));
         }
         let expired = NOW.unix_seconds() - ACTION_MEMORY_RETENTION.as_secs() - 1;
-        let stale = memory_with_generation(
-            2,
-            &journal(Timestamp::from_unix_seconds(expired), MAX_EXECUTED),
-            &[],
-            &[],
-        );
-        ready
-            .main
-            .root
-            .write_action(&ready.laptop.fingerprint(), &stale)
-            .map_err(io_error)?;
+        let stale_start = expired - (cap - 1);
+        let stale: Vec<(ActionId, u64)> =
+            (0..cap).map(|n| (spread_id(n), stale_start + n)).collect();
+        plant(&ready.main.root, &peer, &stale, &[])?;
         let ran = request(&ready, id(2), b"echo").await?;
         if !ran_with(&ran, b"done") {
             return Err(format!(
@@ -728,34 +743,33 @@ pub(crate) fn a_withdrawn_trust_clears_the_action_memory() -> Result<(), String>
             .rights()?
             .grant(&pair, crate::rights::work(), egor, None)
             .str_err()?;
-        // A read trims the view without writing; the sweep still records the cut on disk.
+        // A read trims the view without writing; the sweep persists the trim on disk.
+        let peer = ready.laptop.fingerprint();
+        let key = keys::action_executed(&peer, keys::bucket(id(1).as_bytes()));
         let before = ready
             .main
             .root
-            .read_action(&ready.laptop.fingerprint())
-            .map_err(io_error)?;
-        ready
-            .main_messages
-            .actions
-            .unknown(&ready.laptop.fingerprint())
-            .str_err()?;
-        ready
-            .main_messages
-            .actions
-            .sweep(&ready.laptop.fingerprint())
-            .str_err()?;
-        let after = ready
+            .read_key(&key)
+            .map_err(io_error)?
+            .ok_or_else(|| format!("the first run left no record under {key}"))?;
+        ready.main_messages.actions.unknown(&peer).str_err()?;
+        if ready.main.root.read_key(&key).map_err(io_error)?.as_deref() != Some(before.as_slice()) {
+            return Err("a read rewrote the action memory".to_owned());
+        }
+        ready.main_messages.actions.sweep(&peer).str_err()?;
+        if ready.main.root.read_key(&key).map_err(io_error)?.is_some() {
+            return Err(format!(
+                "a sweep left the bucket `{key}` of an identifier from before the withdrawal"
+            ));
+        }
+        if !ready
             .main
             .root
-            .read_action(&ready.laptop.fingerprint())
-            .map_err(io_error)?;
-        let since = Timestamp::from_unix_seconds(NOW.unix_seconds() + 1);
-        if after.len() != before.len() + CUT_BYTES || !has_cut(&after, since) {
-            return Err(format!(
-                "a sweep after a read left {} bytes, not the cut of the withdrawal at {}",
-                after.len(),
-                since.unix_seconds()
-            ));
+            .list_keys(&keys::action_executed_prefix(&peer))
+            .map_err(io_error)?
+            .is_empty()
+        {
+            return Err("a sweep left an executed bucket from before the withdrawal".to_owned());
         }
         ready.serve_main();
         let again = request(&ready, id(1), b"echo").await?;
@@ -769,6 +783,56 @@ pub(crate) fn a_withdrawn_trust_clears_the_action_memory() -> Result<(), String>
             return Err(format!(
                 "the identifier after its second run was answered `{repeat:?}`, not already executed"
             ));
+        }
+        // A damaged executed record still lets a sweep trim the unknown memory.
+        let now = ready.main_messages.moment.now();
+        let damaged_key = keys::action_executed(&peer, 63);
+        let damaged_id = spread_id(63);
+        let mut torn = codec::action_bucket(false, &[(*damaged_id.as_bytes(), now.unix_seconds())]);
+        torn.extend_from_slice(&[0x01]);
+        ready
+            .main
+            .root
+            .write_key(&damaged_key, &torn)
+            .map_err(io_error)?;
+        let stale_id = spread_id(7);
+        let stale_key = keys::action_unknown(&peer, keys::bucket(stale_id.as_bytes()));
+        let stale_at = now.unix_seconds() - ACTION_MEMORY_RETENTION.as_secs() - 1;
+        ready
+            .main
+            .root
+            .write_key(
+                &stale_key,
+                &codec::action_bucket(true, &[(*stale_id.as_bytes(), stale_at)]),
+            )
+            .map_err(io_error)?;
+        match ready.main_messages.actions.sweep(&peer) {
+            Err(error @ ActionError::Malformed { .. }) => {
+                let said = error.to_string();
+                if !said.contains(&damaged_key) {
+                    return Err(format!(
+                        "a sweep over a damaged executed record answered `{said}`, not naming \
+                         `{damaged_key}`"
+                    ));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "a sweep over a damaged executed record answered `{other:?}`"
+                ));
+            }
+        }
+        if ready
+            .main
+            .root
+            .read_key(&stale_key)
+            .map_err(io_error)?
+            .is_some()
+        {
+            return Err(
+                "a damaged executed record stopped the sweep from trimming the unknown memory"
+                    .to_owned(),
+            );
         }
         Ok(())
     })
@@ -788,7 +852,7 @@ pub(crate) fn an_untraceable_unknown_names_both_outcomes() -> Result<(), String>
         ready
             .laptop
             .root
-            .set_action_dir_mode(0o500)
+            .set_records_dir_mode(0o500)
             .map_err(io_error)?;
         let asked = within_by(
             &sim,
@@ -811,7 +875,7 @@ pub(crate) fn an_untraceable_unknown_names_both_outcomes() -> Result<(), String>
         ready
             .laptop
             .root
-            .set_action_dir_mode(0o700)
+            .set_records_dir_mode(0o700)
             .map_err(io_error)?;
         let repeat = within(&sim, LONG, request(&ready, id(1), b"echo")).await??;
         if repeat != ActionAnswer::AlreadyExecuted {
@@ -834,54 +898,62 @@ pub(crate) fn an_untraceable_unknown_names_both_outcomes() -> Result<(), String>
 pub(crate) fn an_action_file_is_private_to_the_account() -> Result<(), String> {
     block_on(async {
         let (sim, main, laptop, opened) = messaging_pair()?;
-        let mode = laptop.root.action_dir_mode().map_err(io_error)?;
+        let mode = laptop.root.records_dir_mode().map_err(io_error)?;
         if mode != 0o700 {
             return Err(format!(
-                "the actions directory the layer creates is {mode:o}, not 0700"
+                "the records directory the storage creates is {mode:o}, not 0700"
             ));
         }
-        let written = memory(&[entry(id(1), NOW, &[])], &[entry(id(2), NOW, &[])], &[]);
-        laptop
-            .root
-            .write_action(&main.fingerprint(), &written)
-            .map_err(io_error)?;
+        plant(
+            &laptop.root,
+            &main.fingerprint(),
+            &[(id(1), NOW.unix_seconds())],
+            &[(id(2), NOW.unix_seconds())],
+        )?;
         drop(opened);
-        laptop.root.set_action_dir_mode(0o777).map_err(io_error)?;
-        match Messaging::open(&sim, &laptop, Arc::new(NoFloor)) {
-            Err(error) if error.contains("not private") => {}
+        laptop.root.set_records_dir_mode(0o777).map_err(io_error)?;
+        match mahbot_peers::peer::FileStorage::open(laptop.root.path()) {
+            Err(error) if error.to_string().contains("not private") => {}
             Err(error) => {
                 return Err(format!(
-                    "an actions directory another account can write reads `{error}`"
+                    "a records directory another account can write reads `{error}`"
                 ));
             }
             Ok(_) => {
-                return Err(
-                    "an actions directory another account can write was accepted".to_owned(),
-                );
+                return Err("a records directory another account can write was accepted".to_owned());
             }
         }
-        laptop.root.set_action_dir_mode(0o700).map_err(io_error)?;
+        laptop.root.set_records_dir_mode(0o700).map_err(io_error)?;
         let reopened = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
-        laptop
-            .root
-            .set_action_file_mode(&main.fingerprint(), 0o644)
-            .map_err(io_error)?;
+        let key = keys::action_unknown(&main.fingerprint(), keys::bucket(id(2).as_bytes()));
+        laptop.root.set_key_mode(&key, 0o644).map_err(io_error)?;
         match reopened.actions.unknown(&main.fingerprint()) {
-            Err(ActionError::Insecure { .. }) => {}
+            Err(error) if matches!(error, ActionError::Store { .. }) => {
+                let said = error.to_string();
+                if !said.contains(&key) || !said.contains("permission bits are set") {
+                    return Err(format!(
+                        "an insecure action record was refused as `{said}`, not naming its key and \
+                         mode"
+                    ));
+                }
+                if !matches!(error.retry(), Retry::Never) || !error.person_can_help() {
+                    return Err(format!(
+                        "an insecure action record's store fault reads `{said}` with the wrong \
+                         retry or person answer"
+                    ));
+                }
+            }
             Err(error) => {
-                return Err(format!("an insecure memory reads `{error}`"));
+                return Err(format!("an insecure action record reads `{error}`"));
             }
             Ok(marks) => {
                 return Err(format!(
-                    "a memory another account can read was read as {} marks",
+                    "an action record another account can read was read as {} marks",
                     marks.len()
                 ));
             }
         }
-        laptop
-            .root
-            .set_action_file_mode(&main.fingerprint(), 0o600)
-            .map_err(io_error)?;
+        laptop.root.set_key_mode(&key, 0o600).map_err(io_error)?;
         let marks = reopened.actions.unknown(&main.fingerprint()).str_err()?;
         let [mark] = &marks[..] else {
             return Err(format!(
@@ -897,18 +969,18 @@ pub(crate) fn an_action_file_is_private_to_the_account() -> Result<(), String> {
         }
         laptop
             .root
-            .replace_action_dir_with_a_link()
+            .replace_records_dir_with_a_link()
             .map_err(io_error)?;
-        match Messaging::open(&sim, &laptop, Arc::new(NoFloor)) {
-            Err(error) if error.contains("not private") => Ok(()),
-            Err(error) => Err(format!("a linked actions directory reads `{error}`")),
-            Ok(_) => Err("a linked actions directory was accepted".to_owned()),
+        match mahbot_peers::peer::FileStorage::open(laptop.root.path()) {
+            Err(error) if error.to_string().contains("not private") => Ok(()),
+            Err(error) => Err(format!("a linked records directory reads `{error}`")),
+            Ok(_) => Err("a linked records directory was accepted".to_owned()),
         }
     })
 }
 
-/// The file writes placeholder one, another placeholder byte is read, and no action runs over a
-/// memory this build cannot read; the file is never rewritten.
+/// Each bucket record writes placeholder one, another placeholder byte is read, and no action
+/// runs over a memory this build cannot read; the record is never rewritten.
 pub(crate) fn an_action_file_writes_version_one_and_damage_is_refused() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
@@ -916,195 +988,302 @@ pub(crate) fn an_action_file_writes_version_one_and_damage_is_refused() -> Resul
         ready.main_messages.executions.run(b"done");
         ready.serve_main();
         let peer = ready.laptop.fingerprint();
-        let path = mahbot_peers::peer::paths::action_memory(ready.main.root.path(), &peer);
-        actions::remember(&ready.main_messages.actions, &peer, id(700), NOW, None).str_err()?;
-        let written = ready.main.root.read_action(&peer).map_err(io_error)?;
-        if written.get(MAGIC.len()) != Some(&1) {
+        let actions = &ready.main_messages.actions;
+        let root = &ready.main.root;
+        let now = ready.main_messages.moment.now();
+        let key = keys::action_executed(&peer, keys::bucket(id(700).as_bytes()));
+        actions::remember(actions, &peer, id(700), now, None).str_err()?;
+        let written = root
+            .read_key(&key)
+            .map_err(io_error)?
+            .ok_or_else(|| format!("remembering id(700) left no record under {key}"))?;
+        if !written.starts_with(EXECUTED_MAGIC) {
             return Err(format!(
-                "the action memory wrote placeholder {:?}, not 1",
-                written.get(MAGIC.len())
+                "the executed bucket `{key}` does not begin with its magic"
             ));
         }
-        let mut other_placeholder = memory(&[], &[], &[]);
-        other_placeholder[MAGIC.len()] = 3;
-        ready
-            .main
-            .root
-            .write_action(&peer, &other_placeholder)
-            .map_err(io_error)?;
-        match ready.main_messages.actions.unknown(&peer) {
-            Ok(marks) if marks.is_empty() => {}
-            Ok(marks) => {
+        if written.get(EXECUTED_MAGIC.len()) != Some(&VERSION) {
+            return Err(format!(
+                "the action memory wrote placeholder {:?}, not {VERSION}",
+                written.get(EXECUTED_MAGIC.len())
+            ));
+        }
+        // The placeholder byte is never read: another value is still accepted.
+        let mut other_placeholder = written.clone();
+        other_placeholder[EXECUTED_MAGIC.len()] = 3;
+        root.write_key(&key, &other_placeholder).map_err(io_error)?;
+        match actions::remember(actions, &peer, id(700), now, None) {
+            Ok(Remembered::Already) => {}
+            Ok(other) => {
                 return Err(format!(
-                    "a memory with placeholder 3 was read as {} marks",
-                    marks.len()
+                    "a bucket with placeholder 3 was read as `{other:?}`, not already remembered"
                 ));
             }
             Err(error) => {
                 return Err(format!(
-                    "a memory with placeholder 3 was refused as `{error}`"
+                    "a bucket with placeholder 3 was refused as `{error}`"
                 ));
             }
         }
+
         let too_many = format!(
-            "it holds {} executed identifiers, more than {MAX_EXECUTED}",
+            "it holds {} identifiers, more than {MAX_EXECUTED}",
             MAX_EXECUTED + 1
         );
-        let top = field(0x7f, b"unknown-field");
-        let inner = field(0x7e, b"nested-in-an-executed-identifier");
-        for (what, planted, named) in [
+        let cases: Vec<(&str, Vec<u8>, String)> = vec![
             (
-                "a memory carrying more executed identifiers than one peer's memory holds",
-                memory(&journal(NOW, MAX_EXECUTED + 1), &[], &[]),
-                too_many.as_str(),
-            ),
-            (
-                "a memory carrying a field this build does not write",
-                memory(&[], &[], std::slice::from_ref(&top)),
-                "its field 0x7f is not a field this build reads",
-            ),
-            (
-                "a memory carrying a field nested inside an executed identifier",
-                memory(&[entry(id(900), NOW, &inner)], &[], &[]),
-                "its field 0x7e is not a field this build reads",
-            ),
-            (
-                "a memory whose executed identifier carries its moment field twice",
-                memory(
-                    &[entry(
-                        id(901),
-                        NOW,
-                        &field(0x02, &NOW.unix_seconds().to_be_bytes()),
-                    )],
-                    &[],
+                "a bucket holding more identifiers than its family allows",
+                raw_bucket(
+                    EXECUTED_MAGIC,
+                    VERSION,
+                    u32::try_from(MAX_EXECUTED + 1).expect("the cap is a count"),
                     &[],
                 ),
-                "its field 0x02 appears twice",
+                too_many,
             ),
             (
-                "a memory whose released identifier is not sixteen bytes",
-                memory(&[], &[], &[field(0x03, b"short")]),
-                "its field 0x03 is not 16 bytes",
+                "a bucket whose body does not match its count",
+                raw_bucket(EXECUTED_MAGIC, VERSION, 1, &[]),
+                format!("its body is 0 bytes where its count names {ENTRY_BYTES}"),
             ),
             (
-                "a memory whose cut is not eight bytes",
-                memory(&[], &[], &[field(0x04, b"short")]),
-                "its field 0x04 is not eight bytes",
+                "a bucket that repeats an identifier",
+                raw_bucket(
+                    EXECUTED_MAGIC,
+                    VERSION,
+                    2,
+                    &[
+                        raw_entry(id(901), now.unix_seconds()),
+                        raw_entry(id(901), now.unix_seconds()),
+                    ]
+                    .concat(),
+                ),
+                "it repeats an identifier".to_owned(),
             ),
-        ] {
-            ready
-                .main
-                .root
-                .write_action(&peer, &planted)
-                .map_err(io_error)?;
-            let ran = request(&ready, id(1), b"echo").await?;
-            if !matches!(ran, ActionAnswer::Unknown) {
-                return Err(format!(
-                    "an action over {what} was answered `{ran:?}`, not `Unknown`"
-                ));
-            }
-            match ready.main_messages.actions.unknown(&peer) {
-                Err(error) => {
-                    let said = error.to_string();
-                    if !said.contains(&path.display().to_string()) {
+            (
+                "a bucket holding an identifier that belongs to another bucket",
+                raw_bucket(
+                    EXECUTED_MAGIC,
+                    VERSION,
+                    1,
+                    &raw_entry(spread_id(1), now.unix_seconds()),
+                ),
+                "it holds an identifier that belongs to another bucket".to_owned(),
+            ),
+            (
+                "a bucket whose header stops before its count",
+                {
+                    let mut short = EXECUTED_MAGIC.to_vec();
+                    short.push(VERSION);
+                    short
+                },
+                "it stops before the byte that follows the magic".to_owned(),
+            ),
+            (
+                "a bucket carrying the other family's magic",
+                raw_bucket(UNKNOWN_MAGIC, VERSION, 0, &[]),
+                "it does not begin with the magic and form this build writes".to_owned(),
+            ),
+            (
+                "an empty bucket record",
+                Vec::new(),
+                "it is empty".to_owned(),
+            ),
+            (
+                "a record that is not an action memory at all",
+                b"not an action memory".to_vec(),
+                "it does not begin with the magic and form this build writes".to_owned(),
+            ),
+        ];
+        for (what, planted, named) in cases {
+            clear_peer(root, &peer)?;
+            root.write_key(&key, &planted).map_err(io_error)?;
+            let before = snapshot_peer(root, &peer)?;
+            {
+                let refused = actions::remember(actions, &peer, id(1), now, None).map(|_| ());
+                match refused {
+                    Err(error @ ActionError::Malformed { .. }) => {
+                        let said = error.to_string();
+                        if !said.contains(&key) {
+                            return Err(format!(
+                                "{what} was refused without naming `{key}`: {said}"
+                            ));
+                        }
+                        if !said.contains(&named) {
+                            return Err(format!("{what} was refused as `{said}`, not `{named}`"));
+                        }
+                        if !said.contains("is not an action memory")
+                            || !said.contains("deleting it clears the damage")
+                            || !said.contains("forgets the operation identifiers")
+                            || !said.contains("second time")
+                        {
+                            return Err(format!(
+                                "{what} was refused without saying who repairs it and what \
+                                 deleting it costs: {said}"
+                            ));
+                        }
+                        if !error.person_can_help() || error.retry().possible() {
+                            return Err(format!(
+                                "{what} is not a person's to clear or repair, or reads as retryable"
+                            ));
+                        }
+                    }
+                    Err(error) => {
                         return Err(format!(
-                            "{what} was refused without naming the file: {said}"
+                            "{what} was refused as `{error}`, not as a malformed memory"
                         ));
                     }
-                    if !said.contains(named) {
-                        return Err(format!("{what} was refused as `{said}`, not `{named}`"));
-                    }
-                    // The refusal carries what the repair costs: deleting the whole store forgets
-                    // the identifiers it remembers.
-                    if !said.contains("deleting the whole store")
-                        || !said.contains("forgets the operation identifiers")
-                    {
-                        return Err(format!(
-                            "{what} was refused without saying what deleting it costs: {said}"
-                        ));
-                    }
-                    if !error.person_can_help() {
-                        return Err(format!("{what} is not a person's to clear or repair"));
+                    Ok(()) => {
+                        return Err(format!("{what} was read by `remember`"));
                     }
                 }
-                Ok(marks) => {
-                    return Err(format!("{what} was read as {} marks", marks.len()));
-                }
             }
-            if ready.main.root.read_action(&peer).map_err(io_error)? != planted {
-                return Err(format!("the refusal of {what} rewrote the file"));
+            if snapshot_peer(root, &peer)? != before {
+                return Err(format!("the refusal of {what} rewrote the record"));
             }
         }
-        ready
-            .main
-            .root
-            .write_action(&peer, b"not an action memory")
+
+        // A damaged unknown bucket blocks the unknown family alone; the healthy executed
+        // bucket keeps running actions.
+        clear_peer(root, &peer)?;
+        let healthy = codec::action_bucket(false, &[(*id(100).as_bytes(), now.unix_seconds())]);
+        let healthy_key = keys::action_executed(&peer, keys::bucket(id(100).as_bytes()));
+        let damaged_unknown = keys::action_unknown(&peer, 7);
+        let damaged = raw_bucket(
+            UNKNOWN_MAGIC,
+            VERSION,
+            1,
+            &raw_entry(id(1), now.unix_seconds()),
+        );
+        root.write_key(&healthy_key, &healthy).map_err(io_error)?;
+        root.write_key(&damaged_unknown, &damaged)
             .map_err(io_error)?;
-        match ready.main_messages.actions.unknown(&peer) {
-            Err(error) if error.to_string().contains("is not an action memory") => {}
-            Err(error) => {
-                return Err(format!(
-                    "bytes that are not a memory were refused as `{error}`"
-                ));
-            }
-            Ok(marks) => {
-                return Err(format!(
-                    "bytes that are not a memory were read as {} marks",
-                    marks.len()
-                ));
-            }
-        }
-        let mut short_header = MAGIC.to_vec();
-        short_header.push(0);
-        ready
-            .main
-            .root
-            .write_action(&peer, &short_header)
-            .map_err(io_error)?;
-        match ready.main_messages.actions.unknown(&peer) {
-            Err(error) if error.to_string().contains("is not an action memory") => {}
-            Err(error) => {
-                return Err(format!(
-                    "a memory with no generation was refused as `{error}`"
-                ));
-            }
-            Ok(marks) => {
-                return Err(format!(
-                    "a memory with no generation was read as {} marks",
-                    marks.len()
-                ));
-            }
-        }
-        let over = usize::try_from(MAX_ACTIONS_BYTES).expect("the memory's cap is a length") + 1;
-        let oversized = vec![0u8; over];
-        ready
-            .main
-            .root
-            .write_action(&ready.laptop.fingerprint(), &oversized)
-            .map_err(io_error)?;
-        match ready
-            .main_messages
-            .actions
-            .unknown(&ready.laptop.fingerprint())
-        {
-            Err(error) => {
+        let before = snapshot_peer(root, &peer)?;
+        match actions.unknown(&peer) {
+            Err(error @ ActionError::Malformed { .. }) => {
                 let said = error.to_string();
-                if !said.contains("is not an action memory")
-                    || !said.contains(&format!(
-                        "the file is {over} bytes, more than {MAX_ACTIONS_BYTES}"
-                    ))
-                    || !said.contains("deleting the whole store")
-                    || !said.contains("forgets the operation identifiers")
-                    || !error.person_can_help()
+                if !said.contains(&damaged_unknown) || said.contains(&healthy_key) {
+                    return Err(format!(
+                        "the damaged unknown bucket beside a healthy executed one was reported as \
+                         `{said}`"
+                    ));
+                }
+            }
+            Err(error) => {
+                return Err(format!("a damaged unknown bucket was refused as `{error}`"));
+            }
+            Ok(marks) => {
+                return Err(format!(
+                    "a damaged unknown bucket was read as {} marks",
+                    marks.len()
+                ));
+            }
+        }
+        if snapshot_peer(root, &peer)? != before {
+            return Err("a refusal over a damaged unknown bucket rewrote the memory".to_owned());
+        }
+        let seen = actions::remember(actions, &peer, id(2), now, None).str_err()?;
+        if seen != Remembered::Inserted {
+            return Err(format!(
+                "a damaged unknown bucket blocked executed memory: `{seen:?}`"
+            ));
+        }
+        // A damaged unknown bucket elsewhere blocks the sender's unknown check for every
+        // identifier before anything is sent.
+        let blocked = within(
+            &sim,
+            PROMPT,
+            actions::request(
+                actions,
+                &ready.main_managed.connections,
+                &ready.main_managed.endpoint,
+                &peer,
+                id(2),
+                b"echo",
+            ),
+        )
+        .await?;
+        match blocked {
+            Err(error @ ActionError::Malformed { .. }) => {
+                let said = error.to_string();
+                if !said.contains(&damaged_unknown) {
+                    return Err(format!(
+                        "a damaged unknown bucket elsewhere was refused as `{said}`, not naming \
+                         `{damaged_unknown}`"
+                    ));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "a damaged unknown bucket elsewhere did not block the unknown check: `{other:?}`"
+                ));
+            }
+        }
+        // Another peer's memory is untouched by this peer's damage.
+        let other = sim.machine().map_err(io_error)?;
+        let other_seen =
+            actions::remember(actions, &other.fingerprint(), id(3), now, None).str_err()?;
+        if other_seen != Remembered::Inserted {
+            return Err(format!("another peer was refused as `{other_seen:?}`"));
+        }
+        // Deleting the damaged record repairs the unknown memory and leaves the healthy bucket
+        // alone.
+        root.delete_key(&damaged_unknown).map_err(io_error)?;
+        let kept = actions::remember(actions, &peer, id(100), now, None).str_err()?;
+        if kept != Remembered::Already {
+            return Err(format!(
+                "repairing the peer lost the healthy identifier: `{kept:?}`"
+            ));
+        }
+        if root.read_key(&healthy_key).map_err(io_error)?.is_none() {
+            return Err("repairing the peer lost the healthy executed bucket".to_owned());
+        }
+        if !actions.unknown(&peer).str_err()?.is_empty() {
+            return Err("a cleaned unknown memory still held marks".to_owned());
+        }
+
+        // A bucket key with uppercase or signed hex is not a key this build recognises.
+        let canonical = keys::action_executed(&peer, 10);
+        let upper = format!("{}A", &canonical[..canonical.len() - 1]);
+        let signed = canonical.replace("/0a", "/+0");
+        for bad in [upper, signed] {
+            if keys::recognised(&bad) || keys::parse_action_executed(&bad).is_some() {
+                return Err(format!("the non-canonical bucket key `{bad}` was accepted"));
+            }
+        }
+
+        // A record over the storage's value bound is a store failure, not a malformed memory.
+        clear_peer(root, &peer)?;
+        let over = MAX_RECORD_VALUE_BYTES + 1;
+        let oversized = vec![0u8; over];
+        let oversized_key = keys::action_unknown(&peer, 0);
+        root.write_key(&oversized_key, &oversized)
+            .map_err(io_error)?;
+        match actions.unknown(&peer) {
+            Err(error) if matches!(error, ActionError::Store { .. }) => {
+                let said = error.to_string();
+                if !said.contains(&oversized_key)
+                    || !said.contains("exceeds")
+                    || !said.contains(&MAX_RECORD_VALUE_BYTES.to_string())
+                    || error.person_can_help()
+                    || !matches!(error.retry(), Retry::Now)
                 {
                     return Err(format!(
-                        "a memory over the cap was refused as `{said}`, not as a malformed memory naming its repair"
+                        "a record over the value bound was refused as `{said}`, not as a store fault \
+                         naming its key and bound"
                     ));
+                }
+                root.delete_key(&oversized_key).map_err(io_error)?;
+                if !actions.unknown(&peer).str_err()?.is_empty() {
+                    return Err("deleting the oversized record left marks behind".to_owned());
                 }
                 Ok(())
             }
+            Err(error) => Err(format!(
+                "a record over the value bound was refused as `{error}`, not as a store fault"
+            )),
             Ok(marks) => Err(format!(
-                "a memory over the cap was read as {} marks",
+                "a record over the value bound was read as {} marks",
                 marks.len()
             )),
         }
@@ -1121,21 +1300,19 @@ pub(crate) fn a_week_of_active_agents_calls_fits_and_unknown_marks_are_capped() 
         ready.serve_main();
         let peer = ready.laptop.fingerprint();
         let actions = &ready.main_messages.actions;
+        let root = &ready.main.root;
         const DAY: u64 = 24 * 60 * 60;
         let last = Timestamp::from_unix_seconds(NOW.unix_seconds() + 6 * DAY);
-        // The journal a week of a thousand calls a day leaves behind: seven thousand executed
-        // identifiers, each dated on its day.
-        let week: Vec<Vec<u8>> = (0..7000u64)
+        // The memory a week of a thousand calls a day leaves behind: seven thousand executed
+        // identifiers spread over the buckets, each dated on its day.
+        let week: Vec<(ActionId, u64)> = (0..7000u64)
             .map(|n| {
-                let at = Timestamp::from_unix_seconds(NOW.unix_seconds() + (n / 1000) * DAY);
-                entry(id(10_000 + n), at, &[])
+                let at = NOW.unix_seconds() + (n / 1000) * DAY;
+                let id = if n == 0 { id(10_000) } else { spread_id(n) };
+                (id, at)
             })
             .collect();
-        ready
-            .main
-            .root
-            .write_action(&peer, &memory_with_generation(1, &week, &[], &[]))
-            .map_err(io_error)?;
+        plant(root, &peer, &week, &[])?;
         let mut next = 10_000 + 7000;
         let repeat = actions::remember(actions, &peer, id(10_000), last, None).str_err()?;
         if repeat != Remembered::Already {
@@ -1143,24 +1320,37 @@ pub(crate) fn a_week_of_active_agents_calls_fits_and_unknown_marks_are_capped() 
                 "a repeat of a remembered identifier was `{repeat:?}`, not already executed"
             ));
         }
-        // The memory still admits a new identifier, and appends one record rather than rewriting.
+        // The memory still admits a new identifier, and rewrites only its own bucket.
         ready
             .main_messages
             .moment
             .shift(Duration::from_secs(6 * DAY));
-        let before = ready.main.root.read_action(&peer).map_err(io_error)?;
-        let appended = actions::remember(actions, &peer, id(next), last, None).str_err()?;
-        if appended != Remembered::Inserted {
+        let before = snapshot_peer(root, &peer)?;
+        let inserted = actions::remember(actions, &peer, id(next), last, None).str_err()?;
+        if inserted != Remembered::Inserted {
             return Err(format!(
-                "the identifier after a week was `{appended:?}`, not remembered"
+                "the identifier after a week was `{inserted:?}`, not remembered"
             ));
         }
-        let after = ready.main.root.read_action(&peer).map_err(io_error)?;
-        if after.len() != before.len() + ENTRY_BYTES || !after.starts_with(&before) {
+        let after = snapshot_peer(root, &peer)?;
+        let target = keys::action_executed(&peer, keys::bucket(id(next).as_bytes()));
+        let changed = changed_keys(&before, &after);
+        if changed != vec![target.clone()] {
             return Err(format!(
-                "remembering one identifier rewrote the {} bytes into {}, not appended one record",
-                before.len(),
-                after.len()
+                "remembering one identifier changed {changed:?}, not only the bucket `{target}`"
+            ));
+        }
+        let before_bucket = before
+            .get(&target)
+            .ok_or_else(|| format!("the bucket `{target}` had no record before the insert"))?;
+        let after_bucket = after
+            .get(&target)
+            .ok_or_else(|| format!("the bucket `{target}` had no record after the insert"))?;
+        if after_bucket.len() != before_bucket.len() + ENTRY_BYTES {
+            return Err(format!(
+                "remembering one identifier rewrote the {} byte bucket into {}, not one more entry",
+                before_bucket.len(),
+                after_bucket.len()
             ));
         }
         next += 1;
@@ -1171,13 +1361,16 @@ pub(crate) fn a_week_of_active_agents_calls_fits_and_unknown_marks_are_capped() 
             ));
         }
         // Unknown marks are raised alongside; the oldest is dropped at the cap.
-        let marks = journal(last, MAX_UNKNOWN);
-        let capped = memory_with_generation(2, &[], &marks, &[]);
-        ready
-            .main
-            .root
-            .write_action(&peer, &capped)
-            .map_err(io_error)?;
+        let cap_unknown = u64::try_from(MAX_UNKNOWN).expect("the cap is a length");
+        let oldest = last.unix_seconds() - (cap_unknown - 1);
+        let marks: Vec<(ActionId, u64)> = (0..cap_unknown)
+            .map(|n| {
+                let id = if n == 0 { id(1000) } else { spread_id(n) };
+                (id, oldest + n)
+            })
+            .collect();
+        plant(root, &peer, &[], &marks)?;
+        let marks_before = snapshot_peer(root, &peer)?;
         let now = ready.main_messages.moment.now();
         let newest = id(900_000);
         actions::mark_unknown(actions, &peer, newest, now, None).str_err()?;
@@ -1194,40 +1387,53 @@ pub(crate) fn a_week_of_active_agents_calls_fits_and_unknown_marks_are_capped() 
         if !kept.iter().any(|mark| mark.id == newest) {
             return Err("the newest unknown mark was dropped by the cap".to_owned());
         }
-        // Stale marks are trimmed when the memory is touched, not only when an unknown is marked.
-        let expired = now.unix_seconds() - ACTION_MEMORY_RETENTION.as_secs() - 1;
-        let stale = memory_with_generation(
-            3,
-            &[],
-            &journal(Timestamp::from_unix_seconds(expired), 8),
-            &[],
-        );
-        ready
-            .main
-            .root
-            .write_action(&peer, &stale)
-            .map_err(io_error)?;
-        let touched = actions::remember(actions, &peer, id(900_001), now, None).str_err()?;
-        if touched != Remembered::Inserted {
+        let marks_after = snapshot_peer(root, &peer)?;
+        let mut capped = vec![
+            keys::action_unknown(&peer, keys::bucket(id(1000).as_bytes())),
+            keys::action_unknown(&peer, keys::bucket(newest.as_bytes())),
+        ];
+        capped.sort();
+        capped.dedup();
+        let changed = changed_keys(&marks_before, &marks_after);
+        if changed != capped {
             return Err(format!(
-                "a touch over stale unknown marks was `{touched:?}`, not a remembered action"
+                "the cap changed {changed:?}, not only the oldest and newest buckets {capped:?}"
             ));
         }
+        // A new mark under a backwards-moving clock is kept: the insertion evicts the next oldest
+        // mark, not itself, while staying inside the retention window.
+        let backwards_at = Timestamp::from_unix_seconds(oldest - 1);
+        let backwards_mark = id(900_002);
+        actions::mark_unknown(actions, &peer, backwards_mark, backwards_at, None).str_err()?;
         let kept = actions.unknown(&peer).str_err()?;
-        if !kept.is_empty() {
+        if kept.len() != MAX_UNKNOWN {
             return Err(format!(
-                "{} stale unknown marks survived a touch",
+                "a backwards-clock mark left {} unknown marks, not {MAX_UNKNOWN}",
                 kept.len()
             ));
         }
-        let cutoff = Timestamp::from_unix_seconds(
-            now.unix_seconds() - ACTION_MEMORY_RETENTION.as_secs() + 1,
-        );
-        let raw = ready.main.root.read_action(&peer).map_err(io_error)?;
-        if !has_cut(&raw, cutoff) {
-            return Err(
-                "the touch over stale unknown marks wrote no cut of their moment".to_owned(),
-            );
+        if !kept.iter().any(|mark| mark.id == backwards_mark) {
+            return Err("the backwards-clock mark evicted itself at the cap".to_owned());
+        }
+        // Stale marks are trimmed when the unknown memory is touched by a new mark.
+        let expired = now.unix_seconds() - ACTION_MEMORY_RETENTION.as_secs() - 1;
+        let stale: Vec<(ActionId, u64)> = (1..=8u64).map(|n| (spread_id(n), expired)).collect();
+        plant(root, &peer, &[], &stale)?;
+        let newest_mark = id(900_001);
+        actions::mark_unknown(actions, &peer, newest_mark, now, None).str_err()?;
+        let kept = actions.unknown(&peer).str_err()?;
+        if kept.len() != 1 || kept[0].id != newest_mark {
+            return Err(format!(
+                "{} marks survived a touch over stale unknown marks, not the one new mark",
+                kept.len()
+            ));
+        }
+        if root
+            .list_keys(&keys::action_unknown_prefix(&peer))
+            .map_err(io_error)?
+            .is_empty()
+        {
+            return Err("the touch over stale unknown marks left no record on disk".to_owned());
         }
         Ok(())
     })
@@ -1254,128 +1460,178 @@ pub(crate) fn an_identifier_round_trips_through_its_hex() -> Result<(), String> 
     Ok(())
 }
 
-/// The journal ignores a torn trailing append, cuts it on the next write, and rewrites itself
-/// under the next generation when an append would cross its byte ceiling.
-pub(crate) fn the_action_journal_cuts_a_torn_tail_and_rewrites_at_its_ceiling() -> Result<(), String>
-{
+/// A bucket record is read whole again when replaced; a torn one is refused and never rewritten;
+/// only changed buckets are written, empty buckets are deleted, and a memory near its cap persists
+/// its next insertion.
+pub(crate) fn an_action_bucket_rewrites_changed_records_and_a_torn_bucket_is_refused()
+-> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
+        ready.serve_main();
+        ready.main_messages.executions.decline();
         let peer = ready.laptop.fingerprint();
         let actions = &ready.main_messages.actions;
+        let root = &ready.main.root;
         let now = ready.main_messages.moment.now();
-        let header = MAGIC.len() + 1 + GENERATION_BYTES;
+        let bucket_zero = keys::action_executed(&peer, 0);
 
-        // A same-generation replacement is not mistaken for a continuation: the boundary before
-        // the cached offset differs, so the journal is read whole again.
-        let first = memory_with_generation(1, &[entry(id(1), now, &[])], &[], &[]);
-        ready
-            .main
-            .root
-            .write_action(&peer, &first)
-            .map_err(io_error)?;
+        // A same-key replacement is read whole again rather than mistaken for a continuation.
+        clear_peer(root, &peer)?;
+        root.write_key(
+            &bucket_zero,
+            &codec::action_bucket(false, &[(*id(1).as_bytes(), now.unix_seconds())]),
+        )
+        .map_err(io_error)?;
         let seen = actions::remember(actions, &peer, id(1), now, None).str_err()?;
         if seen != Remembered::Already {
             return Err(format!(
                 "the planted record was `{seen:?}`, not already remembered"
             ));
         }
-        let later = Timestamp::from_unix_seconds(now.unix_seconds() + 1);
-        let replaced = memory_with_generation(1, &[entry(id(2), later, &[])], &[], &[]);
-        ready
-            .main
-            .root
-            .write_action(&peer, &replaced)
-            .map_err(io_error)?;
+        root.write_key(
+            &bucket_zero,
+            &codec::action_bucket(false, &[(*id(2).as_bytes(), now.unix_seconds() + 1)]),
+        )
+        .map_err(io_error)?;
         let seen = actions::remember(actions, &peer, id(2), now, None).str_err()?;
         if seen != Remembered::Already {
             return Err(format!(
-                "a same-generation replacement was read as a continuation: `{seen:?}`"
+                "a replaced record was read as a continuation: `{seen:?}`"
+            ));
+        }
+        let seen = actions::remember(actions, &peer, id(1), now, None).str_err()?;
+        if seen != Remembered::Inserted {
+            return Err(format!(
+                "a replaced record did not forget the identifier it no longer holds: `{seen:?}`"
             ));
         }
 
-        // A valid record followed by a torn append: the read sees the record and the next write
-        // cuts the incomplete tail before appending.
-        let mut torn = memory_with_generation(1, &[entry(id(1), now, &[])], &[], &[]);
-        let valid = torn.len();
+        // A torn trailing byte makes the bucket refuse its family's operations before anything
+        // changes; the damaged record is left byte-identical while the other family still reads.
+        clear_peer(root, &peer)?;
+        let healthy_key = keys::action_executed(&peer, 0);
+        let healthy = codec::action_bucket(false, &[(*id(100).as_bytes(), now.unix_seconds())]);
+        let damaged_key = keys::action_executed(&peer, 63);
+        let damaged_id = spread_id(63);
+        let mut torn = codec::action_bucket(false, &[(*damaged_id.as_bytes(), now.unix_seconds())]);
         torn.extend_from_slice(&[0x01, 0x00, 0x20, 0xde, 0xad]);
-        ready
-            .main
-            .root
-            .write_action(&peer, &torn)
-            .map_err(io_error)?;
-        let repeat = actions::remember(actions, &peer, id(1), now, None).str_err()?;
-        if repeat != Remembered::Already {
+        root.write_key(&healthy_key, &healthy).map_err(io_error)?;
+        root.write_key(&damaged_key, &torn).map_err(io_error)?;
+        let before = snapshot_peer(root, &peer)?;
+        match actions.unknown(&peer) {
+            Ok(marks) if marks.is_empty() => {}
+            Ok(marks) => {
+                return Err(format!(
+                    "a torn executed bucket was read by unknown as {} marks",
+                    marks.len()
+                ));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "a torn executed bucket blocked the unknown memory: `{error}`"
+                ));
+            }
+        }
+        {
+            let refused = actions::remember(actions, &peer, id(2), now, None).map(|_| ());
+            match refused {
+                Err(error @ ActionError::Malformed { .. }) => {
+                    let said = error.to_string();
+                    if !said.contains(&damaged_key) || !said.contains("its body is") {
+                        return Err(format!(
+                            "a torn bucket was refused as `{said}`, not naming `{damaged_key}` and \
+                             its body"
+                        ));
+                    }
+                }
+                Err(error) => {
+                    return Err(format!("a torn bucket was refused as `{error}`"));
+                }
+                Ok(()) => return Err("a torn bucket was read".to_owned()),
+            }
+        }
+        if snapshot_peer(root, &peer)? != before {
+            return Err("a refusal over a torn bucket rewrote the memory".to_owned());
+        }
+        // Another peer's memory keeps working beside the damage.
+        let other = sim.machine().map_err(io_error)?;
+        let other_seen =
+            actions::remember(actions, &other.fingerprint(), id(3), now, None).str_err()?;
+        if other_seen != Remembered::Inserted {
+            return Err(format!("another peer was refused as `{other_seen:?}`"));
+        }
+        // Deleting the damaged record repairs the peer; the healthy bucket survives intact.
+        root.delete_key(&damaged_key).map_err(io_error)?;
+        let kept = actions::remember(actions, &peer, id(100), now, None).str_err()?;
+        if kept != Remembered::Already {
             return Err(format!(
-                "a record before a torn append was `{repeat:?}`, not already remembered"
+                "repairing the peer lost the healthy identifier: `{kept:?}`"
             ));
         }
-        let appended = actions::remember(actions, &peer, id(2), now, None).str_err()?;
-        if appended != Remembered::Inserted {
-            return Err(format!(
-                "remembering past a torn append was `{appended:?}`, not inserted"
-            ));
-        }
-        let cut = ready.main.root.read_action(&peer).map_err(io_error)?;
-        if cut.len() != valid + ENTRY_BYTES || !cut.starts_with(&torn[..valid]) {
-            return Err(format!(
-                "an append over a torn tail left {} bytes instead of cutting the tail and appending \
-                 one record",
-                cut.len()
-            ));
+        if root.read_key(&healthy_key).map_err(io_error)?.as_deref() != Some(healthy.as_slice()) {
+            return Err("repairing the peer rewrote the healthy bucket".to_owned());
         }
 
-        // A journal at the byte ceiling with tens of thousands of live entries: the next append
-        // rewrites the live memory under the next generation instead of growing past the cap.
-        let record = field(0x01, &entry(id(1), now, &[]));
-        let room = usize::try_from(MAX_ACTIONS_BYTES).expect("the memory's cap is a length");
-        let capacity = (room - header) / record.len();
-        let executed_live = MAX_EXECUTED - 1;
-        let live = executed_live + MAX_UNKNOWN;
-        let duplicates = capacity - live;
-        let mut full = Vec::with_capacity(header + capacity * record.len());
-        full.extend_from_slice(MAGIC);
-        full.push(VERSION);
-        full.extend_from_slice(&2u64.to_be_bytes());
-        for n in 0..executed_live {
-            full.extend_from_slice(&field(0x01, &entry(id(1 + n as u64), now, &[])));
+        // A declined action forgets its identifier and deletes the bucket that becomes empty.
+        clear_peer(root, &peer)?;
+        let declined = request(&ready, id(55), b"echo").await?;
+        if declined != ActionAnswer::NotRun {
+            return Err(format!(
+                "a declined action was answered `{declined:?}`, not not-run"
+            ));
         }
-        for n in 0..MAX_UNKNOWN {
-            full.extend_from_slice(&field(0x02, &entry(id(1_000_000 + n as u64), now, &[])));
+        if !root
+            .list_keys(&keys::action_executed_prefix(&peer))
+            .map_err(io_error)?
+            .is_empty()
+        {
+            return Err("an empty executed bucket survived the declined action".to_owned());
         }
-        for _ in 0..duplicates {
-            full.extend_from_slice(&record);
-        }
-        ready
-            .main
-            .root
-            .write_action(&peer, &full)
-            .map_err(io_error)?;
+
+        // A memory one identifier short of the cap inserts the next one by rewriting only its
+        // own bucket; a fresh reader sees every live entry and a repeat at the cap is refused.
+        let base = now.unix_seconds() - 70_000;
+        let executed_count = u64::try_from(MAX_EXECUTED - 1).expect("the cap is a length");
+        let mut executed: Vec<(ActionId, u64)> = (0..executed_count)
+            .map(|n| (spread_id(n), base + n))
+            .collect();
+        executed[0] = (id(1), base);
+        let unknown_count = u64::try_from(MAX_UNKNOWN).expect("the cap is a length");
+        let unknown: Vec<(ActionId, u64)> = (0..unknown_count)
+            .map(|n| (spread_id(n), base + n))
+            .collect();
+        plant(root, &peer, &executed, &unknown)?;
+        let before = snapshot_peer(root, &peer)?;
         let fresh = id(2_000_000);
-        let rewritten = actions::remember(actions, &peer, fresh, now, None).str_err()?;
-        if rewritten != Remembered::Inserted {
+        let inserted = actions::remember(actions, &peer, fresh, now, None).str_err()?;
+        if inserted != Remembered::Inserted {
             return Err(format!(
-                "remembering at the byte ceiling was `{rewritten:?}`, not inserted"
+                "remembering at the cap was `{inserted:?}`, not inserted"
             ));
         }
-        let after = ready.main.root.read_action(&peer).map_err(io_error)?;
-        let generation = after
-            .get(MAGIC.len() + 1..MAGIC.len() + 1 + GENERATION_BYTES)
-            .and_then(|bytes| <[u8; GENERATION_BYTES]>::try_from(bytes).ok())
-            .map(u64::from_be_bytes);
-        if generation != Some(3) {
+        let after = snapshot_peer(root, &peer)?;
+        let target = keys::action_executed(&peer, keys::bucket(fresh.as_bytes()));
+        let changed = changed_keys(&before, &after);
+        if changed != vec![target.clone()] {
             return Err(format!(
-                "rewriting at the ceiling left generation {generation:?}, not the next one"
+                "remembering at the cap changed {changed:?}, not only the bucket `{target}`"
             ));
         }
-        let live_entries = MAX_EXECUTED + MAX_UNKNOWN;
-        if after.len() != header + live_entries * ENTRY_BYTES {
+        let before_bucket = before
+            .get(&target)
+            .ok_or_else(|| format!("the bucket `{target}` had no record before the insert"))?;
+        let after_bucket = after
+            .get(&target)
+            .ok_or_else(|| format!("the bucket `{target}` had no record after the insert"))?;
+        if after_bucket.len() != before_bucket.len() + ENTRY_BYTES {
             return Err(format!(
-                "rewriting at the ceiling left {} bytes, not the {live_entries} live entries",
-                after.len()
+                "remembering at the cap rewrote the {} byte bucket into {}, not one more entry",
+                before_bucket.len(),
+                after_bucket.len()
             ));
         }
-        // A fresh reader sees the rewritten snapshot: the live identifiers and marks are all there.
+        // A fresh reader sees the snapshot: the live identifiers and marks are all there.
         let reopened = Messaging::open(&sim, &ready.main, Arc::new(NoFloor))?;
         for remembered in [id(1), fresh] {
             let seen =
@@ -1385,6 +1641,10 @@ pub(crate) fn the_action_journal_cuts_a_torn_tail_and_rewrites_at_its_ceiling() 
                     "the rewritten snapshot forgot {remembered}: `{seen:?}`"
                 ));
             }
+        }
+        let full = actions::remember(&reopened.actions, &peer, id(3), now, None).str_err()?;
+        if full != Remembered::Full {
+            return Err(format!("a memory at its cap answered `{full:?}`, not full"));
         }
         let marks = reopened.actions.unknown(&peer).str_err()?;
         if marks.len() != MAX_UNKNOWN {

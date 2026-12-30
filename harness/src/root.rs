@@ -14,38 +14,25 @@ use std::os::unix::fs::PermissionsExt;
 use mahbot_peers::identity::{Identity, PeerId};
 use mahbot_peers::internals::keyfile;
 use mahbot_peers::internals::peer::RecordStore;
-use mahbot_peers::peer::paths;
+use mahbot_peers::internals::peer::keys;
 use mahbot_peers::peer::{
-    Actions, Deliveries, Executor, Floor, Limits, Messages, Moment, RecordError,
+    Actions, Deliveries, Executor, FileStorage, Floor, Limits, Messages, Moment, RecordError,
+    Storage,
 };
 use tempfile::TempDir;
 
 use crate::machine::RootId;
+use crate::memory::{Faults, MemoryStorage, faulted};
 
 /// The handle is shareable, so a case can keep the root while the machine keeps using it.
 #[derive(Clone)]
 pub(crate) struct Root {
     id: RootId,
     dir: Arc<TempDir>,
+    storage: Arc<dyn Storage>,
+    faults: Arc<Faults>,
+    memory: Option<Arc<MemoryStorage>>,
 }
-
-struct Store {
-    dir_in: fn(&Path) -> PathBuf,
-    path_for: fn(&Path, &PeerId) -> PathBuf,
-    lock_path_for: fn(&Path, &PeerId) -> PathBuf,
-}
-
-const MESSAGES_STORE: Store = Store {
-    dir_in: paths::messages,
-    path_for: paths::message_queue,
-    lock_path_for: paths::message_lock,
-};
-
-const ACTIONS_STORE: Store = Store {
-    dir_in: paths::actions,
-    path_for: paths::action_memory,
-    lock_path_for: paths::action_lock,
-};
 
 const RECORDS_ELSEWHERE: &str = "peers-elsewhere";
 
@@ -58,9 +45,33 @@ impl Root {
         let dir = tempfile::Builder::new()
             .prefix("root-")
             .tempdir_in(parent)?;
+        let storage = FileStorage::open(dir.path()).map_err(io::Error::other)?;
+        let faults = Arc::new(Faults::default());
+        let inner: Arc<dyn Storage> = Arc::new(storage);
+        let storage = faulted(inner, Arc::clone(&faults));
         Ok(Self {
             id,
             dir: Arc::new(dir),
+            storage,
+            faults,
+            memory: None,
+        })
+    }
+
+    pub(crate) fn create_memory(id: RootId, parent: &Path) -> io::Result<Self> {
+        let dir = tempfile::Builder::new()
+            .prefix("root-")
+            .tempdir_in(parent)?;
+        let memory = Arc::new(MemoryStorage::new());
+        let faults = Arc::new(Faults::default());
+        let inner: Arc<dyn Storage> = memory.clone();
+        let storage = faulted(inner, Arc::clone(&faults));
+        Ok(Self {
+            id,
+            dir: Arc::new(dir),
+            storage,
+            faults,
+            memory: Some(memory),
         })
     }
 
@@ -68,14 +79,43 @@ impl Root {
         self.id
     }
 
+    pub(crate) fn storage(&self) -> Arc<dyn Storage> {
+        Arc::clone(&self.storage)
+    }
+
+    pub(crate) fn memory_storage(&self) -> Option<Arc<MemoryStorage>> {
+        self.memory.as_ref().map(Arc::clone)
+    }
+
+    pub(crate) fn faults(&self) -> Arc<Faults> {
+        Arc::clone(&self.faults)
+    }
+
+    fn no_path(&self) -> io::Error {
+        invalid("memory storage has no file path")
+    }
+
     /// Machines get their identity the way an installation does, so no case runs on a key that
     /// could not exist here.
     pub(crate) fn load_identity(&self) -> io::Result<Identity> {
-        keyfile::load_or_create(self.dir.path()).map_err(io::Error::other)
+        keyfile::load_or_create(&*self.storage).map_err(io::Error::other)
     }
 
     pub(crate) fn copy_key_into(&self, target: &Self) -> io::Result<()> {
-        copy_key(self.dir.path(), target.dir.path())
+        let key = self
+            .storage
+            .read(keyfile::IDENTITY_KEY)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "the source root has no identity record",
+                )
+            })?;
+        target
+            .storage
+            .write(keyfile::IDENTITY_KEY, &key)
+            .map_err(io::Error::other)
     }
 
     pub(crate) fn records(&self) -> Result<RecordStore, String> {
@@ -84,76 +124,110 @@ impl Root {
 
     pub(crate) fn records_with(&self, limits: Limits) -> Result<RecordStore, String> {
         self.ensure_alive().map_err(|error| error.to_string())?;
-        RecordStore::open(self.dir.path(), limits).map_err(|error| error.to_string())
+        RecordStore::open(self.storage(), limits).map_err(|error| error.to_string())
     }
 
     pub(crate) fn records_typed(&self) -> Result<RecordStore, RecordError> {
-        self.ensure_alive().map_err(|_| RecordError::RootMissing {
-            path: self.dir.path().to_owned(),
-        })?;
-        RecordStore::open(self.dir.path(), Limits::default())
+        RecordStore::open(self.storage(), Limits::default())
+    }
+
+    pub(crate) fn read_key(&self, key: &str) -> io::Result<Option<Vec<u8>>> {
+        self.storage.read(key).map_err(io::Error::other)
+    }
+
+    pub(crate) fn write_key(&self, key: &str, bytes: &[u8]) -> io::Result<()> {
+        if let Some(memory) = &self.memory {
+            memory.put(key, bytes);
+            return Ok(());
+        }
+        let path = FileStorage::record_file(self.dir.path(), key);
+        self.write_at(&path, bytes)
+    }
+
+    pub(crate) fn delete_key(&self, key: &str) -> io::Result<()> {
+        self.storage.delete(key).map_err(io::Error::other)
+    }
+
+    pub(crate) fn list_keys(&self, prefix: &str) -> io::Result<Vec<String>> {
+        self.storage.list(prefix).map_err(io::Error::other)
+    }
+
+    pub(crate) fn key_path(&self, key: &str) -> io::Result<PathBuf> {
+        if self.memory.is_some() {
+            return Err(self.no_path());
+        }
+        Ok(FileStorage::record_file(self.dir.path(), key))
     }
 
     /// The record's own module names the file, so this works on a record the store would refuse.
     #[cfg(unix)]
-    pub(crate) fn set_record_mode(&self, peer: &PeerId, mode: u32) -> io::Result<()> {
-        let path = self.resolve(&self.record_name(peer)?)?;
+    pub(crate) fn set_key_mode(&self, key: &str, mode: u32) -> io::Result<()> {
+        let path = self.key_path(key)?;
         fs::set_permissions(path, fs::Permissions::from_mode(mode))
     }
 
+    #[cfg(unix)]
+    pub(crate) fn set_record_mode(&self, peer: &PeerId, mode: u32) -> io::Result<()> {
+        self.set_key_mode(&keys::peer(peer), mode)
+    }
+
     pub(crate) fn read_record(&self, peer: &PeerId) -> io::Result<Vec<u8>> {
-        self.read(&self.record_name(peer)?)
+        let key = keys::peer(peer);
+        self.read_key(&key)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("the record `{key}` is not there"),
+            )
+        })
     }
 
     pub(crate) fn write_record(&self, peer: &PeerId, bytes: &[u8]) -> io::Result<()> {
-        self.write(&self.record_name(peer)?, bytes)
+        self.write_key(&keys::peer(peer), bytes)
     }
 
     pub(crate) fn remove_record(&self, peer: &PeerId) -> io::Result<()> {
-        self.ensure_alive()?;
-        fs::remove_file(self.resolve(&self.record_name(peer)?)?)
+        self.delete_key(&keys::peer(peer))
     }
 
     pub(crate) fn record_exists(&self, peer: &PeerId) -> io::Result<bool> {
         self.ensure_alive()?;
-        Ok(self.resolve(&self.record_name(peer)?)?.is_file())
+        Ok(self.read_key(&keys::peer(peer))?.is_some())
     }
 
-    /// Whether any entry in the records directory has this peer's record file stem: a ceremony
-    /// with a stranger must leave nothing in this peer's name. Other peers' records have other
-    /// stems, and the shared lock file is the one name unrelated to any peer.
+    /// Whether any stored key names this peer: a ceremony with a stranger must leave nothing in
+    /// this peer's name.
     pub(crate) fn names_record_file(&self, peer: &PeerId) -> io::Result<bool> {
         self.ensure_alive()?;
-        let record = paths::record(self.dir.path(), peer);
-        let Some(named) = record.file_stem() else {
-            return Ok(false);
-        };
-        for entry in fs::read_dir(paths::records(self.dir.path()))? {
-            if entry?.path().file_stem() == Some(named) {
+        let key = keys::peer(peer);
+        for stored in self.list_keys("")? {
+            if keys::peer_of(&stored) == Some(*peer) || stored == key {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    fn records_dir(&self) -> io::Result<PathBuf> {
+    pub(crate) fn records_dir_path(&self) -> io::Result<PathBuf> {
+        if self.memory.is_some() {
+            return Err(self.no_path());
+        }
         self.ensure_alive()?;
-        Ok(paths::records(self.dir.path()))
+        Ok(FileStorage::records_dir(self.dir.path()))
     }
 
     #[cfg(unix)]
     pub(crate) fn records_dir_mode(&self) -> io::Result<u32> {
-        Ok(fs::metadata(self.records_dir()?)?.permissions().mode() & 0o777)
+        Ok(fs::metadata(self.records_dir_path()?)?.permissions().mode() & 0o777)
     }
 
     #[cfg(unix)]
     pub(crate) fn set_records_dir_mode(&self, mode: u32) -> io::Result<()> {
-        fs::set_permissions(self.records_dir()?, fs::Permissions::from_mode(mode))
+        fs::set_permissions(self.records_dir_path()?, fs::Permissions::from_mode(mode))
     }
 
     #[cfg(unix)]
     pub(crate) fn replace_records_dir_with_a_link(&self) -> io::Result<()> {
-        let dir = self.records_dir()?;
+        let dir = self.records_dir_path()?;
         let elsewhere = dir.with_file_name(RECORDS_ELSEWHERE);
         fs::rename(&dir, &elsewhere)?;
         std::os::unix::fs::symlink(&elsewhere, &dir)
@@ -163,7 +237,7 @@ impl Root {
     /// a Windows host answers it the same is unverified, so those cases are unix-only.
     #[cfg(unix)]
     pub(crate) fn hide_records_dir(&self) -> io::Result<Hidden<'_>> {
-        let dir = self.records_dir()?;
+        let dir = self.records_dir_path()?;
         fs::rename(&dir, dir.with_file_name(RECORDS_ELSEWHERE))?;
         // The guard exists before the placeholder does, so a failed write puts the directory back.
         let guard = Hidden {
@@ -177,7 +251,7 @@ impl Root {
 
     /// Nothing recreates it; [`Hidden`]'s guard puts the records back on drop.
     pub(crate) fn remove_records_dir(&self) -> io::Result<Hidden<'_>> {
-        let dir = self.records_dir()?;
+        let dir = self.records_dir_path()?;
         fs::rename(&dir, dir.with_file_name(RECORDS_ELSEWHERE))?;
         Ok(Hidden {
             root: self,
@@ -186,7 +260,7 @@ impl Root {
     }
 
     fn restore_records_dir(&self) -> io::Result<()> {
-        let dir = self.records_dir()?;
+        let dir = self.records_dir_path()?;
         match fs::remove_dir(&dir) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -197,7 +271,7 @@ impl Root {
 
     pub(crate) fn record_name(&self, peer: &PeerId) -> io::Result<String> {
         self.ensure_alive()?;
-        self.relative(&paths::record(self.dir.path(), peer))
+        Ok(keys::peer(peer))
     }
 
     #[expect(
@@ -216,7 +290,7 @@ impl Root {
     ) -> Result<Messages, String> {
         self.ensure_alive().map_err(|error| error.to_string())?;
         mahbot_peers::internals::peer::messages::open(
-            self.dir.path(),
+            self.storage(),
             records,
             floor,
             moment,
@@ -228,121 +302,20 @@ impl Root {
         .map_err(|error| error.to_string())
     }
 
-    fn store_name(&self, store: &Store, peer: &PeerId) -> io::Result<String> {
+    /// The root's one lock file; the crate takes the same file for every record write.
+    pub(crate) fn lock_storage(&self) -> io::Result<File> {
         self.ensure_alive()?;
-        self.relative(&(store.path_for)(self.dir.path(), peer))
-    }
-
-    fn read_store(&self, store: &Store, peer: &PeerId) -> io::Result<Vec<u8>> {
-        self.read(&self.store_name(store, peer)?)
-    }
-
-    fn write_store(&self, store: &Store, peer: &PeerId, bytes: &[u8]) -> io::Result<()> {
-        self.write(&self.store_name(store, peer)?, bytes)
-    }
-
-    fn remove_store(&self, store: &Store, peer: &PeerId) -> io::Result<()> {
-        self.ensure_alive()?;
-        fs::remove_file(self.resolve(&self.store_name(store, peer)?)?)
-    }
-
-    fn store_lock_name(&self, store: &Store, peer: &PeerId) -> io::Result<String> {
-        self.ensure_alive()?;
-        self.relative(&(store.lock_path_for)(self.dir.path(), peer))
-    }
-
-    fn lock_store(&self, store: &Store, peer: &PeerId) -> io::Result<File> {
-        self.lock_named(&self.store_lock_name(store, peer)?)
-    }
-
-    /// Created privately, so the lock the case holds is one the crate would take itself.
-    fn lock_named(&self, name: &str) -> io::Result<File> {
-        self.write(name, b"")?;
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .open(self.resolve(name)?)?;
+        let path = FileStorage::lock_file(self.dir.path());
+        if !path.exists() {
+            write_private(&path, b"")?;
+        }
+        let file = File::options().read(true).write(true).open(&path)?;
         file.lock()?;
         Ok(file)
     }
 
-    fn store_dir(&self, store: &Store) -> io::Result<PathBuf> {
-        self.ensure_alive()?;
-        Ok((store.dir_in)(self.dir.path()))
-    }
-
-    #[cfg(unix)]
-    fn store_dir_mode(&self, store: &Store) -> io::Result<u32> {
-        Ok(fs::metadata(self.store_dir(store)?)?.permissions().mode() & 0o777)
-    }
-
-    #[cfg(unix)]
-    fn set_store_dir_mode(&self, store: &Store, mode: u32) -> io::Result<()> {
-        fs::set_permissions(self.store_dir(store)?, fs::Permissions::from_mode(mode))
-    }
-
-    #[cfg(unix)]
-    fn set_store_file_mode(&self, store: &Store, peer: &PeerId, mode: u32) -> io::Result<()> {
-        let path = self.resolve(&self.store_name(store, peer)?)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))
-    }
-
-    #[cfg(unix)]
-    fn replace_store_dir_with_a_link(&self, store: &Store) -> io::Result<()> {
-        let dir = self.store_dir(store)?;
-        let name = dir.file_name().map_or_else(
-            || "store".to_owned(),
-            |name| name.to_string_lossy().into_owned(),
-        );
-        let elsewhere = dir.with_file_name(format!("{name}-elsewhere"));
-        fs::rename(&dir, &elsewhere)?;
-        std::os::unix::fs::symlink(&elsewhere, &dir)
-    }
-
-    pub(crate) fn message_name(&self, peer: &PeerId) -> io::Result<String> {
-        self.store_name(&MESSAGES_STORE, peer)
-    }
-
-    pub(crate) fn read_message(&self, peer: &PeerId) -> io::Result<Vec<u8>> {
-        self.read_store(&MESSAGES_STORE, peer)
-    }
-
-    pub(crate) fn write_message(&self, peer: &PeerId, bytes: &[u8]) -> io::Result<()> {
-        self.write_store(&MESSAGES_STORE, peer, bytes)
-    }
-
-    pub(crate) fn remove_message(&self, peer: &PeerId) -> io::Result<()> {
-        self.remove_store(&MESSAGES_STORE, peer)
-    }
-
-    pub(crate) fn lock_message(&self, peer: &PeerId) -> io::Result<File> {
-        self.lock_store(&MESSAGES_STORE, peer)
-    }
-
-    /// The record's lock is one file for the directory, not one per peer.
     pub(crate) fn lock_record(&self) -> io::Result<File> {
-        self.ensure_alive()?;
-        self.lock_named(&self.relative(&paths::record_lock(self.dir.path()))?)
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn message_dir_mode(&self) -> io::Result<u32> {
-        self.store_dir_mode(&MESSAGES_STORE)
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn set_message_dir_mode(&self, mode: u32) -> io::Result<()> {
-        self.set_store_dir_mode(&MESSAGES_STORE, mode)
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn set_message_file_mode(&self, peer: &PeerId, mode: u32) -> io::Result<()> {
-        self.set_store_file_mode(&MESSAGES_STORE, peer, mode)
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn replace_message_dir_with_a_link(&self) -> io::Result<()> {
-        self.replace_store_dir_with_a_link(&MESSAGES_STORE)
+        self.lock_storage()
     }
 
     pub(crate) fn actions(
@@ -356,7 +329,7 @@ impl Root {
     ) -> Result<Actions, String> {
         self.ensure_alive().map_err(|error| error.to_string())?;
         mahbot_peers::internals::peer::actions::open(
-            self.dir.path(),
+            self.storage(),
             records,
             floor,
             moment,
@@ -367,49 +340,13 @@ impl Root {
         .map_err(|error| error.to_string())
     }
 
-    pub(crate) fn action_name(&self, peer: &PeerId) -> io::Result<String> {
-        self.store_name(&ACTIONS_STORE, peer)
-    }
-
-    pub(crate) fn read_action(&self, peer: &PeerId) -> io::Result<Vec<u8>> {
-        self.read_store(&ACTIONS_STORE, peer)
-    }
-
-    pub(crate) fn write_action(&self, peer: &PeerId, bytes: &[u8]) -> io::Result<()> {
-        self.write_store(&ACTIONS_STORE, peer, bytes)
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn action_dir_mode(&self) -> io::Result<u32> {
-        self.store_dir_mode(&ACTIONS_STORE)
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn set_action_dir_mode(&self, mode: u32) -> io::Result<()> {
-        self.set_store_dir_mode(&ACTIONS_STORE, mode)
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn set_action_file_mode(&self, peer: &PeerId, mode: u32) -> io::Result<()> {
-        self.set_store_file_mode(&ACTIONS_STORE, peer, mode)
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn replace_action_dir_with_a_link(&self) -> io::Result<()> {
-        self.replace_store_dir_with_a_link(&ACTIONS_STORE)
-    }
-
-    fn relative(&self, path: &Path) -> io::Result<String> {
-        path.strip_prefix(self.dir.path())
-            .ok()
-            .and_then(Path::to_str)
-            .map(str::to_owned)
-            .ok_or_else(|| invalid("a crate-named path is not a name under this root"))
-    }
-
     /// Published by one rename, so a crafted record is judged by its bytes, not its mode.
     pub(crate) fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         let path = self.resolve(name)?;
+        self.write_at(&path, bytes)
+    }
+
+    fn write_at(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         self.ensure_alive()?;
         if let Some(dir) = path.parent()
             && !dir.is_dir()
@@ -417,7 +354,7 @@ impl Root {
             fs::create_dir_all(dir)?;
             make_private(dir)?;
         }
-        write_private(&path, bytes)
+        write_private(path, bytes)
     }
 
     pub(crate) fn read(&self, name: &str) -> io::Result<Vec<u8>> {
@@ -516,18 +453,9 @@ pub(crate) fn identity_dir() -> io::Result<tempfile::TempDir> {
     tempfile::Builder::new().prefix("identity-").tempdir()
 }
 
-/// Created through the real key-file path in a root this helper throws away, so the harness never
-/// mints a key in a way an installation cannot.
+/// Created through the real key-file path over a fresh memory store, so the harness never mints a
+/// key in a way an installation cannot.
 pub(crate) fn detached_identity() -> io::Result<Identity> {
-    let dir = identity_dir()?;
-    keyfile::load_or_create(dir.path()).map_err(io::Error::other)
-}
-
-/// The key is written through the crate's own create and then given `from`'s bytes, not copied with
-/// `fs::copy`: what a restored backup restores is the file *and its access*, and a copy API's
-/// Windows DACL is not something this rig should bet a suite on.
-pub(crate) fn copy_key(from: &Path, to: &Path) -> io::Result<()> {
-    let key = fs::read(paths::identity(from))?;
-    keyfile::load_or_create(to).map_err(io::Error::other)?;
-    fs::write(paths::identity(to), key)
+    let storage = MemoryStorage::new();
+    keyfile::load_or_create(&storage).map_err(io::Error::other)
 }

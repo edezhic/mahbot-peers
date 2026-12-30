@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use mahbot_peers::internals::peer::keys;
 use mahbot_peers::peer::{Label, Opening, Outcome, Pair, Recovery, Refusal, Retry};
 
 use crate::clock::block_on;
@@ -30,8 +31,7 @@ pub(crate) fn startup_prunes_expired_attempts() -> Result<(), String> {
         store.begin_attempt(&peer.fingerprint(), NOW).str_err()?;
         sim.clock().advance(Duration::from_secs(10)).await;
         let _runner = Runner::bare(&sim, Some(&beacon), &machine, Some(binding(LEFT_LABEL)?))?;
-        let store = mahbot_peers::internals::peer::RecordStore::open(machine.root.path(), limits)
-            .str_err()?;
+        let store = machine.records_with(limits)?;
         let record = store
             .reread(&peer.fingerprint())
             .str_err()?
@@ -110,10 +110,10 @@ pub(crate) fn an_unreadable_record_does_not_hide_other_peers() -> Result<(), Str
             .storage()
             .write_record(&corrupt.fingerprint(), b"not a record")
             .map_err(io_error)?;
-        let bad_name = format!("peers/{}.record", "AB".repeat(32));
+        let bad_key = format!("{}not-a-peer", keys::peer_prefix());
         machine
             .root
-            .write(&bad_name, b"not a record")
+            .write_key(&bad_key, b"not a record")
             .map_err(io_error)?;
         let runner = Runner::bare(&sim, Some(&beacon), &machine, Some(binding(LEFT_LABEL)?))?;
         runner.run();
@@ -121,17 +121,14 @@ pub(crate) fn an_unreadable_record_does_not_hide_other_peers() -> Result<(), Str
             tokio::task::yield_now().await;
         }
         let state = runner.state();
-        let bad_path = machine.root.path().join(&bad_name);
         let trouble = state
             .trouble
             .as_ref()
             .ok_or("the badly named record was not reported at open")?
             .to_string();
-        if !trouble.contains(&bad_path.display().to_string())
-            || !trouble.contains("the repair is deleting this file")
-        {
+        if !trouble.contains(&bad_key) || !trouble.contains("deleting the record") {
             return Err(format!(
-                "the badly named record reads `{trouble}`, not its file and repair"
+                "the badly named record reads `{trouble}`, not its record key and repair"
             ));
         }
         let shown = |peer: &crate::machine::Machine| {
@@ -183,23 +180,26 @@ pub(crate) fn an_unreadable_record_does_not_hide_other_peers() -> Result<(), Str
                 pending.len()
             ));
         }
-        std::fs::remove_file(&bad_path).map_err(io_error)?;
+        machine.root.delete_key(&bad_key).map_err(io_error)?;
         sim.clock().advance(Duration::from_secs(35)).await;
         for _ in 0..10 {
             tokio::task::yield_now().await;
         }
         if let Some(trouble) = runner.state().trouble
-            && trouble
-                .to_string()
-                .contains(&bad_path.display().to_string())
+            && trouble.to_string().contains(&bad_key)
         {
             return Err(format!(
                 "deleting the badly named record left its report behind: {trouble}"
             ));
         }
+        let corrupt_key = machine
+            .root
+            .record_name(&corrupt.fingerprint())
+            .map_err(io_error)?;
         match runner.machine.peer(&corrupt.fingerprint()) {
             Err(Refusal::RecordUnusable { detail })
-                if detail.contains("the repair is deleting this file") =>
+                if detail.contains(&corrupt_key)
+                    && detail.contains("the repair is deleting the record") =>
             {
                 Ok(())
             }
@@ -346,20 +346,34 @@ pub(crate) fn a_startup_prune_fault_is_reported() -> Result<(), String> {
         record_pair(&store, &peer)?;
         store.begin_attempt(&peer.fingerprint(), NOW).str_err()?;
         sim.clock().advance(Duration::from_secs(10)).await;
-        let lock = machine.storage().lock_record().map_err(io_error)?;
-        lock.lock().map_err(io_error)?;
+        machine.storage().fail_writes(keys::peer_prefix());
         let runner = Runner::bare(&sim, Some(&beacon), &machine, Some(binding(LEFT_LABEL)?))?;
-        lock.unlock().map_err(io_error)?;
-        let trouble = runner.state().trouble;
+        machine.storage().allow_all();
+        let state = runner.state();
+        if state
+            .trouble
+            .as_ref()
+            .is_some_and(|trouble| trouble.to_string().contains("injected write failure"))
+        {
+            return Err(
+                "a peer-owned start-up prune fault was repeated on MachineState.trouble".to_owned(),
+            );
+        }
+        let trouble = state
+            .peers
+            .iter()
+            .find(|entry| entry.peer == peer.fingerprint())
+            .and_then(|entry| entry.trouble.as_ref());
         if !matches!(
             trouble,
-            Some(Refusal::Layer {
+            Some(Refusal::Momentary {
                 retry: Retry::Now,
                 ..
             })
         ) {
             return Err(format!(
-                "the start-up prune fault reads `{trouble:?}`, not a layer fault a retry may pass"
+                "the peer's start-up prune fault reads `{trouble:?}`, not a momentary store fault \
+                 a retry may pass"
             ));
         }
         Ok(())

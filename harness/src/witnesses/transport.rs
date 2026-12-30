@@ -80,7 +80,7 @@ pub(crate) fn idle_timeout_bounds() -> Result<(), String> {
             &sim,
             None,
             &machine,
-            machine.root.path().to_owned(),
+            machine.storage_handle(),
             crate::runner::Supplies::default(),
             None,
             None,

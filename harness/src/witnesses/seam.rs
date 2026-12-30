@@ -1,7 +1,7 @@
 //! The seam as a product runs it: one machine runner and one runner per paired peer.
 //!
 //! This is the one product-only case file: every case builds a machine as a product does and calls
-//! only what the published crate exposes. Its text must not name `mahbot_peers::internals` as code,
+//! only what the published crate exposes. Its text must not name the internal module as code,
 //! though the rig's fixtures are built on it.
 
 use std::future::Future as _;
@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mahbot_peers::peer::{
-    ActionAnswer, ActionId, Binding, Envelope, Label, MessageError, Opening, Operation, Outcome,
-    Pair, Peer, PersonName, Recovery, Refusal, Registration, Retry, RightName, RightsError, Step,
-    TunnelReason,
+    ActionAnswer, ActionId, Binding, Envelope, FileStorage, Label, MessageError, Opening,
+    Operation, Outcome, Pair, Peer, PersonName, RecordError, Recovery, Refusal, Registration,
+    Retry, RightName, RightsError, Step, TunnelReason,
 };
 #[cfg(unix)]
 use mahbot_peers::peer::{Confirmation, Person};
@@ -300,11 +300,9 @@ impl SeamPair {
             .records()
             .record_claim(&self.right.fingerprint(), &fact)
             .str_err()?;
-        let lock = self.hold_records()?;
         self.left_runner.run_peer(&self.right)?;
         self.right_runner.run_peer(&self.left)?;
         self.connected().await?;
-        drop(lock);
         let claim = self.claim().await?;
         let expected = Label::new(RIGHT_LABEL).str_err()?;
         if claim.fact().label() != &expected {
@@ -342,18 +340,6 @@ impl SeamPair {
             self.left.fingerprint(),
             &Label::new(RIGHT_LABEL).str_err()?,
         ))
-    }
-
-    fn hold_records(&self) -> Result<std::fs::File, String> {
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(mahbot_peers::peer::paths::record_lock(
-                self.left.root.path(),
-            ))
-            .map_err(io_error)?;
-        lock.try_lock().str_err()?;
-        Ok(lock)
     }
 
     fn grant_receiving(
@@ -795,20 +781,30 @@ pub(crate) fn a_sinkless_machine_refuses_at_use_and_still_sends() -> Result<(), 
 }
 
 /// A record this machine cannot read is that read's fault, not "no claim": the answer is the
-/// record's own refusal.
+/// record's own refusal naming its key and the deletion repair.
 pub(crate) fn a_claim_read_over_an_unreadable_record_is_the_reads_fault() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let machine = sim.machine().map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?;
         let runner = Runner::bare(&sim, None, &machine, Some(binding(LEFT_LABEL)?))?;
-        let path = mahbot_peers::peer::paths::record(machine.root.path(), &peer.fingerprint());
-        std::fs::create_dir(&path).map_err(io_error)?;
+        let key = machine
+            .storage()
+            .record_name(&peer.fingerprint())
+            .map_err(io_error)?;
+        machine
+            .storage()
+            .write_record(&peer.fingerprint(), b"not a peer record")
+            .map_err(io_error)?;
         match runner.machine.claim(&peer.fingerprint()) {
-            Err(Refusal::RecordUnusable { .. }) => Ok(()),
+            Err(Refusal::RecordUnusable { detail })
+                if detail.contains(&key) && detail.contains("deleting the record") =>
+            {
+                Ok(())
+            }
             other => Err(format!(
                 "a claim read over an unreadable record answered {other:?}, not the record's \
-                 unreadable refusal"
+                 unusable refusal naming `{key}`"
             )),
         }
     })
@@ -816,21 +812,39 @@ pub(crate) fn a_claim_read_over_an_unreadable_record_is_the_reads_fault() -> Res
 
 /// The fact is carried by a connection and not retried on a live one; the next connection carries
 /// it again.
-pub(crate) fn a_claim_a_held_record_kept_out_is_carried_by_the_next_connection()
--> Result<(), String> {
+pub(crate) fn a_claim_whose_write_failed_is_carried_by_the_next_connection() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::registered_unbound(Supplies::default()).await?;
         pair.ceremony().await?;
-        let lock = pair.hold_records()?;
+        let peer = pair.right.fingerprint();
+        let key = pair.left.storage().record_name(&peer).map_err(io_error)?;
+        let fact = pair
+            .right
+            .reopen_records()?
+            .reread(&pair.left.fingerprint())
+            .str_err()?
+            .and_then(|record| record.binding().map(|binding| binding.fact().encode()))
+            .ok_or("the right machine holds no binding for the left")?
+            .str_err()?;
+        let prefix = format!("{}/", key.split('/').next().unwrap_or_default());
+        pair.left.storage().fail_writes(&prefix);
+        match pair.left.records().record_claim(&peer, &fact) {
+            Err(RecordError::Store { key: named, .. }) if named == key => {}
+            other => {
+                return Err(format!(
+                    "a record write over a failing store answered {other:?}, not a store failure \
+                     naming `{key}`"
+                ));
+            }
+        }
         pair.left_runner.run_peer(&pair.right)?;
         pair.right_runner.run_peer(&pair.left)?;
         pair.connected().await?;
-        let peer = pair.right.fingerprint();
         pair.rounds().await;
         if pair.left_runner.machine.claim(&peer).str_err()?.is_some() {
-            return Err("a claim was written while another writer held the record".to_owned());
+            return Err("a claim was written while the record store failed".to_owned());
         }
-        drop(lock);
+        pair.left.storage().allow_all();
         pair.rounds().await;
         if pair.left_runner.machine.claim(&peer).str_err()?.is_some() {
             return Err("a claim appeared on a connection that had already exchanged".to_owned());
@@ -1506,7 +1520,10 @@ pub(crate) fn paths_name_a_backup() -> Result<(), String> {
     let machine = sim.machine().map_err(io_error)?;
     let peer = sim.machine().map_err(io_error)?;
     let root = machine.root.path();
-    let key = peer.fingerprint();
+    let key = machine
+        .storage()
+        .record_name(&peer.fingerprint())
+        .map_err(io_error)?;
     let named = |path: std::path::PathBuf, what: &str, expected: &str| -> Result<(), String> {
         let name = path
             .file_name()
@@ -1520,64 +1537,45 @@ pub(crate) fn paths_name_a_backup() -> Result<(), String> {
         }
         Ok(())
     };
-    let ending = |path: std::path::PathBuf, what: &str, suffix: &str| -> Result<(), String> {
-        if !path.starts_with(root) || !path.to_string_lossy().ends_with(suffix) {
+    let ending = |path: &std::path::Path,
+                  under: &std::path::Path,
+                  what: &str,
+                  suffix: &str|
+     -> Result<(), String> {
+        if !path.starts_with(under) || !path.to_string_lossy().ends_with(suffix) {
             return Err(format!(
-                "the {what} path is `{}`, not a `{suffix}` under the root",
-                path.display()
+                "the {what} path is `{}`, not a `{suffix}` under {}",
+                path.display(),
+                under.display()
             ));
         }
         Ok(())
     };
-    named(mahbot_peers::peer::paths::records(root), "records", "peers")?;
-    named(
-        mahbot_peers::peer::paths::messages(root),
-        "messages",
-        "messages",
-    )?;
-    named(
-        mahbot_peers::peer::paths::actions(root),
-        "actions",
-        "actions",
-    )?;
-    named(
-        mahbot_peers::peer::paths::identity(root),
-        "identity",
-        "identity.key",
-    )?;
-    named(
-        mahbot_peers::peer::paths::record_lock(root),
-        "record lock",
-        "lock",
-    )?;
-    ending(
-        mahbot_peers::peer::paths::record(root, &key),
-        "record",
-        ".record",
-    )?;
-    ending(
-        mahbot_peers::peer::paths::message_queue(root, &key),
-        "message queue",
-        ".messages",
-    )?;
-    ending(
-        mahbot_peers::peer::paths::message_lock(root, &key),
-        "message lock",
-        ".lock",
-    )?;
-    ending(
-        mahbot_peers::peer::paths::action_memory(root, &key),
-        "action memory",
-        ".actions",
-    )?;
-    ending(
-        mahbot_peers::peer::paths::action_lock(root, &key),
-        "action lock",
-        ".lock",
-    )?;
+    let records = FileStorage::records_dir(root);
+    named(records.clone(), "records directory", "records")?;
+    named(FileStorage::lock_file(root), "root lock", "lock")?;
+    let record = FileStorage::record_file(root, &key);
+    ending(&record, &records, "record", ".record")?;
+    if FileStorage::record_key(&record).as_deref() != Some(key.as_str()) {
+        return Err(format!(
+            "the record `{}` does not name back to its key `{key}`",
+            record.display()
+        ));
+    }
+    let identity = FileStorage::identity_file(root);
+    ending(&identity, &records, "identity record", ".record")?;
+    if FileStorage::record_key(&identity).as_deref() != Some("identity") {
+        return Err(format!(
+            "the identity record `{}` does not name back to the identity key",
+            identity.display()
+        ));
+    }
     let absent = root.join("absent-root");
-    let _ = mahbot_peers::peer::paths::records(&absent);
-    let _ = mahbot_peers::peer::paths::identity(&absent);
+    let _ = FileStorage::records_dir(&absent);
+    let _ = FileStorage::record_file(&absent, &key);
+    let _ = FileStorage::lock_file(&absent);
+    let _ = FileStorage::identity_file(&absent);
+    let _ = FileStorage::record_key(&FileStorage::record_file(&absent, &key));
     if absent.exists() {
         return Err("a path call created the root it named".to_owned());
     }
@@ -2106,10 +2104,9 @@ pub(crate) fn a_momentary_record_fault_reads_as_momentary() -> Result<(), String
         if !state.peers.is_empty() {
             return Err("a directory that cannot be listed still answered peers".to_owned());
         }
-        if state.trouble.is_some() {
+        if let Some(trouble) = &state.trouble {
             return Err(format!(
-                "a failed read was written into the cadence's slot as {:?}",
-                state.trouble
+                "the same directory failure was repeated in the machine's trouble as {trouble:?}"
             ));
         }
         match pair.left_runner.machine.peer(&pair.right.fingerprint()) {

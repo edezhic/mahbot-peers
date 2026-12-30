@@ -21,8 +21,7 @@ pub enum Refusal {
     NotPaired,
     TrustWithdrawn,
     Closed,
-    /// It could not be read, its bytes are not one this build reads, or its access lets another
-    /// account change it.
+    /// Its bytes are not a record this build reads; deleting what the trouble names clears it.
     RecordUnusable {
         detail: String,
     },
@@ -91,6 +90,15 @@ pub enum Refusal {
     },
     Failed {
         detail: String,
+    },
+    /// Two or more distinct failures reported together: each listed once in canonical order (its
+    /// rendered text, then its debug form breaking ties), `person_can_help` true when any
+    /// constituent can help, and `retry` the merge of theirs.
+    #[non_exhaustive]
+    Several {
+        failures: Vec<Refusal>,
+        retry: Retry,
+        can_help: bool,
     },
     /// Configuration, not a network state that can pass.
     Nowhere,
@@ -196,6 +204,57 @@ impl fmt::Display for Step {
 }
 
 impl Refusal {
+    /// The distinct failures this refusal carries: itself alone, or each constituent of a
+    /// combined trouble in canonical order.
+    #[must_use]
+    pub fn failures(&self) -> Vec<Self> {
+        match self {
+            Self::Several { failures, .. } => failures.clone(),
+            other => vec![other.clone()],
+        }
+    }
+
+    /// One refusal carrying `failures` together, each distinct failure once and in canonical order
+    /// (its rendered text, then its debug form breaking ties): `None` for no failures, the failure
+    /// itself for one, and the combined form for several. Exact-equal sightings collapse to one;
+    /// distinct failures that happen to read alike stay distinct, each in its own classification.
+    /// The combined `retry` is the conservative merge of its constituents and `person_can_help` is
+    /// true when any constituent can help.
+    #[must_use]
+    pub fn combine(failures: &[Self]) -> Option<Self> {
+        let mut flat: Vec<Self> = Vec::new();
+        for failure in failures {
+            match failure {
+                Self::Several { failures, .. } => flat.extend(failures.iter().cloned()),
+                other => flat.push(other.clone()),
+            }
+        }
+        Self::several(flat)
+    }
+
+    /// The canonical combination of failures in `failures`: exact-equal sightings collapse to one,
+    /// the rest are sorted by their rendered text with the debug form breaking ties, `None` for
+    /// none, the failure itself for one and the combined form for several.
+    pub(crate) fn several(mut failures: Vec<Self>) -> Option<Self> {
+        failures.sort_by_cached_key(canonical_order);
+        failures.dedup();
+        match failures.len() {
+            0 => None,
+            1 => failures.into_iter().next(),
+            _ => {
+                let retry = failures
+                    .iter()
+                    .fold(Retry::Now, |merged, failure| merged.merge(failure.retry()));
+                let can_help = failures.iter().any(Self::person_can_help);
+                Some(Self::Several {
+                    failures,
+                    retry,
+                    can_help,
+                })
+            }
+        }
+    }
+
     /// A right the pair does not hold is answered as the right step; a fact about this machine's
     /// product configuration — an unsupplied, unmapped or undeclared right, or the host's floor —
     /// as the floor step; a folder or product decision as its own; and every other refusal — a
@@ -237,6 +296,7 @@ impl Refusal {
             | Self::Layer { .. }
             | Self::Nowhere => true,
             Self::Tunnel { reason } => reason.person_can_help(),
+            Self::Several { can_help, .. } => *can_help,
             Self::NotAuthenticated
             | Self::NoPath { .. }
             | Self::BeaconUnreachable { .. }
@@ -260,7 +320,9 @@ impl Refusal {
     #[must_use]
     pub const fn retry(&self) -> Retry {
         match self {
-            Self::Momentary { retry, .. } | Self::Layer { retry, .. } => *retry,
+            Self::Momentary { retry, .. }
+            | Self::Layer { retry, .. }
+            | Self::Several { retry, .. } => *retry,
             Self::NotAuthenticated
             | Self::WrongKey { .. }
             | Self::NoPath { .. }
@@ -379,6 +441,7 @@ impl fmt::Display for Refusal {
             Self::Momentary { detail, .. } => write!(f, "a fault of the moment: {detail}"),
             Self::Layer { detail, .. } => write!(f, "a layer of this machine refused: {detail}"),
             Self::Failed { detail } => write!(f, "a fault no person's act changes: {detail}"),
+            Self::Several { failures, .. } => write_several(f, failures),
             Self::Nowhere => f.write_str(crate::peer::recovery::NOWHERE),
             Self::UnknownFolder => f.write_str("this machine exposes no folder by that name"),
             Self::Product => f.write_str("a product refused the request"),
@@ -387,6 +450,326 @@ impl fmt::Display for Refusal {
 }
 
 impl std::error::Error for Refusal {}
+
+fn write_several(f: &mut fmt::Formatter<'_>, failures: &[Refusal]) -> fmt::Result {
+    for (index, failure) in failures.iter().enumerate() {
+        if index > 0 {
+            f.write_str("; ")?;
+        }
+        write!(f, "{failure}")?;
+    }
+    Ok(())
+}
+
+/// A failure's full rendered text and debug spelling, the canonical order of a combined refusal and
+/// the way two sightings of one failure choose the same spelling whatever arrived first. Identity is
+/// [`FailureId`], attached where a failure is raised.
+fn canonical_order(refusal: &Refusal) -> (String, String) {
+    (refusal.to_string(), format!("{refusal:?}"))
+}
+
+/// Merge two sightings of one failure: the conservative retry and person-can-help answer, with a
+/// canonical representation chosen independently of which sighting arrived first.
+pub(crate) fn merge_sightings(left: &Refusal, right: &Refusal) -> Refusal {
+    if left == right {
+        return left.clone();
+    }
+    let retry = left.retry().merge(right.retry());
+    let can_help = left.person_can_help() || right.person_can_help();
+    let chosen = if canonical_order(left) <= canonical_order(right) {
+        left
+    } else {
+        right
+    };
+    reclassify(chosen, retry, can_help)
+}
+
+/// Give a sighting the merged conservative classification while keeping its own spelling.
+fn reclassify(refusal: &Refusal, retry: Retry, can_help: bool) -> Refusal {
+    if refusal.retry() == retry && refusal.person_can_help() == can_help {
+        return refusal.clone();
+    }
+    match refusal {
+        Refusal::Layer { detail, .. }
+        | Refusal::Momentary { detail, .. }
+        | Refusal::Failed { detail } => split(retry, can_help, detail),
+        other => split(retry, can_help, &other.to_string()),
+    }
+}
+
+/// A failure's source-level identity: what raised it and what it concerns. Two sightings with the
+/// same identity are one failure; a split refusal with no stronger source identity falls back to
+/// its kind and bare text.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum FailureId {
+    /// A storage failure, identified by the storage error's own source token.
+    Storage(String),
+    /// One record's own damage or size failure, identified by its record key.
+    Record(String),
+    /// A record key this build does not recognise.
+    UnknownRecord(String),
+    /// A failure about one peer, identified by the peer and its source role.
+    Peer(Fingerprint, &'static str),
+    /// A machine-scoped failure from a source that has no peer or record key.
+    Source(&'static str),
+    /// A split refusal that carries no stronger source identity than its own kind and text.
+    Detail { kind: &'static str, detail: String },
+}
+
+/// One failure on a trouble surface: its source identity and the refusal a person reads.
+#[derive(Clone, Debug)]
+pub(crate) struct Failure {
+    pub(crate) id: FailureId,
+    pub(crate) refusal: Refusal,
+}
+
+impl Failure {
+    pub(crate) fn unknown_record(key: String, refusal: Refusal) -> Self {
+        Self {
+            id: FailureId::UnknownRecord(key),
+            refusal,
+        }
+    }
+
+    pub(crate) fn peer(peer: Fingerprint, role: &'static str, refusal: Refusal) -> Self {
+        Self {
+            id: FailureId::Peer(peer, role),
+            refusal,
+        }
+    }
+}
+
+impl From<crate::peer::storage::StorageError> for Failure {
+    fn from(error: crate::peer::storage::StorageError) -> Self {
+        let id = FailureId::Storage(error.identity().to_owned());
+        let refusal = split(error.retry(), error.person_can_help(), &error);
+        Self { id, refusal }
+    }
+}
+
+impl From<crate::peer::storage::StorageFinding> for Failure {
+    fn from(finding: crate::peer::storage::StorageFinding) -> Self {
+        let id = FailureId::Storage(finding.identity().to_owned());
+        let refusal = split(finding.retry(), finding.person_can_help(), &finding);
+        Self { id, refusal }
+    }
+}
+
+impl From<crate::peer::store::Damage> for Failure {
+    fn from(damage: crate::peer::store::Damage) -> Self {
+        Self {
+            id: damage.id,
+            refusal: damage.refusal,
+        }
+    }
+}
+
+impl From<crate::peer::record::RecordError> for Failure {
+    fn from(error: crate::peer::record::RecordError) -> Self {
+        if let Some(source) = error.storage_source() {
+            return Self::from(source.clone());
+        }
+        let id = record_failure_id(&error);
+        Self {
+            id,
+            refusal: error.into(),
+        }
+    }
+}
+
+impl From<crate::peer::connect::RecordFault> for Failure {
+    fn from(fault: crate::peer::connect::RecordFault) -> Self {
+        use crate::peer::connect::RecordFault;
+        match fault {
+            RecordFault::Deferred(failure) => {
+                let id = connect_failure_id(&failure);
+                let refusal = from_connect(failure);
+                Self { id, refusal }
+            }
+            RecordFault::Unusable(error) => Self::from(error),
+        }
+    }
+}
+
+impl From<crate::peer::messages::MessageError> for Failure {
+    fn from(error: crate::peer::messages::MessageError) -> Self {
+        if let Some(source) = error.storage_source() {
+            return Self::from(source.clone());
+        }
+        let id = message_failure_id(&error);
+        Self {
+            id,
+            refusal: error.into(),
+        }
+    }
+}
+
+impl From<crate::peer::actions::ActionError> for Failure {
+    fn from(error: crate::peer::actions::ActionError) -> Self {
+        if let Some(source) = error.storage_source() {
+            return Self::from(source.clone());
+        }
+        let id = action_failure_id(&error);
+        Self {
+            id,
+            refusal: error.into(),
+        }
+    }
+}
+
+impl From<crate::peer::rights::RightsError> for Failure {
+    fn from(error: crate::peer::rights::RightsError) -> Self {
+        if let Some(source) = error.storage_source() {
+            return Self::from(source.clone());
+        }
+        let id = rights_failure_id(&error);
+        Self {
+            id,
+            refusal: error.into(),
+        }
+    }
+}
+
+pub(crate) fn record_failure_id(error: &crate::peer::record::RecordError) -> FailureId {
+    use crate::peer::record::RecordError;
+    match error {
+        RecordError::Store { source, .. } | RecordError::Listing { source } => {
+            FailureId::Storage(source.identity().to_owned())
+        }
+        RecordError::Malformed { key, .. } | RecordError::TooLarge { key, .. } => {
+            FailureId::Record(key.clone())
+        }
+        RecordError::Busy { peer } => FailureId::Peer(*peer, "record-busy"),
+        RecordError::AttemptInProgress { peer, .. } => {
+            FailureId::Peer(*peer, "attempt-in-progress")
+        }
+        RecordError::Closed { peer } => FailureId::Peer(*peer, "closed"),
+        RecordError::Claim { peer, .. } => FailureId::Peer(*peer, "claim-refused"),
+        RecordError::Binding { .. } => FailureId::Source("binding-refused"),
+        RecordError::TrustWithdrawn { peer } => FailureId::Peer(*peer, "trust-withdrawn"),
+        RecordError::Unpaired { peer, .. } => FailureId::Peer(*peer, "not-paired"),
+    }
+}
+
+fn rights_failure_id(error: &crate::peer::rights::RightsError) -> FailureId {
+    use crate::peer::rights::RightsError;
+    match error {
+        RightsError::Record(error) => record_failure_id(error),
+        RightsError::Paced(refusal) | RightsError::Refused(refusal) => refusal_failure_id(refusal),
+        RightsError::NotWithdrawn { peer } => FailureId::Peer(*peer, "not-withdrawn"),
+        RightsError::NoSuchRight { .. } => FailureId::Source("no-such-right"),
+        RightsError::UnknownRight { .. } => FailureId::Source("unknown-right"),
+        RightsError::NotSupplied { .. } => FailureId::Source("right-not-supplied"),
+        RightsError::TermTooLong { .. } => FailureId::Source("term-too-long"),
+    }
+}
+
+pub(crate) fn message_failure_id(error: &crate::peer::messages::MessageError) -> FailureId {
+    use crate::peer::messages::MessageError;
+    match error {
+        MessageError::Store { source, .. } => FailureId::Storage(source.identity().to_owned()),
+        MessageError::Malformed { key, .. } => FailureId::Record(key.clone()),
+        MessageError::Record(error) => record_failure_id(error),
+        MessageError::Rights(error) => rights_failure_id(error),
+        MessageError::Refused(refusal) => refusal_failure_id(refusal),
+        MessageError::Full { peer, .. } => FailureId::Peer(*peer, "queue-full"),
+        MessageError::Delivery { peer } => FailureId::Peer(*peer, "delivery-panicked"),
+        MessageError::Body { .. } => FailureId::Source("message-body-refused"),
+        MessageError::Frame { .. } => FailureId::Source("message-frame-refused"),
+        MessageError::Id { .. } => FailureId::Source("message-id-refused"),
+        MessageError::DuplicateId { .. } => FailureId::Source("message-duplicate-id"),
+        MessageError::Extra { .. } => FailureId::Source("message-extra-refused"),
+        MessageError::Attachment { .. } => FailureId::Source("message-attachment-refused"),
+        MessageError::Document { .. } => FailureId::Source("message-document-refused"),
+    }
+}
+
+pub(crate) fn action_failure_id(error: &crate::peer::actions::ActionError) -> FailureId {
+    use crate::peer::actions::ActionError;
+    match error {
+        ActionError::Store { source, .. } => FailureId::Storage(source.identity().to_owned()),
+        ActionError::Malformed { key, .. } => FailureId::Record(key.clone()),
+        ActionError::Record(error) => record_failure_id(error),
+        ActionError::Rights(error) => rights_failure_id(error),
+        ActionError::Refused(refusal) => refusal_failure_id(refusal),
+        ActionError::Body { .. } => FailureId::Source("action-body-refused"),
+        ActionError::NotSent { peer } => FailureId::Peer(*peer, "action-not-sent"),
+        ActionError::Unprepared { peer } => FailureId::Peer(*peer, "action-unprepared"),
+        ActionError::Untraced { peer, .. } => FailureId::Peer(*peer, "action-untraced"),
+        ActionError::Execution { peer } => FailureId::Peer(*peer, "action-execution-panicked"),
+        ActionError::Frame { .. } => FailureId::Source("action-frame-refused"),
+    }
+}
+
+fn connect_failure_id(failure: &crate::peer::recovery::ConnectFailure) -> FailureId {
+    use crate::peer::recovery::ConnectFailure as C;
+    use crate::peer::recovery::NotTrustedCause;
+    match failure {
+        C::BeaconUnreachable { peer, .. } => FailureId::Peer(*peer, "beacon-unreachable"),
+        C::BeaconFull { peer, .. } => FailureId::Peer(*peer, "beacon-full"),
+        C::NoDirectPath { peer, .. } => FailureId::Peer(*peer, "no-direct-path"),
+        C::WrongPeer { peer, .. } => FailureId::Peer(*peer, "wrong-peer"),
+        C::NotTrusted { peer, cause } => FailureId::Peer(
+            *peer,
+            match cause {
+                NotTrustedCause::NoRecord => "not-paired",
+                NotTrustedCause::Closed => "closed",
+                NotTrustedCause::Withdrawn => "trust-withdrawn",
+                NotTrustedCause::Unreadable { .. } => "record-unreadable",
+            },
+        ),
+        C::Deferred { id, .. } | C::RecordUnreadable { id, .. } => id.as_ref().clone(),
+        C::Ended { peer, .. } => FailureId::Peer(*peer, "connection-ended"),
+        C::TunnelEnded { peer, .. } => FailureId::Peer(*peer, "tunnel-ended"),
+        C::TunnelRefused { peer, .. } => FailureId::Peer(*peer, "tunnel-refused"),
+        C::Carried => FailureId::Source("tunnel-carried"),
+        C::Nowhere { peer } => FailureId::Peer(*peer, "nowhere"),
+    }
+}
+
+/// A structured refusal raised directly has its variant as its source identity; split failures are
+/// always built from an error that names its own identity.
+fn refusal_failure_id(refusal: &Refusal) -> FailureId {
+    use Refusal as R;
+    match refusal {
+        R::NotAuthenticated => FailureId::Source("not-authenticated"),
+        R::NotPaired => FailureId::Source("not-paired"),
+        R::TrustWithdrawn => FailureId::Source("trust-withdrawn"),
+        R::Closed => FailureId::Source("closed"),
+        R::RecordUnusable { .. } => FailureId::Source("record-unusable"),
+        R::RightWithdrawn { .. } => FailureId::Source("right-withdrawn"),
+        R::RightEnded { .. } => FailureId::Source("right-ended"),
+        R::NoRight { .. } => FailureId::Source("no-right"),
+        R::UnknownRight { .. } => FailureId::Source("unknown-right"),
+        R::Floor { .. } => FailureId::Source("floor"),
+        R::NotSupplied { .. } => FailureId::Source("not-supplied"),
+        R::Unmapped { .. } => FailureId::Source("unmapped"),
+        R::FloorBroken => FailureId::Source("floor-broken"),
+        R::WrongKey { .. } => FailureId::Source("wrong-key"),
+        R::NoPath { .. } => FailureId::Source("no-path"),
+        R::BeaconUnreachable { .. } => FailureId::Source("beacon-unreachable"),
+        R::BeaconFull { .. } => FailureId::Source("beacon-full"),
+        R::Lost { .. } => FailureId::Source("connection-lost"),
+        R::TunnelLost { .. } => FailureId::Source("tunnel-lost"),
+        R::Tunnel { .. } => FailureId::Source("tunnel"),
+        R::Momentary { detail, .. } => FailureId::Detail {
+            kind: "momentary",
+            detail: detail.clone(),
+        },
+        R::Layer { detail, .. } => FailureId::Detail {
+            kind: "layer",
+            detail: detail.clone(),
+        },
+        R::Failed { detail } => FailureId::Detail {
+            kind: "failed",
+            detail: detail.clone(),
+        },
+        R::Several { .. } => FailureId::Source("several"),
+        R::Nowhere => FailureId::Source("nowhere"),
+        R::UnknownFolder => FailureId::Source("unknown-folder"),
+        R::Product => FailureId::Source("product"),
+    }
+}
 
 fn unreadable_record(detail: String, retry: Retry) -> Refusal {
     if retry == Retry::Never {
@@ -420,11 +803,14 @@ pub(crate) fn from_connect(failure: crate::peer::recovery::ConnectFailure) -> Re
             answered: vec![(address, presented)],
         },
         ConnectFailure::NotTrusted { cause, .. } => from_not_trusted(cause),
-        ConnectFailure::Deferred { detail, .. } => Refusal::Momentary {
+        ConnectFailure::Deferred { detail, retry, .. } => split(retry, false, &detail),
+        ConnectFailure::RecordUnreadable {
             detail,
-            retry: Retry::Now,
-        },
-        ConnectFailure::RecordUnreadable { detail, retry, .. } => unreadable_record(detail, retry),
+            retry,
+            person_can_help,
+            kind,
+            ..
+        } => record_trouble_refusal(kind, &detail, retry, person_can_help),
         ConnectFailure::Ended { address, cause, .. } => Refusal::Lost { address, cause },
         ConnectFailure::TunnelEnded { cause, .. } => Refusal::TunnelLost { cause },
         ConnectFailure::TunnelRefused { reason, .. } => Refusal::Tunnel { reason },
@@ -575,17 +961,32 @@ impl From<crate::peer::record::RecordError> for Refusal {
 /// A record fault becomes the refusal its classification names.
 impl From<&crate::peer::record::RecordTrouble> for Refusal {
     fn from(trouble: &crate::peer::record::RecordTrouble) -> Self {
-        use crate::peer::record::RecordTroubleKind;
-        match trouble.kind {
-            RecordTroubleKind::TrustWithdrawn => Self::TrustWithdrawn,
-            RecordTroubleKind::NotPaired => Self::NotPaired,
-            RecordTroubleKind::Unusable => Self::RecordUnusable {
-                detail: trouble.detail.clone(),
-            },
-            RecordTroubleKind::Other => {
-                split(trouble.retry, trouble.person_can_help, &trouble.detail)
-            }
-        }
+        record_trouble_refusal(
+            trouble.kind,
+            &trouble.detail,
+            trouble.retry,
+            trouble.person_can_help,
+        )
+    }
+}
+
+/// One record fault's refusal, whether it arrives as a `RecordError`, a `ConnectFailure` or a
+/// `RecordTrouble`: its kind names a trust or not-paired fact or an unusable record, and any other
+/// record fault takes the layer's split from its retry and person-can-help answers.
+fn record_trouble_refusal(
+    kind: crate::peer::record::RecordTroubleKind,
+    detail: &str,
+    retry: Retry,
+    person_can_help: bool,
+) -> Refusal {
+    use crate::peer::record::RecordTroubleKind;
+    match kind {
+        RecordTroubleKind::TrustWithdrawn => Refusal::TrustWithdrawn,
+        RecordTroubleKind::NotPaired => Refusal::NotPaired,
+        RecordTroubleKind::Unusable => Refusal::RecordUnusable {
+            detail: detail.to_owned(),
+        },
+        RecordTroubleKind::Other => split(retry, person_can_help, &detail),
     }
 }
 

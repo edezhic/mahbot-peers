@@ -81,27 +81,34 @@ pub mod identity {
 pub mod keyfile {
     pub use crate::identity::keyfile::*;
 
+    /// The identity record's key in a storage; the rig names it to copy a key between roots.
+    pub const IDENTITY_KEY: &str = crate::peer::keys::IDENTITY;
+
+    /// The beacon's own identity key file name under its root.
+    pub const FILE_NAME: &str = crate::identity::keyfile::FILE_NAME;
+
     /// The crate's own create; a product reaches the same key through its machine.
     pub fn load_or_create(
-        root: &std::path::Path,
+        storage: &dyn crate::peer::Storage,
     ) -> Result<crate::identity::Identity, crate::identity::keyfile::KeyFileError> {
-        crate::identity::keyfile::load_or_create(root)
+        crate::identity::keyfile::load_or_create(storage)
     }
 
-    /// The same load-or-create, with the leftover temporaries the sweep could not remove.
-    pub fn load_or_create_reporting(
+    /// Read an identity container; `Err` names the way its bytes are not one.
+    pub fn decode(
+        bytes: &[u8],
+    ) -> Result<crate::identity::Identity, crate::identity::keyfile::Malformed> {
+        crate::identity::keyfile::decode_owned(bytes)
+    }
+
+    /// The beacon's own key file under `root`: read when present, minted once when absent, and
+    /// published by one rename, so an interrupted write leaves no damaged key behind. Refuses a
+    /// root that is missing or not private to this account. Returns the sweep failures of
+    /// leftover key temporaries for the caller to print.
+    pub fn file_load_or_create(
         root: &std::path::Path,
-    ) -> Result<(crate::identity::Identity, Vec<String>), crate::identity::keyfile::KeyFileError>
-    {
-        crate::identity::keyfile::load_or_create_with_sweep(root).map(|(identity, failures)| {
-            (
-                identity,
-                failures
-                    .into_iter()
-                    .map(|failure| failure.to_string())
-                    .collect(),
-            )
-        })
+    ) -> Result<(crate::identity::Identity, Vec<String>), String> {
+        crate::identity::keyfile::file_load_or_create(root)
     }
 }
 /// The transport's builder takes an identity and a policy a product cannot name.
@@ -146,7 +153,7 @@ pub mod peer {
     }
     pub use crate::peer::access::FACT_VERSION;
     pub use crate::peer::actions::{
-        ACTION_BUDGET, ACTION_MEMORY_RETENTION, ACTION_WINDOW, EXECUTION_BUDGET, MAX_ACTIONS_BYTES,
+        ACTION_BUDGET, ACTION_MEMORY_RETENTION, ACTION_WINDOW, EXECUTION_BUDGET,
         MAX_ACTIONS_PER_WINDOW, MAX_EXECUTED, MAX_UNKNOWN, Remembered,
     };
     pub use crate::peer::binding::{MAX_EXCHANGE_BYTES, PROTOCOL_VERSION};
@@ -156,14 +163,21 @@ pub mod peer {
         handshake_rate,
     };
     pub use crate::peer::inbox::{Inbox, InboxError};
-    pub use crate::peer::messages::{
-        Answer, MAX_MESSAGES_BYTES, MAX_OFFERS_PER_WINDOW, MESSAGE_WINDOW, Message,
-    };
+    pub use crate::peer::messages::{Answer, MAX_OFFERS_PER_WINDOW, MESSAGE_WINDOW, Message};
     pub use crate::peer::presence::{
         MAX_PUSH_SENDERS, MAX_STRANGER_HELD, PUSH_FLOOR, Presence, READ_BURST, SENDER_PUSH_BURST,
         STRANGER_PUSH_BURST,
     };
     pub use crate::peer::record::{MAX_DURATION, MAX_RECORD_BYTES, RecordStore};
+    pub use crate::peer::storage::{
+        FileStorage, FileStorageError, MAX_RECORD_VALUE_BYTES, Storage, StorageError,
+        StorageFinding,
+    };
+    /// The record-key spellings and the ordered base64 encoding, for a rig that plants or
+    /// inspects records through the storage interface.
+    pub mod keys {
+        pub use crate::peer::keys::*;
+    }
     pub use crate::peer::recovery::{
         ConnectFailure, NotTrustedCause, RECOVERY_DIALS, RECOVERY_FIRST_GAP, RECOVERY_RECHECK,
         Recovery, StopCause,
@@ -174,11 +188,25 @@ pub mod peer {
     pub use crate::peer::rights::decision::{Decision, Question, Speaker};
     pub use crate::peer::*;
 
-    /// `.record` files whose name is not a peer id, as the store's listing reports them.
-    pub fn record_malformed(
-        store: &RecordStore,
-    ) -> Result<Vec<crate::peer::record::RecordError>, crate::peer::record::RecordError> {
-        store.listing().map(|listing| listing.malformed)
+    /// Record-value encodings for the rig planting or inspecting records directly.
+    pub mod codec {
+        #[must_use]
+        pub fn message_meta(next_count: u64, last_count: u64) -> Vec<u8> {
+            crate::peer::messages::store::codec_meta(next_count, last_count)
+        }
+
+        /// A taken bucket's value for `(identifier, moment)` entries.
+        #[must_use]
+        pub fn message_taken(entries: &[([u8; 16], u64)]) -> Vec<u8> {
+            crate::peer::messages::store::codec_taken(entries)
+        }
+
+        /// An action bucket's value (`unknown` chooses the unknown family) for
+        /// `(identifier, moment)` entries.
+        #[must_use]
+        pub fn action_bucket(unknown: bool, entries: &[([u8; 16], u64)]) -> Vec<u8> {
+            crate::peer::actions::store::codec_bucket(unknown, entries)
+        }
     }
 
     /// The machine runner starts presence from its run future; a case starts it directly.
@@ -330,7 +358,6 @@ pub mod peer {
     }
 
     pub mod actions {
-        use std::path::Path;
         use std::sync::Arc;
 
         use quinn::Runtime;
@@ -339,6 +366,7 @@ pub mod peer {
         use crate::peer::moment::Moment;
         use crate::peer::record::{RecordStore, Timestamp};
         use crate::peer::rights::Floor;
+        use crate::peer::storage::Storage;
 
         pub const ANSWER_BYTES: usize = crate::peer::actions::ACTION_ANSWER_BYTES;
 
@@ -348,7 +376,7 @@ pub mod peer {
         }
 
         pub fn open(
-            root: &Path,
+            storage: Arc<dyn Storage>,
             records: RecordStore,
             floor: Arc<dyn Floor>,
             moment: Arc<dyn Moment>,
@@ -356,8 +384,8 @@ pub mod peer {
             runtime: Arc<dyn Runtime>,
             config: crate::peer::rights::RightsConfig,
         ) -> Result<Actions, ActionError> {
-            Actions::open(
-                root,
+            Ok(Actions::open(
+                storage,
                 records,
                 floor,
                 moment,
@@ -365,7 +393,7 @@ pub mod peer {
                 runtime,
                 Arc::new(crate::peer::budget::Budget::new()),
                 config,
-            )
+            ))
         }
 
         pub async fn request(
@@ -480,13 +508,14 @@ pub mod peer {
         use crate::peer::moment::Moment;
         use crate::peer::record::RecordStore;
         use crate::peer::rights::Floor;
+        use crate::peer::storage::Storage;
 
         #[expect(
             clippy::too_many_arguments,
             reason = "the rig's open passes one supply per product surface, as the machine does"
         )]
         pub fn open(
-            root: &Path,
+            storage: Arc<dyn Storage>,
             records: RecordStore,
             floor: Arc<dyn Floor>,
             moment: Arc<dyn Moment>,
@@ -495,8 +524,8 @@ pub mod peer {
             runtime: Arc<dyn Runtime>,
             config: crate::peer::rights::RightsConfig,
         ) -> Result<Messages, MessageError> {
-            Messages::open(
-                root,
+            Ok(Messages::open(
+                storage,
                 records,
                 floor,
                 moment,
@@ -505,7 +534,7 @@ pub mod peer {
                 runtime,
                 Arc::new(crate::peer::budget::Budget::new()),
                 config,
-            )
+            ))
         }
 
         pub fn send(
@@ -516,27 +545,25 @@ pub mod peer {
             messages.send(peer, draft)
         }
 
-        pub fn compact(
-            messages: &Messages,
-            peer: &crate::identity::Fingerprint,
-        ) -> Result<(), MessageError> {
-            messages.compact(peer)
-        }
-
-        pub fn set_limits(
-            messages: &Messages,
-            live_ceiling: u64,
-            file_ceiling: u64,
-            tombstone_records: u64,
-        ) {
-            messages.set_limits(live_ceiling, file_ceiling, tombstone_records);
-        }
-
         pub fn taken(
             messages: &Messages,
             peer: &crate::identity::Fingerprint,
         ) -> Result<Vec<crate::peer::messages::EnvelopeId>, MessageError> {
             messages.taken(peer)
+        }
+        pub fn record_taken(
+            messages: &Messages,
+            peer: &crate::identity::Fingerprint,
+            id: [u8; 16],
+            count: u64,
+            now: crate::peer::record::Timestamp,
+        ) -> Result<bool, MessageError> {
+            messages.record_taken(
+                peer,
+                crate::peer::messages::EnvelopeId::from_bytes(id),
+                count,
+                now,
+            )
         }
 
         pub fn head(

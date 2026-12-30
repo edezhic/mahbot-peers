@@ -368,7 +368,7 @@ impl Supplies {
     }
 }
 
-/// Cheap to clone: the record is a handle, built from one storage root.
+/// Cheap to clone: the record is a handle, built from one storage.
 #[derive(Clone)]
 pub struct Rights {
     records: RecordStore,
@@ -486,8 +486,8 @@ impl Rights {
     }
 
     /// The peer's record, asked of the machine's one paced read: a failed read is folded into the
-    /// pair's recovery episode, so the file is not read again until the policy's wait is over, and
-    /// a read inside that wait answers the fault on file without touching the file.
+    /// pair's recovery episode, so the record is not read again until the policy's wait is over,
+    /// and a read inside that wait answers the fault already filed without touching the storage.
     pub(crate) fn reread(&self, peer: &Fingerprint) -> Result<Option<PeerRecord>, RightsError> {
         let Some(connections) = self.connections.get() else {
             return Ok(self.records.reread(peer)?);
@@ -1178,7 +1178,7 @@ impl Rights {
         Ok(())
     }
 
-    /// The sweep walks the records directory, not this handle's loaded copy; one peer it cannot
+    /// The sweep walks the peer records in storage, not this handle's loaded copy; one peer it cannot
     /// read does not stop it for the rest.
     pub(crate) fn end_expired(&self, now: Timestamp) -> Result<usize, RightsError> {
         let acts = self.acts();
@@ -1193,7 +1193,7 @@ impl Rights {
             let record = match self.reread(&peer) {
                 Ok(Some(record)) => record,
                 Ok(None) => continue,
-                Err(error) if error.is_file_fault() || matches!(error, RightsError::Paced(_)) => {
+                Err(error) if error.is_damage() || matches!(error, RightsError::Paced(_)) => {
                     continue;
                 }
                 Err(error) => {
@@ -1215,7 +1215,7 @@ impl Rights {
                         endings.push((pair, right.name().clone()));
                     }
                     Ok(false) => {}
-                    Err(error) if error.is_file_fault() => {}
+                    Err(error) if error.is_damage() => {}
                     Err(error) => {
                         if first_error.is_none() {
                             first_error = Some(error);
@@ -1423,11 +1423,11 @@ pub enum RightsError {
 }
 
 impl RightsError {
-    /// A fault of one record file (damage) is isolated to that file and reported by the
-    /// machine's damage scan, not treated as a fault of this sweep.
-    fn is_file_fault(&self) -> bool {
+    /// A damaged record is isolated and reported by the machine's damage scan, not treated as a
+    /// fault of this sweep.
+    fn is_damage(&self) -> bool {
         match self {
-            Self::Record(error) => error.is_file_fault(),
+            Self::Record(error) => error.is_damage(),
             _ => false,
         }
     }
@@ -1444,6 +1444,14 @@ impl RightsError {
             | Self::UnknownRight { .. }
             | Self::NotSupplied { .. }
             | Self::TermTooLong { .. } => Retry::Never,
+        }
+    }
+
+    /// The storage failure behind this failure, when a storage operation raised it.
+    pub(crate) fn storage_source(&self) -> Option<&crate::peer::storage::StorageError> {
+        match self {
+            Self::Record(error) => error.storage_source(),
+            _ => None,
         }
     }
 

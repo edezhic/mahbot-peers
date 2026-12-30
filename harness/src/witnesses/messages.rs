@@ -1,13 +1,14 @@
 //! Message-layer cases: the queue, its format, the offer, the receiver's answers and the rights
 //! around them.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mahbot_peers::identity::Fingerprint;
-use mahbot_peers::internals::peer::MAX_MESSAGES_BYTES;
 use mahbot_peers::internals::peer::messages;
 use mahbot_peers::internals::peer::refusal_step;
 use mahbot_peers::internals::peer::{
@@ -15,10 +16,11 @@ use mahbot_peers::internals::peer::{
     MAX_ATTACHMENT_METADATA_BYTES, MAX_BODY_BYTES, MAX_DOCUMENT_BYTES, MAX_EXCHANGE_BYTES,
     MAX_IN_FLIGHT_BYTES, MAX_OFFERS_PER_WINDOW, MAX_QUEUE, MESSAGE_WINDOW, Message, MessageError,
     MessageIdError, MessageMalformed, NoFloor, Operation, Pair, Question, QueueState,
-    RECOVERY_DIALS, Refusal, RightName, Speaker, Timestamp,
+    RECOVERY_DIALS, Refusal, RightName, Speaker, Timestamp, codec, keys,
 };
 use mahbot_peers::peer::{
-    Folder, FolderName, MAX_FILE_BYTES, MAX_TAKEN, MIN_THROTTLE_WAIT, MessageDraft, TAKEN_RETENTION,
+    FileStorage, Folder, FolderName, MAX_FILE_BYTES, MAX_RECORD_VALUE_BYTES, MAX_TAKEN,
+    MIN_THROTTLE_WAIT, MessageDraft, Retry, TAKEN_RETENTION,
 };
 use quinn::Connection;
 
@@ -83,8 +85,6 @@ const LONG: Duration = Duration::from_secs(120);
 
 const MESSAGE_MAGIC: &[u8] = b"mahbot-peer-message";
 
-const QUEUE_MAGIC: &[u8] = b"mahbot-peer-messages";
-
 fn id_bytes(n: u64) -> [u8; 16] {
     *EnvelopeId::parse_uuid(&uuid_text(n))
         .expect("the rig's UUID text is valid")
@@ -118,8 +118,108 @@ fn queued_document(id: &[u8; 16], content: &str) -> Vec<u8> {
     document_with_id(id, content).into_bytes()
 }
 
-fn queued_record_valid(id: &[u8; 16], count: u64, at: Timestamp, content: &str) -> Vec<u8> {
-    queued_record(id, count, at, &queued_document(id, content))
+fn numbered_id(index: u64) -> [u8; 16] {
+    let mut id = [0u8; 16];
+    id[..8].copy_from_slice(&index.to_be_bytes());
+    id
+}
+
+fn queue_key(peer: &Fingerprint, count: u64, at: Timestamp, id: &[u8; 16]) -> String {
+    keys::message_queue(peer, count, at.unix_seconds(), at.unix_seconds(), id)
+}
+
+fn queue_keys_of(machine: &Machine, peer: &Fingerprint) -> Result<Vec<String>, String> {
+    let mut listed = machine
+        .storage()
+        .list_keys(&keys::message_queue_prefix(peer))
+        .map_err(io_error)?;
+    listed.sort();
+    Ok(listed)
+}
+
+fn queue_snapshot(machine: &Machine, peer: &Fingerprint) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut snapshot = Vec::new();
+    for key in queue_keys_of(machine, peer)? {
+        let value = machine
+            .storage()
+            .read_key(&key)
+            .map_err(io_error)?
+            .ok_or_else(|| format!("the queue record `{key}` disappeared"))?;
+        snapshot.push((key, value));
+    }
+    Ok(snapshot)
+}
+
+fn queue_values(machine: &Machine, peer: &Fingerprint) -> Result<Vec<Vec<u8>>, String> {
+    Ok(queue_snapshot(machine, peer)?
+        .into_iter()
+        .map(|(_, value)| value)
+        .collect())
+}
+
+fn last_queue_value(machine: &Machine, peer: &Fingerprint) -> Result<Vec<u8>, String> {
+    queue_values(machine, peer)?
+        .pop()
+        .ok_or_else(|| "the queue holds no records".to_owned())
+}
+
+fn plant_queue_record(
+    machine: &Machine,
+    peer: &Fingerprint,
+    id: &[u8; 16],
+    count: u64,
+    at: Timestamp,
+    value: &[u8],
+) -> Result<(), String> {
+    let key = queue_key(peer, count, at, id);
+    machine.storage().write_key(&key, value).map_err(io_error)
+}
+
+fn plant_queue_document(
+    machine: &Machine,
+    peer: &Fingerprint,
+    id: &[u8; 16],
+    count: u64,
+    at: Timestamp,
+    content: &str,
+) -> Result<(), String> {
+    plant_queue_record(machine, peer, id, count, at, &queued_document(id, content))
+}
+
+fn restore_snapshot(machine: &Machine, snapshot: &[(String, Vec<u8>)]) -> Result<(), String> {
+    for (key, value) in snapshot {
+        machine.storage().write_key(key, value).map_err(io_error)?;
+    }
+    Ok(())
+}
+
+fn id_in_bucket(bucket: u8, n: u64) -> [u8; 16] {
+    let mut id = [0u8; 16];
+    id[0] = bucket & 0x3f;
+    id[8..16].copy_from_slice(&n.to_be_bytes());
+    id
+}
+
+fn plant_taken_entries(
+    machine: &Machine,
+    peer: &Fingerprint,
+    entries: &[([u8; 16], u64)],
+) -> Result<(), String> {
+    let mut buckets: BTreeMap<u8, Vec<([u8; 16], u64)>> = BTreeMap::new();
+    for &(id, at) in entries {
+        buckets.entry(keys::bucket(&id)).or_default().push((id, at));
+    }
+    for (bucket, mut list) in buckets {
+        list.sort_by_key(|&(id, at)| (at, id));
+        machine
+            .storage()
+            .write_key(
+                &keys::message_taken(peer, bucket),
+                &codec::message_taken(&list),
+            )
+            .map_err(io_error)?;
+    }
+    Ok(())
 }
 
 const PLAN_MAGIC: &[u8] = b"mahbot-peer-attachment-plan";
@@ -312,57 +412,29 @@ fn manual_attachment(
     .str_err()
 }
 
-fn queue_head(next: u64, last: u64, records: u64) -> Vec<u8> {
-    let mut bytes = QUEUE_MAGIC.to_vec();
-    bytes.push(1);
-    bytes.extend_from_slice(&1u64.to_be_bytes());
-    bytes.extend_from_slice(&next.to_be_bytes());
-    bytes.extend_from_slice(&last.to_be_bytes());
-    bytes.extend_from_slice(&records.to_be_bytes());
-    bytes
+#[cfg(unix)]
+fn queue_inodes(
+    machine: &Machine,
+    snapshot: &[(String, Vec<u8>)],
+) -> Result<Vec<(String, u64)>, String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut inodes = Vec::with_capacity(snapshot.len());
+    for (key, _) in snapshot {
+        let path = machine.root.key_path(key).map_err(io_error)?;
+        let inode = std::fs::metadata(&path).map_err(io_error)?.ino();
+        inodes.push((key.clone(), inode));
+    }
+    Ok(inodes)
 }
 
-const QUEUE_RECORDS_AT: usize = QUEUE_MAGIC.len() + 1 + 3 * 8;
-
-fn queue_records(bytes: &[u8]) -> u64 {
-    u64::from_be_bytes(
-        bytes[QUEUE_RECORDS_AT..QUEUE_RECORDS_AT + 8]
-            .try_into()
-            .expect("a record count is eight bytes"),
-    )
-}
-
-fn set_queue_records(bytes: &mut [u8], records: u64) {
-    bytes[QUEUE_RECORDS_AT..QUEUE_RECORDS_AT + 8].copy_from_slice(&records.to_be_bytes());
-}
-
-fn queue_record(tag: u8, body: &[u8]) -> Vec<u8> {
-    let mut bytes = vec![tag];
-    bytes.extend_from_slice(
-        &u32::try_from(body.len())
-            .expect("a record this case writes fits a u32")
-            .to_be_bytes(),
-    );
-    bytes.extend_from_slice(body);
-    bytes
-}
-
-fn queued_record(id: &[u8; 16], count: u64, at: Timestamp, body: &[u8]) -> Vec<u8> {
-    let mut queued = Vec::with_capacity(40 + body.len());
-    queued.extend_from_slice(id);
-    queued.extend_from_slice(&count.to_be_bytes());
-    queued.extend_from_slice(&at.unix_seconds().to_be_bytes());
-    queued.extend_from_slice(&at.unix_seconds().to_be_bytes());
-    queued.extend_from_slice(body);
-    queue_record(0x01, &queued)
-}
-
-fn taken_record(id: &[u8; 16], count: u64, at: Timestamp) -> Vec<u8> {
-    let mut body = Vec::with_capacity(32);
-    body.extend_from_slice(id);
-    body.extend_from_slice(&count.to_be_bytes());
-    body.extend_from_slice(&at.unix_seconds().to_be_bytes());
-    queue_record(0x02, &body)
+fn memory_messaging_pair() -> Result<(Sim, Machine, Machine, Messaging), String> {
+    let sim = Sim::new().map_err(io_error)?;
+    let main = sim.memory_machine().map_err(io_error)?;
+    let laptop = sim.memory_machine().map_err(io_error)?;
+    pair_both(&main, &laptop)?;
+    let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+    Ok((sim, main, laptop, messaging))
 }
 
 fn rewrite(
@@ -440,23 +512,36 @@ pub(crate) fn a_message_is_queued_and_stored_as_written() -> Result<(), String> 
                 "the queue holds {pending:?}, not the two envelopes in order"
             ));
         }
-        let stored = laptop.storage().read_message(&peer).map_err(io_error)?;
+        let stored = queue_snapshot(&laptop, &peer)?;
+        if stored.len() != 2 {
+            return Err(format!(
+                "the queue holds {} records for two messages, not one record per message",
+                stored.len()
+            ));
+        }
         for n in [1, 2] {
             let expected = document_text(n, body);
-            if !holds_bytes(&stored, expected.as_bytes()) {
+            let key = queue_key(&peer, n, NOW, &id_bytes(n));
+            if stored[usize::try_from(n - 1).expect("n is one or two")]
+                != (key.clone(), expected.as_bytes().to_vec())
+            {
                 return Err(format!(
-                    "the queue file does not hold the exact document {expected}: the JSON shape \
-                     changed or was rendered"
+                    "the queue does not hold the exact document {expected} in its own record \
+                     under {key}: the JSON shape changed or was rendered"
                 ));
             }
         }
-        if !holds_bytes(&stored, "caf\u{e9}".as_bytes()) {
-            return Err("the queue file does not hold the content as UTF-8 text".to_owned());
+        let stored_bytes: Vec<u8> = stored
+            .iter()
+            .flat_map(|(_, value)| value.iter().copied())
+            .collect();
+        if !holds_bytes(&stored_bytes, "caf\u{e9}".as_bytes()) {
+            return Err("the queue record does not hold the content as UTF-8 text".to_owned());
         }
-        if holds_bytes(&stored, b"\\u00e9") {
-            return Err("the queue file escaped the content's UTF-8 text".to_owned());
+        if holds_bytes(&stored_bytes, b"\\u00e9") {
+            return Err("the queue record escaped the content's UTF-8 text".to_owned());
         }
-        if holds_bytes(&stored, b"\"attachments\"") {
+        if holds_bytes(&stored_bytes, b"\"attachments\"") {
             return Err("a message with no attachments carries an attachments key".to_owned());
         }
 
@@ -467,8 +552,8 @@ pub(crate) fn a_message_is_queued_and_stored_as_written() -> Result<(), String> 
             draft(3, "empty list").attachments(Vec::<PathBuf>::new()),
         )
         .str_err()?;
-        let stored = laptop.storage().read_message(&peer).map_err(io_error)?;
-        if !holds_bytes(&stored, document_text(3, "empty list").as_bytes())
+        let stored = last_queue_value(&laptop, &peer)?;
+        if stored != document_text(3, "empty list").into_bytes()
             || holds_bytes(&stored, b"\"attachments\"")
         {
             return Err("an empty attachment list added an attachments key".to_owned());
@@ -476,12 +561,12 @@ pub(crate) fn a_message_is_queued_and_stored_as_written() -> Result<(), String> 
 
         // Empty content is a document with an empty string, not an absent field.
         messages::send(&messaging.messages, &peer, draft(8, "")).str_err()?;
-        let stored = laptop.storage().read_message(&peer).map_err(io_error)?;
+        let stored = last_queue_value(&laptop, &peer)?;
         let empty_document = format!(
             "{{\"id\":{},\"content\":\"\"}}",
             serde_json::to_string(&uuid_text(8)).expect("UUID text is JSON")
         );
-        if !holds_bytes(&stored, empty_document.as_bytes()) {
+        if stored != empty_document.as_bytes() {
             return Err(format!(
                 "an empty-content message did not store {empty_document}"
             ));
@@ -569,16 +654,16 @@ pub(crate) fn a_message_is_queued_and_stored_as_written() -> Result<(), String> 
             draft(4, "see file").attachment(note.clone()),
         )
         .str_err()?;
-        let stored = laptop.storage().read_message(&peer).map_err(io_error)?;
+        let stored = last_queue_value(&laptop, &peer)?;
         let attachment_document = format!(
             "{{\"id\":{},\"content\":{},\"attachments\":[{{\"path\":{},\"name\":\"note.txt\",\"size\":5}}]}}",
             serde_json::to_string(&uuid_text(4)).expect("UUID text is JSON"),
             serde_json::to_string("see file").expect("content is JSON"),
             serde_json::to_string(&note_text).expect("path is JSON")
         );
-        if !holds_bytes(&stored, attachment_document.as_bytes()) {
+        if stored != attachment_document.as_bytes() {
             return Err(format!(
-                "the queue file does not hold the attachment document {attachment_document}"
+                "the queue record does not hold the attachment document {attachment_document}"
             ));
         }
 
@@ -590,7 +675,7 @@ pub(crate) fn a_message_is_queued_and_stored_as_written() -> Result<(), String> 
             draft(5, "with extra").extra_fields(extra),
         )
         .str_err()?;
-        let stored = laptop.storage().read_message(&peer).map_err(io_error)?;
+        let stored = last_queue_value(&laptop, &peer)?;
         let trimmed = extra.trim();
         let inner = &trimmed[1..trimmed.len() - 1];
         let extra_document = format!(
@@ -598,9 +683,9 @@ pub(crate) fn a_message_is_queued_and_stored_as_written() -> Result<(), String> 
             serde_json::to_string(&uuid_text(5)).expect("UUID text is JSON"),
             serde_json::to_string("with extra").expect("content is JSON")
         );
-        if !holds_bytes(&stored, extra_document.as_bytes()) {
+        if stored != extra_document.as_bytes() {
             return Err(format!(
-                "the queue file reformatted or reordered the extra fields: expected \
+                "the queue record reformatted or reordered the extra fields: expected \
                  {extra_document}"
             ));
         }
@@ -613,16 +698,16 @@ pub(crate) fn a_message_is_queued_and_stored_as_written() -> Result<(), String> 
             MessageDraft::new(upper, "upper"),
         )
         .str_err()?;
-        let stored = laptop.storage().read_message(&peer).map_err(io_error)?;
+        let stored = last_queue_value(&laptop, &peer)?;
         let upper_document = format!("{{\"id\":\"{upper}\",\"content\":\"upper\"}}");
-        if !holds_bytes(&stored, upper_document.as_bytes()) {
+        if stored != upper_document.as_bytes() {
             return Err(format!(
-                "the queue file did not preserve the given UUID text: expected {upper_document}"
+                "the queue record did not preserve the given UUID text: expected {upper_document}"
             ));
         }
 
         // A duplicate queued identifier and an invalid one are refused before anything is written.
-        let before = laptop.storage().read_message(&peer).map_err(io_error)?;
+        let before = queue_snapshot(&laptop, &peer)?;
         let pending_before = messaging.messages.pending(&peer).str_err()?;
         match messages::send(&messaging.messages, &peer, draft(1, "duplicate")) {
             Err(MessageError::DuplicateId { id }) if id.as_bytes() == &id_bytes(1) => {}
@@ -808,7 +893,7 @@ pub(crate) fn a_message_is_queued_and_stored_as_written() -> Result<(), String> 
             other => return Err(format!("over-cap attachment metadata answered {other:?}")),
         }
         if messaging.messages.pending(&peer).str_err()? != pending_before
-            || laptop.storage().read_message(&peer).map_err(io_error)? != before
+            || queue_snapshot(&laptop, &peer)? != before
         {
             return Err("a refused send changed the queue".to_owned());
         }
@@ -830,7 +915,7 @@ pub(crate) fn a_body_longer_than_the_cap_is_refused() -> Result<(), String> {
             messages::send(&messaging.messages, &peer, draft(1, at_cap)).map_err(|error| {
                 format!("a body of exactly {MAX_BODY_BYTES} bytes was refused: {error}")
             })?;
-        let before = laptop.storage().read_message(&peer).map_err(io_error)?;
+        let before = queue_snapshot(&laptop, &peer)?;
         let over = "b".repeat(MAX_BODY_BYTES + 1);
         match messages::send(&messaging.messages, &peer, draft(2, over.clone())) {
             Err(MessageError::Body { bytes, limit })
@@ -856,9 +941,9 @@ pub(crate) fn a_body_longer_than_the_cap_is_refused() -> Result<(), String> {
                 "the queue holds {pending:?} after a refusal, not the one message at the cap"
             ));
         }
-        let after = laptop.storage().read_message(&peer).map_err(io_error)?;
+        let after = queue_snapshot(&laptop, &peer)?;
         if after != before {
-            return Err("a refused body changed the queue file".to_owned());
+            return Err("a refused body changed the queue records".to_owned());
         }
 
         // The cap counts content and extra fields together, as the product hands them over.
@@ -945,33 +1030,25 @@ pub(crate) fn a_body_longer_than_the_cap_is_refused() -> Result<(), String> {
 pub(crate) fn a_full_queue_is_refused() -> Result<(), String> {
     block_on(async {
         let (_sim, main, laptop, messaging) = messaging_pair()?;
-        let header = queue_head(1, 0, 0).len() as u64;
-        let queued =
-            queued_record(&[0u8; 16], 1, NOW, b"").len() as u64 + MAX_DOCUMENT_BYTES as u64;
-        let taken = queue_record(0x02, &[0u8; 32]).len() as u64;
-        let cut = queue_record(0x05, &[0u8; 8]).len() as u64;
-        let full_of_largest = header + MAX_QUEUE as u64 * queued + MAX_TAKEN as u64 * taken + cut;
-        if full_of_largest != MAX_MESSAGES_BYTES {
+        let peer = main.fingerprint();
+        if MAX_RECORD_VALUE_BYTES < MAX_DOCUMENT_BYTES {
             return Err(format!(
-                "a full queue of largest bodies needs {full_of_largest} bytes, not the \
-                 {MAX_MESSAGES_BYTES} cap"
+                "the record bound {MAX_RECORD_VALUE_BYTES} is under the largest document \
+                 {MAX_DOCUMENT_BYTES}"
             ));
         }
-        let mut planted = queue_head(MAX_QUEUE as u64 + 1, 0, MAX_QUEUE as u64);
         for index in 0..MAX_QUEUE {
-            let mut id = [0u8; 16];
-            id[..8].copy_from_slice(&(index as u64).to_be_bytes());
-            planted.extend_from_slice(&queued_record_valid(&id, index as u64 + 1, NOW, "x"));
+            let id = numbered_id(index as u64);
+            plant_queue_document(&laptop, &peer, &id, index as u64 + 1, NOW, "x")?;
         }
-        laptop
-            .storage()
-            .write_message(&main.fingerprint(), &planted)
-            .map_err(io_error)?;
-        match messages::send(
-            &messaging.messages,
-            &main.fingerprint(),
-            draft(1, "one too many"),
-        ) {
+        let before = queue_snapshot(&laptop, &peer)?;
+        if before.len() != MAX_QUEUE {
+            return Err(format!(
+                "the planted queue holds {} records, not {MAX_QUEUE}",
+                before.len()
+            ));
+        }
+        match messages::send(&messaging.messages, &peer, draft(1, "one too many")) {
             Err(MessageError::Full { limit, .. }) if limit == MAX_QUEUE => {}
             Err(error) => {
                 return Err(format!(
@@ -985,7 +1062,7 @@ pub(crate) fn a_full_queue_is_refused() -> Result<(), String> {
                 ));
             }
         }
-        let pending = messaging.messages.pending(&main.fingerprint()).str_err()?;
+        let pending = messaging.messages.pending(&peer).str_err()?;
         if pending.len() != MAX_QUEUE {
             return Err(format!(
                 "the queue holds {} messages after a refusal, not {MAX_QUEUE}",
@@ -996,6 +1073,9 @@ pub(crate) fn a_full_queue_is_refused() -> Result<(), String> {
             || pending.last().map(Envelope::count) != Some(MAX_QUEUE as u64)
         {
             return Err("the refusal changed which messages the queue holds".to_owned());
+        }
+        if queue_snapshot(&laptop, &peer)? != before {
+            return Err("the refusal rewrote a record of the full queue".to_owned());
         }
         Ok(())
     })
@@ -1033,12 +1113,15 @@ pub(crate) fn the_queue_survives_the_senders_restart() -> Result<(), String> {
         if pending[0].composed_at() != NOW || pending[1].composed_at() != NOW {
             return Err("the reopened queue lost the moment a message was composed".to_owned());
         }
-        let stored = laptop
-            .storage()
-            .read_message(&main.fingerprint())
-            .map_err(io_error)?;
+        let stored = queue_values(&laptop, &main.fingerprint())?;
+        if stored.len() != 2 {
+            return Err(format!(
+                "the reopened queue holds {} records, not one per message",
+                stored.len()
+            ));
+        }
         for (index, body) in bodies.iter().enumerate() {
-            if !holds_bytes(&stored, document_text(index as u64 + 1, body).as_bytes()) {
+            if stored[index] != document_text(index as u64 + 1, body).into_bytes() {
                 return Err("a reopened queue lost a document".to_owned());
             }
         }
@@ -1046,48 +1129,71 @@ pub(crate) fn the_queue_survives_the_senders_restart() -> Result<(), String> {
     })
 }
 
-/// The ceiling is derived from the body cap, and a file over it is refused from its length
-/// without being read whole or rewritten.
+/// A record over the value bound is refused by the storage from its length without being read
+/// whole or rewritten; deleting the record repairs the peer.
 pub(crate) fn a_queue_that_cannot_grow_is_refused() -> Result<(), String> {
     block_on(async {
         let (_sim, main, laptop, messaging) = messaging_pair()?;
         let peer = main.fingerprint();
-        let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
-        let ceiling = 200u64;
-        messages::set_limits(&messaging.messages, ceiling, ceiling, u64::MAX);
-        let oversized = ceiling + 1;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&path)
-            .map_err(io_error)?;
-        file.set_len(oversized).map_err(io_error)?;
-        drop(file);
+        let id = id_bytes(70);
+        let key = queue_key(&peer, 1, NOW, &id);
+        let oversized = MAX_RECORD_VALUE_BYTES + 1;
         laptop
             .storage()
-            .set_message_mode(&peer, 0o600)
+            .write_key(&key, &vec![0u8; oversized])
             .map_err(io_error)?;
-        match messaging.messages.pending(&peer) {
-            Err(MessageError::Malformed {
-                reason: MessageMalformed::TooLarge { bytes },
-                ..
-            }) if bytes == oversized => {}
-            Err(error) => {
+        let path = laptop.root.key_path(&key).map_err(io_error)?;
+        let error = match messages::head(&messaging.messages, &peer) {
+            Err(error) => error,
+            Ok(other) => {
                 return Err(format!(
-                    "a queue past the ceiling refused with `{error}`, not `too large` at \
-                     {oversized}"
+                    "a record past the value bound was read as {:?}",
+                    other.map(|message| message.envelope().id())
                 ));
             }
-            Ok(pending) => {
+        };
+        let (refused_key, detail) = match &error {
+            MessageError::Store { key, source } => (key.clone(), source.detail().to_owned()),
+            other => {
                 return Err(format!(
-                    "a queue past the ceiling was read as {} envelopes",
-                    pending.len()
+                    "a record past the value bound was refused with `{other}`, not as a store \
+                     failure"
                 ));
             }
+        };
+        if refused_key != key {
+            return Err(format!("a store refusal named {refused_key}, not {key}"));
         }
-        if std::fs::metadata(&path).map_err(io_error)?.len() != oversized {
-            return Err("the refusal rewrote the oversized queue".to_owned());
+        let path_text = path.display().to_string();
+        if !detail.contains(&path_text) || !detail.contains(&MAX_RECORD_VALUE_BYTES.to_string()) {
+            return Err(format!(
+                "the store refusal `{detail}` does not name {path_text} and the \
+                 {MAX_RECORD_VALUE_BYTES}-byte bound"
+            ));
+        }
+        if error.retry() != Retry::Now || error.person_can_help() {
+            return Err(format!(
+                "an oversized record's store failure reads retry {:?} and person_can_help {}",
+                error.retry(),
+                error.person_can_help()
+            ));
+        }
+        let length = std::fs::metadata(&path).map_err(io_error)?.len();
+        if length != oversized as u64 {
+            return Err(format!(
+                "the refusal rewrote the {oversized}-byte oversized record into {length} bytes"
+            ));
+        }
+        laptop.storage().delete_key(&key).map_err(io_error)?;
+        let repaired =
+            messages::send(&messaging.messages, &peer, draft(1, "after repair")).str_err()?;
+        let head = messages::head(&messaging.messages, &peer)
+            .str_err()?
+            .ok_or("deleting the oversized record left no head")?;
+        if head.envelope().id() != repaired.id()
+            || head.document() != document_text(1, "after repair")
+        {
+            return Err("deleting the oversized record did not repair the queue".to_owned());
         }
         Ok(())
     })
@@ -1117,6 +1223,11 @@ pub(crate) fn the_product_decides_a_queued_messages_lifetime() -> Result<(), Str
                 "the waiting report is {waiting:?}, not ten seconds for the first and none for the second"
             ));
         }
+        let keys_before = queue_keys_of(&laptop, &peer)?;
+        let meta_before = laptop
+            .storage()
+            .read_key(&keys::message_meta(&peer))
+            .map_err(io_error)?;
         let pruned = messaging
             .messages
             .prune(&peer, Duration::from_secs(5))
@@ -1126,12 +1237,33 @@ pub(crate) fn the_product_decides_a_queued_messages_lifetime() -> Result<(), Str
                 "pruning messages older than five seconds dropped {pruned}, not only the ten-second-old first"
             ));
         }
+        if queue_keys_of(&laptop, &peer)? != keys_before[1..].to_vec() {
+            return Err("pruning one queued message did not delete only its own record".to_owned());
+        }
+        if laptop
+            .storage()
+            .read_key(&keys::message_meta(&peer))
+            .map_err(io_error)?
+            != meta_before
+        {
+            return Err("pruning a queued message rewrote the queue metadata record".to_owned());
+        }
         messaging
             .messages
             .drop_message(&peer, &second.id())
             .str_err()?;
-        if !messaging.messages.pending(&peer).str_err()?.is_empty() {
-            return Err("dropping one queued message left it queued".to_owned());
+        if !messaging.messages.pending(&peer).str_err()?.is_empty()
+            || !queue_keys_of(&laptop, &peer)?.is_empty()
+        {
+            return Err("dropping one queued message left its record behind".to_owned());
+        }
+        if laptop
+            .storage()
+            .read_key(&keys::message_meta(&peer))
+            .map_err(io_error)?
+            != meta_before
+        {
+            return Err("dropping a queued message rewrote the queue metadata record".to_owned());
         }
         messaging
             .messages
@@ -1242,17 +1374,11 @@ pub(crate) fn a_withdrawn_trust_drops_the_queue() -> Result<(), String> {
         // A whole queue dropped at once is gone on the next sweep.
         let (_sim, main, laptop, messaging) = messaging_pair()?;
         let second_peer = main.fingerprint();
-        let mut planted = queue_head(MAX_QUEUE as u64 + 1, 0, MAX_QUEUE as u64);
         for index in 0..MAX_QUEUE {
-            let mut id = [0u8; 16];
-            id[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            let id = numbered_id(index as u64);
             let count = index as u64 + 1;
-            planted.extend_from_slice(&queued_record_valid(&id, count, NOW, "x"));
+            plant_queue_document(&laptop, &second_peer, &id, count, NOW, "x")?;
         }
-        laptop
-            .storage()
-            .write_message(&main.fingerprint(), &planted)
-            .map_err(io_error)?;
         laptop
             .rights()?
             .withdraw_trust(&main.fingerprint(), person("owner")?)
@@ -1458,6 +1584,18 @@ pub(crate) fn the_same_envelope_reaches_the_caller_once() -> Result<(), String> 
             return Err(format!(
                 "an already-taken identifier offered under a higher count was answered \
                  `{answer:?}`, not already taken"
+            ));
+        }
+        // The retry raises the receiver's high-water count to the count it carried: an earlier
+        // attempt may have written the taken set and crashed before raising the mark.
+        let meta = main
+            .storage()
+            .read_key(&keys::message_meta(&laptop.fingerprint()))
+            .map_err(io_error)?;
+        if meta != Some(codec::message_meta(1, 2)) {
+            return Err(format!(
+                "an already-taken offer under count two left the receiver's queue metadata \
+                 {meta:?} instead of last count 2"
             ));
         }
         let rewound_id = [0xab; 16];
@@ -3021,11 +3159,7 @@ pub(crate) fn a_message_the_receiver_took_is_never_recorded_as_a_drop() -> Resul
             draft(1, "taken once"),
         )
         .str_err()?;
-        let queue = connected
-            .laptop
-            .storage()
-            .read_message(&connected.main.fingerprint())
-            .map_err(io_error)?;
+        let queue = queue_snapshot(&connected.laptop, &connected.main.fingerprint())?;
         connected.serve_laptop();
         connected.serve_main();
         wait_for(
@@ -3038,11 +3172,7 @@ pub(crate) fn a_message_the_receiver_took_is_never_recorded_as_a_drop() -> Resul
         connected
             .wait_laptop_empty(&sim, Duration::from_secs(120))
             .await?;
-        connected
-            .laptop
-            .storage()
-            .write_message(&connected.main.fingerprint(), &queue)
-            .map_err(io_error)?;
+        restore_snapshot(&connected.laptop, &queue)?;
         connected
             .wait_laptop_empty(&sim, Duration::from_secs(120))
             .await?;
@@ -3076,54 +3206,28 @@ pub(crate) fn a_rewound_count_is_declared_and_the_message_is_delivered() -> Resu
         )
         .await?;
         let peer = connected.main.fingerprint();
-        let journal = mahbot_peers::peer::paths::message_queue(connected.laptop.root.path(), &peer);
-        let lock = mahbot_peers::peer::paths::message_lock(connected.laptop.root.path(), &peer);
+        for key in queue_keys_of(&connected.laptop, &peer)? {
+            connected
+                .laptop
+                .storage()
+                .delete_key(&key)
+                .map_err(io_error)?;
+        }
         connected
             .laptop
             .storage()
-            .remove_message(&peer)
+            .delete_key(&keys::message_meta(&peer))
             .map_err(io_error)?;
-        let open_refusal = match Messaging::open(&sim, &connected.laptop, Arc::new(NoFloor)) {
-            Err(error) => error,
-            Ok(_) => {
-                return Err(
-                    "a missing message journal beside its lock opened as an empty queue".to_owned(),
-                );
-            }
-        };
-        let journal_name = journal.display().to_string();
-        let lock_name = lock.display().to_string();
-        if !open_refusal.contains(&journal_name)
-            || !open_refusal.contains(&lock_name)
-            || !open_refusal.contains("delete")
-        {
-            return Err(format!(
-                "the open refusal for a missing message journal does not name the store and the \
-                 repair: `{open_refusal}`"
-            ));
+        let reopened = Messaging::open(&sim, &connected.laptop, Arc::new(NoFloor))?;
+        if !reopened.messages.pending(&peer).str_err()?.is_empty() {
+            return Err("a queue whose records were all deleted opened with messages".to_owned());
         }
-        let send_refusal = match messages::send(
-            &connected.laptop_messages.messages,
-            &peer,
-            draft(2, "the second"),
-        ) {
-            Err(error) => error.to_string(),
-            Ok(_) => {
-                return Err(
-                    "a missing message journal was read as an empty queue on send".to_owned(),
-                );
-            }
-        };
-        if !send_refusal.contains(&journal_name)
-            || !send_refusal.contains(&lock_name)
-            || !send_refusal.contains("delete")
+        if !messages::taken(&reopened.messages, &peer)
+            .str_err()?
+            .is_empty()
         {
-            return Err(format!(
-                "the send refusal for a missing message journal does not name the store and the \
-                 repair: `{send_refusal}`"
-            ));
+            return Err("a missing taken bucket was reported as not empty".to_owned());
         }
-        std::fs::remove_file(&lock).map_err(io_error)?;
         let second = messages::send(
             &connected.laptop_messages.messages,
             &peer,
@@ -3748,34 +3852,21 @@ async fn busy_accept_keeps_published_copy(
     number: u64,
 ) -> Result<(), String> {
     let peer = connected.main.fingerprint();
-    let laptop_peer = connected.laptop.fingerprint();
     let busy_file = sender_files.path().join("busy.bin");
     let busy_bytes = b"busy accept bytes";
     std::fs::write(&busy_file, busy_bytes).map_err(io_error)?;
-    // Create the receiver's queue lock file before the delivery hook holds it.
-    let lock_path =
-        mahbot_peers::peer::paths::message_lock(connected.main.root.path(), &laptop_peer);
-    connected
-        .main
-        .storage()
-        .lock_message(&laptop_peer)
-        .map_err(io_error)?
-        .unlock()
-        .map_err(io_error)?;
-    let held: Arc<Mutex<Option<std::fs::File>>> = Arc::new(Mutex::new(None));
-    let held_hook = Arc::clone(&held);
-    let lock_hook = lock_path.clone();
+    // The receiver's message records start failing as the product takes the message, so the
+    // take cannot be recorded.
+    let faults = connected.main.root.faults();
+    let armed = Arc::new(AtomicBool::new(false));
+    let armed_hook = Arc::clone(&armed);
+    let faults_hook = Arc::clone(&faults);
     connected
         .main_messages
         .collected
         .during_next_delivery(move || {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&lock_hook)
-                .expect("the receiver's queue lock opens");
-            file.lock().expect("the receiver's queue lock locks");
-            *held_hook.lock().expect("the held lock is not poisoned") = Some(file);
+            faults_hook.fail_all(keys::message_prefix());
+            armed_hook.store(true, Ordering::SeqCst);
         });
     let baseline = connected.main_messages.collected.len();
     let envelope = messages::send(
@@ -3786,15 +3877,11 @@ async fn busy_accept_keeps_published_copy(
     .str_err()?;
     let mut waited = Duration::ZERO;
     loop {
-        if held
-            .lock()
-            .expect("the held lock is not poisoned")
-            .is_some()
-            && connected.main_messages.collected.len() > baseline
-        {
+        if armed.load(Ordering::SeqCst) && connected.main_messages.collected.len() > baseline {
             break;
         }
         if waited >= Duration::from_secs(60) {
+            faults.allow_all();
             return Err("the busy-accept delivery did not reach the product".to_owned());
         }
         for _ in 0..16 {
@@ -3831,12 +3918,7 @@ async fn busy_accept_keeps_published_copy(
     if pending.iter().all(|queued| queued.id() != envelope.id()) {
         return Err("a busy-accept delivery removed the sender's queued message".to_owned());
     }
-    let lock = held
-        .lock()
-        .expect("the held lock is not poisoned")
-        .take()
-        .ok_or("the hook held no queue lock")?;
-    lock.unlock().map_err(io_error)?;
+    faults.allow_all();
     wait_for(
         sim,
         &connected.main_messages.collected,
@@ -3876,8 +3958,8 @@ async fn busy_accept_keeps_published_copy(
     Ok(())
 }
 
-/// Another writer holds the queue before the offer claims the message: the offer is left
-/// unanswered and nothing is published or delivered.
+/// A second offer while the first offer's identifier is still in flight: the receiver leaves it
+/// unanswered and publishes nothing.
 async fn busy_begin_leaves_offer_unanswered(
     connected: &Ready,
     sim: &Sim,
@@ -3918,31 +4000,62 @@ async fn busy_begin_leaves_offer_unanswered(
     .str_err()?;
     let connection = wait_live(sim, &connected.laptop_managed.connections, &peer).await?;
     let begin_baseline = connected.main_messages.collected.len();
-    let begin_lock = connected
-        .main
-        .storage()
-        .lock_message(&laptop_peer)
-        .map_err(io_error)?;
-    let (mut send, mut recv) = connection.open_bi().await.str_err()?;
-    send.write_all(&begin_message.encode().str_err()?)
-        .await
-        .str_err()?;
-    send.finish().str_err()?;
-    let begin_answer = read_wire_frame(&mut recv, ANSWER_MAGIC, ANSWER_BYTES).await;
-    begin_lock.unlock().map_err(io_error)?;
-    if begin_answer.is_ok()
+    let begin_place = messages::attachment_place(
+        main_attachments.path(),
+        &laptop_peer,
+        begin_envelope.id(),
+        0,
+    );
+    let encoded = begin_message.encode().str_err()?;
+    // The first offer claims the identifier and waits for its plan.
+    let (mut first_send, mut first_recv) = connection.open_bi().await.str_err()?;
+    first_send.write_all(&encoded).await.str_err()?;
+    let ready_frame = read_wire_frame(&mut first_recv, ANSWER_MAGIC, ANSWER_BYTES).await?;
+    let ready = messages::decode_answer(&ready_frame).str_err()?;
+    if ready != Answer::Ready {
+        return Err(format!(
+            "the first offer was answered `{ready:?}`, not ready"
+        ));
+    }
+    // A second concurrent offer of the same identifier meets the in-flight claim: no answer, no
+    // delivery and no filed copy.
+    let (mut second_send, mut second_recv) = connection.open_bi().await.str_err()?;
+    second_send.write_all(&encoded).await.str_err()?;
+    second_send.finish().str_err()?;
+    let second_answer = read_wire_frame(&mut second_recv, ANSWER_MAGIC, ANSWER_BYTES).await;
+    if second_answer.is_ok()
         || connected.main_messages.collected.len() != begin_baseline
         || main_attachments.path().join("begin.bin").exists()
+        || begin_place.partial.exists()
+        || begin_place.state.exists()
+        || begin_place.copy.exists()
+        || begin_place.published.exists()
     {
-        return Err(
-            "a begin-busy attachment offer was answered, delivered or published".to_owned(),
-        );
+        return Err(format!(
+            "a second offer while the first was in flight was answered \
+             `{second_answer:?}`, delivered or published"
+        ));
+    }
+    // Dropping the first stream releases its claim and leaves the connection usable.
+    let _ = first_send.finish();
+    drop(first_send);
+    drop(first_recv);
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+    if main_attachments.path().join("begin.bin").exists()
+        || begin_place.partial.exists()
+        || begin_place.state.exists()
+        || begin_place.copy.exists()
+        || begin_place.published.exists()
+    {
+        return Err("the abandoned first offer left files behind".to_owned());
     }
     Ok(connection)
 }
 
-/// Another writer holds the queue while the files are published: the product is not called,
-/// the file this attempt published is removed and the verified partial stays for the next
+/// The receiver's records are unreachable while the files are published: the product is not
+/// called, the file this attempt published is removed and the verified partial stays for the next
 /// offer to resume from its end.
 async fn pre_delivery_busy_keeps_partial_and_resumes(
     connection: &Connection,
@@ -3977,11 +4090,17 @@ async fn pre_delivery_busy_keeps_partial_and_resumes(
             "a pre-delivery busy attempt resumed from {offsets:?}, not zero"
         ));
     }
-    let partial_lock = connected
+    // With the receiver's records unreachable while the files arrive, the accept cannot record
+    // the take: the product is not called, the created copy is removed and the verified partial
+    // stays. On a host with no unix modes the root lock stands in.
+    #[cfg(unix)]
+    let partial_hidden = connected
         .main
         .storage()
-        .lock_message(&laptop_peer)
+        .hide_records_dir()
         .map_err(io_error)?;
+    #[cfg(not(unix))]
+    connected.main.storage().fail_all(keys::message_prefix());
     send.write_all(partial_bytes).await.str_err()?;
     send.finish().str_err()?;
     let partial_answer = read_wire_frame(&mut recv, ANSWER_MAGIC, ANSWER_BYTES).await;
@@ -3996,7 +4115,10 @@ async fn pre_delivery_busy_keeps_partial_and_resumes(
             break;
         }
         if waited >= Duration::from_secs(60) {
-            partial_lock.unlock().map_err(io_error)?;
+            #[cfg(unix)]
+            partial_hidden.restore().map_err(io_error)?;
+            #[cfg(not(unix))]
+            connected.main.storage().allow_all();
             return Err("a pre-delivery busy attempt did not keep its partial".to_owned());
         }
         for _ in 0..16 {
@@ -4005,7 +4127,10 @@ async fn pre_delivery_busy_keeps_partial_and_resumes(
         sim.clock().advance(Duration::from_millis(100)).await;
         waited += Duration::from_millis(100);
     }
-    partial_lock.unlock().map_err(io_error)?;
+    #[cfg(unix)]
+    partial_hidden.restore().map_err(io_error)?;
+    #[cfg(not(unix))]
+    connected.main.storage().allow_all();
     if partial_answer.is_ok()
         || connected.main_messages.collected.len() != partial_baseline
         || !partial_place.state.exists()
@@ -4049,10 +4174,10 @@ async fn pre_delivery_busy_keeps_partial_and_resumes(
     Ok(())
 }
 
-/// The product refuses a message while another writer holds the receiver's queue: no answer is
+/// The product refuses a message while the receiver's records fail: no answer is
 /// sent, the file this attempt published is removed, and the verified partial stays so the next
-/// offer resumes from its end; once the lock is gone the refusal is answered and the hidden files
-/// are removed.
+/// offer resumes from its end; once the store works again the refusal is answered and the hidden
+/// files are removed.
 async fn product_refusal_busy_keeps_partial_and_resumes(
     connection: &Connection,
     connected: &Ready,
@@ -4078,29 +4203,16 @@ async fn product_refusal_busy_keeps_partial_and_resumes(
         message.envelope().id(),
         0,
     );
-    let lock_path =
-        mahbot_peers::peer::paths::message_lock(connected.main.root.path(), &laptop_peer);
-    connected
-        .main
-        .storage()
-        .lock_message(&laptop_peer)
-        .map_err(io_error)?
-        .unlock()
-        .map_err(io_error)?;
-    let held: Arc<Mutex<Option<std::fs::File>>> = Arc::new(Mutex::new(None));
-    let held_hook = Arc::clone(&held);
-    let lock_hook = lock_path.clone();
+    let faults = connected.main.root.faults();
+    let armed = Arc::new(AtomicBool::new(false));
+    let armed_hook = Arc::clone(&armed);
+    let faults_hook = Arc::clone(&faults);
     connected
         .main_messages
         .collected
         .during_next_delivery(move || {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&lock_hook)
-                .expect("the receiver's queue lock opens");
-            file.lock().expect("the receiver's queue lock locks");
-            *held_hook.lock().expect("the held lock is not poisoned") = Some(file);
+            faults_hook.fail_all(keys::message_prefix());
+            armed_hook.store(true, Ordering::SeqCst);
         });
     connected.main_messages.collected.refuse();
     let baseline = connected.main_messages.collected.len();
@@ -4119,19 +4231,11 @@ async fn product_refusal_busy_keeps_partial_and_resumes(
         let written = std::fs::metadata(&place.partial)
             .map(|metadata| metadata.len())
             .unwrap_or(0);
-        if written == bytes.len() as u64
-            && !published.exists()
-            && held
-                .lock()
-                .expect("the held lock is not poisoned")
-                .is_some()
-        {
+        if written == bytes.len() as u64 && !published.exists() && armed.load(Ordering::SeqCst) {
             break;
         }
         if waited >= Duration::from_secs(60) {
-            if let Some(lock) = held.lock().expect("the held lock is not poisoned").take() {
-                lock.unlock().map_err(io_error)?;
-            }
+            faults.allow_all();
             return Err("a refused-busy attempt did not keep its partial".to_owned());
         }
         for _ in 0..16 {
@@ -4140,12 +4244,7 @@ async fn product_refusal_busy_keeps_partial_and_resumes(
         sim.clock().advance(Duration::from_millis(100)).await;
         waited += Duration::from_millis(100);
     }
-    let lock = held
-        .lock()
-        .expect("the held lock is not poisoned")
-        .take()
-        .ok_or("the refused-busy hook held no queue lock")?;
-    lock.unlock().map_err(io_error)?;
+    faults.allow_all();
     if first_answer.is_ok()
         || !place.state.exists()
         || connected.main_messages.collected.len() != baseline
@@ -4343,14 +4442,15 @@ pub(crate) fn a_dropped_message_is_declared_as_a_gap() -> Result<(), String> {
     })
 }
 
-pub(crate) fn a_queue_that_cannot_be_read_ends_the_service() -> Result<(), String> {
+pub(crate) fn a_damaged_record_blocks_its_operation_and_the_service_continues() -> Result<(), String>
+{
     block_on(async {
         let (sim, beacon) = world()?;
         let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
         messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            draft(1, "a message the queue can no longer hold"),
+            draft(1, "a message the receiver's taken memory cannot hold"),
         )
         .str_err()?;
         let connection = wait_live(
@@ -4360,15 +4460,13 @@ pub(crate) fn a_queue_that_cannot_be_read_ends_the_service() -> Result<(), Strin
         )
         .await?;
 
-        let receiver_name = connected
-            .main
-            .storage()
-            .message_name(&connected.laptop.fingerprint())
-            .map_err(io_error)?;
+        // A damaged taken bucket blocks taking for that peer alone: the offer is answered
+        // nothing, nothing is delivered, and the service keeps reading the connection.
+        let receiver_key = keys::message_taken(&connected.laptop.fingerprint(), 0);
         connected
             .main
             .storage()
-            .write_message(&connected.laptop.fingerprint(), b"not a queue")
+            .write_key(&receiver_key, b"not a taken bucket")
             .map_err(io_error)?;
         connected.serve_main();
         let envelope = connected
@@ -4381,7 +4479,7 @@ pub(crate) fn a_queue_that_cannot_be_read_ends_the_service() -> Result<(), Strin
             .ok_or("the sender's queue lost the message the case composed")?;
         let message = Message::new(
             envelope,
-            document_text(1, "a message the queue can no longer hold"),
+            document_text(1, "a message the receiver's taken memory cannot hold"),
         )
         .str_err()?;
         let offered = within(
@@ -4390,46 +4488,94 @@ pub(crate) fn a_queue_that_cannot_be_read_ends_the_service() -> Result<(), Strin
             offer_raw(&connection, &message),
         )
         .await;
-        let ending = single_ending(&sim, &connected.main_messages, LONG).await?;
-        let Err(text) = ending else {
-            return Err(format!(
-                "an offer the receiver could not record ended its service cleanly \
-                 (the offer answered `{offered:?}`)"
-            ));
-        };
-        if !text.contains("is not a message queue") || !text.contains(&receiver_name) {
-            return Err(format!(
-                "the receiver's ending does not name {receiver_name}: `{text}`"
-            ));
+        match offered {
+            // The receiver answered nothing: the sender reads an empty answer.
+            Ok(Err(_)) => {}
+            Ok(Ok(answer)) => {
+                return Err(format!(
+                    "an offer blocked by a damaged taken record was answered `{answer:?}`"
+                ));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "the receiver did not leave the blocked offer unanswered promptly: {error}"
+                ));
+            }
         }
         if !connected.main_messages.collected.is_empty() {
             return Err(format!(
-                "a queue that cannot be read still delivered {} messages",
+                "a damaged taken bucket still delivered {} messages",
+                connected.main_messages.collected.len()
+            ));
+        }
+        if connected
+            .main
+            .storage()
+            .read_key(&receiver_key)
+            .map_err(io_error)?
+            .as_deref()
+            != Some(b"not a taken bucket".as_slice())
+        {
+            return Err("reading the blocked offer rewrote the damaged record".to_owned());
+        }
+        // Deleting the damaged record repairs the peer; the same offer is then taken.
+        connected
+            .main
+            .storage()
+            .delete_key(&receiver_key)
+            .map_err(io_error)?;
+        let answer = within(
+            &sim,
+            Duration::from_secs(30),
+            offer_raw(&connection, &message),
+        )
+        .await??;
+        if answer != Answer::Taken || connected.main_messages.collected.len() != 1 {
+            return Err(format!(
+                "the repaired receiver answered `{answer:?}` and delivered {} messages, not one",
                 connected.main_messages.collected.len()
             ));
         }
 
-        let sender_name = connected
-            .laptop
-            .storage()
-            .message_name(&connected.main.fingerprint())
-            .map_err(io_error)?;
+        // A damaged taken record on the sender does not stop its offers: its queue sweep skips
+        // the damaged record and the next message is delivered.
+        messages::send(
+            &connected.laptop_messages.messages,
+            &connected.main.fingerprint(),
+            draft(2, "a second message from a sender with a damaged record"),
+        )
+        .str_err()?;
+        let sender_key = keys::message_taken(&connected.main.fingerprint(), 0);
         connected
             .laptop
             .storage()
-            .write_message(&connected.main.fingerprint(), b"not a queue")
+            .write_key(&sender_key, b"not a taken bucket")
             .map_err(io_error)?;
         connected.serve_laptop();
-        let ending = single_ending(&sim, &connected.laptop_messages, LONG).await?;
-        let Err(text) = ending else {
-            return Err(
-                "a queue that cannot be read ended the sender's service cleanly".to_owned(),
-            );
-        };
-        if !text.contains("is not a message queue") || !text.contains(&sender_name) {
+        let delivered = wait_for(
+            &sim,
+            &connected.main_messages.collected,
+            2,
+            Duration::from_secs(60),
+        )
+        .await?;
+        if delivered[1].envelope.id().as_bytes() != &id_bytes(2)
+            || document_content(&delivered[1].document)?
+                != "a second message from a sender with a damaged record"
+        {
             return Err(format!(
-                "the sender's ending does not name {sender_name}: `{text}`"
+                "a sender with a damaged taken record delivered {delivered:?}"
             ));
+        }
+        if connected
+            .laptop
+            .storage()
+            .read_key(&sender_key)
+            .map_err(io_error)?
+            .as_deref()
+            != Some(b"not a taken bucket".as_slice())
+        {
+            return Err("the sender's damaged taken record was rewritten".to_owned());
         }
         Ok(())
     })
@@ -4558,7 +4704,7 @@ async fn raw_connection(
     Ok((endpoint, connection))
 }
 
-pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
+pub(crate) fn a_failing_queue_store_does_not_stop_the_service() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
         let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
@@ -4567,14 +4713,17 @@ pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
         messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            draft(1, "held by another writer"),
+            draft(1, "queued while the record store fails"),
         )
         .str_err()?;
-        let held = connected
+        connected
             .laptop
             .storage()
-            .lock_message(&connected.main.fingerprint())
-            .map_err(io_error)?;
+            .fail_writes(keys::message_prefix());
+        connected
+            .laptop
+            .storage()
+            .fail_deletes(keys::message_prefix());
         sim.clock().advance(Duration::from_secs(5)).await;
         for _ in 0..8 {
             tokio::task::yield_now().await;
@@ -4586,7 +4735,7 @@ pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
             .str_err()?;
         if pending.len() != 1 {
             return Err(format!(
-                "a queue another writer held kept {} messages, not the one it could not remove",
+                "a failing queue store kept {} messages, not the one it could not remove",
                 pending.len()
             ));
         }
@@ -4594,7 +4743,7 @@ pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
         for _ in 0..8 {
             tokio::task::yield_now().await;
         }
-        held.unlock().map_err(io_error)?;
+        connected.laptop.storage().allow_all();
         sim.clock().advance(Duration::from_secs(1)).await;
         for _ in 0..8 {
             tokio::task::yield_now().await;
@@ -4632,11 +4781,14 @@ pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
             draft(2, "refused while the queue is held"),
         )
         .str_err()?;
-        let held = connected
+        connected
             .laptop
             .storage()
-            .lock_message(&connected.main.fingerprint())
-            .map_err(io_error)?;
+            .fail_writes(keys::message_prefix());
+        connected
+            .laptop
+            .storage()
+            .fail_deletes(keys::message_prefix());
         sim.clock().advance(Duration::from_secs(10)).await;
         for _ in 0..8 {
             tokio::task::yield_now().await;
@@ -4648,11 +4800,11 @@ pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
         }
         if refusals > 15 {
             return Err(format!(
-                "a queue another writer held was refused {refusals} times in ten seconds: the \
-                 service is spinning through its queue files"
+                "a failing queue store was refused {refusals} times in ten seconds: the \
+                 service is spinning through its queue records"
             ));
         }
-        held.unlock().map_err(io_error)?;
+        connected.laptop.storage().allow_all();
         sim.clock().advance(Duration::from_secs(3)).await;
         for _ in 0..8 {
             tokio::task::yield_now().await;
@@ -4690,12 +4842,12 @@ pub(crate) fn a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot
             draft(1, "taken into a queue that cannot shrink"),
         )
         .str_err()?;
-        // An append needs a writable queue file, so a read-only queue cannot lose a message it
-        // has taken.
+        // Removing a taken message deletes its record in the records directory, so a directory no
+        // account may write cannot lose a message the receiver took.
         connected
             .laptop
             .storage()
-            .set_message_mode(&connected.main.fingerprint(), 0o400)
+            .set_records_dir_mode(0o500)
             .map_err(io_error)?;
         connected.serve_laptop();
         connected.serve_main();
@@ -4728,7 +4880,7 @@ pub(crate) fn a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot
         connected
             .laptop
             .storage()
-            .set_message_mode(&connected.main.fingerprint(), 0o600)
+            .set_records_dir_mode(0o700)
             .map_err(io_error)?;
         connected
             .wait_laptop_empty(&sim, Duration::from_secs(120))
@@ -5285,17 +5437,12 @@ async fn delivery_total_overflow_stays_queued_and_emits_once() -> Result<(), Str
         serde_json::to_string(&overflow_first_text).expect("path is JSON"),
         serde_json::to_string(&overflow_second_text).expect("path is JSON")
     );
-    let mut overflow_queue = queue_head(2, 0, 1);
-    overflow_queue.extend_from_slice(&queued_record(
-        &id_bytes(4),
-        1,
-        NOW,
-        overflow_document.as_bytes(),
-    ));
+    let overflow_id = id_bytes(4);
+    let overflow_key = queue_key(&overflow_peer, 1, NOW, &overflow_id);
     overflow_pair
         .laptop
         .storage()
-        .write_message(&overflow_peer, &overflow_queue)
+        .write_key(&overflow_key, overflow_document.as_bytes())
         .map_err(io_error)?;
     let overflow_captured = Captured::default();
     let _overflow_guard = tracing::subscriber::set_default(overflow_captured.clone());
@@ -5974,362 +6121,473 @@ pub(crate) fn a_taken_message_is_the_pairs_traffic() -> Result<(), String> {
 pub(crate) fn a_message_file_is_private_to_the_account() -> Result<(), String> {
     block_on(async {
         let (sim, main, laptop, opened) = messaging_pair()?;
-        let mode = laptop.storage().message_dir_mode().map_err(io_error)?;
+        let peer = main.fingerprint();
+        let mode = laptop.storage().records_dir_mode().map_err(io_error)?;
         if mode != 0o700 {
             return Err(format!(
-                "the messages directory the layer creates is {mode:o}, not 0700"
+                "the records directory the store creates is {mode:o}, not 0700"
             ));
         }
-        messages::send(&opened.messages, &main.fingerprint(), draft(1, "private")).str_err()?;
+        messages::send(&opened.messages, &peer, draft(1, "private")).str_err()?;
         drop(opened);
         laptop
             .storage()
-            .set_message_dir_mode(0o777)
+            .set_records_dir_mode(0o777)
             .map_err(io_error)?;
-        match Messaging::open(&sim, &laptop, Arc::new(NoFloor)) {
-            Err(error) if error.contains("not private") => {}
+        match FileStorage::open(laptop.root.path()) {
+            Err(error) if error.to_string().contains("not private") => {}
             Err(error) => {
                 return Err(format!(
-                    "a messages directory another account can write reads `{error}`"
+                    "a records directory another account can write reads `{error}`"
                 ));
             }
             Ok(_) => {
-                return Err(
-                    "a messages directory another account can write was accepted".to_owned(),
-                );
+                return Err("a records directory another account can write was accepted".to_owned());
             }
         }
         laptop
             .storage()
-            .set_message_dir_mode(0o700)
+            .set_records_dir_mode(0o700)
+            .map_err(io_error)?;
+        let queue_key = queue_keys_of(&laptop, &peer)?
+            .into_iter()
+            .next()
+            .ok_or("the queued message left no record")?;
+        laptop
+            .storage()
+            .set_key_mode(&queue_key, 0o644)
             .map_err(io_error)?;
         let reopened = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
-        laptop
-            .storage()
-            .set_message_mode(&main.fingerprint(), 0o644)
-            .map_err(io_error)?;
-        match reopened.messages.pending(&main.fingerprint()) {
-            Err(MessageError::Insecure { .. }) => {}
-            Err(error) => {
-                return Err(format!("an insecure queue reads `{error}`"));
-            }
-            Ok(pending) => {
+        let head_error = match messages::head(&reopened.messages, &peer) {
+            Err(error) => error,
+            Ok(other) => {
                 return Err(format!(
-                    "a queue another account can read was read as {} envelopes",
-                    pending.len()
+                    "a queue record another account can read was read as {:?}",
+                    other.map(|message| message.envelope().id())
                 ));
             }
-        }
-        match reopened.messages.state(&main.fingerprint()) {
-            Err(MessageError::Insecure { .. }) => {}
-            Err(error) => return Err(format!("the insecure queue's state reads `{error}`")),
-            Ok(state) => {
+        };
+        let (refused_key, detail) = match &head_error {
+            MessageError::Store { key, source } => (key.clone(), source.detail().to_owned()),
+            other => {
                 return Err(format!(
-                    "a queue another account can read reported `{state:?}`"
+                    "an insecure queue record was refused with `{other}`, not as a store failure"
                 ));
             }
-        }
-        laptop
-            .storage()
-            .set_message_mode(&main.fingerprint(), 0o600)
-            .map_err(io_error)?;
-        let pending = reopened.messages.pending(&main.fingerprint()).str_err()?;
-        if pending.len() != 1 {
+        };
+        let path_text = laptop
+            .root
+            .key_path(&queue_key)
+            .map_err(io_error)?
+            .display()
+            .to_string();
+        if refused_key != queue_key
+            || !detail.contains(&path_text)
+            || !detail.contains("permission bits")
+        {
             return Err(format!(
-                "the repaired queue holds {} messages, not one",
-                pending.len()
+                "the insecure queue record's store failure names {refused_key} with `{detail}`, \
+                 not {queue_key} at {path_text} and its permission bits"
+            ));
+        }
+        if head_error.retry() != Retry::Never || !head_error.person_can_help() {
+            return Err(format!(
+                "a store failure on an insecure record reads retry {:?} and person_can_help {}",
+                head_error.retry(),
+                head_error.person_can_help()
             ));
         }
         laptop
             .storage()
-            .replace_message_dir_with_a_link()
+            .set_key_mode(&queue_key, 0o600)
             .map_err(io_error)?;
-        match Messaging::open(&sim, &laptop, Arc::new(NoFloor)) {
-            Err(error) if error.contains("not private") => Ok(()),
-            Err(error) => Err(format!("a linked messages directory reads `{error}`")),
-            Ok(_) => Err("a linked messages directory was accepted".to_owned()),
+        let head = messages::head(&reopened.messages, &peer)
+            .str_err()?
+            .ok_or("the repaired queue record left no head")?;
+        if head.document() != document_text(1, "private") {
+            return Err(format!(
+                "the repaired queue record holds {:?}, not the private document",
+                head.document()
+            ));
+        }
+        if reopened.messages.pending(&peer).str_err()?.len() != 1 {
+            return Err("the repaired queue does not hold one message".to_owned());
+        }
+        laptop
+            .storage()
+            .replace_records_dir_with_a_link()
+            .map_err(io_error)?;
+        match FileStorage::open(laptop.root.path()) {
+            Err(error)
+                if error.to_string().contains("not private")
+                    && error.to_string().contains("symbolic link") =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(format!("a linked records directory reads `{error}`")),
+            Ok(_) => Err("a linked records directory was accepted".to_owned()),
         }
     })
 }
 
-/// A queue writes placeholder one, another placeholder byte is read and delivered normally, and
-/// a queue this build cannot read is a person's to clear or repair, never rewritten.
+/// Records carry their own magic and placeholder one, a record this build cannot read is named
+/// as malformed and left for a person to delete, a damaged queued document is skipped by head,
+/// and deleting a damaged record repairs the peer.
 pub(crate) fn a_message_file_writes_version_one_and_damage_is_refused() -> Result<(), String> {
     block_on(async {
         let (_sim, main, laptop, messaging) = messaging_pair()?;
         let peer = main.fingerprint();
-        messages::send(&messaging.messages, &peer, draft(1, "the first")).str_err()?;
-        let bytes = laptop.storage().read_message(&peer).map_err(io_error)?;
-        if bytes.get(QUEUE_MAGIC.len()) != Some(&1) {
+
+        // One queue record per message, holding the exact document bytes, and metadata with magic,
+        // placeholder one and the next and last counts big-endian.
+        let first = messages::send(&messaging.messages, &peer, draft(1, "the first")).str_err()?;
+        let first_key = queue_key(&peer, 1, NOW, first.id().as_bytes());
+        let first_document = document_text(1, "the first").into_bytes();
+        if laptop.storage().read_key(&first_key).map_err(io_error)? != Some(first_document) {
             return Err(format!(
-                "the queue wrote placeholder {:?}, not 1",
-                bytes.get(QUEUE_MAGIC.len())
+                "the queue record {first_key} does not hold the first message's exact document"
             ));
         }
-        let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
-        let mut other = bytes.clone();
-        other[QUEUE_MAGIC.len()] = 4;
+        let meta_key = keys::message_meta(&peer);
+        let meta = laptop
+            .storage()
+            .read_key(&meta_key)
+            .map_err(io_error)?
+            .ok_or("the queued message wrote no metadata record")?;
+        let meta_magic = b"mahbot-peer-meta";
+        if !meta.starts_with(meta_magic)
+            || meta.get(meta_magic.len()) != Some(&1)
+            || meta != codec::message_meta(2, 0)
+        {
+            return Err(format!(
+                "the metadata record is not magic, placeholder one and counts 2/0: {meta:?}"
+            ));
+        }
+        // The placeholder byte is written one and never read: another value is read normally and
+        // the next enqueue writes one back.
+        let mut other = meta.clone();
+        other[meta_magic.len()] = 4;
         laptop
             .storage()
-            .write_message(&peer, &other)
+            .write_key(&meta_key, &other)
             .map_err(io_error)?;
-        let pending = messaging.messages.pending(&peer).str_err()?;
-        if pending.len() != 1 {
+        if messaging.messages.pending(&peer).str_err()?.len() != 1 {
+            return Err("a metadata record with placeholder 4 was not read".to_owned());
+        }
+        let second =
+            messages::send(&messaging.messages, &peer, draft(2, "the second")).str_err()?;
+        if second.count() != 2 {
             return Err(format!(
-                "a queue with placeholder 4 was read as {} envelopes, not one",
-                pending.len()
+                "a metadata placeholder 4 changed the second count to {}",
+                second.count()
             ));
         }
-        messages::send(&messaging.messages, &peer, draft(2, "the second")).str_err()?;
-        let pending = messaging.messages.pending(&peer).str_err()?;
-        if pending.len() != 2 {
+        if laptop.storage().read_key(&meta_key).map_err(io_error)?
+            != Some(codec::message_meta(3, 0))
+        {
+            return Err(
+                "the next enqueue did not rewrite the metadata record with placeholder one"
+                    .to_owned(),
+            );
+        }
+
+        // Taken buckets carry their own magic, placeholder one, count and entries; a missing
+        // bucket is simply empty.
+        if !messages::taken(&messaging.messages, &peer)
+            .str_err()?
+            .is_empty()
+        {
+            return Err("a peer with no taken buckets reported taken identifiers".to_owned());
+        }
+        let taken_id = id_bytes(50);
+        let taken_bucket = keys::bucket(&taken_id);
+        let taken_key = keys::message_taken(&peer, taken_bucket);
+        let taken_value = codec::message_taken(&[(taken_id, NOW.unix_seconds())]);
+        let taken_magic = b"mahbot-peer-taken";
+        if !taken_value.starts_with(taken_magic) || taken_value.get(taken_magic.len()) != Some(&1) {
+            return Err("the taken record codec wrote another magic or placeholder".to_owned());
+        }
+        laptop
+            .storage()
+            .write_key(&taken_key, &taken_value)
+            .map_err(io_error)?;
+        let taken = messages::taken(&messaging.messages, &peer).str_err()?;
+        if taken.len() != 1 || taken[0].as_bytes() != &taken_id {
             return Err(format!(
-                "a queue with placeholder 4 delivered {} envelopes, not two",
-                pending.len()
+                "a taken bucket holding one identifier read as {taken:?}"
             ));
         }
-        let bytes = laptop.storage().read_message(&peer).map_err(io_error)?;
-        let top = queue_record(0x7f, b"unknown-record");
-        let mut with_top = bytes.clone();
-        with_top.extend_from_slice(&top);
-        set_queue_records(&mut with_top, queue_records(&bytes) + 1);
-        let refused = refused_and_kept(
+        laptop.storage().delete_key(&taken_key).map_err(io_error)?;
+
+        // Malformed metadata: wrong magic, a short header and an empty record are each a person's
+        // to delete, never rewritten, and deleting the record repairs the peer.
+        let mut wrong_magic = meta.clone();
+        wrong_magic[0] = b'X';
+        refused_and_kept(
             &laptop,
             &messaging,
             &peer,
-            &with_top,
-            "its field 0x7f is not a record this build reads",
-            &path,
+            &meta_key,
+            &wrong_magic,
+            "does not begin with the magic",
         )?;
-        if !refused.person_can_help() {
-            return Err("a damaged queue is not a person's to mend".to_owned());
+        laptop.storage().delete_key(&meta_key).map_err(io_error)?;
+        let third = messages::send(&messaging.messages, &peer, draft(3, "the third")).str_err()?;
+        if third.count() != 3 {
+            return Err(format!(
+                "deleting the malformed metadata record counted the next message {} not 3",
+                third.count()
+            ));
         }
-        let mut wrong_length = bytes.clone();
-        wrong_length.extend_from_slice(&queue_record(0x02, &[0u8; 31]));
-        set_queue_records(&mut wrong_length, queue_records(&bytes) + 1);
+        let mut short_meta = meta_magic.to_vec();
+        short_meta.push(1);
         refused_and_kept(
             &laptop,
             &messaging,
             &peer,
-            &wrong_length,
-            "its field 0x02 is not 32 bytes",
-            &path,
-        )?;
-        let mut too_many = queue_head(MAX_QUEUE as u64 + 2, 0, MAX_QUEUE as u64 + 1);
-        for index in 0..=MAX_QUEUE {
-            let mut id = [0u8; 16];
-            id[..8].copy_from_slice(&(index as u64).to_be_bytes());
-            too_many.extend_from_slice(&queued_record_valid(&id, index as u64 + 1, NOW, "x"));
-        }
-        refused_and_kept(
-            &laptop,
-            &messaging,
-            &peer,
-            &too_many,
-            "its field 0x01 the queue is longer than its cap",
-            &path,
-        )?;
-        // A queue missing the header's next count.
-        let mut short_header = QUEUE_MAGIC.to_vec();
-        short_header.push(1);
-        short_header.extend_from_slice(&1u64.to_be_bytes());
-        refused_and_kept(
-            &laptop,
-            &messaging,
-            &peer,
-            &short_header,
+            &meta_key,
+            &short_meta,
             "it stops before the byte that follows the magic",
-            &path,
         )?;
-        let zero_next = queue_head(0, 0, 0);
+        laptop.storage().delete_key(&meta_key).map_err(io_error)?;
+        let fourth =
+            messages::send(&messaging.messages, &peer, draft(4, "the fourth")).str_err()?;
+        if fourth.count() != 4 {
+            return Err(format!(
+                "deleting a short metadata record counted the next message {} not 4",
+                fourth.count()
+            ));
+        }
         refused_and_kept(
             &laptop,
             &messaging,
             &peer,
-            &zero_next,
-            "its field 0x00 the next count is zero",
-            &path,
+            &meta_key,
+            b"",
+            "the record is empty",
         )?;
-        let huge_records = queue_head(1, 0, u64::MAX);
-        refused_and_kept(
+        laptop.storage().delete_key(&meta_key).map_err(io_error)?;
+        let fifth = messages::send(&messaging.messages, &peer, draft(5, "the fifth")).str_err()?;
+        if fifth.count() != 5 {
+            return Err(format!(
+                "deleting an empty metadata record counted the next message {} not 5",
+                fifth.count()
+            ));
+        }
+
+        // Malformed taken buckets: wrong magic and wrong length each refuse taking for the peer,
+        // naming their key and staying untouched; a deleted bucket is empty again.
+        let bad_taken = keys::message_taken(&peer, taken_bucket);
+        taken_refused_and_kept(
             &laptop,
             &messaging,
             &peer,
-            &huge_records,
-            "its field 0x00 the record count is larger than the queue allows",
-            &path,
+            &bad_taken,
+            b"not a taken bucket",
+            "does not begin with the magic",
         )?;
-        let empty = queued_record(&[0u8; 16], 1, NOW, b"").len();
-        let mut too_long = queue_head(1, 0, 0);
-        too_long.resize(too_long.len() + empty + MAX_DOCUMENT_BYTES + 1, 0);
-        refused_and_kept(
+        laptop.storage().delete_key(&bad_taken).map_err(io_error)?;
+        if !messages::taken(&messaging.messages, &peer)
+            .str_err()?
+            .is_empty()
+        {
+            return Err("deleting a malformed taken bucket did not leave it empty".to_owned());
+        }
+        let mut short_taken = taken_magic.to_vec();
+        short_taken.push(1);
+        short_taken.extend_from_slice(&1u32.to_be_bytes());
+        short_taken.extend_from_slice(&[0u8; 31]);
+        taken_refused_and_kept(
             &laptop,
             &messaging,
             &peer,
-            &too_long,
-            "the file is longer than its record count allows",
-            &path,
+            &bad_taken,
+            &short_taken,
+            "its body is 31 bytes where its count names 24",
         )?;
-        // A queued record whose body is not a message document is damaged, not offered, and left
-        // for a person to delete.
-        let damaged_id = id_bytes(9);
-        let mut damaged = queue_head(2, 0, 1);
-        damaged.extend_from_slice(&queued_record(
-            &damaged_id,
+        laptop.storage().delete_key(&bad_taken).map_err(io_error)?;
+        if !messages::taken(&messaging.messages, &peer)
+            .str_err()?
+            .is_empty()
+        {
+            return Err("deleting a short taken bucket did not leave it empty".to_owned());
+        }
+
+        // A valid queue record whose document body is damaged is skipped by head and left
+        // untouched; a later valid record is still delivered.
+        let (_sim2, beacon2) = world()?;
+        let connected = ready(&_sim2, &beacon2, false, Arc::new(NoFloor)).await?;
+        let delivery_peer = connected.main.fingerprint();
+        let damaged_id = id_bytes(90);
+        let damaged_key = queue_key(&delivery_peer, 1, NOW, &damaged_id);
+        let damaged_value = b"old-build message bytes".to_vec();
+        connected
+            .laptop
+            .storage()
+            .write_key(&damaged_key, &damaged_value)
+            .map_err(io_error)?;
+        let valid_id = id_bytes(91);
+        let valid_key = queue_key(&delivery_peer, 2, NOW, &valid_id);
+        let valid_document = document_with_id(&valid_id, "after the damaged record");
+        connected
+            .laptop
+            .storage()
+            .write_key(&valid_key, valid_document.as_bytes())
+            .map_err(io_error)?;
+        let pending = connected
+            .laptop_messages
+            .messages
+            .pending(&delivery_peer)
+            .str_err()?;
+        if pending.len() != 2 || pending[0].id().as_bytes() != &damaged_id {
+            return Err(format!(
+                "the queue keys do not name the damaged record first: {pending:?}"
+            ));
+        }
+        let head = messages::head(&connected.laptop_messages.messages, &delivery_peer)
+            .str_err()?
+            .ok_or("the damaged head record left no valid head")?;
+        if head.envelope().id().as_bytes() != &valid_id || head.document() != valid_document {
+            return Err(format!(
+                "head did not skip the damaged document to the valid record: {head:?}"
+            ));
+        }
+        if connected
+            .laptop
+            .storage()
+            .read_key(&damaged_key)
+            .map_err(io_error)?
+            != Some(damaged_value.clone())
+        {
+            return Err("skipping a damaged queued document rewrote its record".to_owned());
+        }
+        connected.serve_laptop();
+        connected.serve_main();
+        let delivered = wait_for(
+            &_sim2,
+            &connected.main_messages.collected,
             1,
-            NOW,
-            b"old-build message bytes",
-        ));
-        laptop
-            .storage()
-            .write_message(&peer, &damaged)
-            .map_err(io_error)?;
-        match messages::head(&messaging.messages, &peer) {
-            Err(MessageError::Malformed {
-                path: refused,
-                reason: MessageMalformed::Document { detail },
-            }) if refused == path && !detail.is_empty() => {}
-            Err(error) => {
-                return Err(format!(
-                    "a damaged document body was refused as `{error}`, not as a damaged document"
-                ));
-            }
-            Ok(Some(message)) => {
-                return Err(format!(
-                    "a damaged document body was offered as message {}",
-                    message.envelope().id()
-                ));
-            }
-            Ok(None) => return Err("a damaged document body left no message to repair".to_owned()),
-        }
-        if laptop.storage().read_message(&peer).map_err(io_error)? != damaged {
-            return Err("a damaged document body rewrote the queue".to_owned());
-        }
-        // A body changed in place after the queue was scanned is damage when the head is read
-        // again, never offered.
-        let scan_id = id_bytes(31);
-        let mut scanned = queue_head(2, 0, 1);
-        scanned.extend_from_slice(&queued_record_valid(&scan_id, 1, NOW, "post scan"));
-        laptop
-            .storage()
-            .write_message(&peer, &scanned)
-            .map_err(io_error)?;
-        if messages::head(&messaging.messages, &peer)
-            .str_err()?
-            .is_none()
+            Duration::from_secs(60),
+        )
+        .await?;
+        if delivered[0].envelope.id().as_bytes() != &valid_id
+            || document_content(&delivered[0].document)? != "after the damaged record"
         {
-            return Err("a valid scanned queue offered no head".to_owned());
+            return Err(format!(
+                "the valid record after a damaged one delivered {delivered:?}"
+            ));
         }
-        let mut changed_body = laptop.storage().read_message(&peer).map_err(io_error)?;
-        let body = queued_document(&scan_id, "post scan");
-        let at = changed_body
-            .windows(body.len())
-            .position(|window| window == body.as_slice())
-            .ok_or("the scanned queue holds no document body to damage")?;
-        changed_body[at] = b'X';
-        laptop
+        if connected
+            .laptop
             .storage()
-            .write_message(&peer, &changed_body)
-            .map_err(io_error)?;
-        match messages::head(&messaging.messages, &peer) {
-            Err(MessageError::Malformed {
-                reason: MessageMalformed::Document { .. },
-                ..
-            }) => {}
-            Err(error) => {
-                return Err(format!(
-                    "a body changed after the scan was refused as `{error}`, not as a damaged \
-                     document"
-                ));
-            }
-            Ok(other) => {
-                return Err(format!(
-                    "a body changed after the scan was offered as {:?}",
-                    other.map(|message| message.envelope().id())
-                ));
-            }
-        }
-        // A record whose identifier changed in place after the scan is damage too, not a busy
-        // queue.
-        let scan_id = id_bytes(32);
-        let mut scanned = queue_head(2, 0, 1);
-        scanned.extend_from_slice(&queued_record_valid(&scan_id, 1, NOW, "post scan again"));
-        laptop
-            .storage()
-            .write_message(&peer, &scanned)
-            .map_err(io_error)?;
-        if messages::head(&messaging.messages, &peer)
-            .str_err()?
-            .is_none()
+            .read_key(&damaged_key)
+            .map_err(io_error)?
+            != Some(damaged_value.clone())
         {
-            return Err("a valid scanned queue offered no second head".to_owned());
+            return Err("delivery rewrote the damaged queued record".to_owned());
         }
-        let mut changed_id = laptop.storage().read_message(&peer).map_err(io_error)?;
-        let id_at = changed_id
-            .windows(scan_id.len())
-            .position(|window| window == scan_id)
-            .ok_or("the scanned queue holds no identifier to damage")?;
-        changed_id[id_at] ^= 0xff;
-        laptop
-            .storage()
-            .write_message(&peer, &changed_id)
-            .map_err(io_error)?;
-        match messages::head(&messaging.messages, &peer) {
-            Err(MessageError::Malformed { .. }) => {}
-            Err(error) => {
-                return Err(format!(
-                    "an identifier changed after the scan was refused as `{error}`, not as damage"
-                ));
-            }
-            Ok(other) => {
-                return Err(format!(
-                    "an identifier changed after the scan was offered as {:?}",
-                    other.map(|message| message.envelope().id())
-                ));
-            }
+        // The queue is now damaged-only: it still holds its record, so pending and state are
+        // non-empty; the product can reclaim the slot by dropping the record's identifier.
+        let pending = connected
+            .laptop_messages
+            .messages
+            .pending(&delivery_peer)
+            .str_err()?;
+        if pending.len() != 1 || pending[0].id().as_bytes() != &damaged_id {
+            return Err(format!("a damaged-only queue reported pending {pending:?}"));
         }
-        laptop
-            .storage()
-            .write_message(&peer, b"not a queue")
-            .map_err(io_error)?;
-        match messaging.messages.pending(&peer) {
-            Err(MessageError::Malformed { .. }) => Ok(()),
-            Err(error) => Err(format!(
-                "bytes that are not a queue were refused as `{error}`"
-            )),
-            Ok(pending) => Err(format!(
-                "bytes that are not a queue were read as {} envelopes",
-                pending.len()
-            )),
+        let waiting = connected
+            .laptop_messages
+            .messages
+            .waiting(&delivery_peer)
+            .str_err()?;
+        if waiting.len() != 1 || waiting[0].envelope.id().as_bytes() != &damaged_id {
+            return Err(format!("a damaged-only queue reported waiting {waiting:?}"));
         }
+        let state = connected
+            .laptop_messages
+            .messages
+            .state(&delivery_peer)
+            .str_err()?;
+        if state == QueueState::Empty {
+            return Err("a damaged-only queue reported QueueState::Empty".to_owned());
+        }
+        let damaged_envelope = EnvelopeId::parse_uuid(&uuid_text(90))
+            .ok_or("the damaged message identifier is not a UUID")?;
+        connected
+            .laptop_messages
+            .messages
+            .drop_message(&delivery_peer, &damaged_envelope)
+            .str_err()?;
+        if !connected
+            .laptop_messages
+            .messages
+            .pending(&delivery_peer)
+            .str_err()?
+            .is_empty()
+            || connected
+                .laptop_messages
+                .messages
+                .state(&delivery_peer)
+                .str_err()?
+                != QueueState::Empty
+        {
+            return Err("dropping a damaged queued record did not empty the queue".to_owned());
+        }
+        Ok(())
     })
 }
 
-/// A crafted journal within the record bound alternating enqueued and removed records keeps only
-/// the messages still live after its removals.
-pub(crate) fn an_alternating_journal_keeps_only_live_messages() -> Result<(), String> {
+/// Deleted queue records are gone rather than compacted tombstones: planting an alternating
+/// enqueue/removal history and deleting all but one record leaves only the live messages.
+pub(crate) fn deleted_queue_records_leave_only_live_messages() -> Result<(), String> {
     block_on(async {
-        let (_sim, main, laptop, messaging) = messaging_pair()?;
+        let (_sim, main, laptop, messaging) = memory_messaging_pair()?;
         let peer = main.fingerprint();
         let pairs = 2048u64;
-        let mut alternating = queue_head(pairs + 2, 0, pairs * 2);
+        let survivor = pairs / 2;
+        let mut surviving_key = String::new();
+        let mut surviving_id = [0u8; 16];
         for index in 0..pairs {
-            let mut id = [0u8; 16];
-            id[..8].copy_from_slice(&(index + 1).to_be_bytes());
-            alternating.extend_from_slice(&queued_record_valid(&id, index + 1, NOW, "x"));
-            alternating.extend_from_slice(&queue_record(0x04, &id));
+            let id = id_bytes(index + 1);
+            let count = index + 1;
+            plant_queue_document(&laptop, &peer, &id, count, NOW, "x")?;
+            if index == survivor {
+                surviving_key = queue_key(&peer, count, NOW, &id);
+                surviving_id = id;
+            }
         }
-        laptop
-            .storage()
-            .write_message(&peer, &alternating)
-            .map_err(io_error)?;
-        let after =
-            messages::send(&messaging.messages, &peer, draft(1, "after alternating")).str_err()?;
-        let pending = messaging.messages.pending(&peer).str_err()?;
-        if pending.len() != 1 || pending[0].id() != after.id() {
+        for index in 0..pairs {
+            if index == survivor {
+                continue;
+            }
+            let key = queue_key(&peer, index + 1, NOW, &id_bytes(index + 1));
+            laptop.storage().delete_key(&key).map_err(io_error)?;
+        }
+        let after = messages::send(&messaging.messages, &peer, draft(9000, "after alternating"))
+            .str_err()?;
+        if after.count() != survivor + 2 {
             return Err(format!(
-                "an alternating enqueued/removed journal left {} live messages, not the one enqueued after it",
-                pending.len()
+                "the message after the alternating history counted {}, not {}",
+                after.count(),
+                survivor + 2
+            ));
+        }
+        let pending = messaging.messages.pending(&peer).str_err()?;
+        if pending.len() != 2
+            || pending[0].id().as_bytes() != &surviving_id
+            || pending[1].id() != after.id()
+        {
+            return Err(format!(
+                "the alternating enqueue/removals left {pending:?}, not the one surviving record \
+                 and the one enqueued after it"
+            ));
+        }
+        let keys = queue_keys_of(&laptop, &peer)?;
+        let after_key = queue_key(&peer, after.count(), NOW, after.id().as_bytes());
+        if keys != vec![surviving_key, after_key] {
+            return Err(format!(
+                "the deleted queue records left keys {keys:?}, not only the two live ones"
             ));
         }
         Ok(())
@@ -6337,48 +6595,125 @@ pub(crate) fn an_alternating_journal_keeps_only_live_messages() -> Result<(), St
 }
 
 fn refused_and_kept(
-    laptop: &Machine,
+    machine: &Machine,
     messaging: &Messaging,
     peer: &Fingerprint,
+    key: &str,
     planted: &[u8],
     named: &str,
-    path: &std::path::Path,
 ) -> Result<MessageMalformed, String> {
-    laptop
+    machine
         .storage()
-        .write_message(peer, planted)
+        .write_key(key, planted)
         .map_err(io_error)?;
-    match messages::send(&messaging.messages, peer, draft(1, "one more")) {
-        Err(MessageError::Malformed {
-            path: refused,
-            reason,
-        }) => {
-            if refused != path {
-                return Err(format!(
-                    "a damaged queue was refused naming {}, not {}",
-                    refused.display(),
-                    path.display()
-                ));
-            }
-            let said = reason.to_string();
-            if !said.contains(named) {
-                return Err(format!(
-                    "a damaged queue was refused as `{said}`, not `{named}`"
-                ));
-            }
-            if laptop.storage().read_message(peer).map_err(io_error)? != planted {
-                return Err("the refusal rewrote the queue".to_owned());
-            }
-            Ok(reason)
+    let error = match messages::send(&messaging.messages, peer, draft(77, "one more")) {
+        Err(error) => error,
+        Ok(envelope) => {
+            return Err(format!(
+                "a damaged record `{key}` accepted count {} as well",
+                envelope.count()
+            ));
         }
-        Err(error) => Err(format!(
-            "a damaged queue was refused as `{error}`, not as its fields"
-        )),
-        Ok(envelope) => Err(format!(
-            "a damaged queue accepted count {} as well",
-            envelope.count()
-        )),
+    };
+    let said_error = error.to_string();
+    if !said_error.contains(key) || !said_error.contains("delete") {
+        return Err(format!(
+            "a damaged record's error names neither `{key}` nor its deletion: `{said_error}`"
+        ));
     }
+    if error.retry() != Retry::Never || !error.person_can_help() {
+        return Err(format!(
+            "a damaged record reads retry {:?} and person_can_help {}",
+            error.retry(),
+            error.person_can_help()
+        ));
+    }
+    let (refused_key, reason) = match error {
+        MessageError::Malformed { key, reason } => (key, reason),
+        other => {
+            return Err(format!(
+                "a damaged record `{key}` was refused as `{other}`, not as malformed"
+            ));
+        }
+    };
+    if refused_key != key {
+        return Err(format!(
+            "a damaged record was refused naming {refused_key}, not {key}"
+        ));
+    }
+    let said = reason.to_string();
+    if !said.contains(named) {
+        return Err(format!(
+            "a damaged record `{key}` was refused as `{said}`, not `{named}`"
+        ));
+    }
+    if machine.storage().read_key(key).map_err(io_error)? != Some(planted.to_vec()) {
+        return Err(format!(
+            "the refusal rewrote or deleted the damaged record `{key}`"
+        ));
+    }
+    Ok(reason)
+}
+
+fn taken_refused_and_kept(
+    machine: &Machine,
+    messaging: &Messaging,
+    peer: &Fingerprint,
+    key: &str,
+    planted: &[u8],
+    named: &str,
+) -> Result<MessageMalformed, String> {
+    machine
+        .storage()
+        .write_key(key, planted)
+        .map_err(io_error)?;
+    let error = match messages::taken(&messaging.messages, peer) {
+        Err(error) => error,
+        Ok(ids) => {
+            return Err(format!(
+                "a damaged taken bucket `{key}` was read as {} identifiers",
+                ids.len()
+            ));
+        }
+    };
+    let said_error = error.to_string();
+    if !said_error.contains(key) || !said_error.contains("delete") {
+        return Err(format!(
+            "a damaged taken bucket's error names neither `{key}` nor its deletion: `{said_error}`"
+        ));
+    }
+    if error.retry() != Retry::Never || !error.person_can_help() {
+        return Err(format!(
+            "a damaged taken bucket reads retry {:?} and person_can_help {}",
+            error.retry(),
+            error.person_can_help()
+        ));
+    }
+    let (refused_key, reason) = match error {
+        MessageError::Malformed { key, reason } => (key, reason),
+        other => {
+            return Err(format!(
+                "a damaged taken bucket `{key}` was refused as `{other}`, not as malformed"
+            ));
+        }
+    };
+    if refused_key != key {
+        return Err(format!(
+            "a damaged taken bucket was refused naming {refused_key}, not {key}"
+        ));
+    }
+    let said = reason.to_string();
+    if !said.contains(named) {
+        return Err(format!(
+            "a damaged taken bucket `{key}` was refused as `{said}`, not `{named}`"
+        ));
+    }
+    if machine.storage().read_key(key).map_err(io_error)? != Some(planted.to_vec()) {
+        return Err(format!(
+            "the refusal rewrote or deleted the damaged taken bucket `{key}`"
+        ));
+    }
+    Ok(reason)
 }
 
 async fn serving(sim: &Sim, beacon: &TestBeacon) -> Result<(Ready, Fingerprint), String> {
@@ -6456,61 +6791,172 @@ pub(crate) fn a_taken_identifier_ages_out_after_the_week_even_when_withdrawn() -
     })
 }
 
-fn keeps_newest(
-    max: usize,
-    noun: &str,
-    record: impl Fn(&[u8; 16], u64) -> Vec<u8>,
-    read: impl Fn(&Messaging, &Fingerprint) -> Result<Vec<[u8; 16]>, String>,
-) -> Result<(), String> {
-    block_on(async {
-        let (_sim, main, laptop, messaging) = messaging_pair()?;
-        let peer = main.fingerprint();
-        let mut bytes = queue_head(1, 0, max as u64 + 1);
-        for index in 0..max as u64 + 1 {
-            let mut id = [0u8; 16];
-            id[..8].copy_from_slice(&index.to_be_bytes());
-            bytes.extend_from_slice(&record(&id, index));
-        }
-        laptop
+fn snapshot_taken(
+    laptop: &Machine,
+    peer: &Fingerprint,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut snapshot = BTreeMap::new();
+    for key in laptop
+        .storage()
+        .list_keys(&keys::message_taken_prefix(peer))
+        .map_err(io_error)?
+    {
+        let value = laptop
             .storage()
-            .write_message(&peer, &bytes)
-            .map_err(io_error)?;
-        messaging.messages.sweep().str_err()?;
-        let kept = read(&messaging, &peer)?;
+            .read_key(&key)
+            .map_err(io_error)?
+            .ok_or_else(|| format!("the taken record `{key}` disappeared"))?;
+        snapshot.insert(key, value);
+    }
+    Ok(snapshot)
+}
+
+fn keeps_newest(max: usize) -> Result<(), String> {
+    block_on(async {
+        let (_sim, main, laptop, messaging) = memory_messaging_pair()?;
+        let peer = main.fingerprint();
+        let base = NOW.unix_seconds();
+        let cap = u64::try_from(max).expect("the taken cap fits a u64");
+        let mut entries = Vec::new();
+        for index in 0..cap {
+            let bucket = u8::try_from(index % 64).expect("a bucket fits a u8");
+            entries.push((id_in_bucket(bucket, index), base + index));
+        }
+        plant_taken_entries(&laptop, &peer, &entries)?;
+        let before = snapshot_taken(&laptop, &peer)?;
+        if before.len() != 64 {
+            return Err(format!(
+                "the planted taken memory holds {} buckets, not 64",
+                before.len()
+            ));
+        }
+        // One more take at the cap drops the oldest existing identifier and remembers the new one.
+        let new_bucket = u8::try_from(cap % 64).expect("a bucket fits a u8");
+        let new_id = id_in_bucket(new_bucket, cap);
+        let at = Timestamp::from_unix_seconds(base + cap);
+        if messages::record_taken(&messaging.messages, &peer, new_id, 1, at).str_err()? {
+            return Err("a fresh identifier at the cap was reported already taken".to_owned());
+        }
+        let kept = messages::taken(&messaging.messages, &peer).str_err()?;
         if kept.len() != max {
             return Err(format!(
-                "a queue holding {} {noun}s kept {} of them, not the newest {max}",
-                max + 1,
+                "a taken memory holding {cap} identifiers kept {} after one more take, not {max}",
                 kept.len()
             ));
         }
-        let mut oldest = [0u8; 16];
-        oldest[..8].copy_from_slice(&1u64.to_be_bytes());
-        if kept.first() != Some(&oldest) {
+        for (offset, id) in kept.iter().enumerate() {
+            let index = u64::try_from(offset).expect("an offset fits a u64") + 1;
+            let bucket = u8::try_from(index % 64).expect("a bucket fits a u8");
+            let expected = id_in_bucket(bucket, index);
+            if id.as_bytes() != &expected {
+                return Err(format!(
+                    "the count bound kept {id} at position {offset}, not the {index}-th identifier \
+                     in (at, id) order"
+                ));
+            }
+        }
+        let after = snapshot_taken(&laptop, &peer)?;
+        if after.len() != 64 {
             return Err(format!(
-                "the count bound did not forget the oldest {noun} first"
+                "the cap take left {} taken buckets, not 64",
+                after.len()
             ));
         }
-        let mut newest = [0u8; 16];
-        newest[..8].copy_from_slice(&(max as u64).to_be_bytes());
-        if kept.last() != Some(&newest) {
-            return Err(format!("the count bound did not keep the newest {noun}"));
+        let changed_buckets: BTreeSet<u8> = [0, new_bucket].into_iter().collect();
+        for (key, previous) in &before {
+            let (_, bucket) = keys::parse_message_taken(key)
+                .ok_or_else(|| format!("the taken key `{key}` does not parse"))?;
+            let current = after
+                .get(key)
+                .ok_or_else(|| format!("the cap take deleted the taken bucket `{key}`"))?;
+            if changed_buckets.contains(&bucket) {
+                if current == previous {
+                    return Err(format!(
+                        "the cap take did not rewrite the bucket `{key}` that lost or gained an \
+                         identifier"
+                    ));
+                }
+            } else if current != previous {
+                return Err(format!(
+                    "the cap take rewrote the untouched taken bucket `{key}`"
+                ));
+            }
+        }
+
+        // A take under a backwards-moving clock still remembers its identifier: the inserted
+        // oldest is kept and another identifier is evicted instead.
+        let backwards_bucket = u8::try_from((cap + 1) % 64).expect("a bucket fits a u8");
+        let backwards_id = id_in_bucket(backwards_bucket, cap + 1);
+        let backwards_at = Timestamp::from_unix_seconds(1);
+        if messages::record_taken(&messaging.messages, &peer, backwards_id, 1, backwards_at)
+            .str_err()?
+        {
+            return Err(
+                "a fresh identifier under a backwards clock was reported already taken".to_owned(),
+            );
+        }
+        let kept = messages::taken(&messaging.messages, &peer).str_err()?;
+        if kept.len() != max || !kept.iter().any(|id| id.as_bytes() == &backwards_id) {
+            return Err(format!(
+                "a take under a backwards clock kept {} identifiers and {} its own identifier",
+                kept.len(),
+                if kept.iter().any(|id| id.as_bytes() == &backwards_id) {
+                    "remembered"
+                } else {
+                    "forgot"
+                }
+            ));
+        }
+
+        // A retry whose earlier attempt wrote the taken set but crashed before raising the
+        // high-water mark still records the mark when the identifier answers already taken.
+        let meta_key = keys::message_meta(&peer);
+        laptop
+            .storage()
+            .write_key(&meta_key, &codec::message_meta(2, 0))
+            .map_err(io_error)?;
+        if !messages::record_taken(&messaging.messages, &peer, backwards_id, 5, backwards_at)
+            .str_err()?
+        {
+            return Err(
+                "an already-taken identifier was not reported already taken on a retry".to_owned(),
+            );
+        }
+        let meta = laptop.storage().read_key(&meta_key).map_err(io_error)?;
+        if meta != Some(codec::message_meta(2, 5)) {
+            return Err(format!(
+                "an already-taken retry left the queue metadata {meta:?} instead of last count 5"
+            ));
+        }
+
+        // A family over the cap is damage: it is reported naming its record and never rewritten.
+        let mut over = Vec::new();
+        for index in 0..=cap {
+            let bucket = u8::try_from(index % 64).expect("a bucket fits a u8");
+            over.push((id_in_bucket(bucket, index), base + index));
+        }
+        plant_taken_entries(&laptop, &peer, &over)?;
+        let before_over = snapshot_taken(&laptop, &peer)?;
+        let error = messaging
+            .messages
+            .sweep()
+            .err()
+            .ok_or("a taken family over its cap was swept as if sound")?;
+        let detail = error.to_string();
+        if !detail.contains(&keys::message_taken_prefix(&peer)) {
+            return Err(format!(
+                "an over-cap taken family was refused without naming a record: {detail}"
+            ));
+        }
+        if snapshot_taken(&laptop, &peer)? != before_over {
+            return Err("an over-cap taken family was rewritten instead of reported".to_owned());
         }
         Ok(())
     })
 }
 
 pub(crate) fn a_taken_list_keeps_the_newest_65536() -> Result<(), String> {
-    keeps_newest(
-        MAX_TAKEN,
-        "taken identifier",
-        |id, index| taken_record(id, index + 1, NOW),
-        |messaging, peer| {
-            messages::taken(&messaging.messages, peer)
-                .map(|ids| ids.into_iter().map(|id| *id.as_bytes()).collect())
-                .str_err()
-        },
-    )
+    keeps_newest(MAX_TAKEN)
 }
 
 /// A receiving product's refusal is its own typed answer; the sender drops the message at once and
@@ -6810,419 +7256,503 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
     })
 }
 
-/// One enqueue or take appends one record; it does not rewrite the file, and a torn tail is cut by
-/// the next write.
-pub(crate) fn the_queue_appends_and_cuts_a_torn_tail() -> Result<(), String> {
+/// Queue records survive a restart unchanged; a damaged queued record is skipped by head and
+/// left untouched, and a later valid record still delivers.
+pub(crate) fn the_queue_keeps_one_record_per_message_and_skips_damage() -> Result<(), String> {
     block_on(async {
-        let (_sim, main, laptop, messaging) = messaging_pair()?;
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, mut laptop) = paired_machines(&sim)?;
         let peer = main.fingerprint();
-        let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
-        messages::send(&messaging.messages, &peer, draft(1, "first")).str_err()?;
-        let before = std::fs::read(&path).map_err(io_error)?;
-        #[cfg(unix)]
-        let before_ino = {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::metadata(&path).map_err(io_error)?.ino()
-        };
-        messages::send(&messaging.messages, &peer, draft(2, "second")).str_err()?;
-        let after = std::fs::read(&path).map_err(io_error)?;
-        let header = queue_head(1, 0, 0).len();
-        if !after[header..].starts_with(&before[header..]) || after.len() <= before.len() {
-            return Err("a second enqueue rewrote the queue instead of appending to it".to_owned());
-        }
-        #[cfg(unix)]
+        let bodies = ["first", "second"];
+        let queue_before;
         {
-            use std::os::unix::fs::MetadataExt;
-            if std::fs::metadata(&path).map_err(io_error)?.ino() != before_ino {
-                return Err("a second enqueue replaced the queue file".to_owned());
+            let before = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+            for (index, body) in bodies.iter().enumerate() {
+                messages::send(&before.messages, &peer, draft(index as u64 + 1, *body))
+                    .str_err()?;
+            }
+            queue_before = queue_snapshot(&laptop, &peer)?;
+            if queue_before.len() != bodies.len() {
+                return Err(format!(
+                    "the queue holds {} records for two messages, not one per message",
+                    queue_before.len()
+                ));
+            }
+            for (index, body) in bodies.iter().enumerate() {
+                let count = index as u64 + 1;
+                let expected = (
+                    queue_key(&peer, count, NOW, &id_bytes(count)),
+                    document_text(count, body).into_bytes(),
+                );
+                if queue_before[index] != expected {
+                    return Err(format!(
+                        "the queue record for message {count} is not its exact document"
+                    ));
+                }
             }
         }
-        let torn = [0x01u8, 0, 0];
+        let _moved = laptop.restart().await?;
+        laptop.reopen_records()?;
+        let after = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let pending = after.messages.pending(&peer).str_err()?;
+        if pending.len() != 2
+            || pending[0].count() != 1
+            || pending[1].count() != 2
+            || pending[0].composed_at() != NOW
+            || pending[1].composed_at() != NOW
         {
-            use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&path)
-                .map_err(io_error)?;
-            file.write_all(&torn).map_err(io_error)?;
-        }
-        let third = messages::send(&messaging.messages, &peer, draft(3, "third")).str_err()?;
-        let pending = messaging.messages.pending(&peer).str_err()?;
-        if pending.len() != 3 || pending.last().map(Envelope::id) != Some(third.id()) {
             return Err(format!(
-                "a queue with a torn tail recovered {} messages, not the three enqueued",
-                pending.len()
+                "the reopened queue holds {pending:?}, not the two envelopes in order"
             ));
         }
-        let cut = std::fs::read(&path).map_err(io_error)?;
-        let expected = after.len()
-            + queued_record(
-                third.id().as_bytes(),
-                third.count(),
-                third.composed_at(),
-                document_text(3, "third").as_bytes(),
-            )
-            .len();
-        if cut.len() != expected {
+        if queue_snapshot(&laptop, &peer)? != queue_before {
+            return Err("the queue records changed across the restart".to_owned());
+        }
+        let head = messages::head(&after.messages, &peer)
+            .str_err()?
+            .ok_or("the reopened queue has no head")?;
+        if head.document() != document_text(1, "first") {
             return Err(format!(
-                "the next enqueue left the queue {} bytes, not the {expected} that cut the torn tail",
-                cut.len()
+                "the reopened queue's head is {:?}, not the first document",
+                head.document()
             ));
+        }
+        for envelope in &pending {
+            after
+                .messages
+                .drop_message(&peer, &envelope.id())
+                .str_err()?;
         }
 
-        let (sim2, beacon) = world()?;
-        let connected = ready(&sim2, &beacon, false, Arc::new(NoFloor)).await?;
-        let taken_peer = connected.main.fingerprint();
-        let taken_path =
-            mahbot_peers::peer::paths::message_queue(connected.laptop.root.path(), &taken_peer);
-        messages::send(
-            &connected.laptop_messages.messages,
-            &taken_peer,
-            draft(1, "taken"),
-        )
-        .str_err()?;
-        let before_take = std::fs::read(&taken_path).map_err(io_error)?;
-        #[cfg(unix)]
-        let take_ino = {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::metadata(&taken_path).map_err(io_error)?.ino()
-        };
+        // A damaged queued record is left untouched and skipped by head; the valid record after
+        // it still delivers.
+        let (sim2, beacon2) = world()?;
+        let connected = ready(&sim2, &beacon2, false, Arc::new(NoFloor)).await?;
+        let delivery_peer = connected.main.fingerprint();
+        let damaged_id = id_bytes(90);
+        let damaged_key = queue_key(&delivery_peer, 1, NOW, &damaged_id);
+        let damaged_value = b"a torn document that is not a message".to_vec();
+        connected
+            .laptop
+            .storage()
+            .write_key(&damaged_key, &damaged_value)
+            .map_err(io_error)?;
+        let valid_id = id_bytes(91);
+        let valid_key = queue_key(&delivery_peer, 2, NOW, &valid_id);
+        let valid_document = document_with_id(&valid_id, "after the torn record");
+        connected
+            .laptop
+            .storage()
+            .write_key(&valid_key, valid_document.as_bytes())
+            .map_err(io_error)?;
+        let keys = queue_keys_of(&connected.laptop, &delivery_peer)?;
+        if keys != vec![damaged_key.clone(), valid_key] {
+            return Err(format!(
+                "the queue keys are {keys:?}, not the damaged record and the valid one"
+            ));
+        }
+        let head = messages::head(&connected.laptop_messages.messages, &delivery_peer)
+            .str_err()?
+            .ok_or("the damaged head record left no valid head")?;
+        if head.envelope().id().as_bytes() != &valid_id || head.document() != valid_document {
+            return Err("head did not skip the damaged record to the valid one".to_owned());
+        }
+        if connected
+            .laptop
+            .storage()
+            .read_key(&damaged_key)
+            .map_err(io_error)?
+            != Some(damaged_value.clone())
+        {
+            return Err("skipping the damaged record rewrote or deleted it".to_owned());
+        }
         connected.serve_laptop();
         connected.serve_main();
-        wait_for(
+        let delivered = wait_for(
             &sim2,
             &connected.main_messages.collected,
             1,
             Duration::from_secs(60),
         )
         .await?;
-        connected
-            .wait_laptop_empty(&sim2, Duration::from_secs(60))
-            .await?;
-        let after_take = std::fs::read(&taken_path).map_err(io_error)?;
-        if !after_take[header..].starts_with(&before_take[header..])
-            || after_take.len() <= before_take.len()
+        if delivered[0].envelope.id().as_bytes() != &valid_id
+            || delivered[0].envelope.count() != 2
+            || document_content(&delivered[0].document)? != "after the torn record"
         {
-            return Err("a take rewrote the queue instead of appending its removal".to_owned());
+            return Err(format!(
+                "the valid record after a damaged one delivered {delivered:?}"
+            ));
         }
-        #[cfg(unix)]
+        if connected
+            .laptop
+            .storage()
+            .read_key(&damaged_key)
+            .map_err(io_error)?
+            != Some(damaged_value)
         {
-            use std::os::unix::fs::MetadataExt;
-            if std::fs::metadata(&taken_path).map_err(io_error)?.ino() != take_ino {
-                return Err("a take replaced the queue file".to_owned());
-            }
+            return Err("delivery rewrote the damaged queued record".to_owned());
         }
         Ok(())
     })
 }
 
-/// Compaction rewrites the live entries under the next generation, re-basing every body offset so
-/// the queue reads the same and later appends continue at the new end.
-pub(crate) fn the_queue_compacts_under_the_next_generation() -> Result<(), String> {
+/// Queue records, metadata counts and a deleted record survive a store reopen; later appends
+/// continue from the persisted count and leave the surviving records untouched.
+pub(crate) fn the_queue_keeps_its_counts_and_survivors_across_a_reopen() -> Result<(), String> {
     block_on(async {
-        let (_sim, main, laptop, messaging) = messaging_pair()?;
+        let (sim, main, mut laptop, messaging) = messaging_pair()?;
         let peer = main.fingerprint();
-        let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
         let bodies = ["first", "second", "third"];
+        let mut envelopes = Vec::new();
         for (index, body) in bodies.iter().enumerate() {
-            messages::send(&messaging.messages, &peer, draft(index as u64 + 1, *body)).str_err()?;
+            envelopes.push(
+                messages::send(&messaging.messages, &peer, draft(index as u64 + 1, *body))
+                    .str_err()?,
+            );
         }
-        let before = std::fs::read(&path).map_err(io_error)?;
-        let at = QUEUE_MAGIC.len() + 1;
-        let generation = u64::from_be_bytes(
-            before
-                .get(at..at + 8)
-                .ok_or("the queue header is shorter than its generation")?
-                .try_into()
-                .expect("a generation is eight bytes"),
-        );
-        messages::compact(&messaging.messages, &peer).str_err()?;
-        let after = std::fs::read(&path).map_err(io_error)?;
-        let found = u64::from_be_bytes(
-            after
-                .get(at..at + 8)
-                .ok_or("the rewritten queue has no generation")?
-                .try_into()
-                .expect("a generation is eight bytes"),
-        );
-        if found != generation.wrapping_add(1) {
+        let meta_key = keys::message_meta(&peer);
+        let meta_before = laptop
+            .storage()
+            .read_key(&meta_key)
+            .map_err(io_error)?
+            .ok_or("the queue wrote no metadata record")?;
+        if meta_before != codec::message_meta(4, 0) {
             return Err(format!(
-                "compaction left generation {found}, not {}",
-                generation.wrapping_add(1)
+                "the queue metadata holds {meta_before:?}, not next and last counts 4/0"
             ));
         }
-        if !after.starts_with(QUEUE_MAGIC) || after.len() != before.len() {
+        let before = queue_snapshot(&laptop, &peer)?;
+        if before.len() != 3 {
             return Err(format!(
-                "compaction rewrote {} bytes over {}, not the same live entries",
-                after.len(),
+                "the queue holds {} records, not three",
                 before.len()
             ));
         }
-        let pending = messaging.messages.pending(&peer).str_err()?;
-        if pending.len() != 3 {
+        messaging
+            .messages
+            .drop_message(&peer, &envelopes[1].id())
+            .str_err()?;
+        let after_drop = queue_snapshot(&laptop, &peer)?;
+        if after_drop != vec![before[0].clone(), before[2].clone()] {
+            return Err("dropping the middle record did not delete only its own record".to_owned());
+        }
+        drop(messaging);
+        let _moved = laptop.restart().await?;
+        laptop.reopen_records()?;
+        let reopened = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let pending = reopened.messages.pending(&peer).str_err()?;
+        if pending.len() != 2 || pending[0] != envelopes[0] || pending[1] != envelopes[2] {
             return Err(format!(
-                "compaction left {} queued messages, not three",
-                pending.len()
+                "the reopened queue holds {pending:?}, not the first and third envelopes"
             ));
         }
-        for (index, body) in bodies.iter().enumerate() {
-            let document = document_text(index as u64 + 1, body);
-            if !after
-                .windows(document.len())
-                .any(|window| window == document.as_bytes())
-            {
-                return Err(format!("compaction did not copy the document for {body:?}"));
-            }
+        if queue_snapshot(&laptop, &peer)? != after_drop {
+            return Err("the surviving queue records changed across the reopen".to_owned());
         }
-        let head = messages::head(&messaging.messages, &peer)
+        if laptop.storage().read_key(&meta_key).map_err(io_error)? != Some(meta_before) {
+            return Err("the queue metadata record changed across the reopen".to_owned());
+        }
+        let head = messages::head(&reopened.messages, &peer)
             .str_err()?
-            .ok_or("compaction left the queue without its head")?;
+            .ok_or("the reopened queue has no head")?;
         if head.document() != document_text(1, "first") {
             return Err(format!(
-                "compaction re-based the head document to {:?}, not the first document",
+                "the reopened queue's head is {:?}, not the first document",
                 head.document()
             ));
         }
-        messages::send(&messaging.messages, &peer, draft(4, "fourth")).str_err()?;
-        let appended = std::fs::read(&path).map_err(io_error)?;
-        let header = queue_head(1, 0, 0).len();
-        if !appended[header..].starts_with(&after[header..]) || appended.len() <= after.len() {
-            return Err("an append after compaction did not continue at its new end".to_owned());
+        let fourth = messages::send(&reopened.messages, &peer, draft(4, "fourth")).str_err()?;
+        if fourth.count() != 4 {
+            return Err(format!(
+                "the append after the reopen counted {}, not the persisted next count 4",
+                fourth.count()
+            ));
+        }
+        let final_snapshot = queue_snapshot(&laptop, &peer)?;
+        if final_snapshot.len() != 3
+            || final_snapshot[0] != after_drop[0]
+            || final_snapshot[1] != after_drop[1]
+        {
+            return Err(
+                "appending after the reopen rewrote a surviving record or lost one".to_owned(),
+            );
+        }
+        let fourth_key = queue_key(&peer, 4, fourth.composed_at(), fourth.id().as_bytes());
+        let fourth_document = document_text(4, "fourth").into_bytes();
+        if final_snapshot[2] != (fourth_key.clone(), fourth_document) {
+            return Err(
+                "the fourth message is not the exact document under its count key".to_owned(),
+            );
+        }
+        let expected_keys = vec![after_drop[0].0.clone(), after_drop[1].0.clone(), fourth_key];
+        if queue_keys_of(&laptop, &peer)? != expected_keys {
+            return Err(
+                "the reopened queue holds a record other than the three live ones".to_owned(),
+            );
+        }
+        if laptop.storage().read_key(&meta_key).map_err(io_error)?
+            != Some(codec::message_meta(5, 0))
+        {
+            return Err("the append after the reopen did not persist the next count 5".to_owned());
         }
         Ok(())
     })
 }
 
-/// A record that would cross the queue ceiling compacts the live entries under the next
-/// generation, from either enqueue or a journal commit, without materialising a multi-gigabyte
-/// file.
-pub(crate) fn the_queue_compacts_at_its_ceiling() -> Result<(), String> {
+/// The queue's cap is one record per message at MAX_QUEUE: a full queue refuses another send
+/// with `Full` and leaves every existing record unchanged.
+pub(crate) fn the_queue_refuses_at_its_cap_leaving_every_record() -> Result<(), String> {
     block_on(async {
-        let ceiling = 280u64;
-        let header = queue_head(1, 0, 0).len() as u64;
-        let (_sim, main, laptop, messaging) = messaging_pair()?;
+        let (_sim, main, laptop, messaging) = memory_messaging_pair()?;
         let peer = main.fingerprint();
-        let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
-        messages::set_limits(&messaging.messages, ceiling, ceiling, u64::MAX);
-        let first = messages::send(&messaging.messages, &peer, draft(1, "one")).str_err()?;
-        messaging
-            .messages
-            .drop_message(&peer, &first.id())
-            .str_err()?;
-        let second = messages::send(&messaging.messages, &peer, draft(2, "two")).str_err()?;
-        let after = std::fs::read(&path).map_err(io_error)?;
-        let at = QUEUE_MAGIC.len() + 1;
-        let generation = u64::from_be_bytes(
-            after
-                .get(at..at + 8)
-                .ok_or("the compacted queue has no generation")?
-                .try_into()
-                .expect("a generation is eight bytes"),
-        );
-        let expected = header
-            + queued_record(
-                second.id().as_bytes(),
-                second.count(),
-                second.composed_at(),
-                document_text(2, "two").as_bytes(),
-            )
-            .len() as u64;
-        if generation != 2 || after.len() as u64 != expected {
-            return Err(format!(
-                "the ceiling enqueue left generation {generation} and {} bytes, not generation 2 and the one compacted record ({expected} bytes)",
-                after.len()
-            ));
-        }
-        let head = messages::head(&messaging.messages, &peer)
-            .str_err()?
-            .ok_or("the ceiling enqueue left no head")?;
-        if head.document() != document_text(2, "two") {
-            return Err("the ceiling enqueue did not keep the new document".to_owned());
-        }
-
-        let (_sim2, main2, laptop2, messaging2) = messaging_pair()?;
-        let peer2 = main2.fingerprint();
-        let path2 = mahbot_peers::peer::paths::message_queue(laptop2.root.path(), &peer2);
-        messages::set_limits(&messaging2.messages, ceiling, ceiling, u64::MAX);
-        let first2 = messages::send(&messaging2.messages, &peer2, draft(1, "one")).str_err()?;
-        let second2 = messages::send(&messaging2.messages, &peer2, draft(2, "two")).str_err()?;
-        messaging2
-            .messages
-            .drop_message(&peer2, &first2.id())
-            .str_err()?;
-        let after2 = std::fs::read(&path2).map_err(io_error)?;
-        let generation2 = u64::from_be_bytes(
-            after2
-                .get(at..at + 8)
-                .ok_or("the compacted queue has no generation")?
-                .try_into()
-                .expect("a generation is eight bytes"),
-        );
-        let expected2 = header
-            + queued_record(
-                second2.id().as_bytes(),
-                second2.count(),
-                second2.composed_at(),
-                document_text(2, "two").as_bytes(),
-            )
-            .len() as u64;
-        if generation2 != 2 || after2.len() as u64 != expected2 {
-            return Err(format!(
-                "the ceiling commit left generation {generation2} and {} bytes, not generation 2 and the one compacted record ({expected2} bytes)",
-                after2.len()
-            ));
-        }
-        let pending = messaging2.messages.pending(&peer2).str_err()?;
-        if pending.len() != 1 || pending[0].id() != second2.id() {
-            return Err(format!(
-                "the ceiling commit left {} messages, not the one that survived",
-                pending.len()
-            ));
-        }
-        Ok(())
-    })
-}
-
-/// A full queue churns above its live ceiling within the file's churn room without rewriting on
-/// every take and enqueue, and compacts once the file bound is crossed.
-pub(crate) fn a_full_queue_churns_without_rewriting_every_message() -> Result<(), String> {
-    block_on(async {
-        let header = queue_head(1, 0, 0).len() as u64;
-        let queued = queued_record_valid(&[0u8; 16], 1, NOW, "x").len() as u64;
-        let removed = queue_record(0x04, &[0u8; 16]).len() as u64;
-        let live_ceiling = header + MAX_QUEUE as u64 * queued;
-        let cycles = 5u64;
-        let file_ceiling = live_ceiling + cycles * (queued + removed);
-        let (_sim, main, laptop, messaging) = messaging_pair()?;
-        let peer = main.fingerprint();
-        let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
-        messages::set_limits(&messaging.messages, live_ceiling, file_ceiling, u64::MAX);
-        let mut planted = queue_head(MAX_QUEUE as u64 + 1, 0, MAX_QUEUE as u64);
         for index in 0..MAX_QUEUE {
-            let mut id = [0u8; 16];
-            id[..8].copy_from_slice(&(index as u64 + 1).to_be_bytes());
-            planted.extend_from_slice(&queued_record_valid(&id, index as u64 + 1, NOW, "x"));
+            let id = numbered_id(index as u64);
+            plant_queue_document(&laptop, &peer, &id, index as u64 + 1, NOW, "x")?;
         }
-        laptop
-            .storage()
-            .write_message(&peer, &planted)
-            .map_err(io_error)?;
-        for cycle in 0..cycles {
-            let pending = messaging.messages.pending(&peer).str_err()?;
-            let id = pending
-                .first()
-                .ok_or("the planted full queue holds no message")?
-                .id();
-            messaging.messages.drop_message(&peer, &id).str_err()?;
-            messages::send(&messaging.messages, &peer, draft(cycle + 1, "x")).str_err()?;
-        }
-        let at = QUEUE_MAGIC.len() + 1;
-        let after = std::fs::read(&path).map_err(io_error)?;
-        let generation = u64::from_be_bytes(
-            after
-                .get(at..at + 8)
-                .ok_or("the churned queue has no generation")?
-                .try_into()
-                .expect("a generation is eight bytes"),
-        );
-        if generation != 1 || after.len() as u64 != file_ceiling {
+        let before = queue_snapshot(&laptop, &peer)?;
+        if before.len() != MAX_QUEUE {
             return Err(format!(
-                "full-queue churn left generation {generation} and {} bytes, not generation 1 \
-                 and the {file_ceiling}-byte file bound",
-                after.len()
+                "the planted queue holds {} records, not {MAX_QUEUE}",
+                before.len()
             ));
+        }
+        match messages::send(&messaging.messages, &peer, draft(1, "one too many")) {
+            Err(MessageError::Full { limit, .. }) if limit == MAX_QUEUE => {}
+            Err(error) => {
+                return Err(format!(
+                    "a queue at its {MAX_QUEUE}-message cap refused with `{error}`, not `full`"
+                ));
+            }
+            Ok(envelope) => {
+                return Err(format!(
+                    "a queue at its cap accepted count {} as well",
+                    envelope.count()
+                ));
+            }
+        }
+        if queue_snapshot(&laptop, &peer)? != before {
+            return Err("the refusal at the queue cap rewrote or removed a record".to_owned());
         }
         let pending = messaging.messages.pending(&peer).str_err()?;
-        let id = pending
-            .first()
-            .ok_or("the churned full queue holds no message")?
-            .id();
-        messaging.messages.drop_message(&peer, &id).str_err()?;
-        let after = std::fs::read(&path).map_err(io_error)?;
-        let generation = u64::from_be_bytes(
-            after
-                .get(at..at + 8)
-                .ok_or("the compacted churn queue has no generation")?
-                .try_into()
-                .expect("a generation is eight bytes"),
-        );
-        let expected = live_ceiling - queued;
-        if generation != 2 || after.len() as u64 != expected {
-            return Err(format!(
-                "churn past the file bound left generation {generation} and {} bytes, not \
-                 generation 2 and the {expected} live bytes",
-                after.len()
-            ));
+        if pending.len() != MAX_QUEUE
+            || pending.first().map(Envelope::count) != Some(1)
+            || pending.last().map(Envelope::count) != Some(MAX_QUEUE as u64)
+        {
+            return Err(
+                "the refusal at the queue cap changed which messages the queue holds".to_owned(),
+            );
         }
         Ok(())
     })
 }
 
-/// A tombstone tail past the compaction threshold is compacted on the next write, from either
-/// enqueue or a journal commit.
-pub(crate) fn the_queue_compacts_its_tombstones() -> Result<(), String> {
+/// A full queue refuses another send without rewriting or removing any record; dropping one
+/// message deletes only its record and the next send adds only a new one, leaving the rest
+/// byte-identical and in place.
+pub(crate) fn a_full_queue_churns_without_rewriting_every_message() -> Result<(), String> {
     block_on(async {
-        let header = queue_head(1, 0, 0).len() as u64;
         let (_sim, main, laptop, messaging) = messaging_pair()?;
         let peer = main.fingerprint();
-        let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
-        messages::set_limits(
-            &messaging.messages,
-            MAX_MESSAGES_BYTES,
-            MAX_MESSAGES_BYTES,
-            1,
-        );
-        let first = messages::send(&messaging.messages, &peer, draft(1, "one")).str_err()?;
-        messaging
-            .messages
-            .drop_message(&peer, &first.id())
-            .str_err()?;
-        messages::send(&messaging.messages, &peer, draft(2, "two")).str_err()?;
-        let after = std::fs::read(&path).map_err(io_error)?;
-        let at = QUEUE_MAGIC.len() + 1;
-        let generation = u64::from_be_bytes(
-            after
-                .get(at..at + 8)
-                .ok_or("the compacted queue has no generation")?
-                .try_into()
-                .expect("a generation is eight bytes"),
-        );
-        if generation != 2 || after.len() as u64 <= header {
+        for index in 0..MAX_QUEUE {
+            let id = numbered_id(index as u64);
+            plant_queue_document(&laptop, &peer, &id, index as u64 + 1, NOW, "x")?;
+        }
+        let before = queue_snapshot(&laptop, &peer)?;
+        if before.len() != MAX_QUEUE {
             return Err(format!(
-                "the tombstone enqueue left generation {generation} and {} bytes, not a compacted \
-                 journal with the new message",
-                after.len()
+                "the planted full queue holds {} records, not {MAX_QUEUE}",
+                before.len()
             ));
         }
+        #[cfg(unix)]
+        let before_inodes = queue_inodes(&laptop, &before)?;
+        match messages::send(&messaging.messages, &peer, draft(1, "one too many")) {
+            Err(MessageError::Full { limit, .. }) if limit == MAX_QUEUE => {}
+            Err(error) => {
+                return Err(format!(
+                    "a full queue refused with `{error}`, not `full` at {MAX_QUEUE}"
+                ));
+            }
+            Ok(envelope) => {
+                return Err(format!(
+                    "a full queue accepted count {} as well",
+                    envelope.count()
+                ));
+            }
+        }
+        if queue_snapshot(&laptop, &peer)? != before {
+            return Err("the refusal on a full queue rewrote or removed a record".to_owned());
+        }
+        #[cfg(unix)]
+        if queue_inodes(&laptop, &before)? != before_inodes {
+            return Err("the refusal on a full queue replaced a record file".to_owned());
+        }
 
-        let (_sim2, main2, laptop2, messaging2) = messaging_pair()?;
-        let peer2 = main2.fingerprint();
-        let path2 = mahbot_peers::peer::paths::message_queue(laptop2.root.path(), &peer2);
-        messages::set_limits(
-            &messaging2.messages,
-            MAX_MESSAGES_BYTES,
-            MAX_MESSAGES_BYTES,
-            0,
-        );
-        let first2 = messages::send(&messaging2.messages, &peer2, draft(1, "one")).str_err()?;
-        messaging2
-            .messages
-            .drop_message(&peer2, &first2.id())
-            .str_err()?;
-        let after2 = std::fs::read(&path2).map_err(io_error)?;
-        let generation2 = u64::from_be_bytes(
-            after2
-                .get(at..at + 8)
-                .ok_or("the compacted queue has no generation")?
-                .try_into()
-                .expect("a generation is eight bytes"),
-        );
-        if generation2 != 2 || after2.len() as u64 != header {
+        let pending = messaging.messages.pending(&peer).str_err()?;
+        let dropped = pending
+            .first()
+            .ok_or("the full queue holds no message")?
+            .id();
+        messaging.messages.drop_message(&peer, &dropped).str_err()?;
+        let after_drop = queue_snapshot(&laptop, &peer)?;
+        if after_drop[..] != before[1..] {
+            return Err(
+                "dropping one queued message changed a record other than its own".to_owned(),
+            );
+        }
+        #[cfg(unix)]
+        if queue_inodes(&laptop, &after_drop)? != before_inodes[1..] {
+            return Err("dropping one queued message rewrote a surviving record".to_owned());
+        }
+
+        let replacement =
+            messages::send(&messaging.messages, &peer, draft(5000, "replacement")).str_err()?;
+        if replacement.count() != MAX_QUEUE as u64 + 1 {
             return Err(format!(
-                "the tombstone commit left generation {generation2} and {} bytes, not generation \
-                 2 and the bare header ({header} bytes)",
-                after2.len()
+                "the enqueue into a churned queue counted {}, not {}",
+                replacement.count(),
+                MAX_QUEUE as u64 + 1
             ));
+        }
+        let after_send = queue_snapshot(&laptop, &peer)?;
+        if after_send.len() != MAX_QUEUE || after_send[..MAX_QUEUE - 1] != after_drop[..] {
+            return Err("the enqueue into a churned queue rewrote a surviving record".to_owned());
+        }
+        let new_key = queue_key(
+            &peer,
+            replacement.count(),
+            replacement.composed_at(),
+            replacement.id().as_bytes(),
+        );
+        let new_document = document_text(5000, "replacement").into_bytes();
+        if after_send[MAX_QUEUE - 1] != (new_key, new_document) {
+            return Err("the churned queue's new record is not the exact replacement".to_owned());
+        }
+        #[cfg(unix)]
+        if queue_inodes(&laptop, &after_send[..MAX_QUEUE - 1])?
+            != queue_inodes(&laptop, &after_drop)?
+        {
+            return Err(
+                "the enqueue into a churned queue replaced a surviving record file".to_owned(),
+            );
+        }
+        Ok(())
+    })
+}
+
+/// Taken-bucket expiry deletes an empty bucket record, rewrites only the buckets whose entries
+/// changed, and leaves every untouched bucket byte-identical.
+pub(crate) fn taken_expiry_rewrites_only_changed_buckets() -> Result<(), String> {
+    block_on(async {
+        let (_sim, main, laptop, messaging) = memory_messaging_pair()?;
+        let peer = main.fingerprint();
+        let now = NOW;
+        let old = Timestamp::from_unix_seconds(
+            now.unix_seconds()
+                .checked_sub(8 * 24 * 3600)
+                .ok_or("the case's clock is before eight days")?,
+        );
+        let expired_only_bucket = 1u8;
+        let fresh_only_bucket = 7u8;
+        let fresh_other_bucket = 19u8;
+        let mixed_bucket = 45u8;
+        let expired_only = id_in_bucket(expired_only_bucket, 1);
+        let fresh_one = id_in_bucket(fresh_only_bucket, 2);
+        let fresh_two = id_in_bucket(fresh_other_bucket, 3);
+        let mixed_expired = id_in_bucket(mixed_bucket, 4);
+        let mixed_fresh = id_in_bucket(mixed_bucket, 5);
+        let fresh_second = Timestamp::from_unix_seconds(now.unix_seconds() + 10);
+        let fresh_third = Timestamp::from_unix_seconds(now.unix_seconds() + 20);
+        plant_taken_entries(
+            &laptop,
+            &peer,
+            &[
+                (expired_only, old.unix_seconds()),
+                (fresh_one, now.unix_seconds()),
+                (fresh_two, fresh_second.unix_seconds()),
+                (mixed_expired, old.unix_seconds()),
+                (mixed_fresh, fresh_third.unix_seconds()),
+            ],
+        )?;
+        let taken_key = |bucket: u8| keys::message_taken(&peer, bucket);
+        let watched = [
+            expired_only_bucket,
+            fresh_only_bucket,
+            fresh_other_bucket,
+            mixed_bucket,
+        ];
+        let mut before = BTreeMap::new();
+        for bucket in watched {
+            let key = taken_key(bucket);
+            let value = laptop
+                .storage()
+                .read_key(&key)
+                .map_err(io_error)?
+                .ok_or_else(|| format!("the planted taken bucket `{key}` disappeared"))?;
+            before.insert(key, value);
+        }
+        messaging.messages.sweep().str_err()?;
+        let expired_key = taken_key(expired_only_bucket);
+        if laptop
+            .storage()
+            .read_key(&expired_key)
+            .map_err(io_error)?
+            .is_some()
+        {
+            return Err("expiry left an empty taken bucket record behind".to_owned());
+        }
+        for bucket in [fresh_only_bucket, fresh_other_bucket] {
+            let key = taken_key(bucket);
+            if laptop.storage().read_key(&key).map_err(io_error)? != before.get(&key).cloned() {
+                return Err(format!("expiry rewrote the untouched taken bucket `{key}`"));
+            }
+        }
+        let mixed_key = taken_key(mixed_bucket);
+        let expected_mixed = codec::message_taken(&[(mixed_fresh, fresh_third.unix_seconds())]);
+        if laptop.storage().read_key(&mixed_key).map_err(io_error)? != Some(expected_mixed) {
+            return Err(
+                "expiry did not rewrite the mixed taken bucket to its fresh entry alone".to_owned(),
+            );
+        }
+        let taken = messages::taken(&messaging.messages, &peer).str_err()?;
+        if taken.len() != 3
+            || taken[0].as_bytes() != &fresh_one
+            || taken[1].as_bytes() != &fresh_two
+            || taken[2].as_bytes() != &mixed_fresh
+        {
+            return Err(format!(
+                "expiry left {taken:?}, not the three fresh identifiers in (at, id) order"
+            ));
+        }
+        let mut after_first = BTreeMap::new();
+        for bucket in watched
+            .iter()
+            .copied()
+            .filter(|bucket| *bucket != expired_only_bucket)
+        {
+            let key = taken_key(bucket);
+            let value = laptop
+                .storage()
+                .read_key(&key)
+                .map_err(io_error)?
+                .ok_or_else(|| format!("the taken bucket `{key}` disappeared"))?;
+            after_first.insert(key, value);
+        }
+        messaging.messages.sweep().str_err()?;
+        for (key, value) in &after_first {
+            if laptop.storage().read_key(key).map_err(io_error)? != Some(value.clone()) {
+                return Err(format!(
+                    "a sweep with nothing left to expire rewrote the untouched bucket `{key}`"
+                ));
+            }
+        }
+        if laptop
+            .storage()
+            .read_key(&expired_key)
+            .map_err(io_error)?
+            .is_some()
+        {
+            return Err("a second sweep recreated the deleted empty taken bucket".to_owned());
         }
         Ok(())
     })

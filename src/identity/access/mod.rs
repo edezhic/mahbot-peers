@@ -27,9 +27,6 @@ pub struct Insecurity {
     fact: String,
     repair: Option<Repair>,
     verdict: Verdict,
-    /// A link or a non-regular file at a path the crate expects a private file at: the path itself
-    /// is the fault, so deletion is the repair.
-    remove_path: bool,
 }
 
 /// Every cause is a finding except an access list the platform would not read, which has none: a
@@ -46,7 +43,6 @@ impl Insecurity {
             fact: cause.to_string(),
             repair: cause.repair(),
             verdict: cause.verdict(),
-            remove_path: cause.remove_path(),
         }
     }
 
@@ -77,15 +73,6 @@ impl Insecurity {
         }
     }
 
-    /// A rule the platform would not let look has no finding, so it names nothing: a repair
-    /// sentence would send an operator after a fault that is the moment's.
-    pub(crate) const fn change(&self) -> Option<&'static str> {
-        match self.verdict {
-            Verdict::Reachable => Some("the directory or its owner is what has to change"),
-            Verdict::Unjudged => None,
-        }
-    }
-
     /// The one accessor, so the command built from it and the key-file refusal cannot disagree.
     pub(crate) const fn repair(&self) -> Option<Repair> {
         self.repair
@@ -95,26 +82,12 @@ impl Insecurity {
     /// has one. The command names the path: one with "it" in place of a path is not runnable.
     /// `RootRefusal` prefixes its own words to this form.
     pub(crate) fn write_finding(&self, f: &mut fmt::Formatter<'_>, path: &Path) -> fmt::Result {
-        write!(f, "{} {}: {self}", path.display(), self.fault())?;
-        match self.remedy(path) {
-            Some(command) => write!(f, "; {command}"),
-            None => Ok(()),
-        }
+        fmt::Display::fmt(&ShownFinding(self, path), f)
     }
 
-    /// The file-error form with the removal repair for a path that is itself the fault: a link or
-    /// a non-regular file at a path this crate expects a private file at is deleted. Ownership or
-    /// access-list faults on a directory are not file-path faults and never advise deleting it.
-    pub(crate) fn write_file_finding(
-        &self,
-        f: &mut fmt::Formatter<'_>,
-        path: &Path,
-    ) -> fmt::Result {
-        self.write_finding(f, path)?;
-        if self.remove_path {
-            f.write_str("; the repair is deleting this file")?;
-        }
-        Ok(())
+    /// The same text as [`Insecurity::write_finding`], built as a string for a finding detail.
+    pub(crate) fn finding_text(&self, path: &Path) -> String {
+        ShownFinding(self, path).to_string()
     }
 
     /// The quoting is the shell of the platform that produced the refusal, decided by the cause
@@ -128,6 +101,18 @@ impl Insecurity {
 impl fmt::Display for Insecurity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.fact)
+    }
+}
+
+struct ShownFinding<'a>(&'a Insecurity, &'a Path);
+
+impl fmt::Display for ShownFinding<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}: {}", self.1.display(), self.0.fault(), self.0)?;
+        match self.0.remedy(self.1) {
+            Some(command) => write!(f, "; {command}"),
+            None => Ok(()),
+        }
     }
 }
 
@@ -288,12 +273,22 @@ impl Cause {
         }
     }
 
-    fn remove_path(&self) -> bool {
-        matches!(self, Self::Link | Self::NotRegularFile)
-    }
-
     fn repair(&self) -> Option<Repair> {
         match self {
+            Self::Link | Self::NotRegularFile => {
+                #[cfg(unix)]
+                {
+                    Some(Repair::RemovePathPosix)
+                }
+                #[cfg(windows)]
+                {
+                    Some(Repair::RemovePathWindows)
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    None
+                }
+            }
             #[cfg(any(unix, feature = "internals"))]
             Self::FileMode { .. } => Some(Repair::FileMode),
             #[cfg(any(unix, feature = "internals"))]
@@ -334,6 +329,10 @@ impl fmt::Display for Remedy {
 /// Crate-internal: the command is what a host acts on, and the kind is this module's business.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Repair {
+    #[cfg(unix)]
+    RemovePathPosix,
+    #[cfg(windows)]
+    RemovePathWindows,
     #[cfg(any(unix, feature = "internals"))]
     FileMode,
     #[cfg(any(unix, feature = "internals"))]
@@ -374,6 +373,10 @@ impl Repair {
         #[cfg(any(unix, feature = "internals"))]
         let posix = Shell::Posix.quote(path);
         let command = match self {
+            #[cfg(unix)]
+            Self::RemovePathPosix => format!("rm -rf -- {posix}"),
+            #[cfg(windows)]
+            Self::RemovePathWindows => format!("rmdir /s /q {}", Shell::Cmd.quote(path)),
             #[cfg(any(unix, feature = "internals"))]
             Self::FileMode => format!("chmod 600 {posix}"),
             #[cfg(any(unix, feature = "internals"))]

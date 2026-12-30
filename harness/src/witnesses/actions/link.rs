@@ -13,7 +13,7 @@ use mahbot_peers::internals::peer::{
     Route, Step,
 };
 #[cfg(unix)]
-use mahbot_peers::internals::peer::{ActionId, REQUEST_RECORD_READ, TRUST_POLL};
+use mahbot_peers::internals::peer::{ActionId, REQUEST_RECORD_READ, Retry, TRUST_POLL};
 use mahbot_peers::peer::Moment;
 
 use crate::clock::{block_on, block_on_slow};
@@ -28,8 +28,8 @@ use super::super::support::Ready;
 #[cfg(unix)]
 use super::super::support::carries;
 use super::super::support::{
-    StrErr, io_error, keep_findable, main_binding, pair, pair_both, ready_without_tunnel,
-    single_ending, socket, spawn_keeper, wait_live, world,
+    StrErr, io_error, keep_findable, main_binding, pair, pair_both, ready_without_tunnel, socket,
+    spawn_keeper, wait_live, world,
 };
 use super::{
     ACTION_FORM, ACTION_MAGIC, LONG, NOW, PROMPT, RUN_STEP, action_field, action_frame, id,
@@ -489,7 +489,8 @@ pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Re
     })
 }
 
-pub(crate) fn an_action_memory_that_cannot_be_read_ends_the_service() -> Result<(), String> {
+pub(crate) fn a_damaged_action_memory_blocks_actions_and_the_service_continues()
+-> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
@@ -502,32 +503,18 @@ pub(crate) fn an_action_memory_that_cannot_be_read_ends_the_service() -> Result<
                  already failing"
             ));
         }
-        let name = ready
-            .main
-            .root
-            .action_name(&ready.laptop.fingerprint())
-            .map_err(io_error)?;
+        let name =
+            mahbot_peers::internals::peer::keys::action_executed(&ready.laptop.fingerprint(), 0);
+        let damaged = b"not an action memory".to_vec();
         ready
             .main
             .root
-            .write_action(&ready.laptop.fingerprint(), b"not an action memory")
+            .write_key(&name, &damaged)
             .map_err(io_error)?;
-        let actions = Arc::clone(&ready.laptop_messages.actions);
-        let connections = Arc::clone(&ready.laptop_managed.connections);
-        let endpoint = ready.laptop_managed.endpoint.clone();
-        let peer = ready.main.fingerprint();
-        let asked = tokio::spawn(async move {
-            actions::request(&actions, &connections, &endpoint, &peer, id(2), b"echo")
-                .await
-                .str_err()
-        });
-        let ending = single_ending(&sim, &ready.main_messages, LONG).await?;
-        let Err(text) = ending else {
-            return Err("a memory that cannot be read ended the service cleanly".to_owned());
-        };
-        if !text.contains("is not an action memory") || !text.contains(&name) {
+        let asked = within(&sim, LONG, request(&ready, id(2), b"echo")).await??;
+        if asked != ActionAnswer::Unknown {
             return Err(format!(
-                "the service's ending does not name {name}: `{text}`"
+                "an action over a damaged memory was answered `{asked:?}`, not `Unknown`"
             ));
         }
         if ready.main_messages.executions.count() != 1 {
@@ -537,7 +524,28 @@ pub(crate) fn an_action_memory_that_cannot_be_read_ends_the_service() -> Result<
                 ready.main_messages.executions.count()
             ));
         }
-        asked.abort();
+        if ready
+            .main
+            .root
+            .read_key(&name)
+            .map_err(io_error)?
+            .as_deref()
+            != Some(damaged.as_slice())
+        {
+            return Err(format!(
+                "the request over a damaged memory rewrote `{name}`"
+            ));
+        }
+        // Deleting the damaged record repairs the peer: the service still runs and the next
+        // action runs.
+        ready.main.root.delete_key(&name).map_err(io_error)?;
+        let next = within(&sim, LONG, request(&ready, id(3), b"echo")).await??;
+        if !ran_with(&next, b"done") || ready.main_messages.executions.count() != 2 {
+            return Err(format!(
+                "the repaired service answered `{next:?}` after {} runs, not a second run",
+                ready.main_messages.executions.count()
+            ));
+        }
         Ok(())
     })
 }
@@ -654,11 +662,6 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.serve_main();
-        let record = ready
-            .laptop
-            .storage()
-            .record_name(&ready.main.fingerprint())
-            .map_err(io_error)?;
         ready.keeper.abort();
         if let Some(live) = ready
             .laptop_managed
@@ -693,39 +696,57 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
             .await
             .map_err(|error| format!("the request's task failed: {error}"))?;
         match &answered {
-            Err(error @ ActionError::Refused(Refusal::RecordUnusable { detail })) => {
-                if !detail.contains(&record) {
+            Err(error @ ActionError::Refused(Refusal::Layer { detail, .. })) => {
+                if !detail.contains("could not be read") {
                     return Err(format!(
-                        "the record fault does not name the record: {detail}"
+                        "the store fault does not name the record: {detail}"
+                    ));
+                }
+                if error.retry() != Retry::Never || !error.person_can_help() {
+                    return Err(format!(
+                        "a permission-denied records directory answers retry {:?}/person {}",
+                        error.retry(),
+                        error.person_can_help()
                     ));
                 }
                 let words = error.to_string();
-                if words.contains("not trusted") || words.contains("deferred") {
-                    return Err(format!("a record fault's sentence reads `{words}`"));
+                if !words.contains("a layer of this machine refused") {
+                    return Err(format!(
+                        "a store fault's sentence reads `{words}`, not as a record a person repairs"
+                    ));
                 }
             }
             other => {
                 return Err(format!(
-                    "a record fault still unread after the 30-second record-read window was \
-                     answered `{other:?}`, not as a record to repair naming the file"
+                    "a store fault still unread after the 30-second record-read window was \
+                     answered `{other:?}`, not as a record repair naming the record"
                 ));
             }
-        }
-        if let Err(ActionError::Refused(refusal)) = &answered
-            && !refusal.person_can_help()
-        {
-            return Err(format!(
-                "a record a person repairs says no person can help: {refusal}"
-            ));
         }
         let state = ready
             .laptop_managed
             .connections
             .recovery(&ready.main.fingerprint());
-        if matches!(state, Recovery::Stopped { .. }) {
-            return Err(format!(
-                "a deferred fault stopped the pair: it reads `{state}`"
-            ));
+        match &state {
+            Recovery::Waiting {
+                last: Some(ConnectFailure::RecordUnreadable { detail, .. }),
+                ..
+            }
+            | Recovery::Exhausted {
+                last: Some(ConnectFailure::RecordUnreadable { detail, .. }),
+                ..
+            } if detail.contains("could not be read") => {}
+            Recovery::Stopped { .. } => {
+                return Err(format!(
+                    "a deferred fault stopped the pair: it reads `{state}`"
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "a store fault's recovery state reads `{other}`, not a deferred store failure \
+                     naming the record"
+                ));
+            }
         }
         // A request whose record fault is still backing off does not read the file at its own
         // deadline: the policy's next read happens when the episode says, and the request answers
@@ -794,12 +815,12 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
             .ok_or("an action with a record fault on file never answered its 30-second window")?
             .map_err(|error| format!("the request's task failed: {error}"))?;
         match &answered {
-            Err(ActionError::Refused(Refusal::RecordUnusable { detail }))
-                if detail.contains(&record) => {}
+            Err(ActionError::Refused(Refusal::Layer { detail, .. }))
+                if detail.contains("could not be read") => {}
             other => {
                 return Err(format!(
-                    "an action with a record fault still on file was answered `{other:?}`, not \
-                     the record to repair naming the file"
+                    "an action with a store fault still on file was answered `{other:?}`, not \
+                     the record-repair fault naming the record"
                 ));
             }
         }
@@ -858,13 +879,14 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
             );
         }
         match &answered {
-            Err(ActionError::Io { .. })
-            | Err(ActionError::Insecure { .. })
+            Err(ActionError::Store { .. })
+            | Err(ActionError::Malformed { .. })
             | Err(ActionError::Record(_))
             | Err(ActionError::Refused(Refusal::Momentary { .. }))
             | Err(ActionError::Refused(Refusal::TrustWithdrawn))
             | Err(ActionError::Refused(Refusal::NotPaired))
-            | Err(ActionError::Refused(Refusal::RecordUnusable { .. })) => {
+            | Err(ActionError::Refused(Refusal::RecordUnusable { .. }))
+            | Err(ActionError::Refused(Refusal::Layer { .. })) => {
                 return Err(format!(
                     "a fault that cleared while the ask waited was still reported as a record or \
                      trust failure: {answered:?}"
@@ -924,12 +946,12 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
             .await
             .map_err(|error| format!("the request's task failed: {error}"))?;
         match &answered {
-            Err(ActionError::Refused(Refusal::RecordUnusable { detail }))
-                if detail.contains(&record) => {}
+            Err(ActionError::Refused(Refusal::Layer { detail, .. }))
+                if detail.contains("could not be read") => {}
             other => {
                 return Err(format!(
-                    "a record fault over a pair whose last dial met `{real}` was answered \
-                     `{other:?}`, not the record's own failure naming the file"
+                    "a store fault over a pair whose last dial met `{real}` was answered \
+                     `{other:?}`, not the record-repair fault naming the record"
                 ));
             }
         }
@@ -945,15 +967,15 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
             | Recovery::Exhausted {
                 last: Some(ConnectFailure::RecordUnreadable { detail, .. }),
                 ..
-            } if detail.contains(&record) => {}
+            } if detail.contains("could not be read") => {}
             other => {
                 return Err(format!(
-                    "the answer named the record fault while the state reads `{other}`"
+                    "the answer named the store fault while the state reads `{other}`"
                 ));
             }
         }
-        // A one-shot verb reads the same file: it names the record to a person rather than a
-        // momentary fault.
+        // A one-shot verb reads the same record: it names the same record repair, with the same
+        // retry and person-can-help answer.
         match messages::send(
             &ready.laptop_messages.messages,
             &ready.main.fingerprint(),
@@ -961,17 +983,29 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
         ) {
             Err(error) => {
                 let words = error.to_string();
-                if !error.person_can_help() {
+                if !error.person_can_help() || error.retry() != Retry::Never {
                     return Err(format!(
-                        "a one-shot verb over an unreadable record says no person can help: {words}"
+                        "a one-shot verb over a hidden record store answers retry {:?}/person {}: \
+                         {words}",
+                        error.retry(),
+                        error.person_can_help()
+                    ));
+                }
+                if !words.contains("could not be read") || words.contains("is not a peer record") {
+                    return Err(format!(
+                        "a one-shot verb over a hidden record store reads `{words}`, not a record \
+                         repair naming the record"
                     ));
                 }
                 match Refusal::from(error) {
-                    Refusal::RecordUnusable { detail } if detail.contains(&record) => {}
+                    refusal @ Refusal::Layer { .. }
+                        if refusal.retry() == Retry::Never
+                            && refusal.person_can_help()
+                            && refusal.to_string().contains("could not be read") => {}
                     other => {
                         return Err(format!(
-                            "a one-shot verb over an unreadable record was refused as `{other:?}`, \
-                             not as a record to repair naming the file"
+                            "a one-shot verb over a hidden record store was refused as `{other:?}`, \
+                             not as a record repair naming the record"
                         ));
                     }
                 }

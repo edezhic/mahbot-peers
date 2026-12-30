@@ -1,527 +1,577 @@
-//! One spelling for the per-peer private files a layer keeps under a root.
-//!
-//! A directory under the root, one file per peer named by its hex, one per-peer lock file beside
-//! it, and one writer in this process; only the name and the bytes differ, so each layer keeps
-//! its own format. A fresh per-peer store publishes a valid empty journal before its per-peer lock
-//! marker, so a marker without its journal is damage while a crash before the marker leaves an
-//! empty store; the directory's `lock` guards that creation.
-//!
-//! A self-update can leave two processes on one root. The locks keep every write whole: nothing
-//! durable is lost, a pairing is never dropped, an action never runs twice, a message is never
-//! taken twice or lost from the queue, and the key is never replaced. Not promised: that a live
-//! connection survives, that the machine is continuously findable, that the two do not displace
-//! each other's beacon registration, or that both accept at once.
-//!
-//! A layer's temporary carries the peer it belongs to: the opening sweep removes it under that
-//! peer's lock when the journal exists, and under the directory's creation lock when it does not,
-//! so a live writer is never disturbed and a fresh store's interrupted creation is swept. The
-//! temporary is staged beside the journal or in the configured temporary directory (under the
-//! root's token there, so a shared directory is swept only for its own root), and a publish flushes
-//! the destination's directory and a separate temporary directory too.
+//! Shared plumbing for the record layers over [`Storage`]: the per-peer locks and storage
+//! exclusive section, ordered record changes, cached record scanning and bucket framing.
 
-use std::collections::BTreeMap;
-use std::fmt;
-use std::fs::{self, File, TryLockError};
-use std::io::{self, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
-use std::thread;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::hex;
 use crate::identity::PeerId;
-use crate::identity::access::Insecurity;
-use crate::private::{self, PrivateFileError, Staging};
-use crate::retry::{Retry, io_retry};
+use crate::peer::keys;
+use crate::peer::refusal::FailureId;
+use crate::peer::storage::{MAX_RECORD_VALUE_BYTES, Storage, StorageError, StorageGuard};
+use crate::peer::tlv::FramingFault;
+use crate::retry::Retry;
 
-/// `<64 hex>.lock` per peer, or one `lock` for a directory whose files a removal takes away and
-/// whose fresh-peer journal creation it guards.
-const LOCK: &str = "lock";
-
-pub(crate) enum Fault {
-    RootMissing(PathBuf),
-    Io { path: PathBuf, source: io::Error },
-    Insecure { path: PathBuf, reason: Insecurity },
-    Busy(PeerId),
-}
-
-impl Fault {
-    pub(crate) fn retry(&self) -> Retry {
-        match self {
-            Self::RootMissing(_) => Retry::Never,
-            Self::Io { source, .. } => io_retry(source),
-            Self::Insecure { reason, .. } => reason.retry(),
-            Self::Busy(_) => Retry::Now,
-        }
-    }
-
-    pub(crate) fn person_can_help(&self) -> bool {
-        match self {
-            Self::RootMissing(_) => false,
-            Self::Io { .. } => matches!(self.retry(), Retry::Never),
-            Self::Insecure { reason, .. } => reason.person_can_help(),
-            Self::Busy(_) => true,
-        }
-    }
-}
-
-impl fmt::Display for Fault {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::RootMissing(path) => write!(
-                f,
-                "{}: the storage root does not exist or is not a directory; it is never created",
-                path.display()
-            ),
-            Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
-            Self::Insecure { path, reason } => reason.write_finding(f, path),
-            Self::Busy(peer) => write!(
-                f,
-                "another writer holds the store for {peer} this instant; try again"
-            ),
-        }
-    }
-}
-
-/// A lock can also discover that the journal its marker belongs to is gone: damage, not a fresh
-/// store.
-pub(crate) enum LockFault {
-    Fault(Fault),
-    Missing { journal: PathBuf, lock: PathBuf },
-}
-
-impl From<Fault> for LockFault {
-    fn from(fault: Fault) -> Self {
-        Self::Fault(fault)
-    }
-}
-
-pub(crate) struct Files {
-    dir: PathBuf,
-    /// The layer's name: the directory's, and the extension of every file in it.
-    name: &'static str,
-    /// A valid empty journal, published before a fresh store's marker.
-    empty: Vec<u8>,
-    writer: Mutex<()>,
-    staging: Staging,
-}
-
-impl Files {
-    pub(crate) fn open_staged(
-        root: &Path,
-        name: &'static str,
-        empty: Vec<u8>,
-        staging: &Staging,
-    ) -> Result<Self, Fault> {
-        if !root.is_dir() {
-            return Err(Fault::RootMissing(root.to_owned()));
-        }
-        let dir = root.join(name);
-        private::create_private_dir(&dir).map_err(|error| mapped(error, &dir))?;
-        Ok(Self {
-            dir,
-            name,
-            empty,
-            writer: Mutex::new(()),
-            staging: staging.clone(),
-        })
-    }
-
-    pub(crate) fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    pub(crate) fn staging(&self) -> &Staging {
-        &self.staging
-    }
-
-    pub(crate) fn path(&self, peer: &PeerId) -> PathBuf {
-        path_in(&self.dir, peer, self.name)
-    }
-
-    fn lock_path(&self, peer: &PeerId) -> PathBuf {
-        lock_in(&self.dir, peer)
-    }
-
-    pub(crate) fn lock(&self, peer: &PeerId) -> Result<Held<'_>, LockFault> {
-        // This process's writer first: a second task waits for the holder's few file
-        // operations, never for a caller's own code.
-        let writer = self
-            .writer
-            .lock()
-            .expect("a store's writer is not poisoned");
-        let journal = self.path(peer);
-        let lock_path = self.lock_path(peer);
-        if exists(&lock_path)? {
-            if !exists(&journal)? {
-                return Err(LockFault::Missing {
-                    journal,
-                    lock: lock_path,
-                });
-            }
-        } else if !exists(&journal)? {
-            // Publish a valid empty journal before the marker, so a power loss between the two
-            // never leaves a lock marker that reads as damage over a store never created.
-            self.create_empty(peer)?;
-        }
-        let Some(lock) = Lock::take(&lock_path, ONE_ATTEMPT)? else {
-            return Err(Fault::Busy(*peer).into());
-        };
-        Ok(Held {
-            _lock: lock,
-            _writer: writer,
-        })
-    }
-
-    /// Whether `peer` has a store marker: its journal or its lock file.
-    pub(crate) fn present(&self, peer: &PeerId) -> Result<bool, Fault> {
-        Ok(exists(&self.path(peer))? || exists(&self.lock_path(peer))?)
-    }
-
-    fn create_empty(&self, peer: &PeerId) -> Result<(), Fault> {
-        let lock_path = shared_lock_in(&self.dir);
-        let Some(_lock) = Lock::take(&lock_path, LOCK_ATTEMPTS)? else {
-            return Err(Fault::Busy(*peer));
-        };
-        let journal = self.path(peer);
-        let prefix = self.temp_prefix(peer);
-        self.staging
-            .create_private(&journal, &prefix, &self.empty)
-            .map_err(|error| mapped(error, &journal))
-    }
-
-    pub(crate) fn missing(&self, peer: &PeerId) -> Result<Option<(PathBuf, PathBuf)>, Fault> {
-        let lock = self.lock_path(peer);
-        if !exists(&lock)? {
-            return Ok(None);
-        }
-        let journal = self.path(peer);
-        if exists(&journal)? {
-            return Ok(None);
-        }
-        Ok(Some((journal, lock)))
-    }
-
-    pub(crate) fn first_missing(&self) -> Result<Option<(PathBuf, PathBuf)>, Fault> {
-        let entries = fs::read_dir(&self.dir).map_err(|source| Fault::Io {
-            path: self.dir.clone(),
-            source,
-        })?;
-        let mut first: Option<(PathBuf, PathBuf)> = None;
-        for entry in entries {
-            let entry = entry.map_err(|source| Fault::Io {
-                path: self.dir.clone(),
-                source,
-            })?;
-            let lock = entry.path();
-            let Some(peer) = peer_in(&lock, LOCK) else {
-                continue;
-            };
-            let Some(pair) = self.missing(&peer)? else {
-                continue;
-            };
-            if first.as_ref().is_none_or(|(journal, _)| pair.0 < *journal) {
-                first = Some(pair);
-            }
-        }
-        Ok(first)
-    }
-
-    pub(crate) fn publish(&self, peer: &PeerId, bytes: &[u8]) -> Result<(), Fault> {
-        let path = self.path(peer);
-        let prefix = self.temp_prefix(peer);
-        self.staging
-            .replace_private(&path, &prefix, bytes)
-            .map_err(|error| mapped(error, &path))
-    }
-
-    /// The prefix a layer's temporary carries, with the peer whose journal it belongs to.
-    pub(crate) fn temp_prefix(&self, peer: &PeerId) -> String {
-        format!(".{}.{}.", self.name, hex::encode(peer.as_bytes()))
-    }
-
-    /// Sweep leftover peer-scoped temporaries under the lock that guards the write they belong
-    /// to. A busy lock means a live writer, so the temporary is left alone.
-    pub(crate) fn sweep_temps(&self) -> Vec<private::SweepFailure> {
-        let prefix = format!(".{}.", self.name);
-        let mut failures = Vec::new();
-        let mut by_peer: BTreeMap<PeerId, Vec<PathBuf>> = BTreeMap::new();
-        for dir in self.staging.sweep_dirs(&self.dir) {
-            let entries = match private::regular_files(dir) {
-                Ok(entries) => entries,
-                Err(source) => {
-                    failures.push(private::SweepFailure::scan(dir, &source));
-                    continue;
-                }
-            };
-            for (path, name) in entries {
-                let Some(rest) = name.strip_prefix(&prefix) else {
-                    continue;
-                };
-                let Some((hex, tail)) = rest.split_once('.') else {
-                    continue;
-                };
-                if self.staging.matches_temp_tail(dir, &self.dir, tail)
-                    && let Some(peer) = PeerId::from_hex(hex)
-                {
-                    by_peer.entry(peer).or_default().push(path);
-                }
-            }
-        }
-        for (peer, paths) in by_peer {
-            failures.extend(self.sweep_peer_temps(peer, paths));
-        }
-        failures
-    }
-
-    fn sweep_peer_temps(&self, peer: PeerId, paths: Vec<PathBuf>) -> Vec<private::SweepFailure> {
-        let journal = self.path(&peer);
-        let journal_exists = match exists(&journal) {
-            Ok(exists) => exists,
-            Err(fault) => return vec![self.sweep_fault(&fault)],
-        };
-        if journal_exists {
-            return self.sweep_under(&self.lock_path(&peer), paths);
-        }
-        // Without its journal, only a fresh store's creation owns the temporary; it holds the
-        // directory's creation lock while it writes and publishes the journal.
-        let creation_lock = shared_lock_in(&self.dir);
-        let lock = match Lock::take_present(&creation_lock, ONE_ATTEMPT) {
-            Ok(Some(lock)) => lock,
-            Ok(None) => return Vec::new(),
-            Err(fault) => return vec![self.sweep_fault(&fault)],
-        };
-        match exists(&journal) {
-            Ok(true) => {
-                drop(lock);
-                self.sweep_under(&self.lock_path(&peer), paths)
-            }
-            Ok(false) => {
-                let failures = private::remove_all(paths);
-                drop(lock);
-                failures
-            }
-            Err(fault) => {
-                drop(lock);
-                vec![self.sweep_fault(&fault)]
-            }
-        }
-    }
-
-    fn sweep_under(&self, lock_path: &Path, paths: Vec<PathBuf>) -> Vec<private::SweepFailure> {
-        match Lock::take_present(lock_path, ONE_ATTEMPT) {
-            Ok(Some(_lock)) => private::remove_all(paths),
-            Ok(None) => Vec::new(),
-            Err(fault) => vec![self.sweep_fault(&fault)],
-        }
-    }
-
-    fn sweep_fault(&self, fault: &Fault) -> private::SweepFailure {
-        private::SweepFailure::other(
-            format!(
-                "the leftover temporary file(s) in {} could not be swept: {fault}",
-                self.dir.display()
-            ),
-            fault.retry(),
-            fault.person_can_help(),
-        )
-    }
-}
-
-/// The peer lock is declared first so it drops first: fields drop in declaration order, and a
-/// second task must not take the writer and then find the file still locked.
-pub(crate) struct Held<'a> {
-    _lock: Lock,
-    _writer: MutexGuard<'a, ()>,
-}
-
-pub(crate) struct Lock {
-    file: File,
-}
-
-impl Lock {
-    /// Take the lock only when its marker already exists, so a sweep never creates one.
-    pub(crate) fn take_present(path: &Path, attempts: u32) -> Result<Option<Self>, Fault> {
-        if !exists(path)? {
-            return Ok(None);
-        }
-        Self::take(path, attempts)
-    }
-
-    /// The bound is a count, not a duration: a synchronous call has no timer to pause on. Each
-    /// attempt yields the processor, so the holder can finish its publish between two.
-    pub(crate) fn take(path: &Path, attempts: u32) -> Result<Option<Self>, Fault> {
-        let file = lock_file(path)?;
-        for _ in 0..attempts {
-            match file.try_lock() {
-                Ok(()) => return Ok(Some(Self { file })),
-                Err(TryLockError::WouldBlock) => thread::yield_now(),
-                Err(TryLockError::Error(source)) => {
-                    return Err(Fault::Io {
-                        path: path.to_owned(),
-                        source,
-                    });
-                }
-            }
-        }
-        Ok(None)
-    }
-}
-
-/// The one attempt a background write makes: a claim, the prune, an ending, an address
-/// fact.
-pub(crate) const ONE_ATTEMPT: u32 = 1;
-
-/// A bound on how long one small publish is waited for, not a retry policy: one attempt is
-/// a scheduler round trip, and the number ends, which is the property it is here for.
-pub(crate) const LOCK_ATTEMPTS: u32 = 1 << 14;
-
-/// A person's act, the pairing ceremony and a grant wait for the lock; every other write takes the
-/// one attempt that is not a wait. `Files::lock` takes this process's writer before the lock file;
-/// a layer that chooses here takes it after.
+/// Whether a mutation waits for this process's record writer or answers busy at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Locking {
     Bounded,
     Try,
 }
 
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = self.file.unlock();
+/// One mutating operation on a peer: this process's stripe lock held around the storage calls and
+/// the storage's own exclusive section, which a file-backed store keeps across processes.
+pub(crate) struct PeerScope<'a> {
+    _stripe: MutexGuard<'a, ()>,
+    _section: StorageGuard,
+}
+
+/// How many striped locks an in-process layer uses. A stripe keeps a mutating operation on one
+/// peer waiting for another operation on the same stripe, never for a product callback: every
+/// holder drops it before handing anything to the product.
+const LOCK_STRIPES: usize = 64;
+
+pub(crate) struct PeerLocks {
+    stripes: [Mutex<()>; LOCK_STRIPES],
+    storage: Arc<dyn Storage>,
+}
+
+impl PeerLocks {
+    pub(crate) fn new(storage: Arc<dyn Storage>) -> Self {
+        Self {
+            stripes: std::array::from_fn(|_| Mutex::new(())),
+            storage,
+        }
+    }
+
+    /// Wait for `peer`'s stripe and then the storage's exclusive section; the guard is held only
+    /// around storage calls.
+    pub(crate) fn lock(&self, peer: &PeerId) -> Result<PeerScope<'_>, StorageError> {
+        let index = usize::from(peer.as_bytes()[0]) % LOCK_STRIPES;
+        let stripe = self.stripes[index]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let section = self.storage.exclusive()?;
+        Ok(PeerScope {
+            _stripe: stripe,
+            _section: section,
+        })
     }
 }
 
-pub(crate) fn path_in(dir: &Path, peer: &PeerId, name: &str) -> PathBuf {
-    dir.join(format!("{}.{name}", hex::encode(peer.as_bytes())))
+/// One record to write or, when `value` is `None`, to delete.
+pub(crate) struct Change {
+    pub(crate) key: String,
+    pub(crate) value: Option<Vec<u8>>,
 }
 
-pub(crate) fn lock_in(dir: &Path, peer: &PeerId) -> PathBuf {
-    path_in(dir, peer, LOCK)
-}
-
-pub(crate) fn shared_lock_in(dir: &Path) -> PathBuf {
-    dir.join(LOCK)
-}
-
-/// Cuts a file back to `offset` after a torn tail, refusing one that shrank past it.
-pub(crate) fn cut_torn_tail(file: &File, offset: u64, what: &str) -> io::Result<()> {
-    let len = file.metadata()?.len();
-    if len < offset {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{what} shrank while it was open"),
-        ));
+/// Apply `changes` in order, writing `last` after the rest when it names one; `attempted` hears
+/// every key a write or delete was attempted on, whether it succeeded or failed, because a failed
+/// write may have landed.
+pub(crate) fn write_changes<E>(
+    storage: &dyn Storage,
+    mut changes: Vec<Change>,
+    last: Option<&str>,
+    mut attempted: impl FnMut(&str),
+    failed: impl Fn(&str, StorageError) -> E,
+) -> Result<(), E> {
+    if let Some(last_key) = last
+        && let Some(position) = changes.iter().position(|change| change.key == last_key)
+        && position + 1 != changes.len()
+    {
+        let target = changes.remove(position);
+        changes.push(target);
     }
-    if len > offset {
-        file.set_len(offset)?;
+    for change in changes {
+        let done = match &change.value {
+            Some(value) => storage.write(&change.key, value),
+            None => storage.delete(&change.key),
+        };
+        attempted(&change.key);
+        done.map_err(|source| failed(&change.key, source))?;
     }
     Ok(())
 }
 
-/// The eight bytes before `at`, or zeros when `at` is under eight; a file ending before `at` is
-/// an error.
-pub(crate) fn boundary(file: &mut File, at: u64) -> io::Result<[u8; 8]> {
-    let mut bytes = [0u8; 8];
-    if at >= 8 {
-        file.seek(SeekFrom::Start(at - 8))?;
-        file.read_exact(&mut bytes)?;
-    }
-    Ok(bytes)
+/// One damaged record reported on the machine's trouble surface: its key, source identity and the
+/// refusal built from the record error.
+#[derive(Clone, Debug)]
+pub(crate) struct Damage {
+    pub(crate) key: String,
+    pub(crate) refusal: crate::peer::refusal::Refusal,
+    pub(crate) id: FailureId,
 }
 
-pub(crate) fn last_eight(bytes: &[u8]) -> [u8; 8] {
-    bytes[bytes.len() - 8..]
-        .try_into()
-        .expect("a record or snapshot is at least eight bytes")
-}
-
-/// Whether `path` carries durable content: an absent or empty file and a file holding only a valid
-/// empty header (`empty_header`, with `header_len` zero when the format has none) are not state.
-pub(crate) fn file_state(
-    path: &Path,
-    header_len: usize,
-    empty_header: &impl Fn(&[u8]) -> bool,
-) -> io::Result<bool> {
-    let len = match fs::metadata(path) {
-        Ok(metadata) => metadata.len(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    if len == 0 {
-        return Ok(false);
-    }
-    if header_len == 0 || len != header_len as u64 {
-        return Ok(true);
-    }
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    let mut bytes = vec![0u8; header_len];
-    file.read_exact(&mut bytes)?;
-    Ok(!empty_header(&bytes))
-}
-
-/// Counts peer-named `extension` files under `dir` that carry content; see [`file_state`].
-pub(crate) fn state_in(
-    dir: &Path,
-    extension: &str,
-    header_len: usize,
-    empty_header: impl Fn(&[u8]) -> bool,
-) -> io::Result<usize> {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error),
-    };
-    let mut count = 0;
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        let path = entry.path();
-        if peer_in(&path, extension).is_none() {
-            continue;
-        }
-        if file_state(&path, header_len, &empty_header)? {
-            count += 1;
+impl Damage {
+    pub(crate) fn report(
+        key: String,
+        id: FailureId,
+        retry: Retry,
+        person_can_help: bool,
+        detail: &impl std::fmt::Display,
+    ) -> Self {
+        Self {
+            key,
+            refusal: crate::peer::refusal::split(retry, person_can_help, detail),
+            id,
         }
     }
-    Ok(count)
 }
 
-/// The peer named by `path` when it has `extension` and a hex peer stem.
-fn peer_in(path: &Path, extension: &str) -> Option<PeerId> {
-    if path.extension().is_none_or(|found| found != extension) {
-        return None;
+/// A layer error a damaged counted record maps onto. The message and action stores frame their
+/// buckets alike, so the bucket-fault and damage-report mappings are written once here and each
+/// layer names only its own error constructors and record key.
+pub(crate) trait Fault: Sized + std::fmt::Display {
+    fn empty(key: &str) -> Self;
+    fn too_large(key: &str, bytes: u64) -> Self;
+    fn framing(key: &str, fault: FramingFault) -> Self;
+    fn too_many(key: &str, entries: usize, limit: usize) -> Self;
+    fn wrong_body(key: &str, bytes: usize, expected: usize) -> Self;
+    fn store(key: &str, source: StorageError) -> Self;
+    fn retry(&self) -> Retry;
+    fn person_can_help(&self) -> bool;
+    /// The record key this failure names, for its damage report; empty when it names none.
+    fn damage_key(&self) -> String;
+    /// The failure's source identity, shared with every other sighting of the same failure.
+    fn failure_id(&self) -> FailureId;
+    /// The storage failure behind it, when a storage operation raised it.
+    fn storage_source(&self) -> Option<&StorageError> {
+        None
     }
-    let stem = path.file_stem()?.to_string_lossy();
-    PeerId::from_hex(&stem)
+
+    fn malformed_detail(key: &str, detail: &str) -> Self {
+        Self::framing(key, FramingFault::field(0, detail))
+    }
 }
 
-/// Whether `path` exists, reporting an unreadable parent instead of treating it as absent.
-fn exists(path: &Path) -> Result<bool, Fault> {
-    path.try_exists().map_err(|source| Fault::Io {
-        path: path.to_owned(),
-        source,
-    })
+/// The layer error for a damaged bucket record's shared framing fault.
+pub(crate) fn bucket_fault<E: Fault>(key: &str, fault: BucketFault) -> E {
+    match fault {
+        BucketFault::Empty => E::empty(key),
+        BucketFault::TooLarge { bytes } => E::too_large(key, bytes),
+        BucketFault::Magic => E::framing(key, FramingFault::Magic),
+        BucketFault::Truncated => E::framing(key, FramingFault::Truncated),
+        BucketFault::TooMany { entries, limit } => E::too_many(key, entries, limit),
+        BucketFault::WrongBody { bytes, expected } => E::wrong_body(key, bytes, expected),
+    }
 }
 
-fn lock_file(path: &Path) -> Result<File, Fault> {
-    private::open_or_create_private(path).map_err(|error| mapped(error, path))
-}
-
-fn mapped(error: PrivateFileError, path: &Path) -> Fault {
-    match error {
-        PrivateFileError::Io(source) => Fault::Io {
-            path: path.to_owned(),
+/// The damage report for a scan error: a storage failure speaks with the storage's own words and
+/// classification, any other with its own.
+pub(crate) fn error_damage<E: Fault>(error: &E) -> Damage {
+    if let Some(source) = error.storage_source() {
+        return Damage::report(
+            error.damage_key(),
+            error.failure_id(),
+            source.retry(),
+            source.person_can_help(),
             source,
-        },
-        PrivateFileError::Insecure(reason) => Fault::Insecure {
-            path: path.to_owned(),
-            reason,
-        },
+        );
     }
+    Damage::report(
+        error.damage_key(),
+        error.failure_id(),
+        error.retry(),
+        error.person_can_help(),
+        error,
+    )
+}
+
+/// Scan `prefix` through `cache`, collecting each held failure and one over-cap refusal per
+/// group whose summed entry count crosses its limit.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one call carries the check, grouping and error mapping of a damage scan"
+)]
+pub(crate) fn damage_scan<G, C, D, R, E>(
+    cache: &ScanCache<C, D>,
+    storage: &dyn Storage,
+    prefix: &str,
+    check: impl Fn(&str, &[u8]) -> Result<C, D>,
+    failed: impl Fn(&str, StorageError) -> D,
+    group: impl Fn(&C) -> Option<(G, usize, usize)>,
+    to_refusal: impl Fn(D) -> R,
+    over_cap: impl Fn(&str, usize, usize) -> R,
+    map_store: impl Fn(&str, StorageError) -> E,
+) -> Result<Vec<R>, E>
+where
+    G: Ord,
+    C: Clone,
+    D: Clone,
+{
+    let mut totals: BTreeMap<G, (usize, bool)> = BTreeMap::new();
+    let mut out = Vec::new();
+    for (key, marked) in cache
+        .scan(storage, prefix, check, failed)
+        .map_err(|source| map_store(prefix, source))?
+    {
+        match marked {
+            Err(fault) => out.push(to_refusal(fault)),
+            Ok(checked) => {
+                let Some((group, count, limit)) = group(&checked) else {
+                    continue;
+                };
+                let total = totals.entry(group).or_insert((0, false));
+                total.0 += count;
+                if !total.1 && total.0 > limit {
+                    total.1 = true;
+                    out.push(over_cap(&key, total.0, limit));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+type Checked<C, E> = Vec<(String, Result<C, E>)>;
+
+/// How many record reads one state scan performs before yielding to the next call, and how many
+/// bytes those reads may total. Previously checked records are revalidated in round-robin slices,
+/// so a state poll's work stays bounded at the documented caps while changes made outside the
+/// machine are still seen within ceil(records / [`SCAN_RECORD_BUDGET`]) state reads; a record the
+/// cache has never checked is validated when its turn comes. The byte budget is checked after a
+/// read, so the read that crosses it may be a whole record as large as the record bound.
+const SCAN_RECORD_BUDGET: usize = 64;
+const SCAN_BYTE_BUDGET: usize = 1024 * 1024;
+
+struct ScanCacheState<C, E> {
+    marks: BTreeMap<String, Result<C, E>>,
+    /// One round-robin cursor per scanned prefix, so a family-wide scan and a peer's scan keep
+    /// separate turns and neither moves the other's cursor.
+    cursors: BTreeMap<String, String>,
+    /// Keys changed through this store while a scan was reading, with the epoch of that change;
+    /// dropped once no active scan predates it, so the map stays bounded by in-flight changes.
+    changed: BTreeMap<String, u64>,
+    epoch: u64,
+    /// Start epochs of the scans reading right now.
+    active: Vec<u64>,
+}
+
+enum Fresh<C, E> {
+    Mark(Result<C, E>),
+    Vanished,
+}
+
+/// Validation marks for one record-checking scan: a damaged record's report and a valid record's
+/// checked value are kept until revalidated, deleted or changed through the store. A read failure
+/// is reported and cached like any checked outcome until the record's next round-robin turn, so a
+/// persistent failure stays on the trouble surface. One scan reads at most
+/// [`SCAN_RECORD_BUDGET`] records and stops after the read that reaches [`SCAN_BYTE_BUDGET`]; each
+/// scanned prefix keeps its own cursor, which advances whatever writes happen meanwhile, so no
+/// listed key is left unchecked forever.
+pub(crate) struct ScanCache<C, E> {
+    state: Mutex<ScanCacheState<C, E>>,
+}
+
+impl<C: Clone, E: Clone> ScanCache<C, E> {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(ScanCacheState {
+                marks: BTreeMap::new(),
+                cursors: BTreeMap::new(),
+                changed: BTreeMap::new(),
+                epoch: 0,
+                active: Vec::new(),
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ScanCacheState<C, E>> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The current change epoch, for a reader that validates a record outside [`Self::scan`].
+    pub(crate) fn epoch(&self) -> u64 {
+        self.lock().epoch
+    }
+
+    /// The cached outcome for `key`, if a scan or [`Self::publish`] checked it and it has not been
+    /// invalidated since.
+    pub(crate) fn cached(&self, key: &str) -> Option<Result<C, E>> {
+        self.lock().marks.get(key).cloned()
+    }
+
+    /// Cache `result` for a record validated outside [`Self::scan`], when nothing changed and no
+    /// scan was reading since `epoch` was taken; a concurrent scan's outcome wins.
+    pub(crate) fn publish(&self, key: &str, result: Result<C, E>, epoch: u64) {
+        let mut state = self.lock();
+        if state.epoch == epoch && state.active.is_empty() {
+            state.marks.insert(key.to_owned(), result);
+        }
+    }
+
+    /// Forget a key this store just wrote or deleted; the next scan treats it as unchecked, and a
+    /// scan reading right now does not cache its possibly stale outcome for it.
+    pub(crate) fn invalidate(&self, key: &str) {
+        let mut state = self.lock();
+        state.epoch = state.epoch.wrapping_add(1);
+        let epoch = state.epoch;
+        state.marks.remove(key);
+        if !state.active.is_empty() {
+            state.changed.insert(key.to_owned(), epoch);
+        }
+    }
+
+    /// List `prefix` in key order, validate a bounded round-robin slice of its records and answer
+    /// every cached outcome for the prefix; a listing failure is propagated.
+    pub(crate) fn scan(
+        &self,
+        storage: &dyn Storage,
+        prefix: &str,
+        check: impl Fn(&str, &[u8]) -> Result<C, E>,
+        failed: impl Fn(&str, StorageError) -> E,
+    ) -> Result<Checked<C, E>, StorageError> {
+        let mut keys = storage.list(prefix)?;
+        keys.sort_unstable();
+        let (start, start_seq) = {
+            let mut state = self.lock();
+            // Drop marks and cursors under `prefix` whose record storage no longer lists, so a
+            // deleted peer leaves nothing behind and the work is restricted to `prefix`.
+            let stale_marks: Vec<String> = state
+                .marks
+                .range(prefix.to_owned()..)
+                .take_while(|(key, _)| key.starts_with(prefix))
+                .filter(|(key, _)| keys.binary_search(key).is_err())
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in stale_marks {
+                state.marks.remove(&key);
+            }
+            // Drop a cursor only when no listed record remains under its scope; a cursor whose
+            // own record vanished marks the round-robin position among the records still there.
+            let stale_cursors: Vec<String> = state
+                .cursors
+                .range(prefix.to_owned()..)
+                .take_while(|(scoped, _)| scoped.starts_with(prefix))
+                .filter(|(scoped, _)| {
+                    let at = keys.partition_point(|key| key.as_str() < scoped.as_str());
+                    !keys
+                        .get(at)
+                        .is_some_and(|key| key.starts_with(scoped.as_str()))
+                })
+                .map(|(scoped, _)| scoped.clone())
+                .collect();
+            for scoped in stale_cursors {
+                state.cursors.remove(&scoped);
+            }
+            if keys.is_empty() {
+                return Ok(Vec::new());
+            }
+            let start_seq = state.epoch;
+            state.active.push(start_seq);
+            prune_changed(&mut state);
+            let start = match state.cursors.get(prefix) {
+                Some(cursor) => {
+                    keys.partition_point(|key| key.as_str() <= cursor.as_str()) % keys.len()
+                }
+                None => 0,
+            };
+            (start, start_seq)
+        };
+        let mut fresh: BTreeMap<String, Fresh<C, E>> = BTreeMap::new();
+        let mut visited = 0usize;
+        let mut bytes_read = 0usize;
+        let mut last = None;
+        for offset in 0..keys.len() {
+            let key = &keys[(start + offset) % keys.len()];
+            let outcome = match storage.read(key) {
+                Ok(Some(value)) => {
+                    bytes_read += value.len();
+                    Fresh::Mark(check(key, &value))
+                }
+                Ok(None) => Fresh::Vanished,
+                Err(source) => Fresh::Mark(Err(failed(key, source))),
+            };
+            visited += 1;
+            fresh.insert(key.clone(), outcome);
+            last = Some(key.clone());
+            if visited >= SCAN_RECORD_BUDGET || bytes_read >= SCAN_BYTE_BUDGET {
+                break;
+            }
+        }
+        let mut state = self.lock();
+        for (key, entry) in &fresh {
+            match entry {
+                Fresh::Mark(result) => {
+                    // A change that landed while the scan was reading wins over what it saw.
+                    let racy = state.changed.get(key).is_some_and(|seq| *seq > start_seq);
+                    if !racy {
+                        state.marks.insert(key.clone(), result.clone());
+                    }
+                }
+                Fresh::Vanished => {
+                    state.marks.remove(key);
+                }
+            }
+        }
+        if let Some(last) = last {
+            state.cursors.insert(prefix.to_owned(), last);
+        }
+        if let Some(at) = state.active.iter().position(|&seq| seq == start_seq) {
+            state.active.remove(at);
+        }
+        prune_changed(&mut state);
+        let mut out = Vec::with_capacity(keys.len());
+        for key in &keys {
+            let picked = match fresh.get(key) {
+                Some(Fresh::Mark(result)) => Some(result.clone()),
+                Some(Fresh::Vanished) => None,
+                None => state.marks.get(key).cloned(),
+            };
+            if let Some(mark) = picked {
+                out.push((key.clone(), mark));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Drop change markers no active scan predates; with no scan reading, no marker matters.
+fn prune_changed<C, E>(state: &mut ScanCacheState<C, E>) {
+    if state.active.is_empty() {
+        state.changed.clear();
+        return;
+    }
+    let oldest = state.active.iter().copied().min().unwrap_or(u64::MAX);
+    state.changed.retain(|_, seq| *seq > oldest);
+}
+
+/// Why a bucket record is not one: shared by every counted fixed-width bucket family.
+#[derive(Clone, Copy)]
+pub(crate) enum BucketFault {
+    Empty,
+    TooLarge { bytes: u64 },
+    Magic,
+    Truncated,
+    TooMany { entries: usize, limit: usize },
+    WrongBody { bytes: usize, expected: usize },
+}
+
+/// A bucket record's bytes for `count` entries of `entry_bytes` each.
+pub(crate) fn bucket_header(magic: &[u8], count: usize, entry_bytes: usize) -> Vec<u8> {
+    let count = u32::try_from(count).expect("a bucket fits its count");
+    let mut bytes = Vec::with_capacity(magic.len() + 1 + 4 + count as usize * entry_bytes);
+    bytes.extend_from_slice(magic);
+    bytes.push(1);
+    bytes.extend_from_slice(&count.to_be_bytes());
+    bytes
+}
+
+/// The entry body of a bucket record whose magic is `magic` and which holds at most `limit`
+/// entries of `entry_bytes` each.
+pub(crate) fn bucket_body<'a>(
+    bytes: &'a [u8],
+    magic: &[u8],
+    entry_bytes: usize,
+    limit: usize,
+) -> Result<&'a [u8], BucketFault> {
+    if bytes.len() > MAX_RECORD_VALUE_BYTES {
+        return Err(BucketFault::TooLarge {
+            bytes: bytes.len() as u64,
+        });
+    }
+    if bytes.is_empty() {
+        return Err(BucketFault::Empty);
+    }
+    let Some(rest) = bytes.strip_prefix(magic) else {
+        return Err(BucketFault::Magic);
+    };
+    let Some((_, rest)) = rest.split_first() else {
+        return Err(BucketFault::Truncated);
+    };
+    let Some((count_bytes, body)) = rest.split_first_chunk::<4>() else {
+        return Err(BucketFault::Truncated);
+    };
+    let count = usize::try_from(u32::from_be_bytes(*count_bytes)).expect("a count fits a usize");
+    if count > limit {
+        return Err(BucketFault::TooMany {
+            entries: count,
+            limit,
+        });
+    }
+    if body.len() != count * entry_bytes {
+        return Err(BucketFault::WrongBody {
+            bytes: body.len(),
+            expected: count * entry_bytes,
+        });
+    }
+    Ok(body)
+}
+
+/// One `[identifier 16][moment 8]` entry in a counted identifier bucket.
+pub(crate) const ID_ENTRY_BYTES: usize = 16 + 8;
+
+/// Why bytes are not a bucket of `[identifier 16][moment 8]` entries.
+#[derive(Clone, Copy)]
+pub(crate) enum IdBucketFault {
+    Shape(BucketFault),
+    Foreign,
+    Duplicate,
+}
+
+/// Decode a bucket record of `[identifier 16][moment 8]` entries, checking that every
+/// identifier belongs to `bucket` and appears once. Every fault is mapped into the caller's
+/// error: `shape` sees the shared framing fault and `detail` names a foreign or repeated
+/// identifier.
+pub(crate) fn decode_id_bucket_with<E>(
+    key: &str,
+    bytes: &[u8],
+    magic: &[u8],
+    limit: usize,
+    bucket: u8,
+    shape: impl FnOnce(&str, BucketFault) -> E,
+    detail: impl FnOnce(&str, &str) -> E,
+) -> Result<Vec<([u8; 16], u64)>, E> {
+    match decode_id_bucket(bytes, magic, limit, bucket) {
+        Ok(raw) => Ok(raw),
+        Err(IdBucketFault::Shape(fault)) => Err(shape(key, fault)),
+        Err(IdBucketFault::Foreign) => Err(detail(
+            key,
+            "it holds an identifier that belongs to another bucket",
+        )),
+        Err(IdBucketFault::Duplicate) => Err(detail(key, "it repeats an identifier")),
+    }
+}
+
+/// Decode a bucket record of `[identifier 16][moment 8]` entries, checking that every
+/// identifier belongs to `bucket` and appears once.
+pub(crate) fn decode_id_bucket(
+    bytes: &[u8],
+    magic: &[u8],
+    limit: usize,
+    bucket: u8,
+) -> Result<Vec<([u8; 16], u64)>, IdBucketFault> {
+    let body = bucket_body(bytes, magic, ID_ENTRY_BYTES, limit).map_err(IdBucketFault::Shape)?;
+    let (chunks, _) = body.as_chunks::<ID_ENTRY_BYTES>();
+    let mut seen = HashSet::with_capacity(chunks.len());
+    let mut entries = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let id: [u8; 16] = chunk[..16]
+            .try_into()
+            .expect("an identifier is sixteen bytes");
+        if keys::bucket(&id) != bucket {
+            return Err(IdBucketFault::Foreign);
+        }
+        if !seen.insert(id) {
+            return Err(IdBucketFault::Duplicate);
+        }
+        let at: [u8; 8] = chunk[16..].try_into().expect("a moment is eight bytes");
+        entries.push((id, u64::from_be_bytes(at)));
+    }
+    Ok(entries)
+}
+
+/// Encode `entries` as a bucket record with `magic`.
+pub(crate) fn encode_id_bucket(
+    magic: &[u8],
+    count: usize,
+    entries: impl Iterator<Item = ([u8; 16], u64)>,
+) -> Vec<u8> {
+    let mut bytes = bucket_header(magic, count, ID_ENTRY_BYTES);
+    for (id, at) in entries {
+        bytes.extend_from_slice(&id);
+        bytes.extend_from_slice(&at.to_be_bytes());
+    }
+    bytes
 }

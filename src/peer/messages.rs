@@ -1,8 +1,8 @@
 //! A message one machine composes for another: its JSON document, its attachments and what happens
 //! to them on the way.
 //!
-//! One append-only journal per peer under `messages/`, named by the 64 lowercase hex of the peer's
-//! key, holding the queue and the taken identifiers. The library never drops a queued message by
+//! One record per queued message, one metadata record and sixty-four taken-identifier buckets per
+//! peer sit under the message keys of [`crate::peer::keys`]. The library never drops a queued message by
 //! age on its own: the product decides a queued message's lifetime with [`Messages::drop_message`] and
 //! [`Messages::prune`], and [`Messages::waiting`] reports how long each has waited; `TAKEN_RETENTION`
 //! ages taken identifiers as the backstop that keeps at-least-once delivery bounded. A message is
@@ -19,7 +19,7 @@
 
 pub(crate) mod document;
 pub(crate) mod files;
-mod store;
+pub(crate) mod store;
 mod wire;
 
 use std::cell::Cell;
@@ -37,7 +37,6 @@ use serde::de::{self, Deserializer, IgnoredAny, MapAccess, Visitor};
 use crate::beacon::{sleep, timeout};
 use crate::hex;
 use crate::identity::Fingerprint;
-use crate::identity::access::Insecurity;
 use crate::peer::MIN_THROTTLE_WAIT;
 use crate::peer::access::{Pair, Right};
 use crate::peer::budget::{BUDGET_RETRY, Budget, Direction};
@@ -52,15 +51,13 @@ use crate::peer::recovery::ConnectFailure;
 use crate::peer::rights::{
     Admission, Floor, Operation, Refusal, Rights, RightsConfig, RightsError, Supplies, Writing,
 };
+use crate::peer::storage::{MAX_RECORD_VALUE_BYTES, Storage, StorageError};
+use crate::peer::store::Damage;
 use crate::peer::stream;
 use crate::peer::stream::REQUEST_BUDGET;
 use crate::peer::sweep::Due;
 use crate::peer::window::Windows;
-use crate::private::Staging;
-use crate::retry::{Retry, io_retry};
-
-/// The magic the durable queue file opens with.
-pub(crate) const QUEUE_MAGIC: &[u8] = b"mahbot-peer-messages";
+use crate::retry::Retry;
 
 /// The most bytes the product's content and extra fields together may have, as it hands them over
 /// before the document is encoded as JSON.
@@ -88,43 +85,6 @@ pub const MAX_QUEUE: usize = 1024;
 
 /// How many taken identifiers one peer's memory keeps: the newest, oldest forgotten first.
 pub const MAX_TAKEN: usize = 65_536;
-
-/// One queue record's tag and four-byte length.
-pub(crate) const RECORD_HEADER_BYTES: u64 = 1 + 4;
-
-/// One queued record's fixed prefix: identifier, count, composed moment and queued moment.
-pub(crate) const QUEUED_PREFIX_BYTES: usize = ENVELOPE_ID_BYTES + 3 * 8;
-
-/// One queued message's record, framing included: its header, fixed fields and a full document.
-pub(crate) const QUEUED_RECORD_BYTES: u64 =
-    RECORD_HEADER_BYTES + QUEUED_PREFIX_BYTES as u64 + MAX_DOCUMENT_BYTES as u64;
-
-/// One taken identifier's record, framing included: header, identifier, count and moment.
-pub(crate) const TAKEN_RECORD_BYTES: u64 = RECORD_HEADER_BYTES + (ENVELOPE_ID_BYTES + 2 * 8) as u64;
-
-/// One cut's record, framing included: header and moment.
-pub(crate) const CUT_RECORD_BYTES: u64 = RECORD_HEADER_BYTES + 8;
-
-/// The queue file's magic, version placeholder, generation, two counts and record count.
-const QUEUE_HEADER_BYTES: u64 = (QUEUE_MAGIC.len() + 1 + 4 * 8) as u64;
-
-/// The most bytes one peer's queue may hold live: a full queue of largest bodies plus every
-/// taken identifier, and one cut. The cap keeps a hostile file out of memory; a file may be larger
-/// by the churn room MAX_QUEUE_FILE_BYTES adds and is refused from its declared length before a
-/// byte is read.
-pub const MAX_MESSAGES_BYTES: u64 = QUEUE_HEADER_BYTES
-    + MAX_QUEUE as u64 * QUEUED_RECORD_BYTES
-    + MAX_TAKEN as u64 * TAKEN_RECORD_BYTES
-    + CUT_RECORD_BYTES;
-
-/// The dead records a full queue can leave between compactions: one full queue of documents plus
-/// the taken and cut records churn writes beside them.
-pub(crate) const MAX_CHURN_BYTES: u64 =
-    MAX_QUEUE as u64 * (QUEUED_RECORD_BYTES + TAKEN_RECORD_BYTES + CUT_RECORD_BYTES);
-
-/// The most bytes one peer's queue file may have: what the queue holds plus room for the churn a
-/// full queue produces before it compacts.
-pub(crate) const MAX_QUEUE_FILE_BYTES: u64 = MAX_MESSAGES_BYTES + MAX_CHURN_BYTES;
 
 /// How long a taken identifier is remembered; past it the same message can be delivered again.
 pub const TAKEN_RETENTION: Duration = Duration::from_hours(7 * 24);
@@ -636,6 +596,7 @@ pub trait Deliveries: Send + Sync {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum QueueState {
+    /// No queue record is held for this peer.
     Empty,
     /// There is something queued, but no pair names it yet: neither this machine's binding nor the
     /// far side's claim; it waits here until the product drops or prunes it.
@@ -647,7 +608,9 @@ pub enum QueueState {
         /// to the moment `state` is called.
         retry_after: Duration,
     },
-    /// There is something queued and it may be offered now; the receiver may still refuse it.
+    /// At least one queue record exists and no gate or throttle holds it back; the receiver may
+    /// still refuse it. A damaged queued record still counts as queued here and is skipped by
+    /// offering, with its damage reported through the trouble surface until the record is deleted.
     Ready,
 }
 
@@ -656,7 +619,7 @@ pub struct Sweep {
     pub withdrawn: usize,
 }
 
-/// The message layer of one machine, built once per storage root over that root's queues.
+/// The message layer of one machine, built once over the machine's durable storage.
 pub struct Messages {
     pub(crate) rights: Rights,
     floor: Arc<dyn Floor>,
@@ -718,16 +681,15 @@ struct Handled {
 }
 
 impl Messages {
-    /// Open the message layer over `root`. The root must exist and is never created: a bad root
-    /// must fail loudly, not answer an empty queue. `messages/` is created on the first start, and
-    /// a peer whose journal is missing beside its lock marker is refused as [`MessageError::Missing`].
+    /// Open the message layer over `storage`; every message record lives there and no path is
+    /// opened or created.
     #[cfg_attr(not(feature = "internals"), allow(dead_code))]
     #[expect(
         clippy::too_many_arguments,
         reason = "one supply per product surface, named at the one call site that wires them"
     )]
     pub(crate) fn open(
-        root: &Path,
+        storage: Arc<dyn Storage>,
         records: RecordStore,
         floor: Arc<dyn Floor>,
         moment: Arc<dyn Moment>,
@@ -736,44 +698,13 @@ impl Messages {
         runtime: Arc<dyn Runtime>,
         budget: Arc<Budget>,
         config: RightsConfig,
-    ) -> Result<Self, MessageError> {
-        Self::open_staged(
-            root,
-            records,
-            floor,
-            moment,
-            deliveries,
-            attachments_dir,
-            runtime,
-            budget,
-            &Staging::sibling(),
-            config,
-        )
-    }
-
-    /// The same open, sweeping and publishing through `staging`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one supply per product surface, named at the one call site that wires them"
-    )]
-    pub(crate) fn open_staged(
-        root: &Path,
-        records: RecordStore,
-        floor: Arc<dyn Floor>,
-        moment: Arc<dyn Moment>,
-        deliveries: Option<Arc<dyn Deliveries>>,
-        attachments_dir: Option<PathBuf>,
-        runtime: Arc<dyn Runtime>,
-        budget: Arc<Budget>,
-        staging: &Staging,
-        config: RightsConfig,
-    ) -> Result<Self, MessageError> {
-        let store = MessageStore::open_staged(root, staging)?;
+    ) -> Self {
+        let store = MessageStore::open(storage);
         // The sink and the attachments folder serve receiving a message; `Rights` is built from
         // the same fields, so both agree.
         let supplies = Supplies::messages(deliveries.is_some(), attachments_dir.is_some());
         let rights = Rights::new(records, supplies, config, Arc::clone(&moment));
-        Ok(Self {
+        Self {
             rights,
             floor,
             moment,
@@ -786,11 +717,30 @@ impl Messages {
             budget,
             notified: Mutex::new(BTreeSet::new()),
             attachment_retry: Mutex::new(BTreeMap::new()),
-        })
+        }
     }
 
-    pub(crate) fn take_sweep_failures(&self) -> Vec<crate::private::SweepFailure> {
-        self.store.take_sweep_failures()
+    /// One damage report per damaged message record, naming its key, for the state's trouble
+    /// projections: a peer-owned record on its peer's trouble, any other at the machine level.
+    pub(crate) fn damage(&self) -> Result<Vec<Damage>, MessageError> {
+        self.store.damage()
+    }
+
+    /// One damage report per damaged message record belonging to `peer`, naming its key.
+    pub(crate) fn damage_for(&self, peer: &Fingerprint) -> Result<Vec<Damage>, MessageError> {
+        self.store.damage_for(peer)
+    }
+
+    /// Record one identifier as taken, for the rig to exercise the cap without a wire.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn record_taken(
+        &self,
+        sender: &Fingerprint,
+        id: EnvelopeId,
+        count: u64,
+        now: Timestamp,
+    ) -> Result<bool, MessageError> {
+        self.store.record(sender, id, count, now)
     }
 
     /// Compose a message document for `peer` and queue it. The record is re-read first, so a
@@ -838,19 +788,6 @@ impl Messages {
         self.store.pending(peer)
     }
 
-    /// Rewrite the queue under the next generation, as a write at the ceiling does.
-    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
-    pub(crate) fn compact(&self, peer: &Fingerprint) -> Result<(), MessageError> {
-        self.store.compact(peer)
-    }
-    /// Lower the live and file ceilings and the tombstone-record threshold for the workspace rig's
-    /// cheap compaction witnesses; production keeps the derived constants.
-    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
-    pub(crate) fn set_limits(&self, live_ceiling: u64, file_ceiling: u64, tombstone_records: u64) {
-        self.store
-            .set_limits(live_ceiling, file_ceiling, tombstone_records);
-    }
-
     /// The identifiers this machine remembers taking from `peer`, oldest first.
     #[cfg_attr(not(feature = "internals"), allow(dead_code))]
     pub(crate) fn taken(&self, peer: &Fingerprint) -> Result<Vec<EnvelopeId>, MessageError> {
@@ -877,10 +814,11 @@ impl Messages {
     /// trust. Returns how many messages were dropped.
     pub fn prune(&self, peer: &Fingerprint, older_than: Duration) -> Result<usize, MessageError> {
         let now = self.moment.now();
-        let removed = self.store.prune(peer, now, older_than)?;
+        let (removed, done) = self.store.prune(peer, now, older_than);
         for id in &removed {
             self.forget_message(peer, *id);
         }
+        done?;
         Ok(removed.len())
     }
 
@@ -897,15 +835,18 @@ impl Messages {
         // queued; "nothing to say" still outranks "not allowed".
         let now = self.moment.now();
         let writing = self.rights.writing(peer)?;
-        let Some(head_id) = self.store.head_id(peer)? else {
+        if self.store.depth(peer)? == 0 {
             return Ok(QueueState::Empty);
-        };
+        }
         Ok(match writing {
             Writing::Allowed(_) => {
                 let throttled = self.throttled_until(peer).filter(|until| *until > now);
-                let attachment = self
-                    .attachment_retry_for(peer, head_id)
-                    .filter(|until| *until > now);
+                let attachment = match self.attachment_retry_wait(peer) {
+                    Some((id, until)) if until > now && self.store.has_queued_id(peer, id)? => {
+                        Some(until)
+                    }
+                    _ => None,
+                };
                 match throttled.into_iter().chain(attachment).max() {
                     Some(until) => QueueState::Throttled {
                         retry_after: until.remaining(now),
@@ -924,24 +865,32 @@ impl Messages {
     }
 
     /// Drop what belongs to a withdrawn peer and age out taken identifiers. Every queue is
-    /// visited; one that cannot be swept does not stop the rest, and the first failure is
-    /// returned.
+    /// visited; one that cannot be swept does not stop the rest. A failure that is not a peer's own
+    /// damaged record is returned in preference to one; the state's damage scan reports damaged
+    /// records on their peer.
     pub fn sweep(&self) -> Result<Sweep, MessageError> {
         let mut total = Sweep::default();
-        let mut first = self.store.check_stores().err();
+        let mut damage = None;
+        let mut other = None;
         for peer in self.store.peers()? {
             match self.sweep_peer(&peer) {
                 Ok(sweep) => total.withdrawn += sweep.withdrawn,
-                // Another writer holds that queue this instant: the next sweep has it.
-                Err(MessageError::Busy { .. }) => {}
+                Err(error) if error.is_peer_damage() => {
+                    if damage.is_none() {
+                        damage = Some(error);
+                    }
+                }
                 Err(error) => {
-                    if first.is_none() {
-                        first = Some(error);
+                    if other.is_none() {
+                        other = Some(error);
                     }
                 }
             }
         }
-        first.map_or(Ok(total), Err)
+        match other.or(damage) {
+            Some(error) => Err(error),
+            None => Ok(total),
+        }
     }
 
     /// Offer `peer`'s queue over the pair's live connection, one message at a time. A round that
@@ -958,7 +907,8 @@ impl Messages {
             let now = self.moment.now();
             if kept.swept.due(now) {
                 match self.sweep_peer(&peer) {
-                    Ok(_) | Err(MessageError::Busy { .. }) => {}
+                    // A damaged peer-owned record blocks only what needs it; offering continues.
+                    Ok(_) | Err(MessageError::Malformed { .. }) => {}
                     Err(error) => return Err(error),
                 }
             }
@@ -985,7 +935,7 @@ impl Messages {
             };
             // The gate before the queue: a pair that may not be spoken to pays for no head read.
             // A failed record read is paced with the pair's episode: the gate answers the fault
-            // on file until the policy's wait is over, without reading the file again.
+            // recorded until the policy's wait is over, without reading the record again.
             let writing = match self.rights.writing(&peer) {
                 Ok(writing) => writing,
                 Err(RightsError::Paced(_)) => {
@@ -1009,22 +959,30 @@ impl Messages {
                 sleep(&*self.runtime, MESSAGE_POLL).await;
                 continue;
             }
-            // A read takes no lock; `head` refreshes from the append-only journal, so this is its
-            // state at the moment the offer starts. The identifier is read first so a failed
-            // attachment's wait does not parse a large document every round.
-            let Some(head_id) = self.store.head_id(&peer)? else {
-                // Nothing is waiting any more, so the next message may ask for a dial.
-                kept.asked = false;
-                sleep(&*self.runtime, MESSAGE_POLL).await;
-                continue;
-            };
-            if let Some(until) = self.attachment_retry_for(&peer, head_id)
-                && until > now
-            {
-                sleep(&*self.runtime, MESSAGE_POLL).await;
-                continue;
+            // A read takes no lock; `head` reads storage, so this is its state at the moment the
+            // offer starts. With an attachment wait pending the identifier is checked first, so
+            // a failed attachment's wait does not parse a large document every round.
+            let retry_pending = self
+                .attachment_retry()
+                .get(&peer)
+                .is_some_and(|(_, until)| *until > now);
+            if retry_pending {
+                let Some((failed_id, until)) = self.attachment_retry_wait(&peer) else {
+                    kept.asked = false;
+                    sleep(&*self.runtime, MESSAGE_POLL).await;
+                    continue;
+                };
+                if !self.store.has_queued_id(&peer, failed_id)? {
+                    self.remove_attachment_retry(&peer, failed_id);
+                    kept.asked = false;
+                    sleep(&*self.runtime, MESSAGE_POLL).await;
+                    continue;
+                }
+                if until > now {
+                    sleep(&*self.runtime, MESSAGE_POLL).await;
+                    continue;
+                }
             }
-            self.clear_stale_attachment_retry(&peer, head_id);
             let message = match self.store.head(&peer) {
                 Ok(Some(message)) => message,
                 Ok(None) => {
@@ -1034,40 +992,18 @@ impl Messages {
                 }
                 Err(error) => return Err(error),
             };
+            self.clear_stale_attachment_retry(&peer, message.envelope().id());
             let answer = {
                 let _round = traffic.round();
                 self.offer(&traffic, &message).await
             };
             let left = self.settle(&peer, &traffic, &message, answer)?;
             // A round that took nothing off the queue waits a round, so a resetting peer costs
-            // a second, not a spin through this machine's queue files.
+            // a second, not a spin through this machine's queue records.
             if !left {
                 sleep(&*self.runtime, MESSAGE_POLL).await;
             }
         }
-    }
-
-    /// The directory under `root` that holds the queues; [`crate::peer::paths::messages`] names it.
-    #[must_use]
-    pub(crate) fn dir_in(root: &Path) -> PathBuf {
-        store::dir_in(root)
-    }
-
-    /// How many message queue files under `root` carry records, for the missing-key probe.
-    pub(crate) fn state_in(root: &Path) -> io::Result<usize> {
-        store::state_in(root)
-    }
-
-    /// The path of `peer`'s queue under `root`; [`crate::peer::paths::message_queue`] names it.
-    #[must_use]
-    pub(crate) fn path_for(root: &Path, peer: &Fingerprint) -> PathBuf {
-        store::path_in(&Self::dir_in(root), peer)
-    }
-
-    /// The lock a writer of `peer`'s queue holds; [`crate::peer::paths::message_lock`] names it.
-    #[must_use]
-    pub(crate) fn lock_path_for(root: &Path, peer: &Fingerprint) -> PathBuf {
-        store::lock_in(&Self::dir_in(root), peer)
     }
 
     /// Sweep one peer's queue: a withdrawn peer's messages are dropped, and taken identifiers age
@@ -1080,11 +1016,12 @@ impl Messages {
             .is_some_and(|record| record.is_withdrawn());
         let mut sweep = Sweep::default();
         if withdrawn {
-            let dropped = self.store.drop_queue(peer)?;
+            let (dropped, done) = self.store.drop_queue(peer);
             for envelope in &dropped {
                 self.forget_message(peer, envelope.id());
                 event::message_dropped(peer, envelope.id(), envelope.count(), "trust_withdrawn");
             }
+            done?;
             sweep.withdrawn = dropped.len();
         }
         self.store.expire(peer, now)?;
@@ -1153,7 +1090,7 @@ impl Messages {
                 self.forget_message(peer, id);
                 Ok(true)
             }
-            Ok(false) | Err(MessageError::Busy { .. }) => Ok(false),
+            Ok(false) => Ok(false),
             Err(error) => Err(error),
         }
     }
@@ -1196,13 +1133,20 @@ impl Messages {
         }
     }
 
-    /// The retry wait a failed attachment left for `id`, read without changing the map so a state
-    /// projection stays read-only.
-    fn attachment_retry_for(&self, peer: &Fingerprint, id: EnvelopeId) -> Option<Timestamp> {
-        let retry = self.attachment_retry();
-        match retry.get(peer) {
-            Some((failed_id, until)) if *failed_id == id => Some(*until),
-            _ => None,
+    /// The attachment retry wait for `peer`, read without changing the map so a state projection
+    /// stays read-only.
+    fn attachment_retry_wait(&self, peer: &Fingerprint) -> Option<(EnvelopeId, Timestamp)> {
+        self.attachment_retry().get(peer).copied()
+    }
+
+    /// Drop the retry wait belonging to `id` once that message is no longer queued.
+    fn remove_attachment_retry(&self, peer: &Fingerprint, id: EnvelopeId) {
+        let mut retry = self.attachment_retry();
+        if retry
+            .get(peer)
+            .is_some_and(|(failed_id, _)| *failed_id == id)
+        {
+            retry.remove(peer);
         }
     }
 
@@ -1238,6 +1182,9 @@ impl Messages {
         } = message;
         let claim = match self.store.begin(peer, envelope.id())? {
             Begin::AlreadyTaken => {
+                // The taken set and the high-water count are separate records; a retry of a take
+                // whose earlier attempt wrote the set but not the count raises the count here.
+                self.store.raise_count(peer, envelope.count())?;
                 return Ok(Handled {
                     answer: Some(Answer::AlreadyTaken),
                     claim: None,
@@ -1258,10 +1205,16 @@ impl Messages {
             Ok(Outcome::Refused) => {
                 self.refuse_by_product(peer, &pair, &right, envelope.count())?
             }
+            // The take could not record itself: answer nothing and keep the sender's copy queued.
             Err(DeliveryFailure {
-                error: MessageError::Busy { .. },
+                error: MessageError::Malformed { .. },
                 ..
-            }) => None,
+            }) => {
+                return Ok(Handled {
+                    answer: None,
+                    claim: Some(claim),
+                });
+            }
             Err(DeliveryFailure { error, .. }) => return Err(error),
         };
         Ok(Handled {
@@ -1286,9 +1239,9 @@ impl Messages {
             &Refusal::Product,
             None,
         );
-        match self.store.note_refused(peer, count) {
+        match self.store.raise_count(peer, count) {
             Ok(()) => Ok(Some(Answer::RefusedByProduct)),
-            Err(MessageError::Busy { .. }) => Ok(None),
+            Err(MessageError::Malformed { .. }) => Ok(None),
             Err(error) => Err(error),
         }
     }
@@ -1436,7 +1389,13 @@ impl Messages {
         };
         drop(bytes);
         if message.attachments().is_empty() {
-            let handled = self.handle(&peer, message, allowed, now)?;
+            let handled = match self.handle(&peer, message, allowed, now) {
+                Ok(handled) => handled,
+                // A damaged message record blocks this take only: answer nothing, so the sender
+                // keeps its copy and offers again once the record is repaired.
+                Err(MessageError::Malformed { .. }) => return Ok(()),
+                Err(error) => return Err(error),
+            };
             if let Some(answer) = handled.answer {
                 let _ = reply(&*self.runtime, &mut send, &answer, deadline).await;
             }
@@ -1447,13 +1406,16 @@ impl Messages {
         // operation is admitted: the id is the message's identity, and a later withdrawal of the
         // attachments right does not make a message the product already took new. Any hidden files
         // a crashed earlier attempt left for it are removed, leaving published files alone.
-        let claim = match self.store.begin(&peer, message.envelope().id())? {
-            Begin::AlreadyTaken => {
+        let claim = match self.store.begin(&peer, message.envelope().id()) {
+            Ok(Begin::AlreadyTaken) => {
+                self.store.raise_count(&peer, message.envelope().count())?;
                 self.clear_attachment_hidden(&peer, &message);
                 return reply(&*self.runtime, &mut send, &Answer::AlreadyTaken, deadline).await;
             }
-            Begin::Busy => return Ok(()),
-            Begin::Claimed(claim) => claim,
+            // A busy queue or a damaged taken or metadata record blocks the take alone.
+            Ok(Begin::Busy) | Err(MessageError::Malformed { .. }) => return Ok(()),
+            Ok(Begin::Claimed(claim)) => claim,
+            Err(error) => return Err(error),
         };
         // A message with attachments needs the attachments operation too, admitted before any
         // attachment byte moves.
@@ -1604,12 +1566,13 @@ impl Messages {
                     None => return Ok(()),
                 }
             }
-            // Another writer holds the queue: answer nothing, as the plain path does, and let the
-            // sender offer again. Files the product took stay published (at-least-once); when it
-            // took nothing, the verified partials stay so the next offer resumes from their end,
-            // and only the files this attempt created are removed.
+            // A damaged taken or metadata record blocks recording the take alone: answer
+            // nothing, so the sender keeps its copy and offers again once the record is repaired.
+            // Files the product took stay published (at-least-once); when it took nothing, the
+            // verified partials stay so the next offer resumes from their end, and only the files
+            // this attempt created are removed.
             Err(DeliveryFailure {
-                error: MessageError::Busy { .. },
+                error: MessageError::Malformed { .. },
                 took,
             }) => {
                 clean_after_failure(&partials, &finals, took);
@@ -2240,32 +2203,15 @@ impl From<Untrusted> for MessageError {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum MessageError {
-    RootMissing {
-        path: PathBuf,
+    /// The storage could not complete an operation on `key`.
+    Store {
+        key: String,
+        source: StorageError,
     },
-    Io {
-        path: PathBuf,
-        source: io::Error,
-    },
-    Insecure {
-        path: PathBuf,
-        reason: Insecurity,
-    },
-    /// The bytes of a file in `messages/` are not a queue: its own faults plus the framing's.
+    /// The record under `key` is damaged; deleting it forgets what it held.
     Malformed {
-        path: PathBuf,
+        key: String,
         reason: MessageMalformed,
-    },
-    /// The queue was created, its journal disappeared and its lock marker remains: damage, not a
-    /// fresh queue.
-    Missing {
-        journal: PathBuf,
-        lock: PathBuf,
-    },
-    /// The queue would be larger than its bound.
-    TooLarge {
-        path: PathBuf,
-        bytes: u64,
     },
     Full {
         peer: Fingerprint,
@@ -2276,10 +2222,6 @@ pub enum MessageError {
     Body {
         bytes: usize,
         limit: usize,
-    },
-    /// Another writer holds this peer's queue; nothing changed, so the call is worth repeating.
-    Busy {
-        peer: Fingerprint,
     },
     /// The caller's [`Deliveries::deliver`] panicked; the message stays queued, the service stops.
     Delivery {
@@ -2459,22 +2401,52 @@ impl From<AttachmentError> for MessageError {
 }
 
 impl MessageError {
+    /// Whether this is damage to a peer-owned record: malformed bytes, or a peer record that
+    /// cannot be parsed. A store failure is never damage: a peer-owned store fault is reported on
+    /// the peer's trouble from the state's record scans and from startup and cadence rounds that
+    /// route and cache it, and one without a peer at the machine level.
+    pub(crate) fn is_peer_damage(&self) -> bool {
+        let record = |error: &RecordError| error.is_damage() && error.peer().is_some();
+        match self {
+            Self::Malformed { key, .. } => crate::peer::keys::peer_of(key).is_some(),
+            Self::Record(error) | Self::Rights(RightsError::Record(error)) => record(error),
+            _ => false,
+        }
+    }
+
+    /// The storage failure behind this failure, when a storage operation raised it.
+    pub(crate) fn storage_source(&self) -> Option<&StorageError> {
+        match self {
+            Self::Store { source, .. } => Some(source),
+            Self::Record(error) => error.storage_source(),
+            Self::Rights(error) => error.storage_source(),
+            _ => None,
+        }
+    }
+
+    /// The peer this failure belongs to, when its record key or listing prefix names one; such a
+    /// fault — damage or a store failure alike — is surfaced on that peer's own trouble rather
+    /// than at the machine level.
+    pub(crate) fn owner(&self) -> Option<Fingerprint> {
+        match self {
+            Self::Malformed { key, .. } => crate::peer::keys::peer_of(key),
+            Self::Store { key, .. } => crate::peer::keys::scope_peer(key),
+            Self::Record(error) | Self::Rights(RightsError::Record(error)) => error.peer(),
+            _ => None,
+        }
+    }
+
     /// Whether trying the same operation again later, with nobody changing anything, may succeed,
     /// and the shortest relative wait the library knows.
     #[must_use]
     pub fn retry(&self) -> Retry {
         match self {
-            Self::Io { source, .. } => io_retry(source),
-            Self::Insecure { reason, .. } => reason.retry(),
+            Self::Store { source, .. } => source.retry(),
             Self::Full { .. } | Self::Delivery { .. } => Retry::Later,
             Self::Refused(refusal) => refusal.retry(),
-            Self::Busy { .. } => Retry::Now,
             Self::Record(error) => error.retry(),
             Self::Rights(error) => error.retry(),
-            Self::RootMissing { .. }
-            | Self::Malformed { .. }
-            | Self::Missing { .. }
-            | Self::TooLarge { .. }
+            Self::Malformed { .. }
             | Self::Body { .. }
             | Self::Frame { .. }
             | Self::Id { .. }
@@ -2485,22 +2457,17 @@ impl MessageError {
         }
     }
 
-    /// Whether this is a fault of the moment another attempt may pass: a path unreachable this
-    /// instant, a queue another writer holds, a retryable refusal, and each carried error's rule.
-    /// Not a mistyped root.
+    /// Whether this is a fault of the moment another attempt may pass: a store failure, a
+    /// retryable refusal, and each carried error's rule.
     #[must_use]
     pub(crate) fn deferrable(&self) -> bool {
         match self {
-            Self::Io { .. } | Self::Busy { .. } => true,
+            Self::Store { .. } => true,
             Self::Record(error) => error.deferrable(),
             Self::Rights(error) => error.deferrable(),
             Self::Refused(refusal) => refusal.retry().possible(),
-            Self::Insecure { reason, .. } => !reason.person_can_help(),
             Self::Malformed { .. }
-            | Self::Missing { .. }
-            | Self::TooLarge { .. }
             | Self::Full { .. }
-            | Self::RootMissing { .. }
             | Self::Body { .. }
             | Self::Delivery { .. }
             | Self::Frame { .. }
@@ -2516,16 +2483,12 @@ impl MessageError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum MessageMalformed {
-    /// The file is empty: a write that never landed.
+    /// The record is empty: a write that never landed.
     Empty,
     TooLarge {
         bytes: u64,
     },
-    /// The file name is not a queue name.
-    Name {
-        name: String,
-    },
-    /// A fault of the bytes themselves, in the framing's own vocabulary.
+    /// A fault of the record's framing: its magic, length or count.
     Framing(FramingFault),
     /// A record body is not a valid message document.
     Document {
@@ -2539,35 +2502,10 @@ pub use crate::peer::tlv::FramingFault;
 impl fmt::Display for MessageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::RootMissing { path } => write!(
+            Self::Store { key, source } => write!(f, "{key}: {source}"),
+            Self::Malformed { key, reason } => write!(
                 f,
-                "{}: the storage root does not exist or is not a directory; it is never created",
-                path.display()
-            ),
-            Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
-            Self::Insecure { path, reason } => reason.write_finding(f, path),
-            Self::Malformed { path, reason } => {
-                write!(
-                    f,
-                    "{} is not a message queue: {reason}; deleting the whole store (the journal \
-                     and its lock) forgets its queued messages and taken identifiers",
-                    path.display()
-                )
-            }
-            Self::Missing { journal, lock } => write!(
-                f,
-                "the message queue at {} was created and its journal disappeared while its lock \
-                 {} remains; delete the whole store (both {} and {}) to forget its queued \
-                 messages and taken identifiers, or restore the journal",
-                journal.display(),
-                lock.display(),
-                journal.display(),
-                lock.display()
-            ),
-            Self::TooLarge { path, bytes } => write!(
-                f,
-                "{}: the queue would be {bytes} bytes, more than the queue allows; it was not written",
-                path.display()
+                "{key} is not a valid message record: {reason}; delete that record to forget it"
             ),
             Self::Full { peer, limit } => {
                 write!(f, "the queue for {peer} already holds {limit} messages")
@@ -2579,10 +2517,6 @@ impl fmt::Display for MessageError {
                     "the content and extra fields together are {bytes} bytes, more than {limit}"
                 )
             }
-            Self::Busy { peer } => write!(
-                f,
-                "another writer holds the queue for {peer} this instant; try again"
-            ),
             Self::Frame { reason } => {
                 write!(f, "the bytes are not what this layer writes: {reason}")
             }
@@ -2608,18 +2542,13 @@ impl fmt::Display for MessageError {
 impl std::error::Error for MessageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io { source, .. } => Some(source),
+            Self::Store { source, .. } => Some(source),
             Self::Record(error) => Some(error),
             Self::Rights(error) => Some(error),
-            Self::RootMissing { .. }
-            | Self::Insecure { .. }
-            | Self::Malformed { .. }
-            | Self::Missing { .. }
-            | Self::TooLarge { .. }
+            Self::Malformed { .. }
             | Self::Full { .. }
             | Self::Refused(_)
             | Self::Body { .. }
-            | Self::Busy { .. }
             | Self::Delivery { .. }
             | Self::Frame { .. }
             | Self::Id { .. }
@@ -2634,14 +2563,10 @@ impl std::error::Error for MessageError {
 impl fmt::Display for MessageMalformed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Empty => f.write_str("the file is empty"),
+            Self::Empty => f.write_str("the record is empty"),
             Self::TooLarge { bytes } => write!(
                 f,
-                "the file is {bytes} bytes, more than {MAX_QUEUE_FILE_BYTES}"
-            ),
-            Self::Name { name } => write!(
-                f,
-                "`{name}` is not a message name: 64 lowercase hex characters"
+                "the record is {bytes} bytes, more than {MAX_RECORD_VALUE_BYTES}"
             ),
             Self::Framing(reason) => reason.fmt(f),
             Self::Document { detail } => {
@@ -2652,14 +2577,9 @@ impl fmt::Display for MessageMalformed {
 }
 
 impl From<RecordError> for MessageError {
-    /// A record's refusal keeps its own words: shared classes are mapped, the rest carried typed.
+    /// A record's refusal is carried typed in its own words.
     fn from(error: RecordError) -> Self {
-        match error {
-            RecordError::RootMissing { path } => Self::RootMissing { path },
-            RecordError::Io { path, source } => Self::Io { path, source },
-            RecordError::Insecure { path, reason } => Self::Insecure { path, reason },
-            other => Self::Record(other),
-        }
+        Self::Record(error)
     }
 }
 
@@ -2674,26 +2594,21 @@ impl From<RightsError> for MessageError {
 }
 
 impl MessageError {
-    /// Whether a person's act can change this: a carried refusal's or malformation's rule. A
-    /// permission, read-only, full-disk or wrong-kind I/O fault is a person's to repair, a busy or
-    /// temporary one is not, a frame is the sender's to mend, and a missing root, an oversized body,
-    /// a panicked delivery and a bad document are not a person's to repair.
+    /// Whether a person's act can change this: a carried refusal's or malformation's rule. A busy
+    /// or temporary fault is not a person's to repair, a frame is the sender's to mend, and a
+    /// panicked delivery, a bad document and a body or identifier refusal are not a person's to
+    /// repair.
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
             Self::Refused(refusal) => refusal.person_can_help(),
             Self::Record(error) => error.person_can_help(),
             Self::Rights(error) => error.person_can_help(),
-            Self::Insecure { reason, .. } => reason.person_can_help(),
+            Self::Store { source, .. } => source.person_can_help(),
             Self::Malformed { reason, .. } => reason.person_can_help(),
-            Self::Missing { .. }
-            | Self::TooLarge { .. }
-            | Self::Full { .. }
-            | Self::Busy { .. } => true,
-            Self::Io { .. } => matches!(self.retry(), Retry::Never),
+            Self::Full { .. } => true,
             Self::Frame { .. }
             | Self::Delivery { .. }
-            | Self::RootMissing { .. }
             | Self::Body { .. }
             | Self::Id { .. }
             | Self::DuplicateId { .. }

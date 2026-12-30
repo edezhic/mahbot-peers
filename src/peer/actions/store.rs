@@ -1,88 +1,96 @@
-//! The durable action memory: one append-only journal per peer under `actions/`, named
-//! `<64 hex>.actions`.
+//! The durable action memory: per peer, sixty-four executed buckets and sixty-four unknown
+//! buckets stored as records.
 //!
-//! `mahbot-peer-actions`, the version placeholder byte, an eight-byte generation, then
-//! `[tag][len u16 big-endian][body]` records: `0x01` an executed identifier and `0x02` an unknown
-//! mark, each a field list of `0x01` the identifier (16 bytes) and `0x02` the moment (8, seconds),
-//! `0x03` a released identifier, and `0x04` a cut dropping every entry before a moment. Appending
-//! one record is the per-action write; the file is rewritten to its live entries only when a
-//! record would cross [`MAX_ACTIONS_BYTES`], and that rewrite bumps the generation so another
-//! reader tells a rewrite from an append. One peer's memory holds at most [`MAX_EXECUTED`] executed
-//! identifiers and [`MAX_UNKNOWN`] unknown marks, and a trailing incomplete record is a torn
-//! append that the next write cuts. At most [`MAX_CACHED_MEMORIES`] peers' memories stay decoded
-//! in process. An unknown tag is refused, and one lock file per peer is held over the
-//! read-modify-append. A rewrite flushes its temporary file before the rename, then
-//! `actions/` after it and, when the temporary was staged in the configured temporary directory,
-//! that directory too.
+//! An executed bucket is keyed `action/<peer>/x/<bucket>` and an unknown bucket
+//! `action/<peer>/u/<bucket>`, where the bucket is `id[0] & 0x3f`. Each record is the magic
+//! `mahbot-peer-executed` or `mahbot-peer-unknown`, the version placeholder byte (written one,
+//! never read), an entry count in four big-endian bytes, then that many `[id 16][moment 8,
+//! big-endian seconds]` entries. A bucket absent from storage is empty; a record whose magic,
+//! length or entries do not match the shape, that repeats an identifier, or that holds an
+//! identifier outside its bucket is damaged and is never rewritten. One peer's memory holds at
+//! most [`MAX_EXECUTED`] executed identifiers and [`MAX_UNKNOWN`] unknown marks; a family whose
+//! loaded count exceeds its cap is damaged. Each operation reads the family it needs, so a
+//! damaged executed record blocks running actions for that peer while the unknown memory keeps
+//! working, and a damaged unknown record blocks the unknown memory alone. A mutating operation
+//! waits for another operation on the same peer and holds the storage's exclusive section; only
+//! changed buckets are written and a bucket that becomes empty is deleted.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 use crate::identity::PeerId;
 use crate::peer::FramingFault;
 use crate::peer::actions::{
-    ACTION_ID_BYTES, ACTION_MEMORY_RETENTION, ActionError, ActionId, ActionMalformed, ActionMark,
-    MAX_ACTIONS_BYTES, MAX_EXECUTED, MAX_UNKNOWN, Remembered,
+    ACTION_MEMORY_RETENTION, ActionError, ActionId, ActionMalformed, ActionMark, MAX_EXECUTED,
+    MAX_UNKNOWN, Remembered,
 };
+use crate::peer::keys;
 use crate::peer::record::Timestamp;
-use crate::peer::store::{self, Fault};
-use crate::peer::tlv;
-use crate::private::{self, PrivateFileError, Staging};
+use crate::peer::storage::{MAX_RECORD_VALUE_BYTES, Storage};
+use crate::peer::store::{self, Change, Damage, Fault, PeerLocks, PeerScope, ScanCache};
+use crate::retry::Retry;
 
-const NAME: &str = "actions";
+const EXECUTED_MAGIC: &[u8] = b"mahbot-peer-executed";
+const UNKNOWN_MAGIC: &[u8] = b"mahbot-peer-unknown";
 
-const MAGIC: &[u8] = b"mahbot-peer-actions";
+const COUNT_BYTES: usize = 4;
+const ENTRY_BYTES: usize = store::ID_ENTRY_BYTES;
+const BUCKET_COUNT: usize = keys::BUCKETS as usize;
 
-/// Version one: the placeholder byte the header carries, written and never read.
-const VERSION: u8 = 1;
-
-const GENERATION_BYTES: usize = 8;
-
-const HEADER_LEN: usize = MAGIC.len() + 1 + GENERATION_BYTES;
-
-const ID_FIELD_BYTES: usize = tlv::HEADER_BYTES + ACTION_ID_BYTES;
-
-const AT_FIELD_BYTES: usize = tlv::HEADER_BYTES + 8;
-
-const ENTRY_BODY_BYTES: usize = ID_FIELD_BYTES + AT_FIELD_BYTES;
-
-const ENTRY_RECORD_BYTES: u64 = (tlv::HEADER_BYTES + ENTRY_BODY_BYTES) as u64;
-
-const CUT_RECORD_BYTES: u64 = (tlv::HEADER_BYTES + 8) as u64;
-
-/// How many peers' memories this process keeps decoded at once; a further peer rereads its
-/// journal on the next touch, so resident memory stays bounded however many peers are paired.
-const MAX_CACHED_MEMORIES: usize = 4;
-
-// A full snapshot plus the largest append (a cut and one entry) fits the byte ceiling, so the
-// byte ceiling can never fire before the count ceilings.
+// A full bucket record of either family fits one storage value.
 const _: () = assert!(
-    MAX_ACTIONS_BYTES
-        >= HEADER_LEN as u64
-            + (MAX_EXECUTED as u64 + MAX_UNKNOWN as u64) * ENTRY_RECORD_BYTES
-            + ENTRY_RECORD_BYTES
-            + CUT_RECORD_BYTES,
-    "the byte ceiling would fire before the count ceilings"
+    EXECUTED_MAGIC.len() + 1 + COUNT_BYTES + MAX_EXECUTED * ENTRY_BYTES <= MAX_RECORD_VALUE_BYTES
+        && UNKNOWN_MAGIC.len() + 1 + COUNT_BYTES + MAX_UNKNOWN * ENTRY_BYTES
+            <= MAX_RECORD_VALUE_BYTES,
+    "a full bucket record fits one storage value"
 );
 
-mod tag {
-    pub const EXECUTED: u8 = 0x01;
-    pub const UNKNOWN: u8 = 0x02;
-    pub const RELEASED: u8 = 0x03;
-    pub const CUT: u8 = 0x04;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Family {
+    Executed,
+    Unknown,
 }
 
-mod entry_tag {
-    pub const ID: u8 = 0x01;
-    pub const AT: u8 = 0x02;
+impl Family {
+    const fn magic(self) -> &'static [u8] {
+        match self {
+            Self::Executed => EXECUTED_MAGIC,
+            Self::Unknown => UNKNOWN_MAGIC,
+        }
+    }
+
+    const fn limit(self) -> usize {
+        match self {
+            Self::Executed => MAX_EXECUTED,
+            Self::Unknown => MAX_UNKNOWN,
+        }
+    }
+
+    fn key(self, peer: &PeerId, bucket: u8) -> String {
+        match self {
+            Self::Executed => keys::action_executed(peer, bucket),
+            Self::Unknown => keys::action_unknown(peer, bucket),
+        }
+    }
+
+    fn prefix(self, peer: &PeerId) -> String {
+        match self {
+            Self::Executed => keys::action_executed_prefix(peer),
+            Self::Unknown => keys::action_unknown_prefix(peer),
+        }
+    }
+
+    fn parse(self, key: &str) -> Option<(PeerId, u8)> {
+        match self {
+            Self::Executed => keys::parse_action_executed(key),
+            Self::Unknown => keys::parse_action_unknown(key),
+        }
+    }
 }
 
 /// Identifiers with the moment each was recorded, indexed both by identifier and by moment.
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct Entries {
     by_id: HashMap<ActionId, Timestamp>,
     by_time: BTreeSet<(Timestamp, ActionId)>,
@@ -95,19 +103,6 @@ impl Entries {
         }
         self.by_id.insert(id, at);
         self.by_time.insert((at, id));
-    }
-
-    fn mark(&mut self, id: ActionId, at: Timestamp) {
-        match self.by_id.insert(id, at) {
-            Some(previous) if previous != at => {
-                self.by_time.remove(&(previous, id));
-                self.by_time.insert((at, id));
-            }
-            Some(_) => {}
-            None => {
-                self.by_time.insert((at, id));
-            }
-        }
     }
 
     fn remove(&mut self, id: &ActionId) -> bool {
@@ -126,139 +121,96 @@ impl Entries {
         self.by_id.len()
     }
 
-    fn forget_before(&mut self, since: Timestamp) -> bool {
-        self.drop_while(|at| at < since)
+    fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
     }
 
-    fn trim(&mut self, now: Timestamp) -> bool {
-        self.drop_while(|at| at.plus(ACTION_MEMORY_RETENTION) <= now)
+    fn forget_before(&mut self, since: Timestamp) {
+        self.drop_while(|at| at < since);
     }
 
-    fn drop_oldest(&mut self, limit: usize) {
+    fn trim(&mut self, now: Timestamp) {
+        self.drop_while(|at| at.plus(ACTION_MEMORY_RETENTION) <= now);
+    }
+
+    /// Remove oldest entries past `limit`, keeping `keep` even when a backwards clock sorts it oldest.
+    fn drop_oldest(&mut self, limit: usize, keep: &ActionId) {
         while self.by_id.len() > limit {
-            let Some((_, id)) = self.by_time.pop_first() else {
+            let Some(&(at, id)) = self.by_time.iter().find(|(_, id)| id != keep) else {
                 break;
             };
             self.by_id.remove(&id);
+            self.by_time.remove(&(at, id));
         }
     }
 
-    fn drop_while(&mut self, mut expired: impl FnMut(Timestamp) -> bool) -> bool {
-        let mut dropped = false;
+    fn drop_while(&mut self, mut expired: impl FnMut(Timestamp) -> bool) {
         while let Some(&(at, id)) = self.by_time.first() {
             if !expired(at) {
                 break;
             }
             self.by_id.remove(&id);
             self.by_time.pop_first();
-            dropped = true;
         }
-        dropped
     }
 
     fn iter(&self) -> impl Iterator<Item = (ActionId, Timestamp)> + '_ {
         self.by_time.iter().map(|&(at, id)| (id, at))
     }
-}
 
-#[derive(Default)]
-struct Memory {
-    executed: Entries,
-    unknown: Entries,
-}
+    fn drop_view(&mut self, now: Timestamp, since: Option<Timestamp>) {
+        if let Some(since) = since {
+            self.forget_before(since);
+        }
+        self.trim(now);
+    }
 
-impl Memory {
-    fn forget_before(&mut self, since: Option<Timestamp>) -> bool {
-        let Some(since) = since else {
+    fn visible_at(&self, id: &ActionId, now: Timestamp, since: Option<Timestamp>) -> bool {
+        let Some(&at) = self.by_id.get(id) else {
             return false;
         };
-        self.executed.forget_before(since) | self.unknown.forget_before(since)
-    }
-
-    fn trim(&mut self, now: Timestamp) -> bool {
-        self.executed.trim(now) | self.unknown.trim(now)
+        since.is_none_or(|since| at >= since) && at.plus(ACTION_MEMORY_RETENTION) > now
     }
 }
 
-/// One peer's memory as this process last saw it, and the file position it consumed.
-#[derive(Default)]
-struct Cached {
-    memory: Memory,
-    generation: Option<u64>,
-    offset: u64,
-    /// The eight bytes before `offset`, so a delete-and-recreate is not mistaken for a
-    /// continuation of the same journal.
-    boundary: [u8; 8],
-    /// The greatest cut already recorded in the file; a later write appends a cut only past it.
-    cutoff: Option<Timestamp>,
-    /// Entries dropped from the in-memory view that the file still holds; a sweep records them
-    /// as a cut even when the view already looks trimmed.
-    trimmed: bool,
-    /// The last touch, for evicting the least recently used memory.
-    seen: u64,
-}
+/// One family's loaded buckets, by bucket index, with `None` for an absent record.
+type Snapshot = [Option<Entries>; BUCKET_COUNT];
 
-impl Cached {
-    fn reset(&mut self) {
-        let seen = self.seen;
-        *self = Self {
-            seen,
-            ..Self::default()
-        };
-    }
+/// What an action-family state scan needs from one record: its peer, family and entry count.
+type ActionCheck = Option<(PeerId, Family, usize)>;
 
-    fn drop_stale(&mut self, now: Timestamp, since: Option<Timestamp>) {
-        self.trimmed |= self.memory.forget_before(since) | self.memory.trim(now);
-    }
-}
-
-#[derive(Default)]
-struct Memories {
-    by_peer: BTreeMap<PeerId, Cached>,
-    clock: u64,
+struct FamilyState {
+    entries: Entries,
+    buckets: Snapshot,
 }
 
 pub(crate) struct ActionStore {
-    files: Arc<store::Files>,
-    memories: Mutex<Memories>,
-    /// Leftover temporaries the open could not remove; the machine reports them as startup trouble.
-    sweep_failures: Mutex<Vec<private::SweepFailure>>,
+    storage: Arc<dyn Storage>,
+    /// The peers whose memory a mutating operation holds this instant; a second operation waits.
+    locks: PeerLocks,
+    damage: ScanCache<ActionCheck, Damage>,
 }
 
 impl fmt::Debug for ActionStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ActionStore")
-            .field("dir", &self.files.dir())
-            .finish_non_exhaustive()
+        f.debug_struct("ActionStore").finish_non_exhaustive()
     }
 }
 
 impl ActionStore {
-    /// Open the memories under `root`, creating `actions/` on the first start, sweeping and
-    /// publishing through `staging`.
-    pub(crate) fn open_staged(root: &Path, staging: &Staging) -> Result<Self, ActionError> {
-        let files = Arc::new(
-            store::Files::open_staged(root, NAME, encode(&Memory::default(), 1, None), staging)
-                .map_err(fault)?,
-        );
-        if let Some((journal, lock)) = files.first_missing().map_err(fault)? {
-            return Err(ActionError::Missing { journal, lock });
+    /// Open the memories over `storage`; nothing is created and no path is kept.
+    pub(crate) fn open(storage: Arc<dyn Storage>) -> Self {
+        Self {
+            locks: PeerLocks::new(Arc::clone(&storage)),
+            storage,
+            damage: ScanCache::new(),
         }
-        let sweep_failures = files.sweep_temps();
-        Ok(Self {
-            files,
-            memories: Mutex::new(Memories::default()),
-            sweep_failures: Mutex::new(sweep_failures),
-        })
     }
 
-    pub(crate) fn take_sweep_failures(&self) -> Vec<private::SweepFailure> {
-        std::mem::take(
-            &mut *self
-                .sweep_failures
-                .lock()
-                .expect("the sweep failures are not poisoned"),
-        )
+    fn lock(&self, peer: &PeerId) -> Result<PeerScope<'_>, ActionError> {
+        self.locks
+            .lock(peer)
+            .map_err(|source| ActionError::store(&keys::action_peer_prefix(peer), source))
     }
 
     /// Remember one identifier as executed; expired entries and those before `since` go first.
@@ -270,25 +222,32 @@ impl ActionStore {
         since: Option<Timestamp>,
     ) -> Result<Remembered, ActionError> {
         let _held = self.lock(peer)?;
-        let mut memories = self.memories();
-        let cached = self.recall(&mut memories, peer, now, since)?;
-        if cached.memory.executed.contains(&id) {
-            return Ok(Remembered::Already);
+        // The cap and the retention window span all executed buckets, so a new identifier reads
+        // the executed family; the unknown family is untouched.
+        let mut state = self.load_family(peer, Family::Executed)?;
+        state.entries.drop_view(now, since);
+        let outcome = if state.entries.contains(&id) {
+            Some(Remembered::Already)
+        } else if state.entries.len() >= MAX_EXECUTED {
+            Some(Remembered::Full)
+        } else {
+            state.entries.insert(id, now);
+            None
+        };
+        let changes = plan_family(peer, Family::Executed, &state.entries, &state.buckets);
+        let target = outcome
+            .is_none()
+            .then(|| Family::Executed.key(peer, keys::bucket(id.as_bytes())));
+        if !changes.is_empty() {
+            self.save(changes, target.as_deref())?;
         }
-        if cached.memory.executed.len() >= MAX_EXECUTED {
-            return Ok(Remembered::Full);
-        }
-        cached.memory.executed.insert(id, now);
-        let mut records = Vec::new();
-        if cached.trimmed {
-            cached.cutoff = advance_cutoff(&mut records, cached.cutoff, cutoff_for(now, since));
-        }
-        tlv::put_short(&mut records, tag::EXECUTED, &entry_body(id, now));
-        self.commit_kept(peer, cached, &records)?;
-        Ok(Remembered::Inserted)
+        Ok(outcome.unwrap_or(Remembered::Inserted))
     }
 
-    /// Forget one executed identifier; an absent identifier itself writes no record.
+    /// Forget one executed identifier: the whole executed family is validated first, so a damaged or
+    /// over-cap family refuses as for a remember, and only the bucket holding the identifier is
+    /// rewritten; an absent identifier changes nothing else, but entries trimmed by retention or
+    /// `since` in that bucket are persisted.
     pub(crate) fn forget(
         &self,
         peer: &PeerId,
@@ -296,27 +255,25 @@ impl ActionStore {
         now: Timestamp,
         since: Option<Timestamp>,
     ) -> Result<(), ActionError> {
-        if !self.files.present(peer).map_err(fault)? {
-            self.memories().by_peer.remove(peer);
-            return Ok(());
-        }
         let _held = self.lock(peer)?;
-        let mut memories = self.memories();
-        let cached = self.recall(&mut memories, peer, now, since)?;
-        let removed = cached.memory.executed.remove(&id);
-        let mut records = Vec::new();
-        if cached.trimmed {
-            cached.cutoff = advance_cutoff(&mut records, cached.cutoff, cutoff_for(now, since));
-        }
-        if removed {
-            tlv::put_short(&mut records, tag::RELEASED, id.as_bytes());
-        }
-        if records.is_empty() {
-            // A persisted cut already covers anything dropped from the view.
-            cached.trimmed = false;
+        let bucket = keys::bucket(id.as_bytes());
+        let state = self.load_family(peer, Family::Executed)?;
+        let Some(original) = &state.buckets[usize::from(bucket)] else {
+            return Ok(());
+        };
+        let mut entries = original.clone();
+        entries.drop_view(now, since);
+        entries.remove(&id);
+        if entries == *original {
             return Ok(());
         }
-        self.commit_kept(peer, cached, &records)
+        let key = Family::Executed.key(peer, bucket);
+        let value = if entries.is_empty() {
+            None
+        } else {
+            Some(encode_bucket(Family::Executed.magic(), &entries))
+        };
+        self.save(vec![Change { key, value }], None)
     }
 
     /// Mark one identifier unknown; an existing mark keeps its first moment.
@@ -328,19 +285,19 @@ impl ActionStore {
         since: Option<Timestamp>,
     ) -> Result<(), ActionError> {
         let _held = self.lock(peer)?;
-        let mut memories = self.memories();
-        let cached = self.recall(&mut memories, peer, now, since)?;
-        if cached.memory.unknown.contains(&id) {
+        let mut state = self.load_family(peer, Family::Unknown)?;
+        state.entries.drop_view(now, since);
+        let inserted = !state.entries.contains(&id);
+        if inserted {
+            state.entries.insert(id, now);
+            state.entries.drop_oldest(MAX_UNKNOWN, &id);
+        }
+        let changes = plan_family(peer, Family::Unknown, &state.entries, &state.buckets);
+        if changes.is_empty() {
             return Ok(());
         }
-        cached.memory.unknown.insert(id, now);
-        cached.memory.unknown.drop_oldest(MAX_UNKNOWN);
-        let mut records = Vec::new();
-        if cached.trimmed {
-            cached.cutoff = advance_cutoff(&mut records, cached.cutoff, cutoff_for(now, since));
-        }
-        tlv::put_short(&mut records, tag::UNKNOWN, &entry_body(id, now));
-        self.commit_kept(peer, cached, &records)
+        let target = inserted.then(|| Family::Unknown.key(peer, keys::bucket(id.as_bytes())));
+        self.save(changes, target.as_deref())
     }
 
     pub(crate) fn is_unknown(
@@ -350,9 +307,10 @@ impl ActionStore {
         now: Timestamp,
         since: Option<Timestamp>,
     ) -> Result<bool, ActionError> {
-        let mut memories = self.memories();
-        let cached = self.recall(&mut memories, peer, now, since)?;
-        Ok(cached.memory.unknown.contains(&id))
+        // The whole unknown family must be sound before a mark is answered, so a damaged bucket
+        // elsewhere or a family over its cap refuses instead of pretending the mark is absent.
+        let state = self.load_family(peer, Family::Unknown)?;
+        Ok(state.entries.visible_at(&id, now, since))
     }
 
     pub(crate) fn unknown(
@@ -361,472 +319,325 @@ impl ActionStore {
         now: Timestamp,
         since: Option<Timestamp>,
     ) -> Result<Vec<ActionMark>, ActionError> {
-        let mut memories = self.memories();
-        let cached = self.recall(&mut memories, peer, now, since)?;
-        Ok(cached
-            .memory
-            .unknown
+        let mut state = self.load_family(peer, Family::Unknown)?;
+        state.entries.drop_view(now, since);
+        Ok(state
+            .entries
             .iter()
             .map(|(id, at)| ActionMark { id, at })
             .collect())
     }
 
-    /// Drop entries before `since` and expired entries; nothing to drop means neither lock nor
-    /// append. A view already trimmed by a read still records its cut, so the journal is marked
-    /// on the sweep rather than waiting for another touch.
+    /// Drop entries before `since` and expired entries, persisting every changed bucket. The two
+    /// families are independent: a damaged executed record still lets the unknown memory trim,
+    /// and a damaged unknown record still lets the executed memory trim. A failure that is not a
+    /// peer's own damaged record is returned in preference to one.
     pub(crate) fn sweep(
         &self,
         peer: &PeerId,
         now: Timestamp,
         since: Timestamp,
     ) -> Result<(), ActionError> {
-        if !self.files.present(peer).map_err(fault)? {
-            self.memories().by_peer.remove(peer);
-            return Ok(());
-        }
-        {
-            let mut memories = self.memories();
-            let cached = self.recall(&mut memories, peer, now, Some(since))?;
-            if !cached.trimmed {
-                return Ok(());
-            }
-        }
         let _held = self.lock(peer)?;
-        let mut memories = self.memories();
-        let cached = self.recall(&mut memories, peer, now, Some(since))?;
-        if !cached.trimmed {
-            return Ok(());
-        }
-        let mut records = Vec::new();
-        let cutoff = advance_cutoff(&mut records, cached.cutoff, cutoff_for(now, Some(since)));
-        if records.is_empty() {
-            // A persisted cut already covers everything dropped from the view.
-            cached.trimmed = false;
-            return Ok(());
-        }
-        cached.cutoff = cutoff;
-        self.commit_kept(peer, cached, &records)
-    }
-
-    /// The peer's memory, refreshed from its journal and trimmed of entries stale at `now` and
-    /// before `since`.
-    fn recall<'a>(
-        &self,
-        memories: &'a mut Memories,
-        peer: &PeerId,
-        now: Timestamp,
-        since: Option<Timestamp>,
-    ) -> Result<&'a mut Cached, ActionError> {
-        let cached = slot(memories, peer);
-        self.refresh(peer, cached)?;
-        cached.drop_stale(now, since);
-        Ok(cached)
-    }
-
-    fn memories(&self) -> MutexGuard<'_, Memories> {
-        self.memories
-            .lock()
-            .expect("the action memories are not poisoned")
-    }
-
-    fn lock(&self, peer: &PeerId) -> Result<store::Held<'_>, ActionError> {
-        self.files.lock(peer).map_err(lock_fault)
-    }
-
-    /// Read the header and any records appended since the last look; a rewritten file is read
-    /// whole again, and a trailing incomplete record is a torn append left for the next writer.
-    fn refresh(&self, peer: &PeerId, cached: &mut Cached) -> Result<(), ActionError> {
-        let path = self.files.path(peer);
-        let Some(mut file) =
-            private::open_private(&path).map_err(|error| file_fault(&path, error))?
-        else {
-            if let Some((journal, lock)) = self.files.missing(peer).map_err(fault)? {
-                return Err(ActionError::Missing { journal, lock });
+        let mut changes = Vec::new();
+        let mut executed_failure = None;
+        match self.load_family(peer, Family::Executed) {
+            Ok(mut executed) => {
+                executed.entries.drop_view(now, Some(since));
+                changes.extend(plan_family(
+                    peer,
+                    Family::Executed,
+                    &executed.entries,
+                    &executed.buckets,
+                ));
             }
-            cached.reset();
-            return Ok(());
-        };
-        let len = file
-            .metadata()
-            .map_err(|source| io_fault(&path, source))?
-            .len();
-        if len > MAX_ACTIONS_BYTES {
-            return Err(malformed_at(
-                &path,
-                ActionMalformed::TooLarge { bytes: len },
-            ));
+            Err(error) => executed_failure = Some(error),
         }
-        if len == 0 {
-            return Err(malformed_at(&path, ActionMalformed::Empty));
+        let mut unknown_failure = None;
+        match self.load_family(peer, Family::Unknown) {
+            Ok(mut unknown) => {
+                unknown.entries.drop_view(now, Some(since));
+                changes.extend(plan_family(
+                    peer,
+                    Family::Unknown,
+                    &unknown.entries,
+                    &unknown.buckets,
+                ));
+            }
+            Err(error) => unknown_failure = Some(error),
         }
-        let head_len =
-            usize::try_from(len.min(HEADER_LEN as u64)).expect("a header is a small length");
-        let mut head = vec![0u8; head_len];
-        file.read_exact(&mut head)
-            .map_err(|source| io_fault(&path, source))?;
-        let generation = header(&head).map_err(|reason| malformed_at(&path, reason))?;
-        if cached.generation == Some(generation)
-            && cached.offset <= len
-            && store::boundary(&mut file, cached.offset)
-                .map_err(|source| io_fault(&path, source))?
-                == cached.boundary
-        {
-            let delta = read_tail(&mut file, &path, cached.offset)?;
-            let mut cutoff = cached.cutoff;
-            let consumed = match apply_records(&mut cached.memory, &mut cutoff, &delta) {
-                Ok(consumed) => consumed,
-                Err(reason) => {
-                    cached.reset();
-                    return Err(malformed_at(&path, reason));
-                }
-            };
-            cached.offset += consumed as u64;
-            cached.cutoff = cutoff;
-            cached.boundary = store::boundary(&mut file, cached.offset)
-                .map_err(|source| io_fault(&path, source))?;
-            return Ok(());
+        if !changes.is_empty() {
+            self.save(changes, None)?;
         }
-        let bytes = read_tail(&mut file, &path, HEADER_LEN as u64)?;
-        let mut memory = Memory::default();
-        let mut cutoff = None;
-        let consumed = apply_records(&mut memory, &mut cutoff, &bytes)
-            .map_err(|reason| malformed_at(&path, reason))?;
-        let offset = HEADER_LEN as u64 + consumed as u64;
-        let seen = cached.seen;
-        *cached = Cached {
-            memory,
-            generation: Some(generation),
-            offset,
-            boundary: store::boundary(&mut file, offset)
-                .map_err(|source| io_fault(&path, source))?,
-            cutoff,
-            trimmed: false,
-            seen,
-        };
-        Ok(())
-    }
-
-    /// Commit `records`, discarding the cached view when the write fails so the next look
-    /// reloads what is on disk.
-    fn commit_kept(
-        &self,
-        peer: &PeerId,
-        cached: &mut Cached,
-        records: &[u8],
-    ) -> Result<(), ActionError> {
-        match self.commit(peer, cached, records) {
-            Ok(()) => {
-                cached.trimmed = false;
-                Ok(())
-            }
-            Err(error) => {
-                cached.reset();
-                Err(error)
-            }
-        }
-    }
-
-    /// Append `records`, or rewrite the live memory when the append would cross the ceiling.
-    fn commit(
-        &self,
-        peer: &PeerId,
-        cached: &mut Cached,
-        records: &[u8],
-    ) -> Result<(), ActionError> {
-        let path = self.files.path(peer);
-        let Some(generation) = cached.generation else {
-            return self.rewrite(peer, cached, 1);
-        };
-        let Some(mut file) =
-            private::repair_private(&path).map_err(|error| file_fault(&path, error))?
-        else {
-            return self.rewrite(peer, cached, generation.wrapping_add(1));
-        };
-        store::cut_torn_tail(&file, cached.offset, "the action memory")
-            .map_err(|source| io_fault(&path, source))?;
-        if cached.offset + records.len() as u64 > MAX_ACTIONS_BYTES {
-            drop(file);
-            return self.rewrite(peer, cached, generation.wrapping_add(1));
-        }
-        file.seek(SeekFrom::Start(cached.offset))
-            .map_err(|source| io_fault(&path, source))?;
-        file.write_all(records)
-            .map_err(|source| io_fault(&path, source))?;
-        file.sync_all().map_err(|source| io_fault(&path, source))?;
-        cached.offset += records.len() as u64;
-        cached.boundary = store::last_eight(records);
-        Ok(())
-    }
-
-    /// Rewrite the live memory as one snapshot with the next generation.
-    fn rewrite(
-        &self,
-        peer: &PeerId,
-        cached: &mut Cached,
-        generation: u64,
-    ) -> Result<(), ActionError> {
-        let snapshot = encode(&cached.memory, generation, cached.cutoff);
-        self.files.publish(peer, &snapshot).map_err(fault)?;
-        cached.generation = Some(generation);
-        cached.offset = snapshot.len() as u64;
-        cached.boundary = store::last_eight(&snapshot);
-        Ok(())
-    }
-}
-
-/// The least recently used memory is evicted before a further peer is added.
-fn slot<'a>(memories: &'a mut Memories, peer: &PeerId) -> &'a mut Cached {
-    memories.clock = memories.clock.wrapping_add(1);
-    let seen = memories.clock;
-    if !memories.by_peer.contains_key(peer)
-        && memories.by_peer.len() >= MAX_CACHED_MEMORIES
-        && let Some(oldest) = memories
-            .by_peer
-            .iter()
-            .min_by_key(|(_, cached)| cached.seen)
-            .map(|(oldest, _)| *oldest)
-    {
-        memories.by_peer.remove(&oldest);
-    }
-    let cached = memories.by_peer.entry(*peer).or_default();
-    cached.seen = seen;
-    cached
-}
-
-fn header(bytes: &[u8]) -> Result<u64, ActionMalformed> {
-    let rest = bytes
-        .strip_prefix(MAGIC)
-        .ok_or(framing(FramingFault::Magic))?;
-    let (_, rest) = rest.split_first().ok_or(framing(FramingFault::Truncated))?;
-    let generation = rest
-        .get(..GENERATION_BYTES)
-        .ok_or(framing(FramingFault::Truncated))?;
-    Ok(u64::from_be_bytes(
-        generation.try_into().expect("a generation is eight bytes"),
-    ))
-}
-
-fn apply_records(
-    memory: &mut Memory,
-    cutoff: &mut Option<Timestamp>,
-    bytes: &[u8],
-) -> Result<usize, ActionMalformed> {
-    let mut offset = 0;
-    for field in tlv::Fields::new(bytes) {
-        // A torn trailing record is where the walk stops; keep `break` rather than propagating.
-        let Ok((tag, body)) = field else {
-            break;
-        };
-        match tag {
-            tag::EXECUTED => {
-                let (id, at) = read_entry(body)?;
-                if !memory.executed.contains(&id) && memory.executed.len() >= MAX_EXECUTED {
-                    return Err(ActionMalformed::TooMany {
-                        entries: memory.executed.len() + 1,
-                        limit: MAX_EXECUTED,
-                    });
-                }
-                memory.executed.insert(id, at);
-            }
-            tag::UNKNOWN => {
-                let (id, at) = read_entry(body)?;
-                // The latest mark's moment wins, matching a mark re-recorded after the cap evicted it.
-                memory.unknown.mark(id, at);
-                memory.unknown.drop_oldest(MAX_UNKNOWN);
-            }
-            tag::RELEASED => {
-                let id = ActionId::from_bytes(tlv::id_of(tag, body).map_err(field_fault)?);
-                memory.executed.remove(&id);
-            }
-            tag::CUT => {
-                let at = Timestamp::from_unix_seconds(tlv::u64_of(tag, body).map_err(field_fault)?);
-                memory.forget_before(Some(at));
-                if cutoff.is_none_or(|current| at > current) {
-                    *cutoff = Some(at);
+        let failure = match (executed_failure, unknown_failure) {
+            (Some(first), Some(second)) => {
+                if first.is_peer_damage() && !second.is_peer_damage() {
+                    Some(second)
+                } else {
+                    Some(first)
                 }
             }
-            _ => return Err(unknown_field(tag)),
+            (first, second) => first.or(second),
+        };
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
-        offset += tlv::HEADER_BYTES + body.len();
     }
-    Ok(offset)
-}
 
-fn cutoff_for(now: Timestamp, since: Option<Timestamp>) -> Option<Timestamp> {
-    retention_cutoff(now).max(since)
-}
+    /// One damage report per damaged action-memory record, naming its key; never rewrites one. Keys
+    /// that do not parse as an action-memory record are not validated here (the machine's
+    /// unknown-key scan reports them); a failed read of any listed key is reported as a store
+    /// failure naming that key.
+    pub(crate) fn damage(&self) -> Result<Vec<Damage>, ActionError> {
+        self.damage_scan(keys::action_prefix())
+    }
 
-/// Read the bytes from `start` to the end of `file`; `start` must not exceed
-/// [`MAX_ACTIONS_BYTES`].
-fn read_tail(file: &mut File, path: &Path, start: u64) -> Result<Vec<u8>, ActionError> {
-    let remaining = MAX_ACTIONS_BYTES - start;
-    file.seek(SeekFrom::Start(start))
-        .map_err(|source| io_fault(path, source))?;
-    let mut bytes = Vec::new();
-    file.take(remaining + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|source| io_fault(path, source))?;
-    if bytes.len() as u64 > remaining {
-        return Err(malformed_at(
-            path,
-            ActionMalformed::TooLarge {
-                bytes: start + bytes.len() as u64,
+    /// One damage report per damaged action-memory record belonging to `peer`, naming its key;
+    /// never rewrites one. Keys that do not parse are not validated here and belong to the
+    /// machine's scans, though a store failure reading one is reported under its key before the
+    /// caller keeps only keys naming `peer`.
+    pub(crate) fn damage_for(&self, peer: &PeerId) -> Result<Vec<Damage>, ActionError> {
+        self.damage_scan(&keys::action_peer_prefix(peer))
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "ActionError carries a record key, refusal and storage source"
+    )]
+    fn damage_scan(&self, prefix: &str) -> Result<Vec<Damage>, ActionError> {
+        store::damage_scan(
+            &self.damage,
+            &*self.storage,
+            prefix,
+            |key, bytes| record_count(key, bytes).map_err(|error| store::error_damage(&error)),
+            |key, source| store::error_damage(&ActionError::store(key, source)),
+            |checked| checked.map(|(peer, family, count)| ((peer, family), count, family.limit())),
+            |damage| damage,
+            |key, entries, limit| {
+                store::error_damage(&malformed(key, ActionMalformed::TooMany { entries, limit }))
             },
-        ));
+            ActionError::store,
+        )
     }
-    Ok(bytes)
-}
 
-fn retention_cutoff(now: Timestamp) -> Option<Timestamp> {
-    let keep = ACTION_MEMORY_RETENTION.as_secs();
-    let now = now.unix_seconds();
-    if now < keep {
-        return None;
-    }
-    Some(Timestamp::from_unix_seconds(now - keep + 1))
-}
-
-fn advance_cutoff(
-    records: &mut Vec<u8>,
-    persisted: Option<Timestamp>,
-    desired: Option<Timestamp>,
-) -> Option<Timestamp> {
-    let Some(desired) = desired else {
-        return persisted;
-    };
-    if persisted.is_some_and(|current| current >= desired) {
-        return persisted;
-    }
-    tlv::put_short(records, tag::CUT, &desired.unix_seconds().to_be_bytes());
-    Some(desired)
-}
-
-fn encode(memory: &Memory, generation: u64, cutoff: Option<Timestamp>) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(HEADER_LEN);
-    bytes.extend_from_slice(MAGIC);
-    bytes.push(VERSION);
-    bytes.extend_from_slice(&generation.to_be_bytes());
-    for (id, at) in memory.executed.iter() {
-        tlv::put_short(&mut bytes, tag::EXECUTED, &entry_body(id, at));
-    }
-    for (id, at) in memory.unknown.iter() {
-        tlv::put_short(&mut bytes, tag::UNKNOWN, &entry_body(id, at));
-    }
-    if let Some(cutoff) = cutoff {
-        tlv::put_short(&mut bytes, tag::CUT, &cutoff.unix_seconds().to_be_bytes());
-    }
-    bytes
-}
-
-fn entry_body(id: ActionId, at: Timestamp) -> Vec<u8> {
-    let mut body = Vec::with_capacity(ENTRY_BODY_BYTES);
-    tlv::put_short(&mut body, entry_tag::ID, id.as_bytes());
-    tlv::put_short(&mut body, entry_tag::AT, &at.unix_seconds().to_be_bytes());
-    body
-}
-
-fn read_entry(bytes: &[u8]) -> Result<(ActionId, Timestamp), ActionMalformed> {
-    let mut seen = tlv::Seen::default();
-    let mut id = None;
-    let mut at = None;
-    for field in tlv::Fields::new(bytes) {
-        let (tag, body) = field.map_err(field_fault)?;
-        if !seen.first(tag) {
-            return Err(framing(FramingFault::twice(tag)));
-        }
-        match tag {
-            entry_tag::ID => {
-                id = Some(ActionId::from_bytes(
-                    tlv::id_of(tag, body).map_err(field_fault)?,
+    fn load_family(&self, peer: &PeerId, family: Family) -> Result<FamilyState, ActionError> {
+        let prefix = family.prefix(peer);
+        let mut keys = self
+            .storage
+            .list(&prefix)
+            .map_err(|source| ActionError::Store {
+                key: prefix.clone(),
+                source,
+            })?;
+        keys.sort();
+        let mut buckets: Snapshot = std::array::from_fn(|_| None);
+        let mut entries = Entries::default();
+        for key in keys {
+            let Some((owner, bucket)) = family.parse(&key) else {
+                continue;
+            };
+            if owner != *peer {
+                continue;
+            }
+            let Some(bytes) = self
+                .storage
+                .read(&key)
+                .map_err(|source| ActionError::Store {
+                    key: key.clone(),
+                    source,
+                })?
+            else {
+                continue;
+            };
+            let decoded = decode_bucket(&key, &bytes, family, bucket)?;
+            for (id, at) in decoded.iter() {
+                entries.insert(id, at);
+            }
+            if entries.len() > family.limit() {
+                return Err(malformed(
+                    &key,
+                    ActionMalformed::TooMany {
+                        entries: entries.len(),
+                        limit: family.limit(),
+                    },
                 ));
             }
-            entry_tag::AT => {
-                at = Some(Timestamp::from_unix_seconds(
-                    tlv::u64_of(tag, body).map_err(field_fault)?,
-                ));
-            }
-            _ => return Err(unknown_field(tag)),
+            buckets[usize::from(bucket)] = Some(decoded);
         }
+        Ok(FamilyState { entries, buckets })
     }
-    Ok((
-        id.ok_or_else(|| missing(entry_tag::ID))?,
-        at.ok_or_else(|| missing(entry_tag::AT))?,
-    ))
+
+    /// Persist the changed buckets, writing `last` last when named so an action's own insertion
+    /// is the final unconfirmed step.
+    fn save(&self, changes: Vec<Change>, last: Option<&str>) -> Result<(), ActionError> {
+        store::write_changes(
+            &*self.storage,
+            changes,
+            last,
+            |key| self.damage.invalidate(key),
+            |key, source| ActionError::Store {
+                key: key.to_owned(),
+                source,
+            },
+        )
+    }
 }
 
-pub(super) fn state_in(root: &Path) -> io::Result<usize> {
-    store::state_in(&dir_in(root), NAME, HEADER_LEN, |bytes| {
-        header(bytes).is_ok()
-    })
+fn plan_family(peer: &PeerId, family: Family, entries: &Entries, loaded: &Snapshot) -> Vec<Change> {
+    let buckets = partition(entries);
+    let mut changes = Vec::new();
+    for (bucket, final_entries) in buckets.iter().enumerate() {
+        let unchanged = match &loaded[bucket] {
+            Some(previous) => previous == final_entries,
+            None => final_entries.is_empty(),
+        };
+        if unchanged {
+            continue;
+        }
+        let key = family.key(peer, u8::try_from(bucket).expect("a bucket fits a byte"));
+        let value = if final_entries.is_empty() {
+            None
+        } else {
+            Some(encode_bucket(family.magic(), final_entries))
+        };
+        changes.push(Change { key, value });
+    }
+    changes
 }
 
-pub(super) fn dir_in(root: &Path) -> PathBuf {
-    root.join(NAME)
+fn partition(entries: &Entries) -> [Entries; BUCKET_COUNT] {
+    let mut buckets: [Entries; BUCKET_COUNT] = std::array::from_fn(|_| Entries::default());
+    for (id, at) in entries.iter() {
+        buckets[usize::from(keys::bucket(id.as_bytes()))].insert(id, at);
+    }
+    buckets
 }
 
-pub(super) fn path_in(dir: &Path, peer: &PeerId) -> PathBuf {
-    store::path_in(dir, peer, NAME)
+fn decode_bucket(
+    key: &str,
+    bytes: &[u8],
+    family: Family,
+    bucket: u8,
+) -> Result<Entries, ActionError> {
+    let raw = store::decode_id_bucket_with(
+        key,
+        bytes,
+        family.magic(),
+        family.limit(),
+        bucket,
+        store::bucket_fault::<ActionError>,
+        ActionError::malformed_detail,
+    )?;
+    let mut entries = Entries::default();
+    for (id_bytes, at) in raw {
+        entries.insert(
+            ActionId::from_bytes(id_bytes),
+            Timestamp::from_unix_seconds(at),
+        );
+    }
+    Ok(entries)
 }
 
-pub(super) fn lock_in(dir: &Path, peer: &PeerId) -> PathBuf {
-    store::lock_in(dir, peer)
+fn encode_bucket(magic: &[u8], entries: &Entries) -> Vec<u8> {
+    store::encode_id_bucket(
+        magic,
+        entries.len(),
+        entries
+            .iter()
+            .map(|(id, at)| (*id.as_bytes(), at.unix_seconds())),
+    )
 }
 
-fn framing(reason: FramingFault) -> ActionMalformed {
-    ActionMalformed::Framing(reason)
+/// Validate one action-memory record by its key; keys of another family are not this scan's.
+/// Returns the record's peer, family and identifier count.
+fn record_count(key: &str, bytes: &[u8]) -> Result<ActionCheck, ActionError> {
+    if let Some((peer, bucket)) = keys::parse_action_executed(key) {
+        let entries = decode_bucket(key, bytes, Family::Executed, bucket)?;
+        Ok(Some((peer, Family::Executed, entries.len())))
+    } else if let Some((peer, bucket)) = keys::parse_action_unknown(key) {
+        let entries = decode_bucket(key, bytes, Family::Unknown, bucket)?;
+        Ok(Some((peer, Family::Unknown, entries.len())))
+    } else {
+        Ok(None)
+    }
 }
 
-fn field_fault(error: tlv::FieldError) -> ActionMalformed {
-    framing(FramingFault::field(error.tag, error.detail))
+/// A bucket record's bytes, for the rig planting an action memory: `(identifier, moment)`.
+#[cfg_attr(not(feature = "internals"), allow(dead_code))]
+pub(crate) fn codec_bucket(unknown: bool, entries: &[([u8; 16], u64)]) -> Vec<u8> {
+    let mut set = Entries::default();
+    for &(id, at) in entries {
+        set.insert(ActionId::from_bytes(id), Timestamp::from_unix_seconds(at));
+    }
+    encode_bucket(
+        if unknown {
+            UNKNOWN_MAGIC
+        } else {
+            EXECUTED_MAGIC
+        },
+        &set,
+    )
 }
 
-fn unknown_field(tag: u8) -> ActionMalformed {
-    framing(FramingFault::field(tag, "is not a field this build reads"))
-}
-
-fn missing(tag: u8) -> ActionMalformed {
-    field_fault(tlv::FieldError {
-        tag,
-        detail: "is missing",
-    })
-}
-
-fn malformed_at(path: &Path, reason: ActionMalformed) -> ActionError {
+fn malformed(key: &str, reason: ActionMalformed) -> ActionError {
     ActionError::Malformed {
-        path: path.to_owned(),
+        key: key.to_owned(),
         reason,
     }
 }
 
-fn fault(fault: Fault) -> ActionError {
-    match fault {
-        Fault::RootMissing(path) => ActionError::RootMissing { path },
-        Fault::Io { path, source } => ActionError::Io { path, source },
-        Fault::Insecure { path, reason } => ActionError::Insecure { path, reason },
-        Fault::Busy(peer) => ActionError::Busy { peer },
+impl store::Fault for ActionError {
+    fn empty(key: &str) -> Self {
+        malformed(key, ActionMalformed::Empty)
     }
-}
 
-fn lock_fault(error: store::LockFault) -> ActionError {
-    match error {
-        store::LockFault::Fault(inner) => fault(inner),
-        store::LockFault::Missing { journal, lock } => ActionError::Missing { journal, lock },
+    fn too_large(key: &str, bytes: u64) -> Self {
+        malformed(key, ActionMalformed::TooLarge { bytes })
     }
-}
 
-fn file_fault(path: &Path, error: PrivateFileError) -> ActionError {
-    match error {
-        PrivateFileError::Io(source) => io_fault(path, source),
-        PrivateFileError::Insecure(reason) => ActionError::Insecure {
-            path: path.to_owned(),
-            reason,
-        },
+    fn framing(key: &str, fault: FramingFault) -> Self {
+        malformed(key, ActionMalformed::Framing(fault))
     }
-}
 
-fn io_fault(path: &Path, source: io::Error) -> ActionError {
-    ActionError::Io {
-        path: path.to_owned(),
-        source,
+    fn too_many(key: &str, entries: usize, limit: usize) -> Self {
+        malformed(key, ActionMalformed::TooMany { entries, limit })
+    }
+
+    fn wrong_body(key: &str, bytes: usize, expected: usize) -> Self {
+        store::Fault::malformed_detail(
+            key,
+            &format!("its body is {bytes} bytes where its count names {expected}"),
+        )
+    }
+
+    fn store(key: &str, source: crate::peer::storage::StorageError) -> Self {
+        ActionError::Store {
+            key: key.to_owned(),
+            source,
+        }
+    }
+
+    fn retry(&self) -> Retry {
+        ActionError::retry(self)
+    }
+
+    fn person_can_help(&self) -> bool {
+        ActionError::person_can_help(self)
+    }
+
+    fn failure_id(&self) -> crate::peer::refusal::FailureId {
+        crate::peer::refusal::action_failure_id(self)
+    }
+
+    fn storage_source(&self) -> Option<&crate::peer::storage::StorageError> {
+        ActionError::storage_source(self)
+    }
+
+    fn damage_key(&self) -> String {
+        match self {
+            Self::Malformed { key, .. } | Self::Store { key, .. } => key.clone(),
+            _ => String::new(),
+        }
     }
 }

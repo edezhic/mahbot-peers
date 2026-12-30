@@ -476,7 +476,7 @@ pub fn last_line(peer: Fingerprint, refusal: &Refusal) -> String {
 }
 
 #[must_use]
-pub fn trouble_line(peer: Option<Fingerprint>, trouble: &Refusal) -> String {
+pub fn trouble_line(peer: Option<Fingerprint>, trouble: impl std::fmt::Display) -> String {
     match peer {
         Some(peer) => format!("trouble  {peer}: {}", escaped(trouble)),
         None => format!("trouble  {}", escaped(trouble)),
@@ -489,12 +489,12 @@ pub fn trouble_line(peer: Option<Fingerprint>, trouble: &Refusal) -> String {
 pub fn peer_detail(
     peer: &PairedPeer,
     state: Option<&PeerState>,
-    refusal: Option<&Refusal>,
+    trouble: Option<&str>,
     rights: &Rights,
 ) -> String {
     let mut lines = vec![peer_line(peer, state)];
-    if let Some(refusal) = refusal {
-        lines.push(trouble_line(Some(peer.peer), refusal));
+    if let Some(trouble) = trouble {
+        lines.push(trouble_line(Some(peer.peer), trouble));
     }
     if let Some(state) = state {
         for right in &state.rights {
@@ -523,12 +523,6 @@ pub fn peer_detail(
         if let Some(last) = &state.last {
             lines.push(format!("  last refusal: {}", escaped(last)));
         }
-        if let Some(trouble) = &state.trouble {
-            lines.push(format!("  trouble: {}", escaped(trouble)));
-        }
-    }
-    if let Some(trouble) = &peer.trouble {
-        lines.push(format!("  trouble: {}", escaped(trouble)));
     }
     let mut text = lines.join("\n");
     text.push('\n');

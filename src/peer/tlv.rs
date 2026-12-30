@@ -236,10 +236,6 @@ impl FramingFault {
             detail: detail.into(),
         }
     }
-
-    pub(crate) fn twice(tag: u8) -> Self {
-        Self::field(tag, "appears twice")
-    }
 }
 
 impl fmt::Display for FramingFault {

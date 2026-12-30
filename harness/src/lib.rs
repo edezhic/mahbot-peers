@@ -10,6 +10,7 @@ pub mod invariants;
 pub mod inventory;
 pub mod link;
 pub mod machine;
+pub(crate) mod memory;
 pub mod messages;
 pub mod pairing;
 pub mod raw;

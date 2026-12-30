@@ -10,7 +10,7 @@
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::durable;
@@ -118,10 +118,6 @@ impl Staging {
         }
     }
 
-    pub(crate) fn dir(&self) -> Option<&Path> {
-        self.dir.as_deref()
-    }
-
     /// The destination's directory, then the configured temporary directory when it is another
     /// directory.
     pub(crate) fn sweep_dirs<'a>(&'a self, dir: &'a Path) -> Vec<&'a Path> {
@@ -211,27 +207,6 @@ impl Staging {
         Ok(temp)
     }
 
-    /// The publish never replaces: a file another process created first is that process's. The
-    /// destination's directory is flushed after the publish, and after a file another process
-    /// already published, so its entry is durable before it is used; a separate temporary
-    /// directory is flushed too.
-    pub(crate) fn create_private(
-        &self,
-        path: &Path,
-        prefix: &str,
-        bytes: &[u8],
-    ) -> Result<(), PrivateFileError> {
-        match self
-            .filled_temp(path, prefix, bytes)?
-            .persist_noclobber(path)
-        {
-            Ok(_) => {}
-            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(PrivateFileError::Io(error.error)),
-        }
-        self.sync_after_publish(path).map_err(PrivateFileError::Io)
-    }
-
     /// The publish replaces whatever is there: the rename is one step, then the destination's
     /// directory and a separate temporary directory are flushed.
     pub(crate) fn replace_private(
@@ -268,6 +243,23 @@ impl Staging {
         }
         failures
     }
+
+    /// The leftovers `sweep_temps` would remove, as they stand now, without removing anything: a
+    /// finding is recomputed from this each time it is asked.
+    pub(crate) fn present_temps(
+        &self,
+        dir: &Path,
+        prefix: &str,
+    ) -> Vec<Result<PathBuf, SweepFailure>> {
+        let mut present = Vec::new();
+        for scan in self.sweep_dirs(dir) {
+            match self.candidates_in(scan, dir, prefix) {
+                Ok(candidates) => present.extend(candidates.into_iter().map(Ok)),
+                Err(source) => present.push(Err(SweepFailure::scan(scan, &source))),
+            }
+        }
+        present
+    }
 }
 
 /// An existing directory is checked too: one another account can write lets it delete a record.
@@ -291,14 +283,6 @@ pub(crate) fn create_private_dir(dir: &Path) -> Result<(), PrivateFileError> {
     Ok(())
 }
 
-/// The length is the file's own metadata, which is more than was read when it is past the cap.
-pub(crate) fn read_capped(file: File, max: u64) -> io::Result<(Vec<u8>, Option<u64>)> {
-    let length = file.metadata().map(|metadata| metadata.len()).ok();
-    let mut bytes = Vec::new();
-    file.take(max).read_to_end(&mut bytes)?;
-    Ok((bytes, length))
-}
-
 /// A leftover temporary file or directory the opening sweep could not examine or remove; the
 /// opener reports it as startup trouble.
 #[derive(Debug)]
@@ -306,6 +290,8 @@ pub(crate) struct SweepFailure {
     detail: String,
     retry: Retry,
     person_can_help: bool,
+    path: PathBuf,
+    scan: bool,
 }
 
 impl SweepFailure {
@@ -318,6 +304,8 @@ impl SweepFailure {
             ),
             retry,
             person_can_help: retry == Retry::Never,
+            path: path.to_owned(),
+            scan: false,
         }
     }
 
@@ -330,15 +318,19 @@ impl SweepFailure {
             ),
             retry,
             person_can_help: retry == Retry::Never,
+            path: dir.to_owned(),
+            scan: true,
         }
     }
 
-    pub(crate) fn other(detail: String, retry: Retry, person_can_help: bool) -> Self {
-        Self {
-            detail,
-            retry,
-            person_can_help,
-        }
+    /// Whether the failure is a directory scan rather than the removal of one leftover file.
+    pub(crate) fn is_scan(&self) -> bool {
+        self.scan
+    }
+
+    /// The leftover file, or the directory whose scan failed.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
     }
 
     pub(crate) fn retry(&self) -> Retry {

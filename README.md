@@ -8,30 +8,66 @@ pairing, pairing goes by a one-time invitation that carries its own secret, a re
 key material sealed under the secret, every pairing flight and coordination payload is sealed
 end-to-end to its recipient, and a tunnel is paired by two mutual handle requests.
 They remember each other by key. This crate is the network half — keys, addresses, byte counts,
-the JSON message documents one machine queues for another (with their attachments), the actions
-one asks another to run, named folder operations over product-supplied folders, and raw byte
-streams. The product knows people, accounts, rights, what a message's content and extra fields
-mean, what an action runs and which directory receives a file.
+the durable records behind a host-supplied storage interface, the JSON message documents one
+machine queues for another (with their attachments), the actions one asks another to run, named
+folder operations over product-supplied folders, and raw byte streams. The product knows people,
+accounts, rights, what a message's content and extra fields mean, what an action runs and which
+directory receives a file.
 
 The seam is `mahbot_peers::peer`. `mahbot_peers::identity` and `mahbot_peers::peer` are the public
-modules and `peer::paths` the one public submodule; every other module is private, the beacon's
-included. Every public name has exactly one public path — there are no root re-exports — so
-`Transport`, `TransportError`, `AsyncUdpSocket`, `Runtime` and `TlsError` are `peer`'s.
+modules, and no public submodules remain; every other module is private, the beacon's included.
+Every public name has exactly one public path — there are no root re-exports — so `Storage`,
+`StorageError`, `StorageFinding`, `StorageGuard`, `FileStorage`, `FileStorageError`, `DirectoryError`,
+`MAX_RECORD_VALUE_BYTES`, `Transport`, `TransportError`, `AsyncUdpSocket`, `Runtime` and `TlsError`
+are `peer`'s.
 
 ## The seam
 
 `Machine::open(MachineConfig) -> Result<Arc<Machine>, MachineError>` builds everything.
-`MachineConfig::new(root, socket, runtime, moment, floor)` takes the five supplies a machine cannot
-run without — the storage root, the `peer::AsyncUdpSocket` and `peer::Runtime` the endpoint runs
-over, the `Moment` every layer records from and the host's `Floor` — and a named method adds each
-supply the product may add: `.beacon`, `.deliveries`, `.executor`, `.listings`,
-`.folder(name, folder)`, `.fetch_sink(name, sink)`, `.streams`, `.rights(config)`, `.declared`,
-`.limits`, `.transport`, `.temp_dir(path)`, `.attachments(path)` and `.binding`. Folders and fetch
-destinations are fixed at open, each under a short printable ASCII label unique per machine, at
-most 1024 of each; a duplicate name or more than the ceiling is a `MachineError::Folders` the open
-call refuses. The fields are private, so a field added later breaks nobody and no host can forget a
-mandatory supply; an absent method means the default, and `BeaconConfig`, `Limits`, `Transport` and
-`RightsConfig` are built the same way with named methods.
+`MachineConfig::new(storage, socket, runtime, moment, floor)` takes the five supplies a machine
+cannot run without — the `peer::Storage` its durable records live in, the `peer::AsyncUdpSocket`
+and `peer::Runtime` the endpoint runs over, the `Moment` every layer records from and the host's
+`Floor` — and a named method adds each supply the product may add: `.beacon`, `.deliveries`,
+`.executor`, `.listings`, `.folder(name, folder)`, `.fetch_sink(name, sink)`, `.streams`,
+`.rights(config)`, `.declared`, `.limits`, `.transport`, `.attachments(path)` and `.binding`.
+Folders and fetch destinations are fixed at open, each under a short printable ASCII label unique
+per machine, at most 1024 of each; a duplicate name or more than the ceiling is a
+`MachineError::Folders` the open call refuses. The fields are private, so a field added later breaks
+nobody and no host can forget a mandatory supply; an absent method means the default, and
+`BeaconConfig`, `Limits`, `Transport` and `RightsConfig` are built the same way with named methods.
+The storage is the host's choice: `FileStorage::open(root)` or
+`FileStorage::open_with_temp_dir(root, temp_dir)` is the library's file-backed implementation and
+keeps the root's ownership and permission checks, temporary staging and sweep, its root lock and
+old-layout refusal inside it, while a product-backed `Storage` keeps the records in its own
+database and owns its own backup, repair and durability.
+
+The `Storage` trait is synchronous and shared (`Send + Sync`): `read(key) -> Result<Option<Vec<u8>>, StorageError>`,
+`write(key, value)`, `delete(key)` (durable and idempotent), `list(prefix)` (keys only, in no
+guaranteed order), a default `exclusive()` returning a `StorageGuard` that holds the storage's own
+section across one library operation that reads, decides and writes (a no-op `StorageGuard::none()`
+for a product store, the root lock for `FileStorage`, so a self-update overlap cannot interleave an
+operation; a host storage with its own section returns `StorageGuard::held(...)`), and a
+default `findings()` for non-fatal findings (a `FileStorage` root reports leftover temporaries and
+files that are not records). The library performs reads, writes, deletes and lists while the guard
+is alive, so a host storage's section must let those calls through — a thread-reentrant lock or a
+separate lock — and the guard is `'static` (`StorageGuard::held` takes `Box<dyn Send + Sync>`).
+Values never exceed `MAX_RECORD_VALUE_BYTES`, the largest message document (`MAX_DOCUMENT_BYTES`,
+about 25 MiB); a host store must accept values up to that bound and may refuse a larger one as a
+store failure. A write is atomic for its record and returns only once the value is durable; the
+library never trusts an unconfirmed write, and no cross-record transaction is promised. One storage
+belongs to one running machine at a time; the library takes no lifetime lock over a host-supplied
+storage or over a file-backed root, while `FileStorage` keeps its root-directory ownership and
+permission checks, its root lock and its temporary sweep internally. A self-update overlap keeps
+every write whole and keeps one operation's read-decide-write sequence from interleaving, so a
+pairing is not dropped, an action does not run twice and no message is lost; one machine per root
+stays the documented rule. Host implementations should keep each call short, because the library
+calls synchronously from asynchronous contexts. A record value can hold the machine's identity
+secrets and message content, and the library does not encrypt it. `StorageError` is one store
+failure: a host store's failure is unclassified, answered as retryable (`Retry::Now`) and not a
+person's repair, while `FileStorage` classifies its records-directory and record-file conditions
+from the condition it met, so the same condition carries the same retry and person-can-help answer
+on every surface; a record whose bytes the library cannot parse is not a store error — the library's
+reader calls it damaged.
 
 `Machine::run(self: &Arc<Self>)` is the accept loop and the 30-second cadence;
 `Machine::peer(&Fingerprint) -> Result<Arc<Peer>, Refusal>` hands out one runner per paired peer, and
@@ -53,14 +89,14 @@ unreadable), it returns that refusal. A stopping runner closes only the connecti
 for the peer — leaving a connection a concurrent request adopted after the runner stopped watching
 alone. The machine runner stays single-shot: a second concurrent `Machine::run` starts nothing.
 
-A stop is re-evaluated when its cause is gone. A repaired record, a restored trust, an address
+A stop is re-evaluated when its cause is gone. A restored record, a restored trust, an address
 learned for the peer or a network change can turn a stop into `Idle`; a record removed leaves the
 peer unpaired (`trouble: NotPaired` and `machine.peer` answering `Err(NotPaired)`), a fact about the
 pair and not a stop to wait out. A network change re-evaluates a pair stopped with nowhere to dial
 and re-opens the stop only when the pair has somewhere to dial again (a beacon or a usable address
 in the record); otherwise the stop stays. The crate starts no keeper and dials nothing on its own.
 
-`PeerId` is the fingerprint under its internal spelling, left in durable file names and inside the
+`PeerId` is the fingerprint under its internal spelling, left in durable record keys and inside the
 sealed introduction's signed transcript, never on the beacon wire; name a peer with `Fingerprint`
 and only with it. What the crate closes is reached by the rig, the beacon and its server through the
 non-default `internals` feature, which a consumer build must never enable.
@@ -74,7 +110,16 @@ while waiting to pair — the same one until it is consumed or expires — and
 `Opening::Respond(invitation)`; it needs the runner running, because a ceremony rides the machine's
 beacon registration. `machine.state()` and
 `peer.state()` give the two state projections the product reads; the stateful layer handles are
-public, but the machine runner is the only way in.
+public, but the machine runner is the only way in. Each damaged record is reported as its own
+trouble naming its record key, and each host-store failure reaches the same surface: peer-owned
+damage and store failures appear in that peer's own `trouble` (`PairedPeer.trouble` or
+`PeerState.trouble`), while faults with no peer — an unrecognised record key (including a
+malformed peer-record name), a `StorageFinding` from the storage's `findings()`, a store failure
+naming no peer, or a root listing failure — appear in `MachineState.trouble`. `MachineState.unread`
+reports a peer-family listing failure, the failure to list the peer records; with the file-backed
+store an unreadable records directory is the same source failure for the root and peer-family
+listings, so it is reported once on `unread` rather than in `trouble`. The repair of a
+damaged record is deleting that record; one failure appears once, on its own surface.
 
 `peer.state()` also carries `held_rights`: the rights the peer granted to this machine as the peer
 last reported them. The projection belongs to the live connection — it is exchanged when the
@@ -193,11 +238,11 @@ fields mean. The document has:
 - the document as it travels and sits in the queue may exceed 4 MiB: JSON escaping expands text up
   to six times (quotes, backslashes, control characters), plus the id, the metadata and the braces —
   `MAX_DOCUMENT_BYTES` is about 25 MiB (`6 * MAX_BODY_BYTES + MAX_ATTACHMENT_METADATA_BYTES + 256`).
-  The wire ceiling, the queue record ceiling, the queue file ceiling and the place one message takes
-  in the 32 MiB in-flight ceiling are raised to fit that; one maximum-size document still fits in
-  `MAX_IN_FLIGHT_BYTES`, and the derived per-peer queue ceilings grow with the document ceiling (about
-  25 GiB of live messages and about 50 GiB of journal per peer). Attachment bytes travel as a stream
-  and are not charged to the in-flight ceiling.
+  The wire ceiling, the storage record ceiling (`MAX_RECORD_VALUE_BYTES`, the same bound as
+  `MAX_DOCUMENT_BYTES`) and the place one message takes in the 32 MiB in-flight ceiling are raised to
+  fit that; one maximum-size document still fits in `MAX_IN_FLIGHT_BYTES`. A peer's queue is bounded
+  by its `MAX_QUEUE` count cap and the per-record bound, not by a derived file ceiling. Attachment
+  bytes travel as a stream and are not charged to the in-flight ceiling.
 - after the receiver rewrites paths, the delivered document must also stay within
   `MAX_DOCUMENT_BYTES` (not the 1 MiB metadata bound); a message whose delivered document would not
   fit is refused as unreadable — the sender's product gets the refusal event and the message leaves
@@ -271,8 +316,8 @@ and the state is rewritten.
 A message whose attachment failed at delivery is not offered again for `ATTACHMENT_RETRY` (5 s),
 and the sender's product is told once per message and attachment index with a `message_refused`
 event naming the file. If the receiving product takes a message but the receiving queue cannot be
-written because another writer holds it, the published files stay with the product and the
-partials are removed; if the product took nothing, only the files this attempt published are
+written, the published files stay with the product and the partials are removed; if the product
+took nothing, only the files this attempt published are
 removed (a copy reused from an earlier attempt stays) and the verified partials stay so the next
 offer resumes from their end. An offer and its answer are bounded by `MESSAGE_BUDGET` (750 s, about
 thirty-four KiB/s for a maximum-size document) on both sides, with each attachment additionally
@@ -292,30 +337,44 @@ dropped connection the message is offered again, as at-least-once delivery allow
 message the product took belong to the product; a partial or published copy left by a message the
 sender dropped from its queue before the receiver took it stays in the product's folder.
 
-A queue file whose record body is not a valid message document (for instance one written by an older
-build) is a damaged durable file, like any file this build cannot read as its own; its repair is
-deletion, and nothing in it is offered. The document's `id` must agree with the envelope's identifier
-on the wire and in the queue; a mismatch is damage there and an unreadable frame on the wire.
+One queued message is one record; a queued value that is not a valid message document (for instance
+one written by an older build) is a damaged record, like any record this build cannot read as its
+own; its repair is deleting that record, and nothing in it is offered. Queue occupancy is key-only:
+a damaged queued record still occupies its queue slot, counts toward `MAX_QUEUE` and appears in
+`pending` and `waiting` until it is deleted or dropped by its identifier, so `QueueState::Empty`
+means no queue record is held; the head skips the damaged record without rewriting it, losing only
+that message; a damaged metadata record
+refuses enqueuing and taking for that peer naming its key, while offering an already-queued message
+and dropping or pruning the queue still work; a damaged taken-identifier record blocks taking for
+that peer naming its key and no identifier is pretended remembered, while offering and queue drops
+still work. The document's `id` must agree with the envelope's identifier on the wire and
+in the queue; a mismatch is damage there and an unreadable frame on the wire. A take is recorded
+before the receiver answers it taken, and the sender deletes its queued record only when that answer
+arrives; a crash between the two leaves the message queued and the next offer is answered
+already-taken. There is no cross-record transaction: the take record and the sender's delete are
+separate writes.
 
 ## What the product must obey
 
-The library reads no ambient state, apart from two documented places: `Machine::open` resolves
-three directories once when it opens the machine — the storage root, the configured temporary
-directory and the configured attachments folder — and the access rule resolves the storage root
-when judging it; each reads the working directory for a relative path. What is resolved is the
-pathname: retargeting a symbolic link or renaming the resolved directory needs a restart. It writes
-no process-wide value, opens no socket, builds no runtime, reads no clock and no environment. It
-emits tracing events, which a process-global subscriber may collect; the library itself writes
-nothing. Time is the machine's: it is stamped from the `Moment` handed to `MachineConfig::new`, and
-a state you are handed says how long until the next attempt rather than when it falls due.
-`Machine::open` is called inside that runtime too, because the endpoint it builds spawns its driver
-there.
+The library reads no ambient state, apart from three documented places: `FileStorage::open` (or
+`FileStorage::open_with_temp_dir`) resolves and judges the storage root and the configured temporary
+directory once, `Machine::open` resolves the configured attachments folder once, and the access rule
+resolves the storage root when judging it; each reads the working directory for a relative path.
+What is resolved is the pathname: retargeting a symbolic link or renaming the resolved directory
+needs a restart. A product-supplied `Storage` has no root path in the library; its own backup, repair
+and durability are its database's operations. It writes no process-wide value, opens no socket,
+builds no runtime, reads no clock and no environment. It emits tracing events, which a process-global
+subscriber may collect; the library itself writes nothing. Time is the machine's: it is stamped from
+the `Moment` handed to `MachineConfig::new`, and a state you are handed says how long until the next
+attempt rather than when it falls due. `Machine::open` is called inside that runtime too, because
+the endpoint it builds spawns its driver there.
 
 A machine's identity is an ML-DSA-44 signing key and a hybrid encryption key (X25519 and ML-KEM-768):
 its public key is the one composite encoding of both, and its fingerprint — the name a person reads
 and the peer id — is the SHA-256 digest of that whole encoding, so a substituted encryption key cannot
-match a fingerprint. `identity.key` holds the signing seed, the encryption secret and the composite
-public key. Peers seal introductions to that encryption key. A machine never met is found by a
+match a fingerprint. The identity record, under the storage's `identity` key, holds the signing seed,
+the encryption secret and the composite public key in the fixed `mahbot-peer-identity` container
+whose tag is 2. Peers seal introductions to that encryption key. A machine never met is found by a
 one-time invitation alone: `machine.invitation()` shows a random secret held in memory only, with a
 limited lifetime (`peer::INVITATION_LIFETIME`, five minutes) and the waiting machine's fingerprint, and
 the joining machine computes the rendezvous handle from that secret; a machine keeps one waiting
@@ -334,14 +393,21 @@ the rest on later calls. A registration's key material is sealed under a key der
 (the invitation's during pairing, the pair's current step in normal work), and the opened key's
 digest is checked against the expected fingerprint from the invitation or the pair record.
 
-It mints the machine's key only when the root has none, and never a second one. If the key is
-missing while the root still holds state that belongs to an identity — a peer record, a queued
-message, a remembered action identifier or a recorded pairing attempt — opening the machine is
-refused, naming what was found: restore the key, or clear that state to start a new machine. Empty
-files, empty directories, lock files and leftover temporary files are not state; a leftover
-`audit.log`, `audit.lock` or `.audit.*` file from a build that kept an audit log is inert: nothing
-reads or deletes it and it is not state of the machine; a leftover of this crate's own interrupted
-write is swept when the machine opens, under the lock that guards that write. It never invents a
+The identity record is read at open, and the machine mints its identity only when the storage has
+no identity record and no other record, and never a second one. A damaged identity record refuses
+the open (`KeyFileError::Malformed { key, reason }`) and is never replaced. If the identity record
+is missing while the storage still holds any other record — a peer record, a queued message, a
+taken-identifier bucket, an action-memory record or any record whose key this build does not
+recognise — opening the machine is refused as `KeyFileError::StateWithoutKey { found }`, naming
+what was found: restore the identity record, or clear that state to start a new machine. A storage
+that cannot be listed while checking that state is `KeyFileError::Listing`. Unknown
+keys count as state. For `FileStorage`, empty legacy directories, old lock files and temporary
+files, and a leftover `audit.log`, `audit.lock` or `.audit.*` file from a build that kept an audit
+log are inert: nothing reads or deletes them and they are not state of the machine; a leftover
+`.record.` temporary of this crate's own interrupted write is swept when the storage opens, under
+the root lock that guards that write. A root that still holds records of the old journal layout is
+not inert: `FileStorage::open` refuses it as `FileStorageError::OldLayout { root, found }`, naming
+what was found, with no migration; the repair is deleting the old records. It never invents a
 label, and never executes a message, an action body or a file: an action goes to your `Executor`, a
 message is a JSON document the product's `Deliveries` handler reads, and a folder's bytes go only to
 the product's `Folder` and `FolderSink`. The library ships no folder, sink or fetch destination of
@@ -355,45 +421,44 @@ message attachments land in the configured `.attachments` folder as described un
 
 The library's 1024 ceilings are safety backstops, not product policy: they bound what a product that
 sets no limits can make the machine do, and the product's real limits are its refusals. Per peer and
-per direction the backstops are 1024 concurrent raw byte streams, 1024 queued messages, and 1024
-starts a minute for streams and messages; folder-operation starts stay 32,768 a minute. The
-connection admits 8192 concurrent streams over a 64 MiB connection window with an 8 MiB stream
-window. `.limits` is not a ceiling surface: it sets the record failure and attempt limits only. The
-action layer keeps its own ceilings: one peer's at-most-once memory holds at most 65,536 executed
-identifiers and 65,536 unknown marks, in memory and on disk, for the seven-day retention measured
-from the action's start, and its per-peer file is capped at 8 MiB; the memory is an append-only
-journal, rewritten to its live entries only at that ceiling, and at most four peers' memories are
-kept decoded in process. A full executed memory refuses a new identifier with
+per direction the backstops are 1024 concurrent raw byte streams, 1024 queued messages
+(`peer::MAX_QUEUE`), and 1024 starts a minute for streams and messages; folder-operation starts stay
+32,768 a minute. The connection admits 8192 concurrent streams over a 64 MiB connection window with
+an 8 MiB stream window. `.limits` is not a ceiling surface: it sets the record failure and attempt
+limits only. The action layer keeps its own ceilings: one peer's at-most-once memory holds at most
+`MAX_EXECUTED` (65,536) executed identifiers and `MAX_UNKNOWN` (65,536) unknown marks, in memory and
+in storage, for `ACTION_MEMORY_RETENTION` (seven days) measured from the action's start; the
+identifiers are split across 64 bucket records per family, each record bounded by
+`MAX_RECORD_VALUE_BYTES`. A full executed memory refuses a new identifier with
 `ActionAnswer::MemoryFull` rather than forgetting one, while unknown marks drop the oldest at their
 cap and expired entries are trimmed whenever the memory is touched. The action window admits 4,096
 actions per peer per 60-second minute, in memory only, so a burst of an active agent's actions is
 not throttled while a flood is still answered `ActionAnswer::SlowDown`; every other service keeps
-its own window. A peer's message queue keeps at most 65,536 taken identifiers for the seven-day
-taken retention (`peer::TAKEN_RETENTION`), oldest dropped at the cap, in an append-only journal
-whose derived ceiling is what the queue holds (1024 queued messages of `MAX_DOCUMENT_BYTES` each
-plus framing, the taken identifiers and one cut record — about 25 GiB of live messages); the file
-has room above that ceiling for the dead records a full queue's churn produces before compaction
-(about 50 GiB of journal per peer), and is rewritten to its live entries once its churn room or its
-dead-record threshold is crossed. The journal's header records its record count, and a file beyond
-the full queue plus churn room, or past the derived record bound, is refused from its header and
-length without being decoded. The library never drops a queued message by age on its own: a queued
-message's lifetime is the product's. `Messages::drop_message` drops one queued message by its
+its own window. A peer's message queue keeps at most `MAX_TAKEN` (65,536) taken identifiers for the
+seven-day taken retention (`peer::TAKEN_RETENTION`), oldest by moment then id dropped at the cap,
+split across 64 bucket records per peer, and at most `MAX_QUEUE` (1024) queued message records,
+one record per message bounded by `MAX_DOCUMENT_BYTES` (and `MAX_RECORD_VALUE_BYTES`), a damaged
+record included until it is deleted or dropped. A metadata record per
+peer carries the next and last counts. The queue's storage is bounded by those count caps and the
+per-record bound, not by a separate file ceiling. The library never drops a queued message by age on
+its own: a queued message's lifetime is the product's. `Messages::drop_message` drops one queued message by its
 identifier (an identifier that is not queued succeeds and does nothing), `Messages::prune` drops a
 peer's queued messages that have waited longer than the product's relative age, and
 `Messages::waiting` reports how long each queued message has waited, a relative wait counted on this
 machine's clock from when it was queued. Neither product verb is gated by trust, so a withdrawn
 peer's queue can still be dropped or pruned, and an offer already in flight may still be taken by
-the far side. With no age-based drop the queue is bounded only by its count and size ceiling, so a
-product that never prunes eventually gets `MessageError::Full` for a full queue. Withdrawing trust
-still drops the peer's queue and emits a `message_dropped` event for each dropped message. The
-taken-identifier memory is the library's backstop for at-least-once delivery: `peer::MAX_TAKEN`
-identifiers are remembered, oldest forgotten first, and `peer::TAKEN_RETENTION` ages them out; past
-it the same message can be delivered again. Wire and format bounds (4 MiB content plus extra fields,
-1 MiB attachment metadata, a `MAX_DOCUMENT_BYTES` message document of about 25 MiB, 4 MiB action
-body and result, 1 GiB file, folder path limits, a 256 KiB folder read, a 16,384-entry / 8 MiB
-folder listing — the entry and byte ceilings are independent, so a folder with long paths can hit
-the byte ceiling first — retention times), liveness bounds (stall, silence, the file wait),
-pre-authentication flood bounds and the beacon's own limits stay technical.
+the far side. With no age-based drop the queue is bounded only by its 1024-message count and the
+per-record bound, so a product that never prunes eventually gets `MessageError::Full` for a full
+queue. Withdrawing trust still drops the peer's queue and emits a `message_dropped` event for each
+dropped message. The taken-identifier memory is the library's backstop for at-least-once delivery:
+`peer::MAX_TAKEN` identifiers are remembered, oldest forgotten first, and `peer::TAKEN_RETENTION`
+ages them out; past it the same message can be delivered again. Wire and format bounds (4 MiB content
+plus extra fields, 1 MiB attachment metadata, a `MAX_DOCUMENT_BYTES` message document of about
+25 MiB — the largest storage record, `MAX_RECORD_VALUE_BYTES` — 4 MiB action body and result, 1 GiB
+file, folder path limits, a 256 KiB folder read, a 16,384-entry / 8 MiB folder listing — the entry
+and byte ceilings are independent, so a folder with long paths can hit the byte ceiling first —
+retention times), liveness bounds (stall, silence, the file wait), pre-authentication flood bounds
+and the beacon's own limits stay technical.
 
 One shared ceiling bounds what one peer can have in flight at once in one direction:
 `peer::MAX_IN_FLIGHT_BYTES`, 32 MiB, across every service that holds a decoded body or a frame —
@@ -422,133 +487,190 @@ bytes are released, and an answer that cannot be carried is refused locally with
 slow-down answer. The ceiling is per peer and per direction, so one peer's in-flight bytes neither
 refuse another peer nor its own opposite direction.
 
-One root is one machine, and two roots are two peers even on one machine. One root is owned by one
-running machine at a time: the library keeps no process-wide state and the machine runner is
-single-shot, so two processes working the same root concurrently is unsupported. A direct dial
-target that is loopback is never dialled, whether the product declared it, the record learned it or
-a peer or the beacon offered it; declaring a loopback address is accepted and advertised like any
-other declared address, but it is not a dial target. The configured beacon endpoint is not filtered
-and is dialled as given, and a tunnel is carried over the beacon session rather than dialled, so two
-instances on one computer cannot connect directly over 127.0.0.1: they meet through a beacon tunnel
-— run locally when their sockets are loopback-bound — or over a non-loopback address of that
-machine.
+One storage is one machine, and two storages are two peers even on one machine. One storage belongs
+to one running machine at a time: the library keeps no process-wide state and the machine runner is
+single-shot, and it takes no lifetime lock over a product-supplied storage or a file-backed root;
+`FileStorage` keeps its root lock internally for every write, removal and operation-scoped
+read-decide-write section, and one machine per root stays the documented rule, so two processes
+working the same root or storage concurrently is unsupported. A direct dial target that is loopback
+is never dialled, whether the product declared it, the record learned it or a peer or the beacon
+offered it; declaring a loopback address is accepted and advertised like any other declared address,
+but it is not a dial target. The configured beacon endpoint is not filtered and is dialled as given,
+and a tunnel is carried over the beacon session rather than dialled, so two instances on one
+computer cannot connect directly over 127.0.0.1: they meet through a beacon tunnel — run locally
+when their sockets are loopback-bound — or over a non-loopback address of that machine.
 
-The root must already exist and is never created. `Machine::open` resolves the storage root once and
-uses that resolved path for the machine's life, so a relative or symlinked root stays one place even
-if the working directory changes or the link is retargeted; resolution is of the pathname, so
-retargeting the link or renaming the resolved directory needs a restart. `peer::paths` stays the
-unresolved backup inventory: it builds paths from the root you pass, so resolve the root the same
-way before naming files for a backup. Everything the crate keeps durably for its own records is
-under it: `identity.key` (`peer::paths::identity`), `peers/<64 hex>.record` with the one lock
-`peers/lock`, `messages/` and `actions/`, each with a directory `lock` guarding a fresh peer's
-journal creation and a `<64 hex>.lock` per peer. Those four root formats are permanent and private
-to the account the product runs as: the rule is "no account but the owner can create, remove or
-rename anything inside", and it judges the directory holding the root and every directory the crate
-creates. The root itself must belong to that account, while the directory holding it need not, and
-may be sticky so a scratch root under `/tmp` passes. Reading by others is not a refusal, because a
-read bit takes no pair away. Every file and directory is created with that protection rather than
-hardened after it, Windows included. The optional `.temp_dir(path)` names the directory for the
-temporary files the library stages for its key, peer-record, message-queue and action-memory
-writes — attachment publishing stages its private copy inside the attachments folder — instead of
-beside each destination; without it a temporary stays a sibling of its destination. The temporary
-directory must already exist (the crate never creates it), is resolved once with the storage root,
-is judged like the root (no other account may modify it or the directory holding it), and must be
-on the same filesystem as the resolved storage root, checked once at open by comparing the
-resolved directories' filesystem identity (the device on unix, the volume serial on Windows); a
-later mount change or a separately mounted subdirectory is not detected. Several roots may share
-one temporary directory: names staged there carry a token derived from the resolved storage root,
-so each root's open sweeps only its own temporaries. A refused or missing temporary directory
-leaves nothing created and no key minted. A finished write is published by one rename and both
-directories — the destination's and the temporary one — are flushed after it. `.attachments(path)`
-names the one existing directory where received message attachments land; the crate never creates
-it, resolves it once with the storage root and judges it like the root, and keeps an unfinished
+The storage is whatever the host supplied. `FileStorage`'s root must already exist and is never
+created. `FileStorage::open` resolves the storage root once and uses that resolved path for the
+store's life, so a relative or symlinked root stays one place even if the working directory changes
+or the link is retargeted; resolution is of the pathname, so retargeting the link or renaming the
+resolved directory needs a restart. `FileStorage::records_dir(root)` names the records directory,
+`record_file(root, key)` the file holding a key's record, `record_key(file)` the key a record file
+holds, `lock_file(root)` the root lock and `identity_file(root)` the identity record's file; they
+build these from the root you pass without opening or locking anything and create nothing, so they
+are the unresolved backup and repair inventory — resolve the root the same way before naming files
+for a backup. A product-backed `Storage` has no such paths: backup and repair of its records are
+its own database's operations. The library's record keys are its own, short printable ASCII with
+ordered-base64 fields that a host store treats as opaque text: `identity`, `peer/<token>`,
+`message/<peer>/meta`, `message/<peer>/q/<count>-<composed>-<queued>-<id>`,
+`message/<peer>/t/<bucket>` and `action/<peer>/x/<bucket>` or `action/<peer>/u/<bucket>`, where
+`<token>` is the 32-byte peer digest in ordered base64. `FileStorage` maps each record to
+`records/<hex of key>.record` under the root, creates the `records/` directory privately on the
+first record write (a fresh empty root is left untouched until then; an existing `records/` is
+validated at open and its leftovers swept, while a root holding only inert leftovers leaves no
+`records/` behind), and holds one root lock at `lock` (`FileStorage::lock_file(root)`) for writes,
+removals and each operation-scoped section, which a writer waits for;
+the identity record's file is `FileStorage::identity_file(root)`. The record keys and the
+`FileStorage` layout under the root are permanent and private to the account the product runs as:
+the rule is "no account but the owner can create, remove or rename anything inside", and it judges
+the directory holding the root and every directory the crate creates. The root itself must belong
+to that account, while the directory holding it need not, and may be sticky so a scratch root under
+`/tmp` passes. Reading by others is not a refusal, because a read bit takes no pair away. Every file
+and directory is created with that protection rather than hardened after it, Windows included. A
+root left by the old journal layout is not read or migrated: `FileStorage::open` refuses it as
+`FileStorageError::OldLayout { root, found }`, naming what it found, and the repair is deleting the
+old records; empty old directories, old lock files and leftover temporaries stay inert. That
+recognition belongs to the file-backed store; a product-backed `Storage` keeps its own schema and
+migration, and a key this build does not recognise is reported as trouble and counts as state for
+the identity check. The
+optional temporary directory is configured on `FileStorage::open_with_temp_dir(root, temp_dir)`
+(not on `MachineConfig`) for the temporary files the store stages for record writes — attachment
+publishing stages its private copy inside the attachments folder — instead of beside each
+destination; without it a temporary stays a sibling of its destination. The temporary directory
+must already exist (the crate never creates it), is resolved once with the storage root when the
+`FileStorage` opens, is judged like the root (no other account may modify it or the directory holding
+it), and must be on the same filesystem as the resolved storage root, checked once at open by
+comparing the resolved directories' filesystem identity (the device on unix, the volume serial on
+Windows); a later mount change or a separately mounted subdirectory is not detected. Several roots
+may share one temporary directory: names staged there carry a token derived from the resolved
+storage root, so each root's open sweeps only its own temporaries. A refused or missing temporary
+directory is a `FileStorageError` (with `DirectoryError` for the configured directory) and leaves
+nothing created and no key minted. A finished write is published by one rename and both directories
+— the destination's and the temporary one — are flushed after it. `.attachments(path)` names the one
+existing directory where received message attachments land; the crate never creates it, resolves it
+once when `Machine::open` runs and judges it like the storage root, and keeps an unfinished
 attachment, its digest state file, its publish copy and its publish marker inside it (named with a
 digest of the peer, the message id and the attachment index) so a dropped transfer resumes after a
 restart. A folder operation adds no format. A file a folder moves is neither the crate's format nor
 under the root: the product's folder or fetch destination decides where it lands and how it is
 published, and any unfinished file an earlier build left in `.unfinished` beside it is the product's
-to clean. A message queue is one append-only journal per peer, each queued record holding the
-envelope and the message JSON document, rewritten when its churn room or dead-record threshold is
-crossed, so an enqueue or a take appends one record and updates the header's record count rather
-than rewriting the file. A per-peer queue or action memory is marked by its journal or its per-peer
-lock file; a journal missing beside an existing per-peer marker is damage, reported at open with the
-repair of deleting that peer's whole store (journal and lock included), never read as an empty queue
-or memory. A peer that never used the queue or action memory has no marker and is never reported
-damaged. A peer record is capped at 10 MiB: a write that would take it past that ceiling is refused
-as too large and leaves the file as it was. The numbers retired with removed meanings stay retired
+to clean. One record per peer holds a peer record, one record per queued message holds the message
+document in a key carrying the envelope's metadata, and a per-peer metadata record holds the next
+and last counts; each peer's taken identifiers are batched in 64 id buckets, and its action memory
+is batched in 64 buckets per family. A peer record is capped at 10 MiB (the internal
+`MAX_RECORD_BYTES`): a write that would take it past that ceiling is refused as too large and leaves
+the record as it was. Values never exceed `MAX_RECORD_VALUE_BYTES`, the largest message document
+(`MAX_DOCUMENT_BYTES`, about 25 MiB); a host store must accept values up to that bound and may refuse
+a larger one as a store failure. The numbers retired with removed meanings stay retired
 and are never reused: the old closed capability encoding (including its retired byte 4), the
 record's default-marker tag 0x08, the screen answer's statuses 3 and 7, the action answer's statuses
-7, 11 and 14 and its request field tags 0x02 and 0x04, the transfer wire's offer tags 0x01, 0x02 and
+7, 11, 12 and 14 and its request field tags 0x02 and 0x04, the transfer wire's offer tags 0x01, 0x02 and
 0x03, answer tags 0x01 through 0x05, statuses 1 through 14 and limit bytes 1 through 4, the folder
 wire's request op 8, answer status 1 and its retired event frame (magic, tags, kinds, change kinds
 and end reasons), the message queue's record tag 0x03, and the beacon's refusal code 1. The message
 request's field 0x04 is not retired: it keeps its slot and now carries the JSON document. A record
 of the old shape — one carrying a capability byte or a default marker — is damaged and mended by
-that file's existing rule. A paired record carries its rendezvous ratchet under tag 0x0f (chain state,
-high-water step, four previous-step handles and previous-step blob key); a paired record without it is
-not this build's format and is damaged like any other record this build cannot read.
+that record's existing rule. A paired record carries its rendezvous ratchet under tag 0x0f (chain
+state, high-water step, four previous-step handles and previous-step blob key); a paired record
+without it is not this build's format and is damaged like any other record this build cannot read.
 
-One damaged record file is isolated to that file: opening the machine skips it, every other peer
-keeps working, and the damaged peer is listed in `MachineState.peers` with its own trouble until a
-person deletes the record file, which is left in place and never rewritten. A `.record` file whose
-name is not a peer id is reported beside the peers rather than hiding them; a record file this
-build cannot read as its own format is damaged like any other damage, and it does not stop the
-machine from opening. An incomplete header or tail repaired by truncation stays the silent
-torn-write repair it was, not damage. These reports stay until the file is gone: a peer's own
-trouble is re-read on every state read, and a badly named record report on the machine's
-thirty-second cadence, so deleting a damaged file clears its report without a restart; no new
-durable file is introduced.
+One damaged record is isolated to that record: opening the machine skips it where it can, every
+other peer and record keeps working, and each damaged record is reported as its own trouble naming
+its record key. The repair is deleting that record — for a `FileStorage` root,
+`FileStorage::record_file(root, key)` names the file; for a product store it is the product's
+database operation. A damaged peer record blocks everything for that peer; a damaged message record
+loses only that queued message (the head skips it and it is never rewritten, while its record still
+occupies its queue slot until deleted or dropped); a damaged taken-identifier record blocks taking
+for that peer and no identifier is pretended remembered; a damaged executed action-memory record
+blocks running actions for that peer so an action never runs twice while the unknown memory keeps
+working, and a damaged unknown action-memory record blocks the unknown memory alone; a damaged
+identity record refuses the open and is never replaced. More than one damaged record is reported,
+not only the first. Peer-owned damage and store failures appear in that peer's own trouble
+(`PairedPeer.trouble` or `PeerState.trouble`), including a failure on that peer's record keys or
+peer-scoped listing prefix; faults with no peer — an unrecognised record key (including a malformed
+peer-record name), a storage finding, a store failure naming no peer, or a root listing failure —
+appear in `MachineState.trouble`. `MachineState.unread` reports a peer-family listing failure, the
+failure to list the peer records; on the file-backed store an unreadable records directory is one
+failure shared by the root and peer-family listings, so it is shown once on `unread` rather than in
+`trouble`. One failure is shown once, on its own surface: a failure's
+identity is its source — the record key, peer and source, or the storage failure that raised it —
+attached where the failure is raised rather than derived from its rendered prose, while a split
+refusal that carries no source identity is identified by its kind and text, so a failure met in both
+a cached round and a live scan, sweep or listing is shown once whatever order the sources join in
+and whatever wording its sighting carried, its retry and person-can-help answer merged
+conservatively; two distinct failures that happen to read alike stay two failures. The operator's
+view shows each failure once across the projections it prints. A record whose bytes the library
+cannot parse is damage, not a store error. Every state read lists the storage afresh, so deleting a
+damaged record or repairing the storage clears its report without a restart, and record bytes are
+validated in bounded round-robin slices: a record not yet checked is checked when its turn comes,
+and a previously checked record is revalidated within a bounded number of state reads, with its mark
+dropped when the machine writes or deletes it or it leaves the listing; each scanned prefix keeps
+its own round-robin cursor, so a peer's scan and the family-wide scan do not move each other's turn,
+a cursor advances past a record that left the listing and is dropped only when its scope holds no
+listed record; a failed read is kept as that record's outcome until its next turn, so a persistent
+store failure stays reported. A state call therefore does not read every queued document and action
+bucket at the documented caps, while damage made outside the machine is still found; a damaged
+record is left in place and never rewritten, and no new durable file is introduced.
 
-An interrupted publish leaves a temporary beside its destination — or in the configured temporary
-directory when one is set — with the same names: `.identity.key.` and `.peer.` in the
-root, `peers/` or the temporary directory, and `.messages.<peer hex>.` or `.actions.<peer hex>.` in
-the per-peer directories or the temporary directory, each followed by six random ASCII alphanumeric
-characters. In the configured temporary directory the name also carries the root's token between
-the prefix and the six characters (`.peer.<token>.<six>`, and after the peer hex for the per-peer
-layers), so a directory shared by several roots is swept only for its own; a sibling keeps the
-shorter name. Opening the machine sweeps its own leftovers from the configured temporary directory
-as well as the default places, under the lock that guards the write they belong to: a busy lock, a
-temporary whose durable file does not exist yet and whose write's lock the opener does not hold,
-and a key temporary while the root has no key yet are left for a later open. Only regular files are
-candidates, never a directory or a link. A removal that fails does not block the open: it is
-reported as startup trouble in `MachineState.trouble`. This build sweeps
-only the naming above; a leftover a previous binary wrote under a peer-less name is not removed. The
-beacon's key root is swept the same way when it opens, and a failure there is printed to stderr.
-Attachment publishing's own temporary is the `.copy` file inside the attachments folder, removed
-with the message's other hidden files as described under Messages.
+An interrupted publish leaves a temporary beside its destination in `records/` — or in the
+configured temporary directory when one is set — named `.record.` followed by six random ASCII
+alphanumeric characters. In the configured temporary directory the name also carries the root's
+token between the prefix and the six characters (`.record.<token>.<six>`), so a directory shared by
+several roots is swept only for its own; a sibling keeps the shorter name. Opening the `FileStorage`
+sweeps its own leftover `.record.` temporaries from the configured temporary directory as well as
+`records/`, under the root lock. Only regular files are candidates, never a directory or a link. A
+removal that fails does not block the open: the leftover is reported as a `StorageFinding` with the
+sweep's cause and reaches `MachineState.trouble` through `Storage::findings` until its path is
+deleted or its directory reads again; a file in `records/` that is not a record is likewise a
+finding. `findings` re-reads `records/` for leftovers and non-records and keeps the opening sweep
+failures, without scanning the configured temporary directory on every call. This build sweeps only the naming above; a leftover a previous binary
+wrote under another name is not removed. The beacon's key root is swept the same way when it opens,
+and a failure there is printed to stderr. Attachment publishing's own temporary is the `.copy` file
+inside the attachments folder, removed with the message's other hidden files as described under
+Messages.
 
-Once a call reports that a durable change happened, the change survives a sudden power loss: the
-crate flushes the file, then the directory holding its entry — after a create, a rename or a removal
-— and, when a temporary was staged in the configured temporary directory, that directory too, and
-flushes the parent of every directory it creates, on unix and on Windows (a file's own sync does not
-make its directory entry durable, and on macOS a full sync does not either). The covered changes are
-the key minted, a peer record written or removed, a message queued or taken, an action identifier
-remembered, an attachment partial, state or publish marker written or removed, and an attempt in an
+Once a call reports that a durable change happened, the change survives a sudden power loss. For a
+`FileStorage` root the crate flushes the record file, then the directory holding its entry — after a
+create, a rename or a removal — and, when a temporary was staged in the configured temporary
+directory, that directory too, and flushes the parent of every directory it creates, on unix and on
+Windows (a file's own sync does not make its directory entry durable, and on macOS a full sync does
+not either). A host-supplied `Storage` promises the same in its own terms: a write returns only once
+the record is durable and atomic for that record, a delete is durable and idempotent, and the library
+never trusts an unconfirmed write. The covered changes are the identity record written, a peer record
+written or removed, a message queued, taken or dropped, a taken-identifier bucket written, a queue
+metadata record written, an action identifier remembered or forgotten, an action-memory bucket
+written, an attachment partial, state or publish marker written or removed, and an attempt in an
 existing record recorded or cleared. The guarantee begins when the crate records the change: a
 message is durable as taken once the crate records the take, not when the product's delivery
-callback returns — at-least-once delivery happens before the take is recorded — and attempts for a
-peer with no record file stay in memory by design. Background writes (address facts, attempt
-pruning) are covered like public calls. Cross-file atomicity is not promised: a crash may leave one
-durable file changed and another not. Only changes this build makes are covered; a file a previous
-binary created is not retroactively flushed. If a directory flush fails after the create, rename or
-removal succeeded, the call reports an error — the crate never reports success for a change it could
-not make durable, though what was written may or may not survive a crash. Hidden attachment-file
-cleanup after a take or refusal is best-effort: a removal that succeeds is flushed, and a failed
-cleanup leaves its files behind without failing the take or refusal it followed. A later operation
-that finds the change already in place is a read of existing state and does not promise to flush it
+callback returns — at-least-once delivery happens before the take is recorded — and a receiver
+records an executed action identifier before running the action, so an unconfirmed write means the
+action is not run; the sender deletes its queued record only when the answer arrives, so a crash
+between take and delete leaves it queued and the retry is answered already-taken. Attempts for a
+peer with no record stay in memory by design. Background writes (address facts, attempt pruning)
+are covered like public calls. No cross-record transaction is promised: a crash may leave one record
+changed and another not. Only changes this build makes are covered; a record a previous binary
+created is not retroactively flushed. If a directory flush fails after the create, rename or removal
+succeeded, the call reports an error — the crate never reports success for a change it could not
+make durable, though what was written may or may not survive a crash. Hidden attachment-file cleanup
+after a take or refusal is best-effort: a removal that succeeds is flushed, and a failed cleanup
+leaves its files behind without failing the take or refusal it followed. A later operation that
+finds the change already in place is a read of existing state and does not promise to flush it
 again.
 
 Everything this build writes is version one: one shape, this build's, with a placeholder version
-byte of 1 in each format and wire message that carries one. The protocol and queue format version
-bytes are written and never read; the attachment state file and publish marker check their own
-version and ignore a file that names another. There is no negotiation, no second edition and no
-compatibility path. A thing that does not match is damaged: a durable file this build cannot read as
-its own format is damage and the repair is deleting what the refusal names — for a message queue or
-action memory, that peer's whole store, journal and lock included — while a peer this build cannot
-read is not adopted and a beacon it cannot read is unreachable or malformed. The identity key file's
-header and the public-key, seal and key-blob headers are fixed format tags, not version fields, and
-keep their exact bytes; the key file's tag is 2. A second version will be considered only after the
-peers are fully integrated, together with whatever machinery it then needs.
+byte of 1 in each format and wire message that carries one. The protocol and record format version
+bytes — the peer record, queue metadata, taken buckets and action-memory buckets — are written and
+never read; the attachment state file and publish marker check their own version and ignore a file
+that names another. The record headers' magics (`mahbot-peer-record`, `mahbot-peer-meta`,
+`mahbot-peer-taken`, `mahbot-peer-executed`, `mahbot-peer-unknown`), the identity container's
+`mahbot-peer-identity`, and the public-key, seal and key-blob headers are fixed format tags, not
+version fields, and keep their exact bytes; the identity record's tag is 2. There is no negotiation,
+no second edition and no compatibility path. A thing that does not match is damaged: a record whose
+key is recognised but whose bytes this build cannot read as its own format is damage, reported naming
+its key, and the repair is deleting that record; a record whose key this build does not recognise is
+trouble naming the key and is never read; a peer this build cannot read is not adopted and a beacon it
+cannot read is unreachable or malformed. A second version will be considered only after the peers are
+fully integrated, together with whatever machinery it then needs.
 
 The beacon routes by opaque 32-byte handles derived from secrets, not from fingerprints. A pair's
 handle is `SHA-256(domain ‖ step ‖ secret ‖ fingerprint)` — one-way, different in every
@@ -612,25 +734,33 @@ shares, are all derived from the same memory figure rather than fixed numbers.
 Every refusal is a typed value, never a log line a caller can continue past. `Refusal` is the one
 vocabulary for a pair that is not working, and every public failure type answers the same two
 independent questions: `person_can_help()` says whether a person's act can change it, and `retry()`
-answers `peer::Retry::{Now, After(wait), Later, Never}` — whether trying the same operation again later,
-with nobody changing anything, may succeed, and the shortest relative wait the library knows when it
-knows one (`Retry::possible()` and `Retry::wait()` read the two halves). The answers are independent:
-a full queue a person can clear and a busy file answer both yes, while a right withdrawn until a
-person restores it answers no to a retry and yes to a person's act. A permission refusal, a
-read-only filesystem or a full disk is not retryable until a person acts; a busy or temporarily
-unavailable file is retryable. `Refusal::Nowhere` answers that a person can help, because a person
-configures the beacon or pairs again; pairing against a peer the beacon holds no registration for
-is retryable rather than an unfixable fault; and a beacon that rate-limits an introduction answers
-a slow-down with its wait, not an unknown peer. `FramingFault` answers neither question: a frame's
-refusal answers false, because bytes that arrived are the sender's to mend, and a file's answers
-true, because a person clears or repairs a file on the machine they run. Every public enum
-is `#[non_exhaustive]`, so a host's match always needs a wildcard. A remote refusal carries its
-precise `Retry` (with the wait) on the wire, and every layer whose answer has a step carries it
-beside the retry; a message refusal carries its cause and retry. A remote answer that the
-receiving machine could not authorise (`Unauthorised`) carries the
-receiver's retry. A step alone answers `Step::person_can_help` coarsely, and the answer holding the
-refusal carries the precise retry. `Refusal::Floor` prints "the floor refused: …" and
-`Refusal::Product` prints "a product refused the request".
+answers `peer::Retry::{Now, After(wait), Later, Never}` — whether trying the same operation again
+later, with nobody changing anything, may succeed, and the shortest relative wait the library knows
+when it knows one (`Retry::possible()` and `Retry::wait()` read the two halves). The answers are
+independent: a full queue a person can clear and a busy record lock answer both yes, while a right
+withdrawn until a person restores it answers no to a retry and yes to a person's act. For the
+file-backed store, a permission refusal, a read-only filesystem or a full disk is a person's repair
+with no automatic retry; a busy or temporarily unavailable file is retryable. A host-supplied
+store's failure is unclassified: retryable now and not a person's repair of durable state.
+`Refusal::Nowhere` answers that a person can help, because a person configures the beacon or pairs
+again; pairing against a peer the beacon holds no registration for is retryable rather than an
+unfixable fault; and a beacon that rate-limits an introduction answers a slow-down with its wait,
+not an unknown peer. `FramingFault` answers neither question: a frame's refusal answers false,
+because bytes that arrived are the sender's to mend, and a file's answers true, because a person
+clears or repairs a file on the machine they run. Every public enum is `#[non_exhaustive]`, so a
+host's match always needs a wildcard. A remote refusal carries its precise `Retry` (with the wait)
+on the wire, and every layer whose answer has a step carries it beside the retry; a message refusal
+carries its cause and retry. A remote answer that the receiving machine could not authorise
+(`Unauthorised`) carries the receiver's retry. A step alone answers `Step::person_can_help`
+coarsely, and the answer holding the refusal carries the precise retry. `Refusal::Floor` prints "the
+floor refused: …" and `Refusal::Product` prints "a product refused the request". A trouble joining
+several distinct failures is one `Refusal::Several`, whose fields are not publicly constructible,
+whose `failures()` yields each constituent in canonical order (rendered text, with the debug form
+breaking ties), and whose `Refusal::combine(failures)` rebuilds that combined form: exact-equal
+sightings collapse to one, distinct failures that happen to read alike stay distinct, each prints in
+its own spelling, and the combined retry and whether a person can help are merged conservatively.
+Inside the machine a failure's identity is carried by its source where it is raised, so a failure
+from a cached round and a live scan or listing is deduplicated without matching wording.
 
 ## Product refusals
 
@@ -696,7 +826,7 @@ locks, so a subscriber never runs while a record lock is held, and an event for 
 emitted only after the effect it names has happened: a failed write and a product refusal emit no
 success event, and `action_executed` follows the executor's `Ran` answer, so a declined action and a
 run that timed out or panicked emit no success event. A permanently refused offer emits
-`message_refused` once per refused attempt; while another writer holds the sender's queue the
+`message_refused` once per refused attempt; while the sender's storage cannot record the queue the
 message stays queued and is retried, so the same `message_id` may appear once per attempt. A missing
 or unreadable attachment emits `message_refused` once for that message and file, not on every retry.
 Bodies and results are never carried: message content and extra fields, action bodies and action
@@ -756,14 +886,18 @@ CMake, because `aws-lc-rs` builds AWS-LC from source: the Xcode command line too
 `brew install cmake` on macOS, `build-essential cmake` on Debian.
 
 The root directory is the operator's to create: a missing one is reported as a fact, with the
-command that creates it, and the process exits 1. `--root` must already exist, be owned by the
-account that runs the client, and not be writable by group or others — `0700` and `0755` pass,
-`0777` is refused. `--attachments DIR` is where received message attachments land; it is optional,
-must already exist like the root (the client refuses a missing one with the command that creates
-it), and is judged by the same ownership and permission rule when the machine opens. Without it the
-client configures no attachments folder and refuses messages that carry attachments. Sending
-attachments does not need `--attachments`; only receiving them does. `--label` names the pair, and
-both machines must be given the same label: each side shows its own and it is not echoed from the
+command that creates it, and the process exits 1. The client opens `--root` as a `FileStorage`
+(`FileStorage::open`), so it follows the file-backed store's rules: the root must already exist, be
+owned by the account that runs the client, and not be writable by group or others — `0700` and
+`0755` pass, `0777` is refused — and a root left by the old journal layout is refused naming what
+was found, the repair being deleting the old records. The client configures no temporary directory
+for the store; temporaries stay beside their records. `--attachments DIR` is where received message
+attachments land; it is optional, must already exist like the root (the client refuses a missing one
+with the command that creates it), and is judged by the same ownership and permission rule when the
+machine opens. Without it the client configures no attachments folder and refuses messages that
+carry attachments. Sending attachments does not need `--attachments`; only receiving them does.
+`--label` names the pair, and both machines must be given the same label: each side shows its own
+and it is not echoed from the
 far side. `--listen` is the address and port the client binds and declares; a port of zero asks the
 system for one, and a wildcard address is refused because it declares nothing. `--beacon` with
 `--pin` is a beacon given on the command line, both or neither; with neither, the client fetches
@@ -848,7 +982,10 @@ cargo test -p mahbot-peers-harness --test costs -- --ignored --nocapture   # wha
 
 `the_split_is_the_one_argued_here` in `harness/tests/summary.rs` holds the standard run to at least
 three quarters of the cases and each run to its ceiling. Put a case whose cost is work in the slow run
-rather than the standard one, and never weaken the library's durability to buy it back.
+rather than the standard one, and never weaken the library's durability to buy it back. The rig
+exercises the same `Storage` seam over a `FileStorage` root and, where a case needs a store with no
+path, over the in-memory `Storage` implementation in `harness/src/memory.rs`; both are shared by
+restarts the way a real store is.
 
 `harness`, `beacon` and `beacon-server` enable `mahbot-peers/internals`, and `harness` and `beacon` are
 default members, so the workspace gates compile the rig's view, not a consumer's. The beacon server and
@@ -1042,10 +1179,10 @@ systemctl is-active mahbot-beacon
 
 Deleting `/var/lib/mahbot-beacon/identity.key` is the deliberate act that makes a new beacon — the
 beacon root holds nothing but the key, so deleting the key is enough — and it breaks every pin the
-product holds. A machine whose root still holds identity-owned state is refused when its key alone
-is deleted; making a new machine means clearing that state as well. The key root itself stays where
-it is with its owner and mode; it may be empty. There is no migration across a key-format change:
-the new binary cannot read an old key file, so the key must be deleted.
+product holds. A machine whose storage still holds other records is refused when its identity record
+alone is deleted; making a new machine means clearing those records as well. The key root itself
+stays where it is with its owner and mode; it may be empty. There is no migration across a
+key-format change: the new binary cannot read an old key file, so the key must be deleted.
 
 1. Stop the unit on the host (`systemctl stop mahbot-beacon`) and delete only the key file:
    `rm /var/lib/mahbot-beacon/identity.key`.
@@ -1132,6 +1269,12 @@ machine with its own root, attachments directory, address, port and the same `--
 4. **The route.** A peer's block reads `route direct` on one network and `route via the beacon` when the
    two cannot meet.
 5. **Stop the beacon.** The carried pair ends and both recover when it returns; a direct pair is
+   untouched. **Not run.**
+6. **Withdraw.** `withdraw <fingerprint> write` on B (the right B granted to A as its own default);
+   A's messages are refused and B's status names it.
+7. **What the check cannot show.** Read the route from `PeerState.route` as the client prints it: a
+   per-socket listing proves nothing, because both kinds of traffic share one socket.
+nds and both recover when it returns; a direct pair is
    untouched. **Not run.**
 6. **Withdraw.** `withdraw <fingerprint> write` on B (the right B granted to A as its own default);
    A's messages are refused and B's status names it.

@@ -2,8 +2,8 @@
 //! digest state, whole-file verification, recorded-copy reuse and collision-free publishing.
 //!
 //! Hidden attachment names are derived from the peer, the message identifier and the attachment
-//! index, assuming one machine process per storage root: two processes working the same root
-//! concurrently could collide on them and are not supported.
+//! index, assuming one machine process per attachments directory: two processes working the same
+//! directory concurrently could collide on them and are not supported.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};

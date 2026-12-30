@@ -27,10 +27,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{
-    BeaconConfig, Binding, Confirmation, INVITATION_LIFETIME, Invitation, Label, Machine,
-    MachineConfig, MachineState, MessageDraft, Moment, NoFloor, Opening, Operation, Outcome, Pair,
-    PairError, PairedPeer, Peer, PeerState, Person, PersonName, Recovery, Refusal, RightName,
-    RightsConfig, Timestamp,
+    BeaconConfig, Binding, Confirmation, FileStorage, INVITATION_LIFETIME, Invitation, Label,
+    Machine, MachineConfig, MachineState, MessageDraft, Moment, NoFloor, Opening, Operation,
+    Outcome, Pair, PairError, PairedPeer, Peer, PeerState, Person, PersonName, Recovery, Refusal,
+    RightName, RightsConfig, Timestamp,
 };
 use quinn::{Runtime, TokioRuntime};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -546,8 +546,10 @@ async fn run(
     let person = PersonName::new("operator")
         .map_err(|error| format!("the operator's name is not a label: {error}"))?;
     let binding = Binding::new(invocation.label.clone());
+    let storage = FileStorage::open(invocation.root.clone())
+        .map_err(|error| format!("the storage root could not be opened: {error}"))?;
     let mut config = MachineConfig::new(
-        invocation.root.clone(),
+        Arc::new(storage),
         socket,
         Arc::clone(&runtime),
         Arc::new(Clock),
@@ -633,18 +635,18 @@ impl Shown {
             .and_then(|(_, state)| state.as_ref())
     }
 
-    /// The refusal `machine.peer` answered, unless the record's own trouble already says it.
-    fn refusal(&self) -> Option<&Refusal> {
-        let Err(refusal) = &self.resolved else {
-            return None;
-        };
-        let line = |refusal: &Refusal| console::trouble_line(Some(self.peer.peer), refusal);
-        let repeated = self
+    /// Every distinct failure this peer shows: the record trouble the machine listed, the runner's
+    /// own state, and the refusal `machine.peer` answered.
+    fn trouble(&self) -> Option<String> {
+        let failures: Vec<Refusal> = self
             .peer
             .trouble
-            .as_ref()
-            .is_some_and(|trouble| line(trouble) == line(refusal));
-        (!repeated).then_some(refusal)
+            .iter()
+            .chain(self.state().and_then(|state| state.trouble.as_ref()))
+            .chain(self.resolved.as_ref().err())
+            .cloned()
+            .collect();
+        Refusal::combine(&failures).map(|refusal| refusal.to_string())
     }
 }
 
@@ -840,10 +842,11 @@ impl Client<'_> {
         let shown = shown_peers(self.machine, &state);
         let mut text = String::new();
         for each in &shown {
+            let trouble = each.trouble();
             text.push_str(&console::peer_detail(
                 &each.peer,
                 each.state(),
-                each.refusal(),
+                trouble.as_deref(),
                 self.machine.rights(),
             ));
         }
@@ -942,24 +945,22 @@ fn status_block(state: &MachineState, shown: &[Shown]) -> String {
     // A peer's live connection address is deliberately not shown: the library exposes none.
     for each in shown {
         lines.push(console::peer_line(&each.peer, each.state()));
-        if let Some(refusal) = each.refusal() {
-            lines.push(console::trouble_line(Some(each.peer.peer), refusal));
+        if let Some(trouble) = each.trouble() {
+            lines.push(console::trouble_line(Some(each.peer.peer), &trouble));
         }
     }
-    for trouble in state.trouble.iter().chain(state.unread.iter()) {
+    let failures: Vec<Refusal> = state
+        .trouble
+        .iter()
+        .chain(state.unread.iter())
+        .cloned()
+        .collect();
+    if let Some(trouble) = Refusal::combine(&failures) {
         lines.push(console::trouble_line(None, trouble));
     }
     for each in shown {
-        if let Some(trouble) = &each.peer.trouble {
-            lines.push(console::trouble_line(Some(each.peer.peer), trouble));
-        }
-        if let Some(state) = each.state() {
-            if let Some(trouble) = &state.trouble {
-                lines.push(console::trouble_line(Some(each.peer.peer), trouble));
-            }
-            if let Some(last) = &state.last {
-                lines.push(console::last_line(each.peer.peer, last));
-            }
+        if let Some(last) = each.state().and_then(|state| state.last.as_ref()) {
+            lines.push(console::last_line(each.peer.peer, last));
         }
     }
     let mut text = lines.join("\n");

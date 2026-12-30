@@ -60,6 +60,14 @@ impl Sim {
         self.machine_on(self.root()?)
     }
 
+    /// A machine whose durable records live in memory, with its temporary directory still for
+    /// attachments and path-shaped test inputs.
+    pub fn memory_machine(&self) -> io::Result<Machine> {
+        let index = self.next.fetch_add(1, Ordering::Relaxed);
+        let root = Root::create_memory(RootId::new(self.nonce, index), self.dir.path())?;
+        self.machine_on(root)
+    }
+
     /// Two roots are two peers; this is the only way they share a key, and the pair never connects.
     pub fn clone_of(&self, original: &Machine) -> io::Result<Machine> {
         let root = self.root()?;

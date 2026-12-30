@@ -1,39 +1,35 @@
-//! The key file: one ML-DSA-44 signing identity and its hybrid encryption key under one storage
-//! root, at `<root>/identity.key`. Its container is this crate's own: the magic
+//! The identity record: one ML-DSA-44 signing identity and its hybrid encryption key, a single
+//! record under the storage's [`keys::IDENTITY`] key. Its container is this crate's own: the magic
 //! `mahbot-peer-identity`, one fixed tag byte (2), the signing seed, the encryption secret and the
 //! composite public key they must expand to. Fixed length, never rewritten: bytes after it, another
-//! tag, or secrets that do not expand to the key beside them are damage and refused. A publish is
-//! staged beside the key or in the configured temporary directory, and both the root and a separate
-//! temporary directory are flushed after the rename, so the key's entry is durable before the
-//! identity is returned.
+//! tag, or secrets that do not expand to the key beside them are damage and refused. A damaged
+//! identity record is an open refusal: the machine does not open and never mints over it.
 //!
-//! `Machine::open` refuses to mint when the key is missing while the root still holds
-//! identity-owned state (`StateWithoutKey`): deleting the key file alone over existing state is
-//! refused, restoring it recovers the machine, and clearing the identity-owned state as well
-//! starts a new one. `load_or_create` mints whenever the key is absent and is for roots that
-//! hold nothing else, such as the beacon's.
+//! `Machine::open` refuses to mint when the identity record is absent while the storage still holds
+//! other records (`StateWithoutKey`): deleting the identity record alone over existing state is
+//! refused, restoring it recovers the machine, and clearing the records as well starts a new one.
+//! `load_or_create` mints whenever the record is absent and is for storages that hold nothing else.
 
 use std::fmt;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
 
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::Identity;
-use super::access::{self, DirectoryKind, Insecurity, ResolvedDirectory, RootRefusal};
 use super::key::{
     ENCRYPTION_SECRET_LEN, MLKEM_SECRET_LEN, PUBLIC_KEY_LEN, PublicKey, SEED_LEN, X25519_KEY_LEN,
 };
-use crate::private::{self, Staging};
-use crate::retry::{Retry, io_retry};
+use crate::peer::keys;
+use crate::peer::storage::{Storage, StorageError};
+use crate::retry::Retry;
 
-/// Private, so [`file_in`] is the only way to build the key's path.
-const FILE_NAME: &str = "identity.key";
+/// The name of the beacon's own identity key file and the old layout's identity file: the one
+/// spelling of the file name outside the record storage.
+pub(crate) const FILE_NAME: &str = "identity.key";
 
-/// The container's magic, which is what tells a key file from anything else.
+/// The container's magic, which is what tells an identity record from anything else.
 const MAGIC: &[u8] = b"mahbot-peer-identity";
 
-/// The container's fixed tag, not a version field. Any other value is damage: the file is never
+/// The container's fixed tag, not a version field. Any other value is damage: the record is never
 /// rewritten.
 const TAG: u8 = 2;
 
@@ -41,104 +37,179 @@ const SECRETS: usize = SEED_LEN + ENCRYPTION_SECRET_LEN;
 
 const KEY_FILE_BYTES: usize = MAGIC.len() + 1 + SECRETS + PUBLIC_KEY_LEN;
 
-/// One byte past the container, so a file with bytes after it is refused, not read as a prefix.
-const MAX_BYTES: u64 = KEY_FILE_BYTES as u64 + 1;
-
-/// [`crate::peer::paths::identity`] is the public spelling a person's backup or repair calls.
-#[must_use]
-pub fn file_in(root: &Path) -> PathBuf {
-    root.join(FILE_NAME)
+/// Read the identity record, or `None` when none is there.
+pub(crate) fn load(storage: &dyn Storage) -> Result<Option<Identity>, KeyFileError> {
+    let key = keys::IDENTITY;
+    let Some(bytes) = storage.read(key).map_err(|source| KeyFileError::Store {
+        key: key.to_owned(),
+        source,
+    })?
+    else {
+        return Ok(None);
+    };
+    let bytes = Zeroizing::new(bytes);
+    decode(&bytes, bytes.len())
+        .map(Some)
+        .map_err(|reason| KeyFileError::Malformed {
+            key: key.to_owned(),
+            reason,
+        })
 }
 
-/// Read the root's key when it is there, judging the root first and sweeping its leftover
-/// temporaries once the key exists. Before it exists, a temporary may belong to a live creator and
-/// is left for the next open.
-pub(crate) fn load(
-    root: &Path,
-) -> Result<(Option<Identity>, Vec<private::SweepFailure>), KeyFileError> {
-    match access::resolve_judged(root, DirectoryKind::StorageRoot) {
-        Ok(ResolvedDirectory::Directory(_)) => {}
-        Ok(ResolvedDirectory::Missing) => {
-            return Err(KeyFileError::RootMissing {
-                path: root.to_owned(),
-            });
-        }
-        Ok(ResolvedDirectory::Refused(refusal)) => return Err(KeyFileError::Root(refusal)),
-        Err(source) => {
-            return Err(KeyFileError::Io {
-                path: root.to_owned(),
-                source,
-            });
-        }
+/// Read an identity container, zeroizing a private copy of it whatever the answer. The shape is
+/// checked before the copy, so a record that is not this container is rejected without copying it.
+#[cfg_attr(not(feature = "internals"), allow(dead_code))]
+pub(crate) fn decode_owned(bytes: &[u8]) -> Result<Identity, Malformed> {
+    if bytes.is_empty() {
+        return Err(Malformed::Empty);
     }
-    load_checked(root, &Staging::sibling())
+    let found = bytes.len();
+    checked(bytes, found)?;
+    let mut owned = bytes.to_vec();
+    let decoded = decode(&owned, found);
+    owned.zeroize();
+    decoded
 }
 
-/// The same load through `staging`, sweeping both the root and a configured temporary directory;
-/// the caller has already resolved and judged `root`.
-pub(crate) fn load_staged(
-    root: &Path,
-    staging: &Staging,
-) -> Result<(Option<Identity>, Vec<private::SweepFailure>), KeyFileError> {
-    load_checked(root, staging)
+/// Load the identity record or mint the first one when it is absent. Callers that may have other
+/// state in the storage probe it first; `Machine::open` does, so a lost identity never silently
+/// becomes a new machine there.
+#[cfg_attr(not(feature = "internals"), allow(dead_code))]
+pub(crate) fn load_or_create(storage: &dyn Storage) -> Result<Identity, KeyFileError> {
+    match load(storage)? {
+        Some(identity) => Ok(identity),
+        None => create(storage),
+    }
 }
 
-fn load_checked(
-    root: &Path,
-    staging: &Staging,
-) -> Result<(Option<Identity>, Vec<private::SweepFailure>), KeyFileError> {
-    if !root.is_dir() {
-        return Err(KeyFileError::RootMissing {
-            path: root.to_owned(),
+/// The one mint, used by [`create`] and the beacon's own key file.
+pub(crate) fn mint_identity() -> Result<Identity, KeyFileError> {
+    Identity::mint().ok_or(KeyFileError::Mint)
+}
+
+/// Mint and record the identity for a storage [`load`] has found empty of other records. An
+/// identity record is never replaced: one present now — or recorded by another writer while this
+/// mint was in flight — is adopted or refused as damaged, whatever the storage's write does.
+pub(crate) fn create(storage: &dyn Storage) -> Result<Identity, KeyFileError> {
+    let _section = storage.exclusive().map_err(|source| KeyFileError::Store {
+        key: keys::IDENTITY.to_owned(),
+        source,
+    })?;
+    if let Some(bytes) = storage
+        .read(keys::IDENTITY)
+        .map_err(|source| KeyFileError::Store {
+            key: keys::IDENTITY.to_owned(),
+            source,
+        })?
+    {
+        let bytes = Zeroizing::new(bytes);
+        return decode(&bytes, bytes.len()).map_err(|reason| KeyFileError::Malformed {
+            key: keys::IDENTITY.to_owned(),
+            reason,
         });
     }
-    let identity = read(&file_in(root))?;
-    let failures = if identity.is_some() {
-        staging.sweep_temps(root, ".identity.key.")
-    } else {
-        Vec::new()
-    };
-    Ok((identity, failures))
-}
-
-/// Load the root's key or mint the first one when it is absent. Callers that may have other
-/// identity-owned state under the root probe it first; `Machine::open` does, so a lost key never
-/// silently becomes a new machine there.
-#[cfg_attr(not(feature = "internals"), allow(dead_code))]
-pub(crate) fn load_or_create(root: &Path) -> Result<Identity, KeyFileError> {
-    load_or_create_with_sweep(root).map(|(identity, _)| identity)
-}
-
-/// The same load-or-create, reporting leftover key temporaries the sweep could not remove.
-pub(crate) fn load_or_create_with_sweep(
-    root: &Path,
-) -> Result<(Identity, Vec<private::SweepFailure>), KeyFileError> {
-    match load(root)? {
-        (Some(identity), failures) => Ok((identity, failures)),
-        (None, _) => Ok((create(root)?, Vec::new())),
+    let identity = mint_identity()?;
+    let mut container = encode(&identity);
+    let written = storage
+        .write(keys::IDENTITY, &container)
+        .map_err(|source| KeyFileError::Store {
+            key: keys::IDENTITY.to_owned(),
+            source,
+        });
+    container.zeroize();
+    if let Err(error) = written {
+        // A racing creator may have recorded a different identity first: adopt its key instead of
+        // replacing it, so one storage has one identity. Our own record that cannot be confirmed
+        // durable is never adopted, so a failed write is never reported as success.
+        if let Some(bytes) = storage.read(keys::IDENTITY).ok().flatten() {
+            let bytes = Zeroizing::new(bytes);
+            if let Ok(winner) = decode(&bytes, bytes.len())
+                && winner.fingerprint() != identity.fingerprint()
+            {
+                return Ok(winner);
+            }
+        }
+        return Err(error);
     }
+    Ok(identity)
 }
 
+/// The one place the identity container is spelled, so the reader and the writer cannot disagree.
+pub(crate) fn encode(identity: &Identity) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(KEY_FILE_BYTES);
+    bytes.extend_from_slice(MAGIC);
+    bytes.push(TAG);
+    bytes.extend_from_slice(identity.seed());
+    let mut secret = identity.encryption_secret();
+    bytes.extend_from_slice(&secret);
+    secret.zeroize();
+    bytes.extend_from_slice(identity.public_key().as_bytes());
+    bytes
+}
+
+/// `found` is the record's length, reported in the refusals that carry it.
+fn checked(bytes: &[u8], found: usize) -> Result<&[u8], Malformed> {
+    if bytes.is_empty() {
+        return Err(Malformed::Empty);
+    }
+    let Some(rest) = bytes.strip_prefix(MAGIC) else {
+        return Err(Malformed::NotAKey { bytes: found });
+    };
+    let Some((tag, rest)) = rest.split_first() else {
+        return Err(Malformed::NotAKey { bytes: found });
+    };
+    if *tag != TAG {
+        return Err(Malformed::NotAKey { bytes: found });
+    }
+    if rest.len() < SECRETS + PUBLIC_KEY_LEN {
+        return Err(Malformed::Truncated { bytes: found });
+    }
+    if rest.len() > SECRETS + PUBLIC_KEY_LEN {
+        return Err(Malformed::NotAKey { bytes: found });
+    }
+    Ok(rest)
+}
+
+/// `found` is the record's length, reported in the refusals that carry it.
+fn decode(bytes: &[u8], found: usize) -> Result<Identity, Malformed> {
+    let rest = checked(bytes, found)?;
+    let Some(public) = PublicKey::from_bytes(&rest[SECRETS..]) else {
+        return Err(Malformed::DamagedKey);
+    };
+    // The length checks above make these exact, and `from_parts` wipes them whatever the answer.
+    let mut seed: [u8; SEED_LEN] = rest[..SEED_LEN]
+        .try_into()
+        .expect("the identity record's length was checked");
+    let mut x25519: [u8; X25519_KEY_LEN] = rest[SEED_LEN..SEED_LEN + X25519_KEY_LEN]
+        .try_into()
+        .expect("the identity record's length was checked");
+    let mut mlkem: [u8; MLKEM_SECRET_LEN] = rest[SEED_LEN + X25519_KEY_LEN..SECRETS]
+        .try_into()
+        .expect("the identity record's length was checked");
+    let identity = Identity::from_parts(&mut seed, &mut x25519, &mut mlkem, &public)
+        .ok_or(Malformed::Mismatched);
+    seed.zeroize();
+    x25519.zeroize();
+    mlkem.zeroize();
+    identity
+}
+
+/// Why the identity record could not be read, minted or trusted.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum KeyFileError {
-    /// Never created here: a mistyped root must fail loudly, not mint a new identity under it.
-    RootMissing { path: PathBuf },
-    /// Judged before anything is created, so nothing was read and no key was minted.
-    Root(RootRefusal),
-    /// Distinct from a missing file and from a malformed one: a refusal, not an absence.
-    Insecure { path: PathBuf, reason: Insecurity },
-    /// No key was minted and nothing was written; what has to change is the root, or the account a
-    /// new file ends up belonging to. Only two access-list causes carry a command: a macOS entry
-    /// or an inherited Windows list.
-    RootNotPrivate { root: PathBuf, reason: Insecurity },
-    /// Access is read first: a file both reachable and malformed is refused as [`Self::Insecure`].
-    Malformed { path: PathBuf, reason: Malformed },
-    /// The key file is missing while the root holds identity-owned state; no key was minted.
-    StateWithoutKey { root: PathBuf, found: Vec<String> },
-    /// `path` is the key file's, or a state path the missing-key probe could not read, or the
-    /// temporary file a create writes.
-    Io { path: PathBuf, source: io::Error },
+    /// The identity record's bytes are not this build's container; the machine does not open and
+    /// never mints over it.
+    Malformed { key: String, reason: Malformed },
+    /// The identity record is missing while the storage holds other records; no identity was
+    /// minted.
+    StateWithoutKey { found: Vec<String> },
+    /// The storage failed to read or write the identity record.
+    Store { key: String, source: StorageError },
+    /// The storage could not be listed to check for state beside a missing identity record.
+    Listing { source: StorageError },
+    /// The system's randomness could not mint an identity.
+    Mint,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,85 +230,57 @@ pub enum Malformed {
 impl fmt::Display for KeyFileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::RootMissing { path } => write!(
-                f,
-                "{}: the storage root does not exist or is not a directory; it is never created",
-                path.display()
-            ),
-            Self::Root(refusal) => refusal.fmt(f),
-            Self::Insecure { path, reason } => reason.write_finding(f, path),
-            Self::RootNotPrivate { root, reason } => {
-                write!(
-                    f,
-                    "the storage root {} gives a new key file an access that {}: {reason}",
-                    root.display(),
-                    reason.fault()
-                )?;
-                f.write_str("; no key was written")?;
-                if let Some(change) = reason.change() {
-                    write!(f, ", and {change}")?;
-                }
-                // Only an access-list cause carries a command: a mode is not `chmod 600`'s.
-                #[cfg(any(target_os = "macos", feature = "internals"))]
-                if matches!(
-                    reason.repair(),
-                    Some(crate::identity::access::Repair::ClearExtendedEntries)
-                ) && let Some(command) = reason.remedy(root)
-                {
-                    write!(f, "; {command}")?;
-                }
-                #[cfg(any(windows, feature = "internals"))]
-                if matches!(
-                    reason.repair(),
-                    Some(crate::identity::access::Repair::ProtectWindowsList)
-                ) && let Some(command) = reason.remedy(root)
-                {
-                    write!(f, "; {command}")?;
-                }
-                Ok(())
-            }
-            Self::Malformed { path, reason } => match reason {
+            Self::Malformed { key, reason } => match reason {
                 Malformed::Empty => write!(
                     f,
-                    "{} is empty; a zero-length key file is refused, not re-keyed",
-                    path.display()
+                    "the identity record `{key}` is empty; an empty identity is refused, not \
+                     re-keyed"
                 ),
                 Malformed::NotAKey { bytes } => write!(
                     f,
-                    "{} holds {bytes} bytes that this build does not read as a \
-                     {KEY_FILE_BYTES}-byte mahbot-peer-identity key file; refusing rather than \
-                     replacing this machine's identity",
-                    path.display()
+                    "the identity record `{key}` holds {bytes} bytes that this build does not read \
+                     as a {KEY_FILE_BYTES}-byte mahbot-peer-identity container; refusing rather \
+                     than replacing this machine's identity"
                 ),
                 Malformed::Truncated { bytes } => write!(
                     f,
-                    "{} holds {bytes} bytes of a mahbot-peer-identity key file, short of the \
-                     {KEY_FILE_BYTES}-byte container; refusing rather than replacing this \
-                     machine's identity",
-                    path.display()
+                    "the identity record `{key}` holds {bytes} bytes of a mahbot-peer-identity \
+                     container, short of the {KEY_FILE_BYTES} bytes it must have; the record is \
+                     never replaced"
                 ),
                 Malformed::DamagedKey => write!(
                     f,
-                    "{} holds a mahbot-peer-identity key file whose public key does not parse; \
-                     refusing rather than replacing this machine's identity",
-                    path.display()
+                    "the identity record `{key}` carries a public key this build refuses; the \
+                     record is never replaced"
                 ),
                 Malformed::Mismatched => write!(
                     f,
-                    "{} holds a key file whose secrets and public key do not agree; refusing \
-                     rather than becoming a different machine",
-                    path.display()
+                    "the identity record `{key}` holds secrets that do not expand to the public key \
+                     beside them; neither half is believed and the record is never replaced"
                 ),
             },
-            Self::StateWithoutKey { root, found } => write!(
+            Self::StateWithoutKey { found } => {
+                write!(
+                    f,
+                    "the identity record `{}` is missing while the storage holds other records \
+                     ({}) — no identity was minted over them; restore the identity record or \
+                     delete the state",
+                    keys::IDENTITY,
+                    found.join("; ")
+                )
+            }
+            Self::Store { key, source } => {
+                write!(
+                    f,
+                    "the identity record `{key}` could not be reached: {source}"
+                )
+            }
+            Self::Listing { source } => write!(
                 f,
-                "{} is missing while the storage root {} holds identity-owned state ({}); no key \
-                 was minted; restore the key file, or clear that state to start a new machine",
-                file_in(root).display(),
-                root.display(),
-                found.join("; ")
+                "the storage could not be listed to check for records beside a missing identity: \
+                 {source}"
             ),
-            Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
+            Self::Mint => f.write_str("the system's randomness could not mint an identity"),
         }
     }
 }
@@ -245,163 +288,35 @@ impl fmt::Display for KeyFileError {
 impl std::error::Error for KeyFileError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io { source, .. } => Some(source),
-            Self::RootMissing { .. }
-            | Self::Root(_)
-            | Self::Insecure { .. }
-            | Self::RootNotPrivate { .. }
-            | Self::Malformed { .. }
-            | Self::StateWithoutKey { .. } => None,
+            Self::Store { source, .. } | Self::Listing { source } => Some(source),
+            _ => None,
         }
     }
 }
 
-fn read(path: &Path) -> Result<Option<Identity>, KeyFileError> {
-    let file = match private::open_private(path) {
-        Ok(Some(file)) => file,
-        Ok(None) => return Ok(None),
-        Err(private::PrivateFileError::Insecure(reason)) => {
-            return Err(KeyFileError::Insecure {
-                path: path.to_owned(),
-                reason,
-            });
+impl fmt::Display for Malformed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("it is empty"),
+            Self::NotAKey { bytes } => write!(
+                f,
+                "it holds {bytes} bytes that this build does not read as a {KEY_FILE_BYTES}-byte \
+                 mahbot-peer-identity container"
+            ),
+            Self::Truncated { bytes } => write!(
+                f,
+                "it holds {bytes} bytes of a mahbot-peer-identity container, short of the \
+                 {KEY_FILE_BYTES} bytes it must have"
+            ),
+            Self::DamagedKey => f.write_str("it carries a public key this build refuses"),
+            Self::Mismatched => {
+                f.write_str("its secrets do not expand to the public key beside them")
+            }
         }
-        Err(private::PrivateFileError::Io(source)) => {
-            return Err(KeyFileError::Io {
-                path: path.to_owned(),
-                source,
-            });
-        }
-    };
-    let (mut bytes, length) =
-        private::read_capped(file, MAX_BYTES).map_err(|source| KeyFileError::Io {
-            path: path.to_owned(),
-            source,
-        })?;
-    let malformed = |reason| KeyFileError::Malformed {
-        path: path.to_owned(),
-        reason,
-    };
-    if bytes.is_empty() {
-        return Err(malformed(Malformed::Empty));
-    }
-    let found = length.map_or(bytes.len(), |length| {
-        usize::try_from(length).unwrap_or(usize::MAX)
-    });
-    let decoded = decode(&bytes, found);
-    // The container carries the seed, so this buffer is wiped as soon as it has been read.
-    bytes.zeroize();
-    decoded.map(Some).map_err(malformed)
-}
-
-/// The one place a key file is spelled, so the reader and the writer cannot disagree about it.
-fn encode(identity: &Identity) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(KEY_FILE_BYTES);
-    bytes.extend_from_slice(MAGIC);
-    bytes.push(TAG);
-    bytes.extend_from_slice(identity.seed());
-    let mut secret = identity.encryption_secret();
-    bytes.extend_from_slice(&secret);
-    secret.zeroize();
-    bytes.extend_from_slice(identity.public_key().as_bytes());
-    bytes
-}
-
-/// `found` is the file's length, reported in the refusals that carry it.
-fn decode(bytes: &[u8], found: usize) -> Result<Identity, Malformed> {
-    let Some(rest) = bytes.strip_prefix(MAGIC) else {
-        return Err(Malformed::NotAKey { bytes: found });
-    };
-    let Some((tag, rest)) = rest.split_first() else {
-        return Err(Malformed::NotAKey { bytes: found });
-    };
-    if *tag != TAG {
-        return Err(Malformed::NotAKey { bytes: found });
-    }
-    if rest.len() < SECRETS + PUBLIC_KEY_LEN {
-        return Err(Malformed::Truncated { bytes: found });
-    }
-    if rest.len() > SECRETS + PUBLIC_KEY_LEN {
-        return Err(Malformed::NotAKey { bytes: found });
-    }
-    let Some(public) = PublicKey::from_bytes(&rest[SECRETS..]) else {
-        return Err(Malformed::DamagedKey);
-    };
-    // The length checks above make these exact, and `from_parts` wipes them whatever the answer.
-    let mut seed: [u8; SEED_LEN] = rest[..SEED_LEN]
-        .try_into()
-        .expect("the key file's length was checked");
-    let mut x25519: [u8; X25519_KEY_LEN] = rest[SEED_LEN..SEED_LEN + X25519_KEY_LEN]
-        .try_into()
-        .expect("the key file's length was checked");
-    let mut mlkem: [u8; MLKEM_SECRET_LEN] = rest[SEED_LEN + X25519_KEY_LEN..SECRETS]
-        .try_into()
-        .expect("the key file's length was checked");
-    Identity::from_parts(&mut seed, &mut x25519, &mut mlkem, &public).ok_or(Malformed::Mismatched)
-}
-
-/// Mint the key for a root [`load`] has already judged and found empty of identity-owned state.
-pub(crate) fn create(root: &Path) -> Result<Identity, KeyFileError> {
-    create_staged(root, &Staging::sibling())
-}
-
-/// The same mint, staging the temporary in `staging`'s directory when one is configured.
-pub(crate) fn create_staged(root: &Path, staging: &Staging) -> Result<Identity, KeyFileError> {
-    let path = file_in(root);
-    let io_error = |source| KeyFileError::Io {
-        path: path.clone(),
-        source,
-    };
-    let mut temp = staging
-        .private_temp(&path, ".identity.key.")
-        .map_err(|error| match error {
-            private::PrivateFileError::Insecure(reason) => match staging.dir() {
-                Some(dir) if dir != root => KeyFileError::Insecure {
-                    path: dir.to_owned(),
-                    reason,
-                },
-                _ => KeyFileError::RootNotPrivate {
-                    root: root.to_owned(),
-                    reason,
-                },
-            },
-            private::PrivateFileError::Io(source) => io_error(source),
-        })?;
-    // Minted last, so a refused root never has a key generated for it.
-    let identity = mint(&path)?;
-    // The buffer is wiped once it has been written and flushed; the copy on disk is the key file.
-    let mut container = encode(&identity);
-    let written = temp
-        .write_all(&container)
-        .map_err(io_error)
-        .and_then(|()| temp.as_file().sync_all().map_err(io_error));
-    container.zeroize();
-    written?;
-    match temp.persist_noclobber(&path) {
-        Ok(_) => {
-            // The root is flushed after the publish, and a separate temporary directory too, so
-            // the key's entry is durable before the identity is handed out.
-            staging.sync_after_publish(&path).map_err(io_error)?;
-            Ok(identity)
-        }
-        // A racing creator published first: its key is this root's identity, and publishing over
-        // it would turn both machines into different peers. Its entry is flushed here too, so the
-        // key is durable before this machine adopts it.
-        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-            staging.sync_after_publish(&path).map_err(io_error)?;
-            read(&path)?.ok_or_else(|| io_error(error.error))
-        }
-        Err(error) => Err(io_error(error.error)),
     }
 }
 
-/// An unavailable entropy source is a typed [`KeyFileError::Io`], never a panic in library code.
-fn mint(path: &Path) -> Result<Identity, KeyFileError> {
-    Identity::mint().ok_or_else(|| KeyFileError::Io {
-        path: path.to_owned(),
-        source: io::Error::other("the system randomness source is unavailable"),
-    })
-}
+impl std::error::Error for Malformed {}
 
 impl KeyFileError {
     /// Whether trying the same operation again later, with nobody changing anything, may succeed,
@@ -409,27 +324,20 @@ impl KeyFileError {
     #[must_use]
     pub fn retry(&self) -> Retry {
         match self {
-            Self::RootMissing { .. } | Self::Malformed { .. } | Self::StateWithoutKey { .. } => {
-                Retry::Never
-            }
-            Self::Root(refusal) => refusal.retry(),
-            Self::Insecure { reason, .. } | Self::RootNotPrivate { reason, .. } => reason.retry(),
-            Self::Io { source, .. } => io_retry(source),
+            Self::Malformed { .. } | Self::StateWithoutKey { .. } => Retry::Never,
+            Self::Store { source, .. } | Self::Listing { source } => source.retry(),
+            Self::Mint => Retry::Now,
         }
     }
 
-    /// Whether a person's act can change this: a permission refusal, a read-only filesystem or a
-    /// full disk is a person's, while a busy or temporary I/O fault is retried.
+    /// Whether a person's act can change it: a damaged, missing or unminted identity is a state
+    /// the person on the machine restores or clears; a store failure is the host's.
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
-            Self::Io { .. } => matches!(self.retry(), Retry::Never),
-            Self::RootMissing { .. } => false,
-            Self::Insecure { reason, .. } | Self::RootNotPrivate { reason, .. } => {
-                reason.person_can_help()
-            }
-            Self::Root(refusal) => refusal.person_can_help(),
             Self::Malformed { .. } | Self::StateWithoutKey { .. } => true,
+            Self::Store { source, .. } | Self::Listing { source } => source.person_can_help(),
+            Self::Mint => false,
         }
     }
 }
@@ -442,8 +350,101 @@ impl Malformed {
         Retry::Never
     }
 
+    /// Every fault of the identity record's bytes is a person's: the record is restored or the
+    /// state cleared on the machine the person runs.
     #[must_use]
     pub const fn person_can_help(&self) -> bool {
         true
     }
+}
+
+/// The beacon's own key file under `root`: read when present, minted once when absent, and
+/// published by one rename, so an interrupted write leaves no damaged key behind. Refuses a root
+/// that is missing or not private to this account. Returns the sweep failures of leftover key
+/// temporaries for the caller to print.
+#[cfg_attr(not(feature = "internals"), allow(dead_code))]
+pub(crate) fn file_load_or_create(
+    root: &std::path::Path,
+) -> Result<(Identity, Vec<String>), String> {
+    use std::io::{Read as _, Write as _};
+
+    use crate::identity::access::{DirectoryKind, ResolvedDirectory};
+    use crate::private::{PrivateFileError, Staging};
+
+    let root = match crate::identity::access::resolve_judged(root, DirectoryKind::StorageRoot) {
+        Ok(ResolvedDirectory::Directory(root)) => root,
+        Ok(ResolvedDirectory::Missing) => {
+            return Err(format!(
+                "{}: the key root does not exist or is not a directory; it is never created",
+                root.display()
+            ));
+        }
+        Ok(ResolvedDirectory::Refused(refusal)) => return Err(refusal.to_string()),
+        Err(source) => return Err(format!("{}: {source}", root.display())),
+    };
+    let path = root.join(FILE_NAME);
+    let detail = |error: PrivateFileError| match error {
+        PrivateFileError::Io(source) => format!("{}: {source}", path.display()),
+        PrivateFileError::Insecure(reason) => reason.finding_text(&path),
+    };
+    let read = |file: std::fs::File| -> Result<Identity, String> {
+        let mut bytes = Vec::new();
+        if let Err(source) = file
+            .take(crate::peer::storage::MAX_RECORD_VALUE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+        {
+            bytes.zeroize();
+            return Err(format!("{}: {source}", path.display()));
+        }
+        let decoded = decode_owned(&bytes)
+            .map_err(|reason| format!("{}: {reason}; the key is never replaced", path.display()));
+        bytes.zeroize();
+        decoded
+    };
+    let staging = Staging::sibling();
+    let opened = crate::private::open_private(&path).map_err(detail)?;
+    let (identity, failures) = if let Some(file) = opened {
+        (read(file)?, staging.sweep_temps(&root, ".identity.key."))
+    } else {
+        let mut temp = staging
+            .private_temp(&path, ".identity.key.")
+            .map_err(detail)?;
+        let identity = mint_identity().map_err(|error| format!("{}: {error}", path.display()))?;
+        let mut container = encode(&identity);
+        let written = temp
+            .write_all(&container)
+            .map_err(|source| format!("{}: {source}", path.display()))
+            .and_then(|()| {
+                temp.as_file()
+                    .sync_all()
+                    .map_err(|source| format!("{}: {source}", path.display()))
+            });
+        container.zeroize();
+        written?;
+        match temp.persist_noclobber(&path) {
+            Ok(_) => {
+                staging
+                    .sync_after_publish(&path)
+                    .map_err(|source| format!("{}: {source}", path.display()))?;
+                (identity, Vec::new())
+            }
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                staging
+                    .sync_after_publish(&path)
+                    .map_err(|source| format!("{}: {source}", path.display()))?;
+                let file = crate::private::open_private(&path)
+                    .map_err(detail)?
+                    .ok_or_else(|| format!("{}: {error}", path.display()))?;
+                (read(file)?, Vec::new())
+            }
+            Err(error) => {
+                return Err(format!("{}: {}", path.display(), error.error));
+            }
+        }
+    };
+    let failures = failures
+        .into_iter()
+        .map(|failure| failure.to_string())
+        .collect();
+    Ok((identity, failures))
 }

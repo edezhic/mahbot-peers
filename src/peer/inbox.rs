@@ -139,13 +139,15 @@ impl Inbox {
         swept: &mut Due,
     ) -> Result<Infallible, InboxError> {
         loop {
-            // A person's trust withdrawal is the way out of a full action journal, so the memory
+            // A person's trust withdrawal is the way out of a full action memory, so the memory
             // goes with the trust. The sweep is here because the inbox is the one reading service a
             // peer's runner runs.
             let now = self.actions.now();
             if swept.due(now) {
                 match self.actions.sweep(&peer) {
-                    Ok(()) | Err(ActionError::Busy { .. }) => {}
+                    // A damaged action memory blocks actions for this peer alone; the reading
+                    // service keeps running so messages and everything else still flow.
+                    Ok(()) | Err(ActionError::Malformed { .. }) => {}
                     Err(error) => return Err(InboxError::Actions(Box::new(error))),
                 }
             }

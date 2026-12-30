@@ -1,12 +1,12 @@
 //! An action: something one machine asks another to do, which must not happen twice.
 //!
 //! The caller names the identifier and must remember it before asking: the crate never mints one.
-//! The receiver keeps executed identifiers under `actions/` for `ACTION_MEMORY_RETENTION` in an
-//! append-only journal, remembering each before its run; a repeat is `AlreadyExecuted`, and a full
+//! The receiver keeps executed identifiers in its storage for `ACTION_MEMORY_RETENTION` as
+//! bucket records, remembering each before its run; a repeat is `AlreadyExecuted`, and a full
 //! memory refuses new identifiers rather than forgetting one. One peer's memory holds at most
-//! `MAX_EXECUTED` executed identifiers and `MAX_UNKNOWN` unknown marks in memory and on disk, and
-//! its file at most `MAX_ACTIONS_BYTES`; unknown marks drop the oldest at their cap and expired
-//! entries are trimmed whenever the memory is touched. The receiver admits at most
+//! `MAX_EXECUTED` executed identifiers and `MAX_UNKNOWN` unknown marks, split across
+//! `keys::BUCKETS` bucket records per family; unknown marks drop the oldest at their cap and
+//! expired entries are trimmed whenever the memory is touched. The receiver admits at most
 //! `MAX_ACTIONS_PER_WINDOW` actions per peer in each `ACTION_WINDOW`, in memory only. A received
 //! frame is charged to the peer's shared in-flight budget by its size before it is read, and the
 //! answer built for it by its actual size before it is sent: a request the budget cannot admit
@@ -15,13 +15,11 @@
 //! its declared size once its head is known and before its body is read; an answer it cannot
 //! carry is answered locally `SlowDown`. There is no queue and no retry: an action runs live.
 
-mod store;
+pub(crate) mod store;
 mod wire;
 
 use std::fmt;
 use std::future::Future;
-use std::io;
-use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
@@ -41,10 +39,11 @@ use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp};
 use crate::peer::refusal::Refusal;
 use crate::peer::rights::{Admission, Floor, Rights, RightsConfig, RightsError, Step, Supplies};
+use crate::peer::storage::{MAX_RECORD_VALUE_BYTES, Storage, StorageError};
+use crate::peer::store::Damage;
 use crate::peer::stream;
 use crate::peer::window::Windows;
-use crate::private::Staging;
-use crate::retry::{Retry, io_retry};
+use crate::retry::Retry;
 
 /// The most bytes one action's body may have; the message layer's cap is its own number.
 pub const MAX_ACTION_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -58,17 +57,12 @@ pub const ACTION_ID_BYTES: usize = 16;
 /// The bytes an action request opens with, so the inbox can tell it from a message.
 pub(crate) const ACTION_MAGIC: &[u8] = wire::ACTION_MAGIC;
 
-/// The most bytes one action's file may have on disk: the per-peer ceiling on the memory, which
-/// fits a full snapshot of [`MAX_EXECUTED`] executed identifiers and [`MAX_UNKNOWN`] marks plus
-/// room for the journal's appends, and keeps a hostile file out of memory.
-pub const MAX_ACTIONS_BYTES: u64 = 8 * 1024 * 1024;
-
-/// The most executed identifiers one peer's memory holds, in memory and on disk: an order of
+/// The most executed identifiers one peer's memory holds, in memory and in storage: an order of
 /// magnitude above the seven thousand an active agent's thousand calls a day make in a week, so a
 /// week of traffic never fills it.
 pub const MAX_EXECUTED: usize = 65_536;
 
-/// The most unknown marks one peer's memory holds, in memory and on disk; at the cap the oldest
+/// The most unknown marks one peer's memory holds, in memory and in storage; at the cap the oldest
 /// is dropped.
 pub const MAX_UNKNOWN: usize = 65_536;
 
@@ -263,10 +257,9 @@ pub enum ActionAnswer {
         /// [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT), at most `ACTION_WINDOW`.
         retry_after: Duration,
     },
-    /// The journal is full: a new identifier is refused rather than an old one forgotten. Entries
-    /// expire with the journal's retention, so a retry later may succeed.
+    /// The memory is full: a new identifier is refused rather than an old one forgotten. Entries
+    /// expire with the memory's retention, so a retry later may succeed.
     MemoryFull,
-    Busy,
     /// The frame's bytes are not one this build reads, so nothing ran and the identifier is not
     /// spent.
     Unreadable,
@@ -292,7 +285,6 @@ impl ActionAnswer {
             Self::NotReady | Self::MemoryFull => Some(Retry::Later),
             Self::Unknown | Self::Unreadable => Some(Retry::Never),
             Self::SlowDown { retry_after } => Some(Retry::After(*retry_after)),
-            Self::Busy => Some(Retry::Now),
         }
     }
 
@@ -302,7 +294,7 @@ impl ActionAnswer {
         match self {
             Self::Ran { .. } | Self::RanNotCarried | Self::AlreadyExecuted | Self::NotRun => None,
             Self::Refused { step, .. } => Some(step.person_can_help()),
-            Self::NotReady | Self::Busy | Self::MemoryFull => Some(true),
+            Self::NotReady | Self::MemoryFull => Some(true),
             Self::Unknown | Self::SlowDown { .. } | Self::Unreadable => Some(false),
         }
     }
@@ -330,7 +322,6 @@ impl fmt::Debug for ActionAnswer {
                 .field("retry_after", retry_after)
                 .finish(),
             Self::MemoryFull => f.write_str("MemoryFull"),
-            Self::Busy => f.write_str("Busy"),
             Self::Unreadable => f.write_str("Unreadable"),
         }
     }
@@ -383,7 +374,7 @@ pub struct ActionMark {
     pub at: Timestamp,
 }
 
-/// The action layer of one machine, built once per storage root over its `actions/` directory.
+/// The action layer of one machine, built once over its shared storage.
 pub struct Actions {
     pub(crate) rights: Rights,
     floor: Arc<dyn Floor>,
@@ -406,16 +397,14 @@ impl fmt::Debug for Actions {
 }
 
 impl Actions {
-    /// Open the action layer over `root`. The root must exist and is never created: a mistyped root
-    /// must fail loudly, not answer an empty memory. `actions/` is created on the first start, and
-    /// a peer whose journal is missing beside its lock marker is refused as [`ActionError::Missing`].
+    /// Open the action layer over `storage`; it keeps no path of its own and creates nothing.
     #[cfg_attr(not(feature = "internals"), allow(dead_code))]
     #[expect(
         clippy::too_many_arguments,
         reason = "one supply per product surface, named at the one call site that wires them"
     )]
     pub(crate) fn open(
-        root: &Path,
+        storage: Arc<dyn Storage>,
         records: RecordStore,
         floor: Arc<dyn Floor>,
         moment: Arc<dyn Moment>,
@@ -423,38 +412,10 @@ impl Actions {
         runtime: Arc<dyn Runtime>,
         budget: Arc<Budget>,
         config: RightsConfig,
-    ) -> Result<Self, ActionError> {
-        Self::open_staged(
-            root,
-            records,
-            floor,
-            moment,
-            executor,
-            runtime,
-            budget,
-            &Staging::sibling(),
-            config,
-        )
-    }
-    /// The same open, sweeping and publishing through `staging`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one supply per product surface, named at the one call site that wires them"
-    )]
-    pub(crate) fn open_staged(
-        root: &Path,
-        records: RecordStore,
-        floor: Arc<dyn Floor>,
-        moment: Arc<dyn Moment>,
-        executor: Option<Arc<dyn Executor>>,
-        runtime: Arc<dyn Runtime>,
-        budget: Arc<Budget>,
-        staging: &Staging,
-        config: RightsConfig,
-    ) -> Result<Self, ActionError> {
-        let store = store::ActionStore::open_staged(root, staging)?;
+    ) -> Self {
+        let store = store::ActionStore::open(storage);
         let supplies = Supplies::actions(executor.is_some());
-        Ok(Self {
+        Self {
             rights: Rights::new(records, supplies, config, Arc::clone(&moment)),
             floor,
             moment,
@@ -463,11 +424,18 @@ impl Actions {
             store,
             windows: Windows::new(),
             budget,
-        })
+        }
     }
 
-    pub(crate) fn take_sweep_failures(&self) -> Vec<crate::private::SweepFailure> {
-        self.store.take_sweep_failures()
+    /// One damage report per damaged action-memory record, for the state's trouble projections: a
+    /// peer-owned record on its peer's trouble, any other at the machine level.
+    pub(crate) fn damage(&self) -> Result<Vec<Damage>, ActionError> {
+        self.store.damage()
+    }
+
+    /// One damage report per damaged action-memory record belonging to `peer`.
+    pub(crate) fn damage_for(&self, peer: &Fingerprint) -> Result<Vec<Damage>, ActionError> {
+        self.store.damage_for(peer)
     }
 
     /// Ask `peer` to run one action: the record is read first, so a forgotten, untrusted or closed
@@ -558,7 +526,9 @@ impl Actions {
     }
 
     /// Drop the memory a trust withdrawal made moot; the machine runner calls it on its cadence,
-    /// and the inbox reader calls it on its own sweep.
+    /// and the inbox reader calls it on its own sweep. A failure that is not a peer's own damaged
+    /// record is returned in preference to one; the state's damage scan reports damaged records on
+    /// their peer.
     pub fn sweep(&self, peer: &Fingerprint) -> Result<(), ActionError> {
         let Some(since) = self.last_withdrawal(peer)? else {
             return Ok(());
@@ -576,29 +546,6 @@ impl Actions {
 
     pub(crate) fn now(&self) -> Timestamp {
         self.moment.now()
-    }
-
-    /// The directory under `root` holding the memories; [`crate::peer::paths::actions`] names it.
-    #[must_use]
-    pub(crate) fn dir_in(root: &Path) -> PathBuf {
-        store::dir_in(root)
-    }
-
-    /// How many action memory files under `root` carry records, for the missing-key probe.
-    pub(crate) fn state_in(root: &Path) -> io::Result<usize> {
-        store::state_in(root)
-    }
-
-    /// The path of `peer`'s memory under `root`; [`crate::peer::paths::action_memory`] names it.
-    #[must_use]
-    pub(crate) fn path_for(root: &Path, peer: &Fingerprint) -> PathBuf {
-        store::path_in(&Self::dir_in(root), peer)
-    }
-
-    /// The lock a writer of `peer`'s memory holds; [`crate::peer::paths::action_lock`] names it.
-    #[must_use]
-    pub(crate) fn lock_path_for(root: &Path, peer: &Fingerprint) -> PathBuf {
-        store::lock_in(&Self::dir_in(root), peer)
     }
 
     pub(crate) async fn receive(
@@ -709,8 +656,10 @@ impl Actions {
             Ok(Remembered::Full) => {
                 return reply(&*self.runtime, send, &ActionAnswer::MemoryFull).await;
             }
-            Err(ActionError::Busy { .. }) => {
-                return reply(&*self.runtime, send, &ActionAnswer::Busy).await;
+            // A damaged action-memory record blocks this action only: nothing runs, and the
+            // sender is told `Unknown` because the memory could not record the attempt.
+            Err(ActionError::Malformed { .. }) => {
+                return reply(&*self.runtime, send, &ActionAnswer::Unknown).await;
             }
             Err(error) => return Err(error),
         }
@@ -819,7 +768,7 @@ impl Actions {
         since: Option<Timestamp>,
     ) -> Result<(), ActionError> {
         match self.mark_unknown(&peer, id, at, since) {
-            Ok(()) | Err(ActionError::Busy { .. }) => Ok(()),
+            Ok(()) => Ok(()),
             Err(source) => Err(ActionError::Untraced {
                 peer,
                 source: Box::new(source),
@@ -837,10 +786,7 @@ impl Actions {
         send: SendStream,
     ) -> Result<(), ActionError> {
         let now = self.moment.now();
-        let released = match self.store.forget(&peer, id, now, since) {
-            Ok(()) | Err(ActionError::Busy { .. }) => Ok(()),
-            Err(error) => Err(error),
-        };
+        let released = self.store.forget(&peer, id, now, since);
         let _ = reply(&*self.runtime, send, &answer).await;
         released
     }
@@ -950,8 +896,7 @@ pub enum ActionMalformed {
     TooLarge {
         bytes: u64,
     },
-    /// More executed identifiers than one peer's memory may hold; refusing keeps it from
-    /// forgetting one.
+    /// More identifiers than one bucket family may hold; refusing keeps it from forgetting one.
     TooMany {
         entries: usize,
         limit: usize,
@@ -966,12 +911,11 @@ impl fmt::Display for ActionMalformed {
             Self::Empty => f.write_str("it is empty"),
             Self::TooLarge { bytes } => write!(
                 f,
-                "the file is {bytes} bytes, more than {MAX_ACTIONS_BYTES}"
+                "the record is {bytes} bytes, more than {MAX_RECORD_VALUE_BYTES}"
             ),
-            Self::TooMany { entries, limit } => write!(
-                f,
-                "it holds {entries} executed identifiers, more than {limit}"
-            ),
+            Self::TooMany { entries, limit } => {
+                write!(f, "it holds {entries} identifiers, more than {limit}")
+            }
             Self::Framing(reason) => reason.fmt(f),
         }
     }
@@ -980,28 +924,17 @@ impl fmt::Display for ActionMalformed {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ActionError {
-    RootMissing {
-        path: PathBuf,
+    /// One action-memory record could not be reached; the source's `retry` and `person_can_help`
+    /// answer apply.
+    Store {
+        key: String,
+        source: StorageError,
     },
-    Io {
-        path: PathBuf,
-        source: io::Error,
-    },
-    Insecure {
-        path: PathBuf,
-        reason: crate::identity::access::Insecurity,
-    },
-    /// The bytes of a file in `actions/` are not a memory; a person's to clear, and deleting one
-    /// forgets the identifiers it remembered, so a caller repeating one would run a second time.
+    /// The bytes of an action-memory record are not a memory; a person's to clear, and deleting
+    /// one forgets the identifiers it remembered, so a caller repeating one would run a second time.
     Malformed {
-        path: PathBuf,
+        key: String,
         reason: ActionMalformed,
-    },
-    /// The memory was created, its journal disappeared and its lock marker remains: damage, not a
-    /// fresh memory.
-    Missing {
-        journal: PathBuf,
-        lock: PathBuf,
     },
     Refused(Refusal),
     Body {
@@ -1015,10 +948,6 @@ pub enum ActionError {
     /// No connection to the pair was ready within the action's record read and dial; nothing was
     /// held.
     Unprepared {
-        peer: Fingerprint,
-    },
-    /// Another writer holds this peer's memory; nothing changed, so the call is worth repeating.
-    Busy {
         peer: Fingerprint,
     },
     /// The action may have run and the unknown trace could not be kept; an outcome, not a refusal.
@@ -1039,20 +968,52 @@ pub enum ActionError {
 }
 
 impl ActionError {
+    /// Whether this is damage to a peer-owned record: malformed bytes, or a peer record that
+    /// cannot be parsed. A store failure is never damage: a peer-owned store fault is reported on
+    /// the peer's trouble from the state's record scans and from startup and cadence rounds that
+    /// route and cache it, and one without a peer at the machine level.
+    pub(crate) fn is_peer_damage(&self) -> bool {
+        let record = |error: &RecordError| error.is_damage() && error.peer().is_some();
+        match self {
+            Self::Malformed { key, .. } => crate::peer::keys::peer_of(key).is_some(),
+            Self::Record(error) | Self::Rights(RightsError::Record(error)) => record(error),
+            _ => false,
+        }
+    }
+
+    /// The storage failure behind this failure, when a storage operation raised it.
+    pub(crate) fn storage_source(&self) -> Option<&StorageError> {
+        match self {
+            Self::Store { source, .. } => Some(source),
+            Self::Record(error) => error.storage_source(),
+            Self::Rights(error) => error.storage_source(),
+            _ => None,
+        }
+    }
+
+    /// The peer this failure belongs to, when its record key or listing prefix names one; such a
+    /// fault — damage or a store failure alike — is surfaced on that peer's own trouble rather
+    /// than at the machine level.
+    pub(crate) fn owner(&self) -> Option<Fingerprint> {
+        match self {
+            Self::Malformed { key, .. } => crate::peer::keys::peer_of(key),
+            Self::Store { key, .. } => crate::peer::keys::scope_peer(key),
+            Self::Record(error) | Self::Rights(RightsError::Record(error)) => error.peer(),
+            _ => None,
+        }
+    }
+
     /// Whether trying the same operation again later, with nobody changing anything, may succeed,
     /// and the shortest relative wait the library knows.
     #[must_use]
     pub fn retry(&self) -> Retry {
         match self {
-            Self::Io { source, .. } => io_retry(source),
-            Self::Insecure { reason, .. } => reason.retry(),
+            Self::Store { source, .. } => source.retry(),
             Self::Refused(refusal) => refusal.retry(),
-            Self::NotSent { .. } | Self::Unprepared { .. } | Self::Busy { .. } => Retry::Now,
+            Self::NotSent { .. } | Self::Unprepared { .. } => Retry::Now,
             Self::Record(error) => error.retry(),
             Self::Rights(error) => error.retry(),
-            Self::RootMissing { .. }
-            | Self::Malformed { .. }
-            | Self::Missing { .. }
+            Self::Malformed { .. }
             | Self::Body { .. }
             | Self::Untraced { .. }
             | Self::Execution { .. }
@@ -1060,20 +1021,16 @@ impl ActionError {
         }
     }
 
-    /// Whether this is a fault of the moment another attempt may pass. [`Self::Busy`] is a file
-    /// another writer holds, a retryable refusal may pass, and [`Self::Untraced`] above all is a
-    /// decision, not a deferral.
+    /// Whether this is a fault of the moment another attempt may pass: a store failure or a
+    /// retryable refusal may pass; [`Self::Untraced`] above all is a decision, not a deferral.
     #[must_use]
     pub(crate) fn deferrable(&self) -> bool {
         match self {
-            Self::Io { .. } | Self::Busy { .. } => true,
+            Self::Store { .. } => true,
             Self::Refused(refusal) => refusal.retry().possible(),
             Self::Record(error) => error.deferrable(),
             Self::Rights(error) => error.deferrable(),
-            Self::Insecure { reason, .. } => !reason.person_can_help(),
             Self::Malformed { .. }
-            | Self::Missing { .. }
-            | Self::RootMissing { .. }
             | Self::Body { .. }
             | Self::NotSent { .. }
             | Self::Unprepared { .. }
@@ -1087,30 +1044,12 @@ impl ActionError {
 impl fmt::Display for ActionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::RootMissing { path } => write!(
+            Self::Store { key, source } => write!(f, "the action memory record {key}: {source}"),
+            Self::Malformed { key, reason } => write!(
                 f,
-                "{}: the storage root does not exist or is not a directory; it is never created",
-                path.display()
-            ),
-            Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
-            Self::Insecure { path, reason } => reason.write_finding(f, path),
-            Self::Malformed { path, reason } => write!(
-                f,
-                "{} is not an action memory: {reason}; deleting the whole store (the journal and \
-                 its lock) forgets the operation identifiers it remembers, so a caller repeating \
-                 one of them would run a second time",
-                path.display()
-            ),
-            Self::Missing { journal, lock } => write!(
-                f,
-                "the action memory at {} was created and its journal disappeared while its lock \
-                 {} remains; delete the whole store (both {} and {}) to start empty, which forgets \
-                 the operation identifiers it remembered so a caller repeating one of them would \
-                 run a second time, or restore the journal",
-                journal.display(),
-                lock.display(),
-                journal.display(),
-                lock.display()
+                "the action memory record {key} is not an action memory: {reason}; deleting it \
+                 clears the damage, which forgets the operation identifiers it remembers, so a \
+                 caller repeating one of them would run a second time"
             ),
             Self::Refused(refusal) => refusal.fmt(f),
             Self::Body { bytes, limit } => {
@@ -1125,10 +1064,6 @@ impl fmt::Display for ActionError {
             Self::Unprepared { peer } => write!(
                 f,
                 "the pair with {peer} had no connection ready to carry the action within the budget; the action was not sent"
-            ),
-            Self::Busy { peer } => write!(
-                f,
-                "another writer holds the action memory for {peer} this instant; try again"
             ),
             Self::Untraced { peer, source } => write!(
                 f,
@@ -1151,19 +1086,15 @@ impl fmt::Display for ActionError {
 impl std::error::Error for ActionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io { source, .. } => Some(source),
+            Self::Store { source, .. } => Some(source),
             Self::Record(error) => Some(error),
             Self::Rights(error) => Some(error),
             Self::Untraced { source, .. } => Some(source.as_ref()),
-            Self::RootMissing { .. }
-            | Self::Insecure { .. }
-            | Self::Malformed { .. }
-            | Self::Missing { .. }
+            Self::Malformed { .. }
             | Self::Refused(_)
             | Self::Body { .. }
             | Self::NotSent { .. }
             | Self::Unprepared { .. }
-            | Self::Busy { .. }
             | Self::Execution { .. }
             | Self::Frame { .. } => None,
         }
@@ -1171,14 +1102,8 @@ impl std::error::Error for ActionError {
 }
 
 impl From<RecordError> for ActionError {
-    /// A record's refusal keeps its own words: shared classes are mapped, the rest carried typed.
     fn from(error: RecordError) -> Self {
-        match error {
-            RecordError::RootMissing { path } => Self::RootMissing { path },
-            RecordError::Io { path, source } => Self::Io { path, source },
-            RecordError::Insecure { path, reason } => Self::Insecure { path, reason },
-            other => Self::Record(other),
-        }
+        Self::Record(error)
     }
 }
 
@@ -1189,24 +1114,21 @@ impl From<RightsError> for ActionError {
 }
 
 impl ActionError {
-    /// Whether a person's act can change this: a permission, read-only, full-disk or wrong-kind
-    /// I/O fault is a person's to repair, while a busy or temporary one is not.
+    /// Whether a person's act can change this: a malformed memory record is a person's to clear,
+    /// while a store failure or a moment's refusal is not.
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
             Self::Refused(refusal) => refusal.person_can_help(),
             Self::Record(error) => error.person_can_help(),
             Self::Rights(error) => error.person_can_help(),
-            Self::Insecure { reason, .. } => reason.person_can_help(),
+            Self::Store { source, .. } => source.person_can_help(),
             Self::Malformed { reason, .. } => reason.person_can_help(),
-            Self::Missing { .. } | Self::Busy { .. } => true,
-            Self::Io { .. } => matches!(self.retry(), Retry::Never),
             Self::Frame { .. }
             | Self::NotSent { .. }
             | Self::Unprepared { .. }
             | Self::Untraced { .. }
             | Self::Execution { .. }
-            | Self::RootMissing { .. }
             | Self::Body { .. } => false,
         }
     }

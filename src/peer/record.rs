@@ -1,48 +1,37 @@
-//! The durable peer record: one file per peer under the storage root.
+//! The durable peer record: one storage value per peer under the key `keys::peer` names.
 //! `mahbot-peer-record`, the version placeholder byte, then `[tag][len u16 big-endian][body]`.
-//! Tags: `0x01` name (32-byte digest, the file's 64-hex name), `0x02` pairing moment, `0x03`
+//! Tags: `0x01` name (32-byte digest, the record key's peer token), `0x02` pairing moment, `0x03`
 //! failures, `0x04` attempt (8 expiry, 4 lifetime), `0x05` withdrawal, `0x06` binding, `0x07`
 //! claim, `0x08` retired, `0x09` right, `0x0a` last withdrawal, `0x0b` addresses,
 //! `0x0c` moments, `0x0d` disproved, `0x0e` composite public key (whose own first byte is
 //! `PUBLIC_KEY_TAG` `0x01`), `0x0f` rendezvous ratchet (200 bytes: chain state, step, four previous
-//! handles, previous blob key). A publish flushes the file before the rename, then `peers/` after it
-//! and, when the temporary was staged in the configured temporary directory, that directory too; a
-//! removal flushes `peers/` too.
+//! handles, previous blob key). Reads, writes and deletions go through the machine's `Storage`,
+//! which owns their durability.
 
 // The rig reads and writes records directly; a default build reaches them through the layers.
 #![cfg_attr(not(feature = "internals"), allow(dead_code))]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs;
-use std::io;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockWriteGuard};
 use std::time::Duration;
 
 use zeroize::Zeroizing;
 
 use crate::address;
-use crate::durable;
-use crate::identity::access::Insecurity;
 use crate::identity::{FINGERPRINT_LEN, Fingerprint, PeerId, PublicKey};
 use crate::peer::access::{
     Binding, Claim, Fact, FactError, Label, Pair, Right, RightName, Standing,
 };
+use crate::peer::keys;
 use crate::peer::rendezvous::{PairRendezvous, Ratchet, SECRET_LEN};
-use crate::peer::store::{self, Fault, LOCK_ATTEMPTS, Lock, Locking, ONE_ATTEMPT};
+use crate::peer::storage::{Storage, StorageError, StorageGuard};
+use crate::peer::store::Locking;
 use crate::peer::tlv;
-use crate::private::{self, Staging};
-use crate::retry::{Retry, io_retry};
+use crate::retry::Retry;
 use crate::tls::PeerPolicy;
-
-const PEERS_DIR: &str = "peers";
-
-/// A file in `peers/` without it is ignored as a record; a leftover `.peer.` temporary in `peers/`
-/// or the configured temporary directory is swept when the store opens.
-const RECORD_EXTENSION: &str = "record";
 
 const MAGIC: &[u8] = b"mahbot-peer-record";
 
@@ -63,7 +52,7 @@ pub const MAX_HELD_PEERS: usize = 16;
 /// ceremonies, small enough that a stranger cannot grow memory without bound.
 const MAX_PENDING_PEERS: usize = 64;
 
-/// Both directions are held: a fact the file does not carry yet must still decide what this
+/// Both directions are held: a fact the record does not carry yet must still decide what this
 /// machine dials, and a newer held fact must win when the write lands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AddressFact {
@@ -75,7 +64,7 @@ struct AddressFact {
 
 /// The record ceiling: 10 MiB, room for a machine bound to very many labels: a pair holds at most
 /// 64 rights of names up to 64 bytes, about 13 KiB of right rows. A write that would cross it is
-/// refused as too large. A hostile file is not read into memory.
+/// refused as too large. A hostile record value is not read into memory.
 pub const MAX_RECORD_BYTES: u64 = 10 * 1024 * 1024;
 
 mod tag {
@@ -330,7 +319,7 @@ impl PeerRecord {
         self.name
     }
 
-    /// A record an address fact created for a stranger has none; a key on file is checked
+    /// A record an address fact created for a stranger has none; a stored key is checked
     /// against the name on every read.
     #[must_use]
     pub fn public_key(&self) -> Option<&PublicKey> {
@@ -388,7 +377,7 @@ impl PeerRecord {
     }
 
     /// Only `apply` calls this, so a disproof is never applied without its moment being weighed
-    /// against the proof on file.
+    /// against the stored proof.
     fn disprove(&mut self, address: SocketAddr) -> bool {
         let known = self.addresses.len();
         let disproved = self.disproved.clone();
@@ -401,8 +390,8 @@ impl PeerRecord {
         self.addresses.len() != known || self.disproved != disproved
     }
 
-    /// Only `apply` calls this, and it has already refused a fact strictly older than a proof on
-    /// file.
+    /// Only `apply` calls this, and it has already refused a fact strictly older than a stored
+    /// proof.
     fn prove(&mut self, address: SocketAddr, at: Timestamp) -> bool {
         let addresses = address::distinct(
             std::iter::once(address).chain(self.addresses.iter().copied()),
@@ -504,7 +493,7 @@ impl PeerRecord {
         let bytes = self.claim.as_deref()?;
         let fact = Fact::decode(bytes).expect(
             "a claim is decoded before it is stored: the record's read refuses bytes that are not \
-             a fact, naming the path, and record_claim refuses them naming the peer",
+             a fact, naming the record key, and record_claim refuses them naming the peer",
         );
         Some(fact.claim(self.name))
     }
@@ -604,7 +593,7 @@ impl PeerRecord {
     }
 
     /// This build writes a withdrawal with a last moment at least as late and removes every right
-    /// in the same publish.
+    /// in the same write.
     fn withdrawal_disagrees(&self) -> bool {
         self.withdrawn_at.is_some_and(|withdrawn| {
             self.last_withdrawn_at.is_none_or(|last| last < withdrawn) || !self.rights.is_empty()
@@ -623,24 +612,27 @@ impl PeerRecord {
     }
 }
 
-/// Cheap to clone: every clone shares one map and one directory. The map is a cache of the
-/// files; a caller that must see another process's write calls `reread`.
+/// Cheap to clone: every clone shares one map and one storage. The map is a cache of the
+/// records; a caller that must see another writer's change calls `reread`.
 #[derive(Clone)]
 pub struct RecordStore {
     inner: Arc<Inner>,
 }
 
 struct Inner {
-    dir: PathBuf,
+    storage: Arc<dyn Storage>,
     limits: Limits,
-    /// The write guard is also the writer lock: a mutation holds it across the change and the
-    /// publish, after the re-read.
+    /// The write guard caches the records; a mutation takes `writer` around the re-read, change
+    /// and write, and the map guard inside that.
     records: RwLock<BTreeMap<PeerId, PeerRecord>>,
+    /// Serializes this store's mutations in process, replacing the old directory lock: a
+    /// mutation holds it from the re-read to the write and the cache update.
+    writer: Mutex<()>,
     /// One fact per address, the newest this machine knows; `hold` keeps them and `reread` folds
     /// them in.
     unpublished: Mutex<BTreeMap<PeerId, Vec<AddressFact>>>,
-    /// Failures and attempts for a key this machine holds no record file with: a stranger's
-    /// rejection counts against it without writing a file, and the map is bounded.
+    /// Failures and attempts for a key this machine holds no record with: a stranger's rejection
+    /// counts against it without writing a record, and the map is bounded.
     pending: Mutex<BTreeMap<PeerId, Pending>>,
     next_pending: AtomicU64,
     /// The ceremony in this process that owns each peer's attempt; a claim from an older ceremony
@@ -649,10 +641,6 @@ struct Inner {
     next_attempt: AtomicU64,
     /// One change signal per peer, shared by every layer's `Rights` over this store.
     changes: Arc<crate::peer::held::Changes>,
-    /// Leftover temporaries the open could not remove; the machine reports them as startup trouble.
-    sweep_failures: Mutex<Vec<private::SweepFailure>>,
-    /// Where this store stages its temporaries.
-    staging: Staging,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -677,7 +665,6 @@ fn bound_pending(pending: &mut BTreeMap<PeerId, Pending>, peer: &PeerId) {
 impl fmt::Debug for RecordStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RecordStore")
-            .field("dir", &self.inner.dir)
             .field("limits", &self.inner.limits)
             .field("records", &self.records())
             .finish()
@@ -685,41 +672,22 @@ impl fmt::Debug for RecordStore {
 }
 
 impl RecordStore {
-    /// The root must exist and is never created: a mistyped or deleted root fails loudly rather
-    /// than opening as a machine which knows nobody. A damaged record file is isolated: the store
-    /// opens over every record it can read and reports the rest where they are read.
-    pub fn open(root: &Path, limits: Limits) -> Result<Self, RecordError> {
-        Self::open_staged(root, limits, &Staging::sibling())
-    }
-
-    /// The same open, sweeping and publishing through `staging`.
-    pub(crate) fn open_staged(
-        root: &Path,
-        limits: Limits,
-        staging: &Staging,
-    ) -> Result<Self, RecordError> {
-        if !root.is_dir() {
-            return Err(RecordError::RootMissing {
-                path: root.to_owned(),
-            });
-        }
-        let dir = Self::dir_in(root);
-        private::create_private_dir(&dir).map_err(|error| file_fault(&dir, error))?;
-        let sweep_failures = sweep_temps(&dir, staging);
-        let records = load(&dir)?;
+    /// Opens a store over `storage`. A damaged record is isolated: the store opens over every
+    /// record it can read and reports the rest where they are read.
+    pub fn open(storage: Arc<dyn Storage>, limits: Limits) -> Result<Self, RecordError> {
+        let records = load(storage.as_ref())?;
         Ok(Self {
             inner: Arc::new(Inner {
-                dir,
+                storage,
                 limits,
                 records: RwLock::new(records),
+                writer: Mutex::new(()),
                 unpublished: Mutex::new(BTreeMap::new()),
                 pending: Mutex::new(BTreeMap::new()),
                 next_pending: AtomicU64::new(1),
                 attempt_owners: Mutex::new(BTreeMap::new()),
                 next_attempt: AtomicU64::new(1),
                 changes: Arc::new(crate::peer::held::Changes::default()),
-                sweep_failures: Mutex::new(sweep_failures),
-                staging: staging.clone(),
             }),
         })
     }
@@ -728,20 +696,10 @@ impl RecordStore {
         Arc::clone(&self.inner.changes)
     }
 
-    pub(crate) fn take_sweep_failures(&self) -> Vec<private::SweepFailure> {
-        std::mem::take(
-            &mut *self
-                .inner
-                .sweep_failures
-                .lock()
-                .expect("the sweep failures are not poisoned"),
-        )
-    }
-
-    /// Only an expired attempt goes, and each file is re-read so an attempt another process
-    /// started is kept. A record left holding nothing is removed, so `peers/` cannot grow one
-    /// file per invented identity; a held address fact keeps it, since a failed write delays the
-    /// file, never the fact.
+    /// Only an expired attempt goes, and each record is re-read so an attempt another writer
+    /// started is kept. A record left holding nothing is removed, so the store cannot grow one
+    /// record per invented identity; a held address fact keeps it, since a failed write delays
+    /// the record, never the fact.
     pub fn prune_expired(&self, now: Timestamp) -> Result<(), RecordError> {
         self.pending().retain(|_, entry| {
             if entry.attempt.is_some_and(|attempt| attempt.expired(now)) {
@@ -787,13 +745,9 @@ impl RecordStore {
     }
 
     /// A caller that reads each record on its own cannot be blinded by the first record it cannot
-    /// parse, and a badly named record file is reported beside the peers rather than hiding them.
-    pub(crate) fn listing(&self) -> Result<Listing, RecordError> {
-        list(&self.inner.dir)
-    }
-
+    /// parse; a record key that is not a peer id is reported with the unknown keys instead.
     pub(crate) fn listed(&self) -> Result<Vec<PeerId>, RecordError> {
-        self.listing().map(|listing| listing.peers)
+        list(self.inner.storage.as_ref())
     }
 
     #[must_use]
@@ -825,7 +779,7 @@ impl RecordStore {
 
     /// Clear an unrecorded key's pending state. The caller holds the record lock across the check
     /// and the removal, so a concurrent failure or pairing for that key cannot land in between;
-    /// the pending map itself is never held across disk I/O. Returns false when the key has
+    /// the pending map itself is never held across storage I/O. Returns false when the key has
     /// nothing pending.
     pub(crate) fn clear_pending(&self, peer: &PeerId) -> bool {
         let attempt = {
@@ -842,8 +796,8 @@ impl RecordStore {
         true
     }
 
-    /// The state of a key with no record file: `Closed` once its in-memory failure count reached
-    /// the limit, `NotPaired` otherwise.
+    /// The state of a key with no record: `Closed` once its in-memory failure count reached the
+    /// limit, `NotPaired` otherwise.
     pub(crate) fn absent(&self, peer: &PeerId) -> Untrusted {
         if self.is_closed(peer) {
             Untrusted::Closed(*peer)
@@ -854,7 +808,7 @@ impl RecordStore {
 
     /// The verdict for a record already read: `None` when it vouches for the pair; a missing
     /// record is `NotPaired` unless the in-memory failure count closed that key, in which case it
-    /// is `Closed` as it would be with a file.
+    /// is `Closed` as it would be with a record.
     pub(crate) fn verdict(&self, peer: &PeerId, record: Option<PeerRecord>) -> Option<Untrusted> {
         match record {
             Some(record) => record.untrusted(&self.inner.limits),
@@ -862,8 +816,8 @@ impl RecordStore {
         }
     }
 
-    /// Read from the record on disk: a withdrawal written through any handle refuses the next
-    /// handshake. A record that cannot be read is not trusted.
+    /// Read from the storage: a withdrawal written through any handle refuses the next handshake.
+    /// A record that cannot be read is not trusted.
     pub(crate) fn trusted(&self, peer: &PeerId) -> bool {
         self.reread(peer)
             .ok()
@@ -871,13 +825,13 @@ impl RecordStore {
             .is_some_and(|record| record.trusted(&self.inner.limits))
     }
 
-    /// A second store over one root calls this to see what the other wrote; nothing in this crate
-    /// calls it behind a caller's back.
+    /// A second store over one storage calls this to see what the other wrote; nothing in this
+    /// crate calls it behind a caller's back.
     pub fn reload(&self) -> Result<(), RecordError> {
-        let records = load(&self.inner.dir)?;
+        let records = load(self.inner.storage.as_ref())?;
         let mut map = self.write_map();
-        // A record the reload did not find is gone, and a held fact about it has no file left to be
-        // published into.
+        // A record the reload did not find is gone, and a held fact about it has no record left to
+        // be written into.
         self.unpublished_map()
             .retain(|peer, _| records.contains_key(peer));
         *map = records;
@@ -896,7 +850,7 @@ impl RecordStore {
         self.record_pairing_with(key, at, secret, |_, _| Ok(()))
     }
 
-    /// As `record_pairing`, with `extra` applied to the same record in the same publish: a refusal
+    /// As `record_pairing`, with `extra` applied to the same record in the same write: a refusal
     /// from `extra` leaves nothing written, so a pairing and a binding commit together or not at
     /// all.
     pub(crate) fn record_pairing_with<E>(
@@ -1052,8 +1006,8 @@ impl RecordStore {
         )
     }
 
-    /// Tried once and never waited on, because a dial must not stall behind another process's
-    /// publish. Nothing else about the pair changes: an address only saves a beacon trip.
+    /// Tried once and never waited on, because a dial must not stall behind another write to this
+    /// store. Nothing else about the pair changes: an address only saves a beacon trip.
     pub fn forget_address(
         &self,
         peer: &PeerId,
@@ -1070,8 +1024,9 @@ impl RecordStore {
         )
     }
 
-    /// A rejection counts against the key in memory even when this machine holds no record file
-    /// with it: a stranger's refusal writes no file, and a completed ceremony is what creates one.
+    /// A rejection counts against the key in memory even when this machine holds no record
+    /// with it: a stranger's refusal writes no record, and a completed ceremony is what creates
+    /// one.
     pub fn record_failure(&self, peer: &PeerId) -> Result<(), RecordError> {
         let mut locked = self.locked(peer, Locking::Bounded)?;
         let mut cleared = None;
@@ -1098,8 +1053,8 @@ impl RecordStore {
         Ok(())
     }
 
-    /// The refusal is still answered because the file does not have the fact yet. A disproof about
-    /// a peer with no record writes nothing when the store holds nothing for that peer.
+    /// The refusal is still answered because the record does not have the fact yet. A disproof
+    /// about a peer with no record writes nothing when the store holds nothing for that peer.
     fn write_fact(&self, peer: &PeerId, fact: AddressFact) -> Result<(), RecordError> {
         let written = self.locked(peer, Locking::Try).and_then(|mut locked| {
             locked.commit(Absent::Create, Some(fact), |_, _| Ok(Change::Nothing))
@@ -1131,7 +1086,7 @@ impl RecordStore {
 
     /// A fact is kept unless `MAX_HELD_PEERS` other peers are held; of two facts about one address
     /// the strictly newer moment wins, and of one moment the one that arrives later. The
-    /// record map's guard is taken first, so a publishing write cannot snapshot a fact a newer
+    /// record map's guard is taken first, so a writing update cannot snapshot a fact a newer
     /// one has replaced.
     fn hold(&self, peer: &PeerId, fact: AddressFact) {
         let _records = self.records();
@@ -1164,38 +1119,33 @@ impl RecordStore {
         self.unpublished_map().remove(peer);
     }
 
-    /// A record that vanished from a `peers/` directory still there is absent; a directory not
-    /// there at this instant is `Gone`, a fault of the moment, never a statement that the peer
-    /// is unpaired. A held fact is part of the answer: a failed write delays the file, never
-    /// the fact.
+    /// A record that vanished from the storage is absent; a store failure is a fault of the
+    /// moment, never a statement that the peer is unpaired. A held fact is part of the answer: a
+    /// failed write delays the record, never the fact.
     pub fn reread(&self, peer: &PeerId) -> Result<Option<PeerRecord>, RecordError> {
         let mut map = self.write_map();
         let unpublished = self.unpublished(peer);
-        if !self.inner.dir.is_dir() {
-            return Err(RecordError::Gone {
-                path: self.inner.dir.clone(),
-            });
-        }
-        let Some(mut record) = read_file(
-            &store::path_in(&self.inner.dir, peer, RECORD_EXTENSION),
-            peer,
-        )?
-        else {
-            if !self.inner.dir.is_dir() {
-                return Err(RecordError::Gone {
-                    path: self.inner.dir.clone(),
-                });
+        let key = keys::peer(peer);
+        let mut record = match read_record(self.inner.storage.as_ref(), &key, peer) {
+            Ok(Some(record)) => record,
+            Ok(None) => {
+                map.remove(peer);
+                self.discard(peer);
+                return Ok(None);
             }
-            map.remove(peer);
-            self.discard(peer);
-            return Ok(None);
+            Err(error) => {
+                if error.is_damage() {
+                    map.remove(peer);
+                }
+                return Err(error);
+            }
         };
         record.absorb(None, &unpublished);
         map.insert(*peer, record.clone());
         Ok(Some(record))
     }
 
-    /// The bytes are decoded and re-encoded, so a claim on file is always the fact this build
+    /// The bytes are decoded and re-encoded, so a stored claim is always the fact this build
     /// writes. A fact older than the one kept is ignored, and an empty body is kept with
     /// nothing written.
     pub fn record_claim(&self, peer: &PeerId, fact: &[u8]) -> Result<(), RecordError> {
@@ -1231,7 +1181,7 @@ impl RecordStore {
     }
 
     /// Refused while the pair is closed and while an unexpired attempt is recorded; an expired
-    /// one is replaced. An unrecorded key's attempt is kept in memory and writes no file.
+    /// one is replaced. An unrecorded key's attempt is kept in memory and writes no record.
     pub fn begin_attempt(
         &self,
         peer: &PeerId,
@@ -1328,7 +1278,7 @@ impl RecordStore {
             return Ok(());
         }
         let mut locked = self.locked(peer, Locking::Bounded)?;
-        // A later ceremony may have claimed the peer while this one waited for the file lock.
+        // A later ceremony may have claimed the peer while this one waited for the writer.
         if self.owners().get(peer) != Some(&claim) {
             return Ok(());
         }
@@ -1356,27 +1306,6 @@ impl RecordStore {
         Ok(())
     }
 
-    #[must_use]
-    pub(crate) fn dir_in(root: &Path) -> PathBuf {
-        root.join(PEERS_DIR)
-    }
-
-    /// How many peer record files under `root` carry bytes, for the missing-key probe.
-    pub(crate) fn state_in(root: &Path) -> io::Result<usize> {
-        store::state_in(&Self::dir_in(root), RECORD_EXTENSION, 0, |_| false)
-    }
-
-    #[must_use]
-    pub(crate) fn path_for(root: &Path, peer: &PeerId) -> PathBuf {
-        store::path_in(&Self::dir_in(root), peer, RECORD_EXTENSION)
-    }
-
-    /// One file for the directory, not one per peer; `paths::record_lock` is the public spelling.
-    #[must_use]
-    pub(crate) fn lock_path(root: &Path) -> PathBuf {
-        store::shared_lock_in(&Self::dir_in(root))
-    }
-
     fn records(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<PeerId, PeerRecord>> {
         self.inner
             .records
@@ -1398,8 +1327,8 @@ impl RecordStore {
             .expect("the pending state is not poisoned")
     }
 
-    /// Re-reading the file is what keeps a writer from overwriting a pairing another process
-    /// completed: `change` only ever sees the record the file holds now.
+    /// Re-reading the record from storage is what keeps a writer from overwriting a pairing
+    /// another process completed: `change` only ever sees the record the store holds now.
     fn update_existing<F>(
         &self,
         peer: &PeerId,
@@ -1412,37 +1341,51 @@ impl RecordStore {
         self.locked(peer, locking)?.change(Absent::Skip, change)
     }
 
-    /// The directory's lock file is taken first and the in-process write guard second, so a
-    /// reader of any peer's record never waits for a caller's entry. Nothing that holds the
-    /// write guard ever tries the lock.
+    /// The in-process writer is taken first and the in-process map guard second, so a reader of
+    /// any peer's record never waits for a caller's entry. Nothing that holds the map guard ever
+    /// tries the writer.
     pub(crate) fn locked(
         &self,
         peer: &PeerId,
         locking: Locking,
     ) -> Result<Locked<'_>, RecordError> {
-        let lock_path = store::shared_lock_in(&self.inner.dir);
-        let lock = match locking {
-            Locking::Bounded => Lock::take(&lock_path, LOCK_ATTEMPTS).map_err(faulted)?,
-            Locking::Try => Lock::take(&lock_path, ONE_ATTEMPT).map_err(faulted)?,
+        let guard = match locking {
+            Locking::Bounded => self
+                .inner
+                .writer
+                .lock()
+                .expect("the record writer is not poisoned"),
+            Locking::Try => self
+                .inner
+                .writer
+                .try_lock()
+                .map_err(|_| RecordError::Busy { peer: *peer })?,
         };
-        let Some(lock) = lock else {
-            return Err(RecordError::Busy { peer: *peer });
-        };
+        let section = self
+            .inner
+            .storage
+            .exclusive()
+            .map_err(|source| RecordError::Store {
+                key: keys::peer(peer),
+                source,
+            })?;
         Ok(Locked {
             store: self,
             peer: *peer,
-            _lock: lock,
+            _lock: guard,
+            _section: section,
         })
     }
 }
 
 /// A person's act is written in three steps: the lock, the entry, the record. Taking the lock
-/// first is what makes the entry safe to write. Only the file lock is held here; the write
+/// first is what makes the entry safe to write. Only the in-process writer is held here; the map
 /// guard is taken inside `commit`.
 pub(crate) struct Locked<'a> {
     store: &'a RecordStore,
     peer: PeerId,
-    _lock: store::Lock,
+    _lock: MutexGuard<'a, ()>,
+    _section: StorageGuard,
 }
 
 impl Locked<'_> {
@@ -1465,20 +1408,20 @@ impl Locked<'_> {
         F: FnOnce(&mut PeerRecord, &Limits) -> Result<Change, E>,
     {
         let peer = self.peer;
-        let dir = &self.store.inner.dir;
-        let found =
-            read_file(&store::path_in(dir, &peer, RECORD_EXTENSION), &peer).map_err(E::from)?;
-        // The write guard is taken before the held facts are read, so a fact learned in flight
+        let key = keys::peer(&peer);
+        let storage = self.store.inner.storage.as_ref();
+        let found = read_record(storage, &key, &peer).map_err(E::from)?;
+        // The map guard is taken before the held facts are read, so a fact learned in flight
         // either enters the set before this snapshot or waits until this record is
-        // published.
+        // written.
         let mut map = self.store.write_map();
-        let (mut record, from_file) = if let Some(record) = found {
+        let (mut record, from_storage) = if let Some(record) = found {
             map.insert(peer, record.clone());
             (record, true)
         } else {
             map.remove(&peer);
-            // A missing file discards its held facts unless this write creates it: `Create` keeps
-            // them to be published with the new record.
+            // A missing record discards its held facts unless this write creates it: `Create`
+            // keeps them to be written with the new record.
             if absent != Absent::Create {
                 self.store.discard(&peer);
             }
@@ -1494,14 +1437,14 @@ impl Locked<'_> {
         }
         let unpublished = self.store.unpublished(&peer);
         let outcome = change(&mut record, &self.store.inner.limits)?;
-        // A write that would publish a right beside the flag lost the race with a withdrawal
-        // another process published, and is refused rather than written. Addresses are
+        // A write that would write a right beside the flag lost the race with a withdrawal
+        // another writer stored, and is refused rather than written. Addresses are
         // all the absorb below changes, so this asks the record that would be written.
         if record.withdrawal_disagrees() {
             return Err(E::from(RecordError::TrustWithdrawn { peer }));
         }
         // Held facts and the stated fact are folded in before emptiness decides removal, so a
-        // failed write delays the file, never the fact: a held address fact keeps an otherwise
+        // failed write delays the record, never the fact: a held address fact keeps an otherwise
         // empty unpaired record alive through `clear`, `prune_expired` and `end_attempt`, and the
         // record is removed only when it is still empty after absorbing them.
         let carried = record.absorb(fact, &unpublished);
@@ -1510,12 +1453,12 @@ impl Locked<'_> {
         }
         // A held fact is carried by any write, even one that changes nothing else.
         if matches!(outcome, Change::Write) || carried || !unpublished.is_empty() {
-            publish(dir, &record, &self.store.inner.staging).map_err(E::from)?;
+            write_record(storage, &key, &record).map_err(E::from)?;
             map.insert(peer, record.clone());
             self.store.settle(&peer, &unpublished);
             return Ok(Some(record));
         }
-        if from_file {
+        if from_storage {
             return Ok(Some(record));
         }
         Ok(None)
@@ -1525,18 +1468,8 @@ impl Locked<'_> {
         &self,
         map: &mut BTreeMap<PeerId, PeerRecord>,
     ) -> Result<Option<PeerRecord>, RecordError> {
-        let path = store::path_in(&self.store.inner.dir, &self.peer, RECORD_EXTENSION);
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => return Err(RecordError::Io { path, source }),
-        }
-        // A file another process already removed is flushed too, so the absence is durable before
-        // this call reports the record gone.
-        durable::sync_parent(&path).map_err(|source| RecordError::Io {
-            path: path.clone(),
-            source,
-        })?;
+        let key = keys::peer(&self.peer);
+        delete_record(self.store.inner.storage.as_ref(), &key)?;
         map.remove(&self.peer);
         self.store.discard(&self.peer);
         Ok(None)
@@ -1551,15 +1484,13 @@ impl Locked<'_> {
     }
 
     /// The record as it stands under this lock; a caller that changes it compares against this
-    /// snapshot, so a write another process made before the lock was taken is not missed.
+    /// snapshot, so a write another writer made before the lock was taken is not missed.
     pub(crate) fn current(&self) -> Result<Option<PeerRecord>, RecordError> {
-        read_file(
-            &store::path_in(&self.store.inner.dir, &self.peer, RECORD_EXTENSION),
-            &self.peer,
-        )
+        let key = keys::peer(&self.peer);
+        read_record(self.store.inner.storage.as_ref(), &key, &self.peer)
     }
 
-    /// The old pair's rights stay on file: nothing is inherited and nothing is unmade.
+    /// The old pair's rights stay stored: nothing is inherited and nothing is unmade.
     pub(crate) fn set_binding(&mut self, binding: Binding) -> Result<(), RecordError> {
         self.change(Absent::Refuse("binding"), |record, _| {
             Ok(record.set_binding(binding))
@@ -1594,7 +1525,7 @@ impl Locked<'_> {
         Ok(marked)
     }
 
-    /// One publish is what makes the withdrawal one act: the flag without the removal would be a
+    /// One write is what makes the withdrawal one act: the flag without the removal would be a
     /// withdrawal whose rights still stand. A repeat while already withdrawn changes nothing.
     pub(crate) fn withdraw_trust(&mut self, at: Timestamp) -> Result<(), RecordError> {
         self.change(Absent::Refuse("withdrawal"), |record, _| {
@@ -1652,9 +1583,9 @@ pub(crate) enum Change {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Absent {
     Create,
-    /// Nothing: a missing file is left missing and `None` is answered.
+    /// Nothing: a missing record is left missing and `None` is answered.
     Skip,
-    /// A refusal: the write files a field only a pair holds, and the string names it.
+    /// A refusal: the write records a field only a pair holds, and the string names it.
     Refuse(&'static str),
 }
 
@@ -1671,7 +1602,7 @@ fn drop_attempt(record: &mut PeerRecord) -> Change {
 }
 
 impl PeerPolicy for RecordStore {
-    /// The handshake asks the record on disk, not this process's copy of it.
+    /// The handshake asks the storage, not this process's copy of the record.
     fn trusts(&self, peer: &Fingerprint) -> bool {
         self.trusted(peer)
     }
@@ -1680,35 +1611,30 @@ impl PeerPolicy for RecordStore {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum RecordError {
-    RootMissing {
-        path: PathBuf,
+    /// The storage could not complete the operation on this record; the source's `retry` and
+    /// `person_can_help` answer apply.
+    Store {
+        key: String,
+        source: StorageError,
     },
-    Unreadable {
-        path: PathBuf,
-        source: io::Error,
+    /// The storage could not list records; the source's `retry` and `person_can_help` answer apply.
+    Listing {
+        source: StorageError,
     },
-    Gone {
-        path: PathBuf,
-    },
-    /// The lock is one file for the directory, so the writer may be publishing another peer's
-    /// record. A busy file: a retry may pass it and a person can also help.
+    /// Another write to this machine's records is in progress at this instant: a retry may pass
+    /// it and a person can also help.
     Busy {
         peer: Fingerprint,
     },
-    Insecure {
-        path: PathBuf,
-        reason: Insecurity,
-    },
+    /// The stored value under `key` is not a record this build reads; the repair is deleting
+    /// that record.
     Malformed {
-        path: PathBuf,
+        key: String,
         reason: RecordMalformed,
     },
-    Io {
-        path: PathBuf,
-        source: io::Error,
-    },
+    /// The encoded record under `key` would cross `MAX_RECORD_BYTES` and was not written.
     TooLarge {
-        path: PathBuf,
+        key: String,
         bytes: u64,
     },
     AttemptInProgress {
@@ -1726,7 +1652,7 @@ pub enum RecordError {
     Binding {
         detail: String,
     },
-    /// The withdrawal removes every right in its own publish, and the two cannot stand
+    /// The withdrawal removes every right in its own write, and the two cannot stand
     /// together.
     TrustWithdrawn {
         peer: Fingerprint,
@@ -1755,27 +1681,44 @@ pub enum RecordMalformed {
         tag: u8,
     },
     NoName,
-    /// The name on file has to be provably the digest of the key the comparison attested.
+    /// The stored name has to be provably the digest of the key the comparison attested.
     NoPublicKey,
     NameMismatch {
         named: Fingerprint,
         found: Fingerprint,
     },
-    Name {
-        name: String,
-    },
 }
 
 impl RecordError {
-    /// Whether this is a fault of one peer's record file rather than a fault of the directory or
-    /// the moment: such a file is isolated and reported for that file alone. A write that would
-    /// exceed the record cap is not a file fault.
+    /// Whether this is a fault of one peer's stored record rather than a fault of the storage or
+    /// the moment: such a record is isolated and reported for that record alone. A write that
+    /// would exceed the record cap is not a record fault.
     #[must_use]
-    pub(crate) const fn is_file_fault(&self) -> bool {
-        matches!(
-            self,
-            Self::Malformed { .. } | Self::Unreadable { .. } | Self::Insecure { .. }
-        )
+    pub(crate) const fn is_damage(&self) -> bool {
+        matches!(self, Self::Malformed { .. })
+    }
+
+    /// The record key a storage or record fault names, when it names one.
+    fn key(&self) -> Option<&str> {
+        match self {
+            Self::Store { key, .. } | Self::Malformed { key, .. } | Self::TooLarge { key, .. } => {
+                Some(key)
+            }
+            _ => None,
+        }
+    }
+
+    /// The peer the record key names, when it names one.
+    pub(crate) fn peer(&self) -> Option<Fingerprint> {
+        self.key().and_then(crate::peer::keys::peer_of)
+    }
+
+    /// The storage failure behind this record error, when one raised it.
+    pub(crate) fn storage_source(&self) -> Option<&StorageError> {
+        match self {
+            Self::Store { source, .. } | Self::Listing { source } => Some(source),
+            _ => None,
+        }
     }
 
     /// Whether trying the same operation again later, with nobody changing anything, may succeed,
@@ -1783,34 +1726,27 @@ impl RecordError {
     #[must_use]
     pub fn retry(&self) -> Retry {
         match self {
-            Self::RootMissing { .. }
-            | Self::Malformed { .. }
+            Self::Store { source, .. } | Self::Listing { source } => source.retry(),
+            Self::Malformed { .. }
             | Self::TooLarge { .. }
             | Self::Closed { .. }
             | Self::Claim { .. }
             | Self::Binding { .. }
             | Self::TrustWithdrawn { .. }
             | Self::Unpaired { .. } => Retry::Never,
-            Self::Unreadable { source, .. } | Self::Io { source, .. } => io_retry(source),
-            Self::Gone { .. } | Self::Busy { .. } => Retry::Now,
-            Self::Insecure { reason, .. } => reason.retry(),
+            Self::Busy { .. } => Retry::Now,
             Self::AttemptInProgress { retry_after, .. } => Retry::After(*retry_after),
         }
     }
 
     /// The crate's internal rule for retry loops: a fault another attempt may pass, including one
     /// a person may clear while the loop waits. A product asks `retry` for whether trying again
-    /// with nobody changing anything may succeed. `RootMissing` is deliberately not here: a loop
-    /// that retried it would retry a mistyped root for ever.
+    /// with nobody changing anything may succeed.
     #[must_use]
     pub(crate) fn deferrable(&self) -> bool {
         match self {
-            Self::Gone { .. } | Self::Unreadable { .. } | Self::Io { .. } | Self::Busy { .. } => {
-                true
-            }
-            Self::Insecure { reason, .. } => !reason.person_can_help(),
-            Self::RootMissing { .. }
-            | Self::Malformed { .. }
+            Self::Store { .. } | Self::Listing { .. } | Self::Busy { .. } => true,
+            Self::Malformed { .. }
             | Self::TooLarge { .. }
             | Self::AttemptInProgress { .. }
             | Self::Closed { .. }
@@ -1825,43 +1761,28 @@ impl RecordError {
 impl fmt::Display for RecordError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::RootMissing { path } => write!(
-                f,
-                "{}: the storage root does not exist or is not a directory; it is never created",
-                path.display()
-            ),
-            Self::Unreadable { path, source } => {
-                write!(
-                    f,
-                    "{}: the peer record cannot be read: {source}; the repair, if it persists, is \
-                     making the file readable by this account or deleting this file",
-                    path.display()
-                )
+            Self::Store { key, source } => {
+                write!(f, "`{key}`: the record store failed: {source}")
             }
-            Self::Gone { path } => write!(
-                f,
-                "{}: the records directory is not there at this instant; this is a fault of the \
-                 moment, not a statement about any peer, and it is retried",
-                path.display()
-            ),
+            Self::Listing { source } => {
+                write!(f, "the record store could not be listed: {source}")
+            }
             Self::Busy { peer } => write!(
                 f,
-                "{peer}'s record was not written: another writer holds this machine's records at \
-                 this instant, and the call is worth making again"
+                "{peer}'s record was not written: another write to this machine's records is in \
+                 progress at this instant, and the call is worth making again"
             ),
-            Self::Insecure { path, reason } => reason.write_file_finding(f, path),
-            Self::Malformed { path, reason } => {
+            Self::Malformed { key, reason } => {
                 write!(
                     f,
-                    "{} is not a peer record: {reason}; the repair is deleting this file",
-                    path.display()
+                    "`{key}` is not a peer record: {reason}; the repair is deleting the record \
+                     `{key}` to clear it"
                 )
             }
-            Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
-            Self::TooLarge { path, bytes } => write!(
+            Self::TooLarge { key, bytes } => write!(
                 f,
-                "{}: the record would be {bytes} bytes, more than {MAX_RECORD_BYTES}; it was not written",
-                path.display()
+                "`{key}`: the record would be {bytes} bytes, more than {MAX_RECORD_BYTES}; it was \
+                 not written"
             ),
             Self::AttemptInProgress {
                 peer, retry_after, ..
@@ -1898,12 +1819,9 @@ impl fmt::Display for RecordError {
 impl std::error::Error for RecordError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Unreadable { source, .. } | Self::Io { source, .. } => Some(source),
+            Self::Store { source, .. } | Self::Listing { source } => Some(source),
             Self::Claim { reason, .. } => Some(reason),
-            Self::RootMissing { .. }
-            | Self::Gone { .. }
-            | Self::Busy { .. }
-            | Self::Insecure { .. }
+            Self::Busy { .. }
             | Self::Malformed { .. }
             | Self::TooLarge { .. }
             | Self::AttemptInProgress { .. }
@@ -1918,14 +1836,14 @@ impl std::error::Error for RecordError {
 impl fmt::Display for RecordMalformed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Empty => f.write_str("the file is empty"),
+            Self::Empty => f.write_str("the record value is empty"),
             Self::TooLarge { bytes } => {
                 write!(
                     f,
-                    "the file holds {bytes} bytes, more than {MAX_RECORD_BYTES}"
+                    "the record value holds {bytes} bytes, more than {MAX_RECORD_BYTES}"
                 )
             }
-            Self::Magic => f.write_str("the file does not open with the record magic"),
+            Self::Magic => f.write_str("the record does not open with the record magic"),
             Self::Field { tag, detail } => write!(f, "field {tag:#04x} {detail}"),
             Self::Duplicate { tag } => write!(f, "field {tag:#04x} appears twice"),
             Self::NoName => f.write_str("the record carries no name"),
@@ -1933,13 +1851,7 @@ impl fmt::Display for RecordMalformed {
                 f.write_str("the record says it is a pair but carries no public key")
             }
             Self::NameMismatch { named, found } => {
-                write!(f, "the file is named for {named} but holds {found}")
-            }
-            Self::Name { name } => {
-                write!(
-                    f,
-                    "`{name}` is not a record name: 64 lowercase hex characters"
-                )
+                write!(f, "the record key is for {named} but holds {found}")
             }
         }
     }
@@ -1962,17 +1874,17 @@ impl RecordTrouble {
         let kind = match error {
             RecordError::TrustWithdrawn { .. } => RecordTroubleKind::TrustWithdrawn,
             RecordError::Unpaired { .. } => RecordTroubleKind::NotPaired,
-            RecordError::Insecure { .. }
-            | RecordError::Malformed { .. }
-            | RecordError::Unreadable { .. }
-                if retry == Retry::Never =>
-            {
-                RecordTroubleKind::Unusable
-            }
+            RecordError::Malformed { .. } => RecordTroubleKind::Unusable,
             _ => RecordTroubleKind::Other,
         };
+        // A storage failure names the storage's own message, worded the same as a storage finding
+        // so the same storage condition deduplicates across surfaces.
+        let detail = match error.storage_source() {
+            Some(source) => source.to_string(),
+            None => error.to_string(),
+        };
         Self {
-            detail: error.to_string(),
+            detail,
             retry,
             person_can_help: error.person_can_help(),
             kind,
@@ -1995,181 +1907,98 @@ pub(crate) enum RecordTroubleKind {
     NotPaired,
 }
 
-pub(crate) struct Listing {
-    pub(crate) peers: Vec<PeerId>,
-    /// `.record` files whose name is not a peer id, reported without hiding the valid peers.
-    pub(crate) malformed: Vec<RecordError>,
-}
-
-/// One damaged record is isolated to that file: the store opens over every
-/// record it can read and leaves the rest to be reported where they are read.
-fn load(dir: &Path) -> Result<BTreeMap<PeerId, PeerRecord>, RecordError> {
+/// One damaged record is isolated to that key: the store opens over every record it can read and
+/// leaves the rest to be reported where they are read.
+fn load(storage: &dyn Storage) -> Result<BTreeMap<PeerId, PeerRecord>, RecordError> {
     let mut records = BTreeMap::new();
-    for key in list(dir)?.peers {
-        if let Ok(Some(record)) = read_file(&store::path_in(dir, &key, RECORD_EXTENSION), &key) {
-            records.insert(key, record);
+    for peer in list(storage)? {
+        let key = keys::peer(&peer);
+        if let Ok(Some(record)) = read_record(storage, &key, &peer) {
+            records.insert(peer, record);
         }
     }
     Ok(records)
 }
 
-fn list(dir: &Path) -> Result<Listing, RecordError> {
-    let io_fault = |source| RecordError::Io {
-        path: dir.to_owned(),
-        source,
-    };
+fn list(storage: &dyn Storage) -> Result<Vec<PeerId>, RecordError> {
+    let prefix = keys::peer_prefix();
     let mut peers = Vec::new();
-    let mut malformed = Vec::new();
-    let entries = fs::read_dir(dir).map_err(io_fault)?;
-    for entry in entries {
-        let path = entry.map_err(io_fault)?.path();
-        if path
-            .extension()
-            .is_none_or(|extension| extension != RECORD_EXTENSION)
-        {
-            continue;
-        }
-        let name = path
-            .file_stem()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        match Fingerprint::from_hex(&name) {
-            Some(key) => peers.push(key),
-            None => malformed.push((path, name)),
+    let keys = storage
+        .list(prefix)
+        .map_err(|source| RecordError::Listing { source })?;
+    for key in keys {
+        if let Some(peer) = keys::parse_peer(&key) {
+            peers.push(peer);
         }
     }
-    // Key order, not the directory's: a product's peer list must not reorder between two reads.
+    // Key order, not the store's: a product's peer list must not reorder between two reads.
     peers.sort_unstable();
-    malformed.sort_by(|a, b| a.0.cmp(&b.0));
-    let malformed = malformed
-        .into_iter()
-        .map(|(path, name)| RecordError::Malformed {
-            path,
-            reason: RecordMalformed::Name { name },
-        })
-        .collect();
-    Ok(Listing { peers, malformed })
+    Ok(peers)
 }
 
-fn faulted(fault: Fault) -> RecordError {
-    match fault {
-        Fault::RootMissing(path) => RecordError::RootMissing { path },
-        Fault::Io { path, source } => RecordError::Io { path, source },
-        Fault::Insecure { path, reason } => RecordError::Insecure { path, reason },
-        Fault::Busy(peer) => RecordError::Busy { peer },
-    }
-}
-
-fn read_file(path: &Path, expected: &PeerId) -> Result<Option<PeerRecord>, RecordError> {
-    let unreadable = |source| RecordError::Unreadable {
-        path: path.to_owned(),
+fn read_record(
+    storage: &dyn Storage,
+    key: &str,
+    expected: &PeerId,
+) -> Result<Option<PeerRecord>, RecordError> {
+    let Some(bytes) = storage.read(key).map_err(|source| RecordError::Store {
+        key: key.to_owned(),
         source,
+    })?
+    else {
+        return Ok(None);
     };
-    let malformed_record = |reason| RecordError::Malformed {
-        path: path.to_owned(),
-        reason,
-    };
-    let file = match private::open_private(path) {
-        Ok(Some(file)) => file,
-        Ok(None) => return Ok(None),
-        Err(private::PrivateFileError::Insecure(reason)) => {
-            return Err(RecordError::Insecure {
-                path: path.to_owned(),
-                reason,
-            });
-        }
-        Err(private::PrivateFileError::Io(source)) => return Err(unreadable(source)),
-    };
-    let (bytes, length) = private::read_capped(file, MAX_RECORD_BYTES + 1).map_err(unreadable)?;
     let bytes = Zeroizing::new(bytes);
-    if let Some(length) = length
-        && length > MAX_RECORD_BYTES
-    {
-        return Err(malformed_record(RecordMalformed::TooLarge {
-            bytes: length,
-        }));
+    if bytes.len() as u64 > MAX_RECORD_BYTES {
+        return Err(RecordError::Malformed {
+            key: key.to_owned(),
+            reason: RecordMalformed::TooLarge {
+                bytes: bytes.len() as u64,
+            },
+        });
     }
     if bytes.is_empty() {
-        return Err(malformed_record(RecordMalformed::Empty));
+        return Err(RecordError::Malformed {
+            key: key.to_owned(),
+            reason: RecordMalformed::Empty,
+        });
     }
-    if bytes.len() as u64 > MAX_RECORD_BYTES {
-        return Err(malformed_record(RecordMalformed::TooLarge {
-            bytes: bytes.len() as u64,
-        }));
-    }
-    decode(&bytes, expected).map(Some).map_err(malformed_record)
+    decode(&bytes, expected)
+        .map(Some)
+        .map_err(|reason| RecordError::Malformed {
+            key: key.to_owned(),
+            reason,
+        })
 }
 
-/// Sweep the directory's leftover temporaries under the one lock that guards every record write;
-/// a busy lock means another live instance is writing, so nothing is removed. A configured
-/// temporary directory is swept too.
-fn sweep_temps(dir: &Path, staging: &Staging) -> Vec<private::SweepFailure> {
-    let mut candidates = Vec::new();
-    let mut failures = Vec::new();
-    for scan in staging.sweep_dirs(dir) {
-        match staging.candidates_in(scan, dir, ".peer.") {
-            Ok(found) => candidates.extend(found),
-            Err(source) => failures.push(private::SweepFailure::scan(scan, &source)),
-        }
-    }
-    if candidates.is_empty() {
-        return failures;
-    }
-    let lock_path = store::shared_lock_in(dir);
-    match Lock::take(&lock_path, ONE_ATTEMPT) {
-        Ok(Some(_lock)) => {
-            failures.extend(private::remove_all(candidates));
-            failures
-        }
-        Ok(None) => failures,
-        Err(fault) => {
-            failures.push(private::SweepFailure::other(
-                format!(
-                    "the leftover record temporary file(s) in {} could not be swept: {fault}",
-                    dir.display()
-                ),
-                fault.retry(),
-                fault.person_can_help(),
-            ));
-            failures
-        }
-    }
-}
-
-/// A private temporary file, flushed, published by one rename; staged beside the destination or in
-/// the configured temporary directory, with both directories flushed.
-fn publish(dir: &Path, record: &PeerRecord, staging: &Staging) -> Result<(), RecordError> {
-    let path = store::path_in(dir, &record.name, RECORD_EXTENSION);
-    let bytes = encode(record, &path)?;
+fn write_record(storage: &dyn Storage, key: &str, record: &PeerRecord) -> Result<(), RecordError> {
+    let bytes = encode(record, key)?;
     if bytes.len() as u64 > MAX_RECORD_BYTES {
         return Err(RecordError::TooLarge {
-            path,
+            key: key.to_owned(),
             bytes: bytes.len() as u64,
         });
     }
-    staging
-        .replace_private(&path, ".peer.", &bytes[..])
-        .map_err(|error| file_fault(&path, error))
+    storage
+        .write(key, &bytes[..])
+        .map_err(|source| RecordError::Store {
+            key: key.to_owned(),
+            source,
+        })
 }
 
-fn file_fault(path: &Path, error: private::PrivateFileError) -> RecordError {
-    match error {
-        private::PrivateFileError::Io(source) => RecordError::Io {
-            path: path.to_owned(),
-            source,
-        },
-        private::PrivateFileError::Insecure(reason) => RecordError::Insecure {
-            path: path.to_owned(),
-            reason,
-        },
-    }
+fn delete_record(storage: &dyn Storage, key: &str) -> Result<(), RecordError> {
+    storage.delete(key).map_err(|source| RecordError::Store {
+        key: key.to_owned(),
+        source,
+    })
 }
 
 /// The address list, the moment of every address it lists, and the disproved addresses.
 fn encode_addresses(
     bytes: &mut Vec<u8>,
     record: &PeerRecord,
-    path: &Path,
+    key: &str,
 ) -> Result<(), RecordError> {
     if !record.addresses.is_empty() {
         let mut body = Vec::with_capacity(1 + record.addresses.len() * 27);
@@ -2177,14 +2006,14 @@ fn encode_addresses(
         for address in &record.addresses {
             address::encode(&mut body, Some(*address));
         }
-        field(bytes, tag::ADDRESSES, &body, path)?;
+        field(bytes, tag::ADDRESSES, &body, key)?;
         let mut body = Vec::with_capacity(1 + record.addresses.len() * 35);
         push_count(&mut body, record.addresses.len());
         for address in &record.addresses {
             address::encode(&mut body, Some(*address));
             body.extend_from_slice(&record.moment_of(*address).unix_seconds().to_be_bytes());
         }
-        field(bytes, tag::ADDRESS_MOMENTS, &body, path)?;
+        field(bytes, tag::ADDRESS_MOMENTS, &body, key)?;
     }
     if !record.disproved.is_empty() {
         let mut body = Vec::with_capacity(1 + record.disproved.len() * 27);
@@ -2192,7 +2021,7 @@ fn encode_addresses(
         for address in &record.disproved {
             address::encode(&mut body, Some(*address));
         }
-        field(bytes, tag::DISPROVED, &body, path)?;
+        field(bytes, tag::DISPROVED, &body, key)?;
     }
     Ok(())
 }
@@ -2205,25 +2034,20 @@ fn push_count(body: &mut Vec<u8>, count: usize) {
 }
 
 /// The record's bytes; a body too large for the field length is `RecordError::TooLarge`.
-fn encode(record: &PeerRecord, path: &Path) -> Result<Zeroizing<Vec<u8>>, RecordError> {
+fn encode(record: &PeerRecord, key: &str) -> Result<Zeroizing<Vec<u8>>, RecordError> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(128));
     bytes.extend_from_slice(MAGIC);
     bytes.push(VERSION);
-    field(&mut bytes, tag::NAME, record.name.as_bytes(), path)?;
+    field(&mut bytes, tag::NAME, record.name.as_bytes(), key)?;
     if let Some(public) = &record.public {
-        field(&mut bytes, tag::PUBLIC_KEY, public.as_bytes(), path)?;
+        field(&mut bytes, tag::PUBLIC_KEY, public.as_bytes(), key)?;
     }
     if let Some(ratchet) = &record.ratchet {
-        field(
-            &mut bytes,
-            tag::RENDEZVOUS,
-            &ratchet.encode_body()[..],
-            path,
-        )?;
+        field(&mut bytes, tag::RENDEZVOUS, &ratchet.encode_body()[..], key)?;
     }
-    field_moment(&mut bytes, tag::PAIRED_AT, record.paired_at, path)?;
-    encode_addresses(&mut bytes, record, path)?;
-    field(&mut bytes, tag::FAILURES, &[record.failures], path)?;
+    field_moment(&mut bytes, tag::PAIRED_AT, record.paired_at, key)?;
+    encode_addresses(&mut bytes, record, key)?;
+    field(&mut bytes, tag::FAILURES, &[record.failures], key)?;
     if let Some(attempt) = record.attempt {
         let mut body = Vec::with_capacity(12);
         body.extend_from_slice(&attempt.expires_at.unix_seconds().to_be_bytes());
@@ -2232,35 +2056,35 @@ fn encode(record: &PeerRecord, path: &Path) -> Result<Zeroizing<Vec<u8>>, Record
                 .unwrap_or(u32::MAX)
                 .to_be_bytes(),
         );
-        field(&mut bytes, tag::ATTEMPT, &body, path)?;
+        field(&mut bytes, tag::ATTEMPT, &body, key)?;
     }
-    field_moment(&mut bytes, tag::WITHDRAWN, record.withdrawn_at, path)?;
+    field_moment(&mut bytes, tag::WITHDRAWN, record.withdrawn_at, key)?;
     field_moment(
         &mut bytes,
         tag::LAST_WITHDRAWN,
         record.last_withdrawn_at,
-        path,
+        key,
     )?;
     if let Some(binding) = &record.binding {
         let body = binding
             .encode_body()
             .map_err(|detail| RecordError::Binding { detail })?;
-        field(&mut bytes, tag::BINDING, &body, path)?;
+        field(&mut bytes, tag::BINDING, &body, key)?;
     }
     if let Some(claim) = &record.claim {
-        field(&mut bytes, tag::CLAIM, claim, path)?;
+        field(&mut bytes, tag::CLAIM, claim, key)?;
     }
     for right in &record.rights {
-        field(&mut bytes, tag::RIGHT, &right.encode_body(), path)?;
+        field(&mut bytes, tag::RIGHT, &right.encode_body(), key)?;
     }
     Ok(bytes)
 }
 
 /// A body over `u16::MAX` has no length it could write, and a truncated length would produce a
-/// file this build cannot read back.
-fn field(bytes: &mut Vec<u8>, tag: u8, body: &[u8], path: &Path) -> Result<(), RecordError> {
+/// record this build cannot read back.
+fn field(bytes: &mut Vec<u8>, tag: u8, body: &[u8], key: &str) -> Result<(), RecordError> {
     tlv::put(bytes, tag, body).map_err(|_| RecordError::TooLarge {
-        path: path.to_owned(),
+        key: key.to_owned(),
         bytes: bytes.len() as u64 + 3 + body.len() as u64,
     })
 }
@@ -2269,10 +2093,10 @@ fn field_moment(
     bytes: &mut Vec<u8>,
     tag: u8,
     at: Option<Timestamp>,
-    path: &Path,
+    key: &str,
 ) -> Result<(), RecordError> {
     match at {
-        Some(at) => field(bytes, tag, &at.unix_seconds().to_be_bytes(), path),
+        Some(at) => field(bytes, tag, &at.unix_seconds().to_be_bytes(), key),
         None => Ok(()),
     }
 }
@@ -2363,7 +2187,7 @@ fn compose(
             found: record.name,
         });
     }
-    // A key on file is the peer's only if its digest is the name the record is filed under.
+    // A stored key is the peer's only if its digest is the name the record is filed under.
     if let Some(public) = &record.public
         && public.fingerprint() != record.name
     {
@@ -2545,24 +2369,21 @@ fn read_u64(tag: u8, body: &[u8]) -> Result<u64, RecordMalformed> {
 }
 
 impl RecordError {
-    /// A record file the OS refused to read is a person's even when a retry may pass it; a busy
-    /// file answers both questions yes. This machine's own binding value and a root the host
-    /// mistyped are no person's to repair.
+    /// A damaged record and a busy writer are a person's; a store failure is the host's or the
+    /// machine's, not a person's repair. This machine's own binding value is no person's to fix.
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
-            Self::Insecure { reason, .. } => reason.person_can_help(),
+            Self::Store { source, .. } | Self::Listing { source } => source.person_can_help(),
             Self::Claim { reason, .. } => reason.person_can_help(),
-            Self::Binding { .. } | Self::RootMissing { .. } | Self::Gone { .. } => false,
-            Self::Unreadable { .. }
-            | Self::Busy { .. }
+            Self::Binding { .. } => false,
+            Self::Busy { .. }
             | Self::Malformed { .. }
             | Self::TooLarge { .. }
             | Self::AttemptInProgress { .. }
             | Self::Closed { .. }
             | Self::TrustWithdrawn { .. }
             | Self::Unpaired { .. } => true,
-            Self::Io { .. } => matches!(self.retry(), Retry::Never),
         }
     }
 }
@@ -2575,8 +2396,8 @@ impl RecordMalformed {
         Retry::Never
     }
 
-    /// Every fault of a record's bytes is a person's: the file is this machine's own state about
-    /// one peer, cleared or repaired on the machine the person runs.
+    /// Every fault of a record's bytes is a person's: the record is this machine's own state
+    /// about one peer, cleared or repaired on the machine the person runs.
     #[must_use]
     pub const fn person_can_help(&self) -> bool {
         true
