@@ -5,7 +5,7 @@
 //! fact is kept. The events are best-effort: nothing fails because a subscriber is absent or a
 //! destination cannot be written, and their order is best-effort. An event for a completed act is
 //! emitted after the effect it names has happened and outside the library's locks; a failed write
-//! emits no success event. Bodies and results are never carried: message content and extra fields,
+//! emits no success event. Bodies and results are never carried: message text and metadata,
 //! action bodies and action results stay out of every event; an attachment failure's
 //! `message_refused` names only the file's path.
 
@@ -138,9 +138,9 @@ pub(crate) fn attempt_lock_cleared(peer: &Fingerprint, by: PersonName) {
 /// An offer of a queued message met a permanent refusal from the receiver, or an attachment could
 /// not be delivered; `reason` names the receiver's cause (`rights`, `not-supplied`, `floor`,
 /// `product` or `unreadable`) or `attachment`, and `file` names the attachment when one failed. A
-/// permanent refusal drops the message once its queue can be removed and is emitted once per
-/// refused attempt; an attachment failure keeps the message queued and names the same file once
-/// until the product drops it.
+/// terminal refusal is emitted once per message as its outcome is reported; an attachment failure
+/// names the same file once per message and file and ends with the message dropped when its
+/// bounded retries run out.
 pub(crate) fn message_refused(
     peer: &Fingerprint,
     id: EnvelopeId,
@@ -159,7 +159,10 @@ pub(crate) fn message_refused(
     );
 }
 
-/// A message left the sender's queue because the sender dropped it.
+/// A queued message was dropped without being taken: after the peer's trust was withdrawn
+/// (`trust_withdrawn`), because the product could no longer fill its reference (`unfillable`),
+/// because its fields failed validation (`invalid`), or because its attachment retries ran out
+/// (`attachment`); emitted once per message as its outcome is reported.
 pub(crate) fn message_dropped(peer: &Fingerprint, id: EnvelopeId, count: u64, reason: &str) {
     peer_event!(
         warn,

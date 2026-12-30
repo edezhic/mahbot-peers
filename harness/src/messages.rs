@@ -4,6 +4,7 @@
 //! The layers have no clock and no runtime of their own — both are injected — so only the case
 //! moves time.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -11,8 +12,8 @@ use std::time::Duration;
 
 use mahbot_peers::internals::peer::{Connections, Inbox, InboxError, inbox};
 use mahbot_peers::peer::{
-    Acceptance, Actions, Deliveries, Delivery, Executor, Floor, MessageDraft, Messages, Moment,
-    QueueState, Timestamp,
+    Acceptance, Actions, Deliveries, Delivery, Executor, Floor, MessageFields, MessageOutcome,
+    MessageProvider, Messages, Moment, Outcomes, QueueState, Timestamp,
 };
 
 use crate::actions::Executions;
@@ -21,27 +22,199 @@ use crate::sim::Sim;
 
 pub const NOW: Timestamp = Timestamp::from_unix_seconds(1_000_000);
 
-/// A valid hyphenated UUID text for message number `n`, deterministic across a case.
-#[must_use]
-pub fn uuid_text(n: u64) -> String {
-    format!("00000000-0000-4000-8000-{n:012x}")
+/// The prefix the rig's default provider recognizes as a reference carrying fields beside its text.
+const RIG_REFERENCE_PREFIX: &str = "\u{1}rig-fields:";
+
+/// A product's reference for a message, with optional attachments and metadata a case attaches
+/// to the message it is building. A plain reference is the message's text; one carrying
+/// attachments or metadata encodes them in the opaque reference the rig's echoing provider
+/// decodes, so a case that only sends text stores that text as the reference itself.
+#[derive(Clone, Debug)]
+pub struct Reference {
+    text: String,
+    attachments: Vec<PathBuf>,
+    metadata: Option<String>,
 }
 
-/// A draft with a unique identifier for the message numbered `n` in one case.
-#[must_use]
-pub fn draft(n: u64, content: impl Into<String>) -> MessageDraft {
-    MessageDraft::new(uuid_text(n), content)
+impl Reference {
+    #[must_use]
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            attachments: Vec::new(),
+            metadata: None,
+        }
+    }
+
+    #[must_use]
+    pub fn attachment(mut self, path: impl Into<PathBuf>) -> Self {
+        self.attachments.push(path.into());
+        self
+    }
+
+    #[must_use]
+    pub fn attachments(mut self, paths: impl IntoIterator<Item = impl Into<PathBuf>>) -> Self {
+        self.attachments = paths.into_iter().map(Into::into).collect();
+        self
+    }
+
+    #[must_use]
+    pub fn metadata(mut self, metadata: impl Into<String>) -> Self {
+        self.metadata = Some(metadata.into());
+        self
+    }
 }
 
-/// The content field of a delivered JSON message document.
-pub fn document_content(document: &str) -> Result<String, String> {
-    let value: serde_json::Value = serde_json::from_str(document)
-        .map_err(|error| format!("the delivered document is not JSON: {error}"))?;
-    value
-        .get("content")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| "the delivered document has no string content".to_owned())
+impl From<Reference> for String {
+    fn from(reference: Reference) -> Self {
+        if reference.attachments.is_empty() && reference.metadata.is_none() {
+            return reference.text;
+        }
+        let encoded = serde_json::json!({
+            "text": reference.text,
+            "attachments": reference
+                .attachments
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            "metadata": reference.metadata,
+        });
+        format!("{RIG_REFERENCE_PREFIX}{encoded}")
+    }
+}
+
+/// A product's reference for a message, whose fields are its text.
+#[must_use]
+pub fn reference(content: impl Into<String>) -> Reference {
+    Reference::text(content)
+}
+
+/// Decode a rig reference into the fields the default echoing provider answers.
+fn decode_reference(reference: &str) -> Option<MessageFields> {
+    let encoded = reference.strip_prefix(RIG_REFERENCE_PREFIX)?;
+    let value: serde_json::Value = serde_json::from_str(encoded).ok()?;
+    let text = value.get("text")?.as_str()?.to_owned();
+    let attachments = value
+        .get("attachments")?
+        .as_array()?
+        .iter()
+        .map(|path| path.as_str().map(PathBuf::from))
+        .collect::<Option<Vec<_>>>()?;
+    let metadata = match value.get("metadata")? {
+        serde_json::Value::Null => None,
+        serde_json::Value::String(text) => Some(text.clone()),
+        _ => return None,
+    };
+    Some(MessageFields {
+        text,
+        attachments,
+        metadata,
+    })
+}
+
+/// Fields with one text and no attachments or metadata.
+#[must_use]
+pub fn text_fields(text: impl Into<String>) -> MessageFields {
+    MessageFields {
+        text: text.into(),
+        attachments: Vec::new(),
+        metadata: None,
+    }
+}
+
+/// The rig's fields registry: a case registers fields for a reference (`set`, `set_text`) or
+/// denies it (`deny`); an unregistered reference answers the fields its text encodes when `echo`
+/// is on, and `None` otherwise.
+#[derive(Default)]
+pub struct Providers {
+    entries: Mutex<HashMap<String, Option<MessageFields>>>,
+    panics: Mutex<HashSet<String>>,
+    calls: Mutex<Vec<String>>,
+    echo: AtomicBool,
+}
+
+impl Providers {
+    #[must_use]
+    pub fn echo() -> Arc<Self> {
+        let providers = Self::default();
+        providers.echo.store(true, Ordering::SeqCst);
+        Arc::new(providers)
+    }
+
+    #[must_use]
+    pub fn silent() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Answer `fields` for `reference`.
+    pub fn set(&self, reference: &str, fields: MessageFields) {
+        self.entries
+            .lock()
+            .expect("the fields map is not poisoned")
+            .insert(reference.to_owned(), Some(fields));
+    }
+
+    /// Answer text-only fields for `reference`.
+    pub fn set_text(&self, reference: &str, text: impl Into<String>) {
+        self.set(reference, text_fields(text));
+    }
+
+    /// Answer `None` for `reference`: the product can no longer fill it.
+    pub fn deny(&self, reference: &str) {
+        self.entries
+            .lock()
+            .expect("the fields map is not poisoned")
+            .insert(reference.to_owned(), None);
+    }
+
+    /// Panic when asked for `reference`.
+    pub fn panic(&self, reference: &str) {
+        self.panics
+            .lock()
+            .expect("the panic set is not poisoned")
+            .insert(reference.to_owned());
+    }
+
+    /// Every reference the provider was asked for, in order.
+    #[must_use]
+    pub fn calls(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .expect("the call log is not poisoned")
+            .clone()
+    }
+}
+
+impl MessageProvider for Providers {
+    fn fields(&self, reference: &str) -> Option<MessageFields> {
+        self.calls
+            .lock()
+            .expect("the call log is not poisoned")
+            .push(reference.to_owned());
+        if self
+            .panics
+            .lock()
+            .expect("the panic set is not poisoned")
+            .contains(reference)
+        {
+            panic!("the test provider panicked for `{reference}`");
+        }
+        if let Some(entry) = self
+            .entries
+            .lock()
+            .expect("the fields map is not poisoned")
+            .get(reference)
+        {
+            return entry.clone();
+        }
+        if self.echo.load(Ordering::SeqCst) {
+            if let Some(fields) = decode_reference(reference) {
+                return Some(fields);
+            }
+            return Some(text_fields(reference));
+        }
+        None
+    }
 }
 
 /// A directory for received attachments, kept alive by its handle.
@@ -113,16 +286,20 @@ pub fn layer_moment(clock: crate::clock::MockClock) -> Arc<SimMoment> {
 
 pub struct Collected {
     delivered: Mutex<Vec<Delivery>>,
+    outcomes: Mutex<Vec<MessageOutcome>>,
     refusing: AtomicBool,
     during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    during_outcome: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Default for Collected {
     fn default() -> Self {
         Self {
             delivered: Mutex::new(Vec::new()),
+            outcomes: Mutex::new(Vec::new()),
             refusing: AtomicBool::new(false),
             during: Mutex::new(None),
+            during_outcome: Mutex::new(None),
         }
     }
 }
@@ -165,6 +342,30 @@ impl Collected {
         self.lock().pop()
     }
 
+    #[must_use]
+    pub fn outcomes(&self) -> Vec<MessageOutcome> {
+        self.outcome_lock().clone()
+    }
+
+    #[must_use]
+    pub fn outcome_len(&self) -> usize {
+        self.outcome_lock().len()
+    }
+
+    /// Run `hook` once inside the next outcome callback, before the outcome is recorded.
+    pub fn during_next_outcome(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .during_outcome
+            .lock()
+            .expect("the outcome hook is not poisoned") = Some(Box::new(hook));
+    }
+
+    fn outcome_lock(&self) -> MutexGuard<'_, Vec<MessageOutcome>> {
+        self.outcomes
+            .lock()
+            .expect("the outcome sink is not poisoned")
+    }
+
     /// Run `hook` once inside the next delivery, before the message is recorded.
     pub fn during_next_delivery(&self, hook: impl FnOnce() + Send + 'static) {
         *self
@@ -177,6 +378,20 @@ impl Collected {
         self.delivered
             .lock()
             .expect("the delivery sink is not poisoned")
+    }
+}
+
+impl Outcomes for Collected {
+    fn outcome(&self, outcome: MessageOutcome) {
+        if let Some(hook) = self
+            .during_outcome
+            .lock()
+            .expect("the outcome hook is not poisoned")
+            .take()
+        {
+            hook();
+        }
+        self.outcome_lock().push(outcome);
     }
 }
 
@@ -203,6 +418,7 @@ pub struct Messaging {
     pub actions: Arc<Actions>,
     pub moment: Arc<SimMoment>,
     pub collected: Arc<Collected>,
+    pub providers: Arc<Providers>,
     pub executions: Arc<Executions>,
     inbox: Arc<Inbox>,
     /// The offer loop dials with it, so it must be the serving machine's endpoint, not the peer's.
@@ -238,15 +454,69 @@ impl Messaging {
         attachments_dir: Option<PathBuf>,
         rights: mahbot_peers::peer::RightsConfig,
     ) -> Result<Self, String> {
+        Self::open_with_options(
+            sim,
+            machine,
+            floor,
+            attachments_dir,
+            rights,
+            Some(Providers::echo()),
+            true,
+        )
+    }
+
+    /// A machine that sends nothing: no message-fields provider at all.
+    pub fn open_without_provider(
+        sim: &Sim,
+        machine: &Machine,
+        floor: Arc<dyn Floor>,
+        attachments_dir: Option<PathBuf>,
+        rights: mahbot_peers::peer::RightsConfig,
+    ) -> Result<Self, String> {
+        Self::open_with_options(sim, machine, floor, attachments_dir, rights, None, true)
+    }
+
+    /// A machine whose terminal outcomes stay tracing events: no outcomes callback.
+    pub fn open_without_outcomes(
+        sim: &Sim,
+        machine: &Machine,
+        floor: Arc<dyn Floor>,
+        attachments_dir: Option<PathBuf>,
+        rights: mahbot_peers::peer::RightsConfig,
+    ) -> Result<Self, String> {
+        Self::open_with_options(
+            sim,
+            machine,
+            floor,
+            attachments_dir,
+            rights,
+            Some(Providers::echo()),
+            false,
+        )
+    }
+
+    fn open_with_options(
+        sim: &Sim,
+        machine: &Machine,
+        floor: Arc<dyn Floor>,
+        attachments_dir: Option<PathBuf>,
+        rights: mahbot_peers::peer::RightsConfig,
+        provider: Option<Arc<Providers>>,
+        with_outcomes: bool,
+    ) -> Result<Self, String> {
         let collected = Collected::new();
         let moment = Arc::new(SimMoment::new(sim.clock().clone(), NOW));
         let runtime = sim.clock().runtime();
         let executions = Executions::new(Arc::clone(&runtime));
+        let has_provider = provider.is_some();
+        let providers = provider.unwrap_or_else(Providers::silent);
         let messages = Arc::new(machine.root.messages(
             machine.records.clone(),
             Arc::clone(&floor),
             Arc::clone(&moment) as Arc<dyn Moment>,
             collected.clone(),
+            with_outcomes.then(|| Arc::clone(&collected) as Arc<dyn Outcomes>),
+            has_provider.then(|| Arc::clone(&providers) as Arc<dyn MessageProvider>),
             attachments_dir,
             Arc::clone(&runtime),
             rights,
@@ -266,6 +536,7 @@ impl Messaging {
             actions,
             moment,
             collected,
+            providers,
             executions,
             inbox,
             endpoint: machine.endpoint().map_err(|error| error.to_string())?,
@@ -331,38 +602,50 @@ impl Drop for Messaging {
     }
 }
 
+pub async fn wait_for_outcomes(
+    sim: &Sim,
+    collected: &Collected,
+    count: usize,
+    budget: Duration,
+) -> Result<Vec<MessageOutcome>, String> {
+    wait_until(sim, count, budget, "outcomes reported", || {
+        (collected.outcome_len(), collected.outcomes())
+    })
+    .await
+}
+
 pub async fn wait_for(
     sim: &Sim,
     collected: &Collected,
     count: usize,
     budget: Duration,
 ) -> Result<Vec<Delivery>, String> {
-    wait_until(sim, count, budget, "delivered", || {
+    wait_until(sim, count, budget, "messages delivered", || {
         (collected.len(), collected.deliveries())
     })
     .await
 }
 
-async fn wait_until(
+async fn wait_until<T>(
     sim: &Sim,
     count: usize,
     budget: Duration,
     what: &str,
-    poll: impl Fn() -> (usize, Vec<Delivery>),
-) -> Result<Vec<Delivery>, String> {
+    poll: impl Fn() -> (usize, Vec<T>),
+) -> Result<Vec<T>, String> {
     let mut spent = Duration::ZERO;
     loop {
         for _ in 0..WAIT_YIELDS {
-            let (seen, deliveries) = poll();
+            let (seen, values) = poll();
             if seen >= count {
-                return Ok(deliveries);
+                return Ok(values);
             }
             tokio::task::yield_now().await;
         }
         if spent >= budget {
             let (seen, _) = poll();
             return Err(format!(
-                "{seen} of {count} messages were {what} within {budget:?} of virtual time"
+                "{seen} of {count} {what} within {budget:?} of virtual time"
             ));
         }
         let step = WAIT_STEP.min(budget - spent);

@@ -163,6 +163,7 @@ pub mod peer {
         handshake_rate,
     };
     pub use crate::peer::inbox::{Inbox, InboxError};
+    pub use crate::peer::messages::store::Queued;
     pub use crate::peer::messages::{Answer, MAX_OFFERS_PER_WINDOW, MESSAGE_WINDOW, Message};
     pub use crate::peer::presence::{
         MAX_PUSH_SENDERS, MAX_STRANGER_HELD, PUSH_FLOOR, Presence, READ_BURST, SENDER_PUSH_BURST,
@@ -199,6 +200,15 @@ pub mod peer {
         #[must_use]
         pub fn message_taken(entries: &[([u8; 16], u64)]) -> Vec<u8> {
             crate::peer::messages::store::codec_taken(entries)
+        }
+
+        /// A queued record's value: the product's reference and any recorded decision.
+        #[must_use]
+        pub fn message_queue(
+            reference: &str,
+            decision: Option<crate::peer::MessageOutcomeReason>,
+        ) -> Vec<u8> {
+            crate::peer::messages::store::codec_queue(reference, decision)
         }
 
         /// An action bucket's value (`unknown` chooses the unknown family) for
@@ -504,7 +514,9 @@ pub mod peer {
 
         use quinn::Runtime;
 
-        use crate::peer::messages::{Answer, Deliveries, MessageError, Messages};
+        use crate::peer::messages::{
+            Answer, Deliveries, MessageError, MessageProvider, Messages, Outcomes,
+        };
         use crate::peer::moment::Moment;
         use crate::peer::record::RecordStore;
         use crate::peer::rights::Floor;
@@ -520,6 +532,8 @@ pub mod peer {
             floor: Arc<dyn Floor>,
             moment: Arc<dyn Moment>,
             deliveries: Option<Arc<dyn Deliveries>>,
+            outcomes: Option<Arc<dyn Outcomes>>,
+            provider: Option<Arc<dyn MessageProvider>>,
             attachments_dir: Option<std::path::PathBuf>,
             runtime: Arc<dyn Runtime>,
             config: crate::peer::rights::RightsConfig,
@@ -530,6 +544,8 @@ pub mod peer {
                 floor,
                 moment,
                 deliveries,
+                outcomes,
+                provider,
                 attachments_dir,
                 runtime,
                 Arc::new(crate::peer::budget::Budget::new()),
@@ -540,9 +556,9 @@ pub mod peer {
         pub fn send(
             messages: &Messages,
             peer: &crate::identity::Fingerprint,
-            draft: crate::peer::messages::MessageDraft,
+            reference: impl Into<String>,
         ) -> Result<crate::peer::messages::Envelope, MessageError> {
-            messages.send(peer, draft)
+            messages.send(peer, reference)
         }
 
         pub fn taken(
@@ -569,12 +585,18 @@ pub mod peer {
         pub fn head(
             messages: &Messages,
             peer: &crate::identity::Fingerprint,
-        ) -> Result<Option<crate::peer::messages::Message>, MessageError> {
+        ) -> Result<Option<crate::peer::messages::store::Queued>, MessageError> {
             messages.head(peer)
         }
 
         pub fn decode_answer(bytes: &[u8]) -> Result<Answer, MessageError> {
             Answer::decode(bytes)
+        }
+
+        /// The standard lowercase hyphenated UUID text of a wire identifier.
+        #[must_use]
+        pub fn uuid_text(id: crate::peer::messages::EnvelopeId) -> String {
+            crate::peer::messages::document::uuid_text(&id)
         }
 
         pub use crate::peer::messages::files::AttachmentPlace;

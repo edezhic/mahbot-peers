@@ -119,8 +119,8 @@ pub(crate) struct Published {
     pub(crate) path: PathBuf,
     pub(crate) name: String,
     file: Option<FileIdentity>,
-    size: u64,
-    digest: Digest,
+    pub(crate) size: u64,
+    pub(crate) digest: Digest,
     created: bool,
 }
 

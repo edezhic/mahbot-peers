@@ -28,7 +28,9 @@ use crate::peer::held::HeldRight;
 use crate::peer::inbox::Inbox;
 use crate::peer::keys;
 use crate::peer::listings::Listings;
-use crate::peer::messages::{Deliveries, Envelope, MessageDraft, MessageError, Messages};
+use crate::peer::messages::{
+    Deliveries, Envelope, MessageError, MessageProvider, Messages, Outcomes,
+};
 use crate::peer::moment::Moment;
 use crate::peer::pair::{Invitation, Opening, Outcome, PairError, Person};
 use crate::peer::presence::{Presence, Registration};
@@ -78,6 +80,8 @@ pub struct MachineConfig {
     beacon: Option<BeaconConfig>,
     moment: Arc<dyn Moment>,
     deliveries: Option<Arc<dyn Deliveries>>,
+    outcomes: Option<Arc<dyn Outcomes>>,
+    provider: Option<Arc<dyn MessageProvider>>,
     executor: Option<Arc<dyn Executor>>,
     folders: Vec<(FolderName, Arc<dyn Folder>)>,
     fetch_sinks: Vec<(FolderName, Arc<dyn FolderSink>)>,
@@ -113,6 +117,8 @@ impl MachineConfig {
             beacon: None,
             moment,
             deliveries: None,
+            outcomes: None,
+            provider: None,
             executor: None,
             folders: Vec::new(),
             fetch_sinks: Vec::new(),
@@ -136,6 +142,21 @@ impl MachineConfig {
     #[must_use]
     pub fn deliveries(mut self, deliveries: Arc<dyn Deliveries>) -> Self {
         self.deliveries = Some(deliveries);
+        self
+    }
+
+    /// Where a queued message's terminal outcome goes; without one outcomes stay tracing events.
+    #[must_use]
+    pub fn outcomes(mut self, outcomes: Arc<dyn Outcomes>) -> Self {
+        self.outcomes = Some(outcomes);
+        self
+    }
+
+    /// The product's provider of a queued message's fields; a host that sends supplies one, and
+    /// without it `Machine::send` refuses.
+    #[must_use]
+    pub fn provider(mut self, provider: Arc<dyn MessageProvider>) -> Self {
+        self.provider = Some(provider);
         self
     }
 
@@ -700,6 +721,8 @@ fn open_layers(config: &MachineConfig, store: &RecordStore, storage: &Arc<dyn St
         Arc::clone(&config.floor),
         Arc::clone(&config.moment),
         config.deliveries.clone(),
+        config.outcomes.clone(),
+        config.provider.clone(),
         config.attachments.clone(),
         Arc::clone(&config.runtime),
         Arc::clone(&budget),
@@ -1225,9 +1248,16 @@ impl Machine {
         }
     }
 
-    /// Compose one message document for `peer` and queue it.
-    pub fn send(&self, peer: &Fingerprint, draft: MessageDraft) -> Result<Envelope, MessageError> {
-        self.inner.messages.send(peer, draft)
+    /// Queue one message for `peer` by the product's reference and answer its envelope. The wire id
+    /// is minted here and the fields are read from the provider only when the message is about to
+    /// be offered; a full queue, an unknown or untrusted peer, a missing provider or an over-long
+    /// reference refuses the call.
+    pub fn send(
+        &self,
+        peer: &Fingerprint,
+        reference: impl Into<String>,
+    ) -> Result<Envelope, MessageError> {
+        self.inner.messages.send(peer, reference)
     }
 
     /// Ask `peer` to run one action: the identifier is the caller's and the body is opaque.

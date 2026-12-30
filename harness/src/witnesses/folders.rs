@@ -612,7 +612,7 @@ pub(crate) fn folder_ops_are_gated() -> Result<(), String> {
             .machine
             .send(
                 &duo.right.fingerprint(),
-                crate::messages::draft(1, "no-right-budgeted"),
+                crate::messages::reference("no-right-budgeted"),
             )
             .str_err()?;
         poll_until(&duo.sim, BUDGET, || {
@@ -693,7 +693,7 @@ pub(crate) fn folder_ops_are_gated() -> Result<(), String> {
             .machine
             .send(
                 &duo.right.fingerprint(),
-                crate::messages::draft(2, "budgeted"),
+                crate::messages::reference("budgeted"),
             )
             .str_err()?;
         duo.sim.clock().advance(Duration::from_secs(2)).await;

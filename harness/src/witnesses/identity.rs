@@ -577,7 +577,7 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
                         );
                     }
                 }
-                if FileStorage::records_dir(&root.path()).exists()
+                if FileStorage::records_dir(root.path()).exists()
                     || fs::read_dir(root.path()).str_err()?.next().is_some()
                 {
                     return Err(

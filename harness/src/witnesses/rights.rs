@@ -836,7 +836,7 @@ pub(crate) fn the_hosts_floor_refuses_a_granted_right_and_the_grant_stays() -> R
             .machine
             .send(
                 &scaffold.right.fingerprint(),
-                crate::messages::draft(1, "a word the floor allows"),
+                crate::messages::reference("a word the floor allows"),
             )
             .str_err()?;
         poll_until(&scaffold.sim, Duration::from_secs(60), || {

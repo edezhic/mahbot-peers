@@ -16,7 +16,6 @@ tokio = { version = "1.54", features = ["rt-multi-thread", "sync", "time"] }
 # `rustls-no-provider` keeps it off rustls's `ring`, so the build keeps the library's one provider.
 ureq = { version = "3.5.1", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rustls.workspace = true
-aws-lc-rs.workspace = true
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 socket2 = "0.6"

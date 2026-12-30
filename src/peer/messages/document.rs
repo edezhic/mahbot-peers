@@ -1,12 +1,13 @@
-//! The message document: its identifier text, content, attachment metadata and the product's raw
-//! extra fields. The library builds it on send, carries it unchanged on the wire and in the queue,
-//! and rewrites only attachment paths inside its content and attachment metadata, plus a delivered
-//! name that collided, on delivery. Extra fields are spliced as the product wrote them and never
-//! interpreted; they are parsed only to validate the object and its reserved keys, and the document
-//! must be in the one layout this build writes so the extra members are kept byte for byte.
+//! The message document: its wire id, text, attachment metadata and the product's metadata
+//! object. The library builds it from the provider's fields when a message is about to be offered,
+//! carries it unchanged on the wire, and rewrites only attachment paths inside its text on
+//! delivery. The metadata object is embedded byte-for-byte and never interpreted; it is parsed only
+//! to check that it is one JSON object, and the document must be in the one layout this build
+//! writes so the metadata stays byte-exact.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::fmt::Write as _;
 use std::io::{self, Write};
 
 use serde::Deserialize;
@@ -20,7 +21,7 @@ use super::{
 use crate::peer::folder::FolderPath;
 
 /// One attached file as the document names it: the sender's absolute path, its file name and its
-/// size at the moment the product composed the message.
+/// size at the moment the message is about to be offered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Attachment {
     pub path: String,
@@ -33,10 +34,10 @@ pub(crate) struct Attachment {
 pub(crate) struct Document {
     pub id_text: String,
     pub id: EnvelopeId,
-    pub content: String,
+    pub text: String,
     pub attachments: Vec<Attachment>,
-    /// The product's extra fields' raw JSON members, without the outer braces.
-    pub extra: String,
+    /// The product's metadata object exactly as the provider wrote it, when present.
+    pub metadata: Option<String>,
 }
 
 /// Why bytes are not a message document this build can read.
@@ -49,12 +50,13 @@ impl fmt::Display for DocumentError {
     }
 }
 
-/// The top-level members of a document, collected once so duplicate known keys are refused.
+/// The top-level members of a document, collected once so duplicate or unknown keys are refused.
 #[derive(Default)]
 struct Parts {
     id: Option<String>,
-    content: Option<String>,
+    text: Option<String>,
     attachments: Option<Box<RawValue>>,
+    metadata: Option<()>,
 }
 
 struct PartsVisitor;
@@ -76,11 +78,11 @@ impl<'de> Visitor<'de> for PartsVisitor {
                     }
                     parts.id = Some(map.next_value()?);
                 }
-                "content" => {
-                    if parts.content.is_some() {
-                        return Err(de::Error::custom("the document repeats the content"));
+                "text" => {
+                    if parts.text.is_some() {
+                        return Err(de::Error::custom("the document repeats the text"));
                     }
-                    parts.content = Some(map.next_value()?);
+                    parts.text = Some(map.next_value()?);
                 }
                 "attachments" => {
                     if parts.attachments.is_some() {
@@ -88,13 +90,51 @@ impl<'de> Visitor<'de> for PartsVisitor {
                     }
                     parts.attachments = Some(map.next_value()?);
                 }
+                "metadata" => {
+                    if parts.metadata.is_some() {
+                        return Err(de::Error::custom("the document repeats the metadata"));
+                    }
+                    map.next_value::<de::IgnoredAny>()?;
+                    parts.metadata = Some(());
+                }
                 _ => {
-                    let _: de::IgnoredAny = map.next_value()?;
+                    return Err(de::Error::custom(format!(
+                        "the document has an unknown member `{key}`"
+                    )));
                 }
             }
         }
         Ok(parts)
     }
+}
+
+/// Checks that a value is a JSON object, ignoring its members, so a metadata object is validated
+/// without building its values.
+struct ObjectVisitor;
+
+impl<'de> Visitor<'de> for ObjectVisitor {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while map
+            .next_entry::<de::IgnoredAny, de::IgnoredAny>()?
+            .is_some()
+        {}
+        Ok(())
+    }
+}
+
+/// Whether `text` is one JSON object (any members, any nesting); surrounding whitespace is allowed.
+pub(crate) fn metadata_object(text: &str) -> bool {
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    if deserializer.deserialize_map(ObjectVisitor).is_err() {
+        return false;
+    }
+    deserializer.end().is_ok()
 }
 
 /// Parse the document's top-level members.
@@ -122,9 +162,9 @@ impl Document {
         let id = parse_uuid(&id_text).ok_or_else(|| {
             DocumentError("the id is not a UUID in hyphenated text form".to_owned())
         })?;
-        let content = parts
-            .content
-            .ok_or_else(|| DocumentError("the document has no string content".to_owned()))?;
+        let body = parts
+            .text
+            .ok_or_else(|| DocumentError("the document has no string text".to_owned()))?;
         let attachments = match parts.attachments {
             None => Vec::new(),
             Some(raw) => {
@@ -136,73 +176,95 @@ impl Document {
                 parse_attachments(raw.get())?
             }
         };
-        let end =
-            canonical_prefix_end(text, &id_text, &content, &attachments).ok_or_else(|| {
-                DocumentError("the document is not in the layout this build writes".to_owned())
-            })?;
-        let extra = exact_extra(text, end).ok_or_else(|| {
+        let end = canonical_prefix_end(text, &id_text, &body, &attachments).ok_or_else(|| {
             DocumentError("the document is not in the layout this build writes".to_owned())
         })?;
-        body_ceiling(content.len(), extra.len())?;
+        let rest = text.get(end..).ok_or_else(|| {
+            DocumentError("the document is not in the layout this build writes".to_owned())
+        })?;
+        let metadata = if parts.metadata.is_some() {
+            let after = rest.strip_prefix(",\"metadata\":").ok_or_else(|| {
+                DocumentError("the document is not in the layout this build writes".to_owned())
+            })?;
+            let candidate = after.strip_suffix('}').ok_or_else(|| {
+                DocumentError("the document is not in the layout this build writes".to_owned())
+            })?;
+            if !metadata_object(candidate) {
+                return Err(DocumentError(
+                    "the metadata is not a JSON object".to_owned(),
+                ));
+            }
+            Some(candidate.to_owned())
+        } else {
+            if rest != "}" {
+                return Err(DocumentError(
+                    "the document is not in the layout this build writes".to_owned(),
+                ));
+            }
+            None
+        };
+        body_ceiling(body.len(), metadata.as_ref().map_or(0, String::len))?;
         Ok(Self {
             id_text,
             id,
-            content,
+            text: body,
             attachments,
-            extra: extra.to_owned(),
+            metadata,
         })
     }
 
-    /// Build the document with its fields in one fixed order and the extra members spliced as the
-    /// product wrote them.
+    /// Build the document with its fields in one fixed order and the metadata object carried
+    /// byte-for-byte.
     pub(crate) fn encode(&self) -> String {
-        let mut out = prefix(&self.id_text, &self.content, &self.attachments);
-        if !self.extra.is_empty() {
-            out.push(',');
-            out.push_str(&self.extra);
+        let mut out = Vec::new();
+        write_prefix(&mut out, &self.id_text, &self.text, &self.attachments)
+            .expect("writing JSON to memory cannot fail");
+        if let Some(metadata) = &self.metadata {
+            out.extend_from_slice(b",\"metadata\":");
+            out.extend_from_slice(metadata.as_bytes());
         }
-        out.push('}');
-        out
-    }
-
-    /// The same document with new content and attachment metadata, extra fields untouched.
-    pub(crate) fn rewritten(mut self, content: String, attachments: Vec<Attachment>) -> Self {
-        self.content = content;
-        self.attachments = attachments;
-        self
+        out.push(b'}');
+        json_text(out)
     }
 }
 
-/// The product's content and extra fields together must fit the handed-over body ceiling.
-fn body_ceiling(content_len: usize, extra_len: usize) -> Result<(), DocumentError> {
-    let total = content_len.saturating_add(extra_len);
+/// The product's text and metadata together must fit the handed-over body ceiling.
+fn body_ceiling(text_len: usize, metadata_len: usize) -> Result<(), DocumentError> {
+    let total = text_len.saturating_add(metadata_len);
     if total > MAX_BODY_BYTES {
         return Err(DocumentError(format!(
-            "content and extra fields together are {total} bytes, more than {MAX_BODY_BYTES}"
+            "text and metadata together are {total} bytes, more than {MAX_BODY_BYTES}"
         )));
     }
     Ok(())
 }
 
 /// The fixed prefix every document this library builds starts with; the remainder after it is the
-/// product's extra members, preserved byte for byte.
-fn prefix(id_text: &str, content: &str, attachments: &[Attachment]) -> String {
-    let mut out = Vec::new();
-    write_prefix(&mut out, id_text, content, attachments)
-        .expect("serializing a string to JSON cannot fail");
-    json_text(out)
+/// metadata object, preserved byte for byte.
+fn canonical_prefix_end(
+    document: &str,
+    id_text: &str,
+    text: &str,
+    attachments: &[Attachment],
+) -> Option<usize> {
+    let mut check = PrefixMatch {
+        text: document.as_bytes(),
+        at: 0,
+    };
+    write_prefix(&mut check, id_text, text, attachments).ok()?;
+    Some(check.at)
 }
 
 fn write_prefix<W: Write>(
     out: &mut W,
     id_text: &str,
-    content: &str,
+    text: &str,
     attachments: &[Attachment],
 ) -> io::Result<()> {
     out.write_all(b"{\"id\":")?;
     write_string(out, id_text)?;
-    out.write_all(b",\"content\":")?;
-    write_string(out, content)?;
+    out.write_all(b",\"text\":")?;
+    write_string(out, text)?;
     if !attachments.is_empty() {
         out.write_all(b",\"attachments\":")?;
         write_attachments(out, attachments)?;
@@ -369,22 +431,6 @@ fn absolute_path_text(path: &str) -> bool {
             && matches!(bytes[2], b'\\' | b'/'))
 }
 
-/// Compare the fixed canonical prefix against the front of `text` without allocating it; answers
-/// where it ends when it matches.
-fn canonical_prefix_end(
-    text: &str,
-    id_text: &str,
-    content: &str,
-    attachments: &[Attachment],
-) -> Option<usize> {
-    let mut check = PrefixMatch {
-        text: text.as_bytes(),
-        at: 0,
-    };
-    write_prefix(&mut check, id_text, content, attachments).ok()?;
-    Some(check.at)
-}
-
 struct PrefixMatch<'a> {
     text: &'a [u8],
     at: usize,
@@ -405,13 +451,28 @@ impl Write for PrefixMatch<'_> {
     }
 }
 
-/// The exact extra members of one of this build's documents, whose fixed prefix ends at `end`.
-fn exact_extra(text: &str, end: usize) -> Option<&str> {
-    let rest = text.get(end..)?;
-    if rest == "}" {
-        return Some("");
+/// Render an identifier in its standard lowercase hyphenated UUID text.
+pub(crate) fn uuid_text(id: &EnvelopeId) -> String {
+    let bytes = id.as_bytes();
+    let mut out = String::with_capacity(36);
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        let _ = write!(out, "{byte:02x}");
     }
-    rest.strip_prefix(',')?.strip_suffix('}')
+    out
+}
+
+/// Mint a fresh version-four identifier from the system's randomness.
+pub(crate) fn mint_id() -> Option<EnvelopeId> {
+    use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+
+    let mut bytes = [0u8; 16];
+    SecureRandom::fill(&SystemRandom::new(), &mut bytes).ok()?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Some(EnvelopeId::from_bytes(bytes))
 }
 
 /// Parse a UUID in its standard hyphenated text form, accepting either hex case and keeping no
@@ -450,12 +511,12 @@ fn hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
-/// Replace every occurrence of each sender path in `content` with the receiving machine's path;
+/// Replace every occurrence of each sender path in `text` with the receiving machine's path;
 /// longer paths match first so one path that is a prefix of another cannot split it. `None` when
 /// the JSON-escaped result would exceed `max_bytes`, so a long replacement cannot allocate without
-/// bound before the document ceiling refuses it.
+/// bound before the text ceiling refuses it.
 pub(crate) fn rewrite_paths(
-    content: &str,
+    text: &str,
     replacements: &[(&str, &str)],
     max_bytes: usize,
 ) -> Option<String> {
@@ -468,16 +529,16 @@ pub(crate) fn rewrite_paths(
         patterns.push((from, to, escaped_len(to)));
     }
     if patterns.is_empty() {
-        return (escaped_len(content) <= max_bytes).then(|| content.to_owned());
+        return (escaped_len(text) <= max_bytes).then(|| text.to_owned());
     }
-    if content.is_empty() {
+    if text.is_empty() {
         return Some(String::new());
     }
-    let best = longest_matches(content.as_bytes(), &patterns);
-    let mut out = String::with_capacity(content.len());
+    let best = longest_matches(text.as_bytes(), &patterns);
+    let mut out = String::with_capacity(text.len());
     let mut escaped = 0usize;
     let mut at = 0usize;
-    while at < content.len() {
+    while at < text.len() {
         let marker = best[at];
         if marker != 0 {
             let (from, to, to_bytes) = patterns[usize::from(marker - 1)];
@@ -488,7 +549,7 @@ pub(crate) fn rewrite_paths(
             out.push_str(to);
             at += from.len();
         } else {
-            let character = content[at..].chars().next()?;
+            let character = text[at..].chars().next()?;
             escaped = escaped.checked_add(escaped_char(character))?;
             if escaped > max_bytes {
                 return None;

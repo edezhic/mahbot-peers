@@ -13,10 +13,10 @@ use mahbot_peers::internals::keyfile::{self, KeyFileError};
 use mahbot_peers::internals::peer::keys;
 use mahbot_peers::internals::peer::{MAX_RECORD_BYTES, staging_scope};
 use mahbot_peers::peer::{
-    ActionAnswer, ActionError, ActionId, Binding, Confirmation, Deliveries, EnvelopeId,
-    FileStorage, FileStorageError, Limits, MAX_ACTION_BODY_BYTES, MAX_BODY_BYTES,
-    MAX_DOCUMENT_BYTES, MAX_RECORD_VALUE_BYTES, Machine as Seam, MachineError, MessageError,
-    Opening, Outcome, Pair, PersonName, Refusal, Registration, Retry, Storage, Transport,
+    ActionAnswer, ActionError, ActionId, Binding, Confirmation, Deliveries, FileStorage,
+    FileStorageError, Limits, MAX_ACTION_BODY_BYTES, MAX_BODY_BYTES, MAX_DOCUMENT_BYTES,
+    MAX_RECORD_VALUE_BYTES, Machine as Seam, MachineError, MessageError, Opening, Outcome, Pair,
+    PersonName, Refusal, Registration, Retry, Storage, Transport,
 };
 
 use crate::actions::Executions;
@@ -24,7 +24,7 @@ use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::machine::Machine;
 use crate::memory::{Faults, MemoryStorage, faulted};
-use crate::messages::{Collected, NOW, document_content, draft, uuid_text};
+use crate::messages::{Collected, NOW, reference};
 use crate::pairing::{self, LEFT_LABEL, RIGHT_LABEL, Scaffold, binding};
 use crate::runner::{Runner, SEAM_BUDGET, Supplies};
 use crate::sim::{Sim, poll_until, within};
@@ -315,7 +315,7 @@ pub(crate) fn a_machine_runs_end_to_end_over_memory_storage() -> Result<(), Stri
         let body = "the memory storage carries this";
         let envelope = left_runner
             .machine
-            .send(&scaffold.right.fingerprint(), draft(1, body))
+            .send(&scaffold.right.fingerprint(), reference(body))
             .str_err()?;
         poll_until(&scaffold.sim, SEAM_BUDGET, || {
             let held = deliveries.deliveries();
@@ -331,7 +331,7 @@ pub(crate) fn a_machine_runs_end_to_end_over_memory_storage() -> Result<(), Stri
             if held[0].sender != scaffold.left.fingerprint() {
                 return Err("the delivered message names another author".to_owned());
             }
-            if document_content(&held[0].document)? != body {
+            if held[0].text.clone() != body {
                 return Err("the delivered body is not the one composed".to_owned());
             }
             Ok(Some(()))
@@ -350,7 +350,7 @@ pub(crate) fn a_machine_runs_end_to_end_over_memory_storage() -> Result<(), Stri
 
         let left_memory = memory_of(&scaffold.left)?;
         let right_memory = memory_of(&scaffold.right)?;
-        let id = EnvelopeId::parse_uuid(&uuid_text(1)).ok_or("the draft identifier is a UUID")?;
+        let id = envelope.id();
         let taken_key =
             keys::message_taken(&scaffold.left.fingerprint(), keys::bucket(id.as_bytes()));
         let left_keys = left_memory.keys();
@@ -1220,7 +1220,7 @@ pub(crate) fn storage_failures_on_records_messages_and_actions_never_pose_as_suc
         let right_id = right.fingerprint();
 
         failing.fail_reads(keys::peer_prefix());
-        let read_error = match seam.send(&right_id, draft(1, "not queued")) {
+        let read_error = match seam.send(&right_id, reference("not queued")) {
             Err(error) => error,
             Ok(_) => return Err("a send succeeded while the peer record read failed".to_owned()),
         };
@@ -1369,7 +1369,7 @@ pub(crate) fn storage_failures_on_records_messages_and_actions_never_pose_as_suc
         let seam = open_plain(&sim, &left, storage)?;
         let right_id = right.fingerprint();
         failing.fail_writes("/meta");
-        let error = match seam.send(&right_id, draft(1, "must not stay queued")) {
+        let error = match seam.send(&right_id, reference("must not stay queued")) {
             Err(error) => error,
             Ok(_) => return Err("an enqueue whose metadata write failed succeeded".to_owned()),
         };
@@ -1404,7 +1404,7 @@ pub(crate) fn storage_failures_on_records_messages_and_actions_never_pose_as_suc
 
         // A failed queue delete is a store error and leaves the queued message in place.
         let queued = seam
-            .send(&right_id, draft(2, "kept until drop succeeds"))
+            .send(&right_id, reference("kept until drop succeeds"))
             .str_err()?;
         let queue_prefix = keys::message_queue_prefix(&right_id);
         failing.fail_deletes(queue_prefix.as_str());
@@ -1450,7 +1450,7 @@ pub(crate) fn storage_failures_on_records_messages_and_actions_never_pose_as_suc
         let queue_prefix = keys::message_queue_prefix(&right_id);
         failing.fail_writes("/meta");
         failing.fail_deletes(queue_prefix.as_str());
-        let double = match seam.send(&right_id, draft(3, "double fault")) {
+        let double = match seam.send(&right_id, reference("double fault")) {
             Err(error) => error,
             Ok(_) => return Err("an enqueue whose rollback failed reported success".to_owned()),
         };
@@ -1561,7 +1561,7 @@ pub(crate) fn storage_failures_on_records_messages_and_actions_never_pose_as_suc
             .str_err()?;
         pair.right_faults.fail_writes("/t/");
         let body = "delivered but not recorded taken";
-        let envelope = pair.left.send(&right_id, draft(2, body)).str_err()?;
+        let envelope = pair.left.send(&right_id, reference(body)).str_err()?;
         poll_until(&pair.sim, SEAM_BUDGET, || {
             let held = pair.deliveries.deliveries();
             if held.is_empty() {
@@ -1570,7 +1570,7 @@ pub(crate) fn storage_failures_on_records_messages_and_actions_never_pose_as_suc
             if held[0].sender != left_id {
                 return Err("the delivered message names another author".to_owned());
             }
-            if document_content(&held[0].document)? != body {
+            if held[0].text.clone() != body {
                 return Err("the delivered body is not the one composed".to_owned());
             }
             Ok(Some(()))
@@ -1757,7 +1757,7 @@ pub(crate) fn storage_failures_on_records_messages_and_actions_never_pose_as_suc
         let mut sent = Vec::new();
         for index in 0..70u64 {
             sent.push(
-                seam.send(&right_id, draft(200 + index, format!("read-fault {index}")))
+                seam.send(&right_id, reference(format!("read-fault {index}")))
                     .str_err()?,
             );
         }
@@ -2245,7 +2245,7 @@ pub(crate) fn damaged_records_are_all_reported_and_deleting_one_clears_it() -> R
     let envelope = seam
         .send(
             &second,
-            draft(7, "a message while another peer's records are damaged"),
+            reference("a message while another peer's records are damaged"),
         )
         .str_err()?;
     let pending = seam.messages().pending(&second).str_err()?;
@@ -2373,7 +2373,7 @@ pub(crate) fn damaged_records_are_all_reported_and_deleting_one_clears_it() -> R
     let mut queued = Vec::new();
     for index in 0..70u64 {
         queued.push(
-            seam.send(&second, draft(100 + index, format!("round-robin {index}")))
+            seam.send(&second, reference(format!("round-robin {index}")))
                 .str_err()?,
         );
     }
@@ -2431,7 +2431,7 @@ pub(crate) fn the_round_robin_scan_continues_past_a_deleted_cursor_record() -> R
         let seam = open_plain(&sim, &left, storage)?;
         let target_id = target.fingerprint();
         for index in 0..70u64 {
-            seam.send(&target_id, draft(200 + index, format!("cursor {index}")))
+            seam.send(&target_id, reference(format!("cursor {index}")))
                 .str_err()?;
         }
         let prefix = keys::message_peer_prefix(&target_id);

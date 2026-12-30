@@ -164,7 +164,7 @@ pub(crate) fn an_unreadable_record_does_not_hide_other_peers() -> Result<(), Str
             .machine
             .send(
                 &before.fingerprint(),
-                crate::messages::draft(1, "still here"),
+                crate::messages::reference("still here"),
             )
             .map_err(|error| {
                 format!("an intact peer could not queue a message beside a damaged record: {error}")

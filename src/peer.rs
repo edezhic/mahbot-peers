@@ -96,10 +96,12 @@ pub use folder::{
 pub use held::{HeldRight, HeldStatus};
 pub use listings::Listings;
 pub use messages::{
-    Acceptance, AttachmentError, Deliveries, Delivery, Envelope, EnvelopeId, ExtraFieldsError,
-    FramingFault, Gap, MAX_ATTACHMENT_METADATA_BYTES, MAX_BODY_BYTES, MAX_DOCUMENT_BYTES,
-    MAX_QUEUE, MAX_TAKEN, MessageDraft, MessageError, MessageIdError, MessageMalformed, Messages,
-    QueueState, Sweep, TAKEN_RETENTION, Waiting,
+    ATTACHMENT_RETRIES, ATTACHMENT_RETRY_FIRST, ATTACHMENT_RETRY_GROWTH, ATTACHMENT_RETRY_MAX,
+    Acceptance, DeliveredAttachment, Deliveries, Delivery, Envelope, EnvelopeId, FramingFault, Gap,
+    MAX_ATTACHMENT_METADATA_BYTES, MAX_BODY_BYTES, MAX_DOCUMENT_BYTES, MAX_QUEUE,
+    MAX_REFERENCE_BYTES, MAX_TAKEN, MessageError, MessageFields, MessageMalformed, MessageOutcome,
+    MessageOutcomeKind, MessageOutcomeReason, MessageProvider, Messages, Outcomes, QueueState,
+    Sweep, TAKEN_RETENTION, Waiting,
 };
 pub use moment::Moment;
 pub use pair::{

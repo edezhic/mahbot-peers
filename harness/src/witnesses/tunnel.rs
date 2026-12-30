@@ -30,7 +30,7 @@ use crate::clock::block_on;
 use crate::folders::{BytesSource, MemoryFolder, digest_of, generated};
 use crate::link::FaultPlan;
 use crate::machine::Machine;
-use crate::messages::{Collected, NOW, document_content, draft};
+use crate::messages::{Collected, NOW, reference};
 use crate::pairing::{self, LEFT_LABEL, RIGHT_LABEL};
 use crate::runner::{SEAM_BUDGET, Supplies};
 use crate::sim::{Sim, poll_until, within};
@@ -1598,7 +1598,7 @@ pub(crate) fn a_floor_holds_over_the_tunnel() -> Result<(), String> {
             .machine
             .send(
                 &scaffold.right.fingerprint(),
-                draft(1, "will you take this?"),
+                reference("will you take this?"),
             )
             .str_err()?;
         poll_until(&scaffold.sim, Duration::from_secs(120), || {
@@ -1695,7 +1695,7 @@ pub(crate) fn carries_everything() -> Result<(), String> {
         let body = "carried by the beacon";
         left_runner
             .machine
-            .send(&scaffold.right.fingerprint(), draft(1, body))
+            .send(&scaffold.right.fingerprint(), reference(body))
             .str_err()?;
         poll_until(&scaffold.sim, SEAM_BUDGET, || {
             let held = deliveries.deliveries();
@@ -1705,7 +1705,7 @@ pub(crate) fn carries_everything() -> Result<(), String> {
             if first.sender != scaffold.left.fingerprint() {
                 return Err("the delivered message names another author".to_owned());
             }
-            if document_content(&first.document)? != body {
+            if first.text.clone() != body {
                 return Err("the delivered body is not the one composed".to_owned());
             }
             Ok(Some(()))

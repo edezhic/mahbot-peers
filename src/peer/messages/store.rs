@@ -2,13 +2,16 @@
 //! sixty-four taken-identifier buckets per peer, all under the keys in [`crate::peer::keys`].
 //!
 //! A queued message's key is `message/<peer>/q/<count>-<composed>-<queued>-<id>` and its value is
-//! exactly the message document's UTF-8 JSON bytes, bounded by [`MAX_DOCUMENT_BYTES`]; the key
-//! carries the envelope's identifier, count and moments, so a queue's order, depth, pending count
-//! and duplicate check read keys only. Queue occupancy is key-only: a damaged queued record still
-//! occupies its slot, counts toward [`MAX_QUEUE`] and appears in pending and waiting until it is
-//! deleted or dropped by its identifier. The head reads and validates the document as a message
-//! document naming the key's identifier; a damaged queued value is skipped (its key remembered so
-//! the offer path does not reread it), never offered and never rewritten, losing only that message.
+//! the magic `mahbot-peer-queued`, the version placeholder byte (written one, never read), a state
+//! byte, a reason byte and the product's reference as UTF-8 text, bounded by
+//! [`MAX_REFERENCE_BYTES`]. A queued message is pending until it is decided, when the record holds
+//! its terminal outcome reason and no further attempt may offer it; a damaged queued record is
+//! skipped (its key remembered so the offer path does not reread it), never offered and never
+//! rewritten, losing only that message. The key carries the envelope's identifier, count and
+//! moments, so a queue's order, depth, pending count and duplicate check read keys only. Queue
+//! occupancy is key-only: a damaged queued record still occupies its slot, counts toward
+//! [`MAX_QUEUE`] and appears in pending and waiting until it is deleted or dropped by its
+//! identifier.
 //!
 //! One metadata record per peer, `message/<peer>/meta`, is the magic `mahbot-peer-meta`, the
 //! version placeholder byte (written one, never read), then `next_count` and `last_count` as eight
@@ -37,18 +40,18 @@ use std::sync::{Arc, Mutex};
 use crate::identity::PeerId;
 use crate::peer::keys;
 use crate::peer::messages::{
-    Delivery, Envelope, EnvelopeId, FramingFault, Gap, MAX_DOCUMENT_BYTES, MAX_QUEUE, MAX_TAKEN,
-    Message, MessageError, MessageMalformed, TAKEN_RETENTION, Waiting,
+    Delivered, Delivery, Envelope, EnvelopeId, FramingFault, Gap, MAX_QUEUE, MAX_REFERENCE_BYTES,
+    MAX_TAKEN, MessageError, MessageMalformed, MessageOutcomeKind, MessageOutcomeReason,
+    TAKEN_RETENTION, Waiting,
 };
 use crate::peer::record::Timestamp;
 use crate::peer::storage::{MAX_RECORD_VALUE_BYTES, Storage, StorageError};
 use crate::peer::store::{self, Change, Damage, Fault, PeerLocks, PeerScope, ScanCache};
 use crate::retry::Retry;
 
-use super::document::{Attachment, Document};
-
 const META_MAGIC: &[u8] = b"mahbot-peer-meta";
 const TAKEN_MAGIC: &[u8] = b"mahbot-peer-taken";
+const QUEUE_MAGIC: &[u8] = b"mahbot-peer-queued";
 
 /// Version one: the placeholder byte each record header carries, written and never read.
 const VERSION: u8 = 1;
@@ -59,12 +62,18 @@ const META_LEN: usize = META_MAGIC.len() + 1 + 2 * MOMENT_BYTES;
 const TAKEN_HEADER_LEN: usize = TAKEN_MAGIC.len() + 1 + COUNT_BYTES;
 const TAKEN_ENTRY_BYTES: usize = store::ID_ENTRY_BYTES;
 
-/// How many queued records one head lookup may read before yielding to the next offer round, and
-/// how many bytes those reads may total; the read that reaches the byte total may be one whole
-/// document as large as [`MAX_DOCUMENT_BYTES`]. A damaged key is remembered in the scan cache so
-/// the next round skips it.
+/// The fixed bytes before a queued record's reference: magic, version, state and reason.
+const QUEUE_HEADER_LEN: usize = QUEUE_MAGIC.len() + 3;
+/// The most bytes one queued record may take.
+const QUEUE_RECORD_MAX: usize = QUEUE_HEADER_LEN + MAX_REFERENCE_BYTES;
+const QUEUE_PENDING: u8 = 0;
+const QUEUE_REFUSED: u8 = 1;
+const QUEUE_DROPPED: u8 = 2;
+
+/// How many queued records one head lookup may read before yielding to the next offer round; a
+/// record holds only a reference, so the count bounds the bytes too. A damaged key is remembered
+/// in the scan cache so the next round skips it.
 const HEAD_RECORD_BUDGET: usize = 64;
-const HEAD_BYTE_BUDGET: usize = 1024 * 1024;
 
 // A full taken bucket fits one storage value.
 const _: () = assert!(
@@ -73,10 +82,40 @@ const _: () = assert!(
 );
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Outcome {
+pub(crate) enum Recorded {
     Accepted,
     AlreadyTaken,
     Refused,
+}
+
+/// One valid queued message: its envelope, the product's reference and the terminal decision when
+/// one is stored.
+#[derive(Debug)]
+pub struct Queued {
+    pub envelope: Envelope,
+    pub reference: String,
+    pub decision: Option<MessageOutcomeReason>,
+}
+
+/// What enqueuing one message did.
+pub(crate) enum Enqueue {
+    Enqueued(Envelope),
+    /// The minted identifier collided with one already queued for the peer.
+    Duplicate,
+}
+
+/// One queued record's decoded value: the product's reference and the terminal decision when one
+/// is stored.
+struct StoredQueue {
+    reference: String,
+    decision: Option<MessageOutcomeReason>,
+}
+
+/// One queued record as a withdrawal sweep reads it: the product's reference when the record was
+/// readable, and `None` for a damaged record whose key still names its envelope.
+pub(crate) struct QueueReading {
+    pub envelope: Envelope,
+    pub reference: Option<String>,
 }
 
 /// The receiver's place in one message's handover: claimed before any attachment moves, so a
@@ -215,12 +254,12 @@ impl MessageStore {
         peer: &PeerId,
         id: EnvelopeId,
         at: Timestamp,
-        document: &str,
-    ) -> Result<Envelope, MessageError> {
+        reference: &str,
+    ) -> Result<Enqueue, MessageError> {
         let _held = self.lock(peer)?;
         let queued = self.queue_keys(peer)?;
         if queued.iter().any(|entry| entry.id == *id.as_bytes()) {
-            return Err(MessageError::DuplicateId { id });
+            return Ok(Enqueue::Duplicate);
         }
         if queued.len() >= MAX_QUEUE {
             return Err(MessageError::Full {
@@ -231,18 +270,10 @@ impl MessageStore {
         let meta = self.read_meta(peer)?;
         let highest = queued.iter().map(|entry| entry.count).max().unwrap_or(0);
         let count = meta.next_count.max(highest.saturating_add(1)).max(1);
-        let body = document.as_bytes();
-        if body.len() > MAX_DOCUMENT_BYTES {
-            return Err(MessageError::Document {
-                detail: format!(
-                    "the message document is {} bytes, more than {MAX_DOCUMENT_BYTES}",
-                    body.len()
-                ),
-            });
-        }
+        let body = encode_queue(reference, None);
         let seconds = at.unix_seconds();
         let key = keys::message_queue(peer, count, seconds, seconds, id.as_bytes());
-        self.write(&key, body)?;
+        self.write(&key, &body)?;
         let next = Meta {
             next_count: count.saturating_add(1).max(1),
             last_count: meta.last_count,
@@ -260,11 +291,11 @@ impl MessageStore {
             }
             return Err(error);
         }
-        Ok(Envelope {
+        Ok(Enqueue::Enqueued(Envelope {
             id,
             count,
             composed_at: at,
-        })
+        }))
     }
 
     pub(crate) fn depth(&self, peer: &PeerId) -> Result<usize, MessageError> {
@@ -301,18 +332,17 @@ impl MessageStore {
             .collect())
     }
 
-    /// The next queued message whose document validates; a damaged value is skipped, leaving it
-    /// untouched in storage and continuing with the next key.
-    pub(crate) fn head(&self, peer: &PeerId) -> Result<Option<Message>, MessageError> {
-        let Some((entry, text, parsed)) = self.first_valid(peer)? else {
+    /// The next queued message whose record decodes, pending or already decided; a damaged value
+    /// is skipped, leaving it untouched in storage and continuing with the next key.
+    pub(crate) fn head(&self, peer: &PeerId) -> Result<Option<Queued>, MessageError> {
+        let Some((entry, stored)) = self.first_valid(peer)? else {
             return Ok(None);
         };
-        let attachments: Arc<[Attachment]> = parsed.attachments.into();
-        Ok(Some(Message::from_queued(
-            entry.envelope(),
-            text,
-            attachments,
-        )))
+        Ok(Some(Queued {
+            envelope: entry.envelope(),
+            reference: stored.reference,
+            decision: stored.decision,
+        }))
     }
 
     /// Whether any queued record of `peer` carries `id`, read from the queue keys alone.
@@ -327,12 +357,8 @@ impl MessageStore {
             .any(|entry| entry.id == *id.as_bytes()))
     }
 
-    fn first_valid(
-        &self,
-        peer: &PeerId,
-    ) -> Result<Option<(QueueKey, String, Document)>, MessageError> {
+    fn first_valid(&self, peer: &PeerId) -> Result<Option<(QueueKey, StoredQueue)>, MessageError> {
         let mut visited = 0usize;
-        let mut bytes_read = 0usize;
         for entry in self.queue_keys(peer)? {
             // A queued value whose bytes are malformed is skipped; a cached store failure is not a
             // fault of the record and does not hide the queued message from the next round.
@@ -346,18 +372,17 @@ impl MessageStore {
                 continue;
             };
             visited += 1;
-            bytes_read += body.len();
-            match validate_document(&entry.key, entry.id(), &body) {
-                Ok((text, parsed)) => {
+            match decode_queue(&entry.key, &body) {
+                Ok(stored) => {
                     self.damage.publish(&entry.key, Ok(None), epoch);
-                    return Ok(Some((entry, text, parsed)));
+                    return Ok(Some((entry, stored)));
                 }
                 Err(error) => {
                     self.damage
                         .publish(&entry.key, Err(MessageDamage::of(&error)), epoch);
                 }
             }
-            if visited >= HEAD_RECORD_BUDGET || bytes_read >= HEAD_BYTE_BUDGET {
+            if visited >= HEAD_RECORD_BUDGET {
                 break;
             }
         }
@@ -369,8 +394,7 @@ impl MessageStore {
     }
 
     /// Remove the queued message `id` only when it still carries `count`, answering whether one was
-    /// removed: a product that dropped the offered message and queued another with the same
-    /// product-chosen id keeps the new one.
+    /// removed: a record with the same identifier and a newer count is kept.
     pub(crate) fn remove_offered(
         &self,
         peer: &PeerId,
@@ -413,7 +437,7 @@ impl MessageStore {
     }
 
     /// Take one offered message: hand it to `deliver`, then remember it if the caller kept it. A
-    /// product refusal is reported as [`Outcome::Refused`]; the caller emits its refusal event and
+    /// product refusal is reported as [`Recorded::Refused`]; the caller emits its refusal event and
     /// then calls [`MessageStore::raise_count`] before answering. The delivery runs with no lock
     /// held, so a slow caller delays that peer's later messages only. The caller keeps `claim`
     /// alive through the refusal record and the answer, so a concurrent offer of the same
@@ -423,10 +447,10 @@ impl MessageStore {
         _claim: &Claim,
         sender: &PeerId,
         envelope: Envelope,
-        document: String,
+        delivered: Delivered,
         now: Timestamp,
         deliver: impl FnOnce(Delivery) -> super::Acceptance,
-    ) -> Result<Outcome, MessageError> {
+    ) -> Result<Recorded, MessageError> {
         let id = envelope.id();
         let count = envelope.count();
         let gap = {
@@ -446,7 +470,9 @@ impl MessageStore {
         let delivery = Delivery {
             sender: *sender,
             envelope,
-            document,
+            text: delivered.text,
+            attachments: delivered.attachments,
+            metadata: delivered.metadata,
             gap,
         };
         // The claim stays with the caller, which releases it only after the take is recorded or
@@ -456,12 +482,12 @@ impl MessageStore {
         match answer {
             super::Acceptance::Taken => {
                 if self.record(sender, id, count, now)? {
-                    Ok(Outcome::AlreadyTaken)
+                    Ok(Recorded::AlreadyTaken)
                 } else {
-                    Ok(Outcome::Accepted)
+                    Ok(Recorded::Accepted)
                 }
             }
-            super::Acceptance::Refused => Ok(Outcome::Refused),
+            super::Acceptance::Refused => Ok(Recorded::Refused),
         }
     }
 
@@ -647,26 +673,66 @@ impl MessageStore {
         (removed, Ok(()))
     }
 
-    /// Drop every queued message for a withdrawn peer, answering the envelopes removed even when a
-    /// later removal failed: a message queued after the removal is kept for the next sweep.
-    pub(crate) fn drop_queue(&self, peer: &PeerId) -> (Vec<Envelope>, Result<(), MessageError>) {
-        let _held = match self.lock(peer) {
-            Ok(held) => held,
-            Err(error) => return (Vec::new(), Err(error)),
+    /// Record the terminal decision `reason` on the queued message `id` carrying `count` and answer
+    /// the decision the record now holds: the reason just stored, or the one it already carried
+    /// from an earlier attempt whose outcome was never reported. `None` means no such message is
+    /// queued any more. A damaged record is never rewritten and answers `reason` so its caller
+    /// reports that outcome and removes it.
+    pub(crate) fn record_outcome(
+        &self,
+        peer: &PeerId,
+        id: EnvelopeId,
+        count: u64,
+        reason: MessageOutcomeReason,
+    ) -> Result<Option<MessageOutcomeReason>, MessageError> {
+        let _held = self.lock(peer)?;
+        let Some(entry) = self
+            .queue_keys(peer)?
+            .into_iter()
+            .find(|entry| entry.id == *id.as_bytes() && entry.count == count)
+        else {
+            return Ok(None);
         };
+        let Some(body) = self.read(&entry.key)? else {
+            return Ok(None);
+        };
+        let Ok(stored) = decode_queue(&entry.key, &body) else {
+            return Ok(Some(reason));
+        };
+        if let Some(existing) = stored.decision {
+            return Ok(Some(existing));
+        }
+        let body = encode_queue(&stored.reference, Some(reason));
+        self.write(&entry.key, &body)?;
+        Ok(Some(reason))
+    }
+
+    /// Every queued record of `peer` in queue order, as a withdrawal sweep reads them: the key's
+    /// envelope and its reference, or `None` for a damaged record. A failed listing or read ends
+    /// the sweep with the records gathered so far.
+    pub(crate) fn queue_readings(
+        &self,
+        peer: &PeerId,
+    ) -> (Vec<QueueReading>, Result<(), MessageError>) {
         let keys = match self.queue_keys(peer) {
             Ok(keys) => keys,
             Err(error) => return (Vec::new(), Err(error)),
         };
-        let mut removed = Vec::new();
+        let mut readings = Vec::with_capacity(keys.len());
         for entry in keys {
-            let envelope = entry.envelope();
-            if let Err(error) = self.delete(&entry.key) {
-                return (removed, Err(error));
-            }
-            removed.push(envelope);
+            let reference = match self.read(&entry.key) {
+                Ok(Some(bytes)) => decode_queue(&entry.key, &bytes)
+                    .ok()
+                    .map(|stored| stored.reference),
+                Ok(None) => continue,
+                Err(error) => return (readings, Err(error)),
+            };
+            readings.push(QueueReading {
+                envelope: entry.envelope(),
+                reference,
+            });
         }
-        (removed, Ok(()))
+        (readings, Ok(()))
     }
 
     /// Forget taken identifiers past retention. A family over the cap is damaged and refused, not
@@ -953,6 +1019,7 @@ fn decode_meta(key: &str, bytes: &[u8]) -> Result<Meta, MessageError> {
             key,
             MessageMalformed::TooLarge {
                 bytes: bytes.len() as u64,
+                limit: MAX_RECORD_VALUE_BYTES,
             },
         ));
     }
@@ -1037,8 +1104,8 @@ fn check_record(key: &str, bytes: &[u8]) -> Result<MessageCheck, MessageError> {
         decode_meta(key, bytes).map(|_| None)
     } else if let Some((peer, bucket)) = keys::parse_message_taken(key) {
         decode_taken(key, bytes, bucket).map(|entries| Some((peer, entries.len())))
-    } else if let Some((_, _, _, _, id)) = keys::parse_message_queue(key) {
-        validate_document(key, EnvelopeId::from_bytes(id), bytes).map(|_| None)
+    } else if keys::parse_message_queue(key).is_some() {
+        decode_queue(key, bytes).map(|_| None)
     } else {
         Ok(None)
     }
@@ -1066,46 +1133,100 @@ pub(crate) fn codec_taken(entries: &[([u8; 16], u64)]) -> Vec<u8> {
     encode_taken(&entries)
 }
 
-/// Parse a queued record's value as a message document naming `id`; any fault is damage naming
-/// the record's key.
-fn validate_document(
-    key: &str,
-    id: EnvelopeId,
-    body: &[u8],
-) -> Result<(String, Document), MessageError> {
-    if body.len() > MAX_DOCUMENT_BYTES {
+/// A queued record's bytes, for the rig planting a queued reference or a recorded decision.
+#[cfg_attr(not(feature = "internals"), allow(dead_code))]
+pub(crate) fn codec_queue(reference: &str, decision: Option<MessageOutcomeReason>) -> Vec<u8> {
+    encode_queue(reference, decision)
+}
+
+/// One queued record's bytes: its magic, the version placeholder byte, the state and reason bytes
+/// of `decision`, and the reference text.
+fn encode_queue(reference: &str, decision: Option<MessageOutcomeReason>) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(QUEUE_HEADER_LEN + reference.len());
+    bytes.extend_from_slice(QUEUE_MAGIC);
+    bytes.push(VERSION);
+    let (state, reason) = match decision {
+        None => (QUEUE_PENDING, 0),
+        Some(reason) => {
+            let state = match reason.kind() {
+                MessageOutcomeKind::Refused => QUEUE_REFUSED,
+                MessageOutcomeKind::Dropped => QUEUE_DROPPED,
+            };
+            (state, reason.code())
+        }
+    };
+    bytes.push(state);
+    bytes.push(reason);
+    bytes.extend_from_slice(reference.as_bytes());
+    bytes
+}
+
+/// Parse a queued record's value: its reference and its stored decision; any fault is damage
+/// naming the record's key.
+fn decode_queue(key: &str, bytes: &[u8]) -> Result<StoredQueue, MessageError> {
+    if bytes.len() > QUEUE_RECORD_MAX {
         return Err(malformed(
             key,
             MessageMalformed::TooLarge {
-                bytes: body.len() as u64,
+                bytes: bytes.len() as u64,
+                limit: QUEUE_RECORD_MAX,
             },
         ));
     }
-    let text = std::str::from_utf8(body).map_err(|_| {
-        malformed(
-            key,
-            MessageMalformed::Document {
-                detail: "the record body is not UTF-8 text".to_owned(),
-            },
-        )
-    })?;
-    let document = Document::parse(text).map_err(|error| {
-        malformed(
-            key,
-            MessageMalformed::Document {
-                detail: error.to_string(),
-            },
-        )
-    })?;
-    if document.id != id {
+    if bytes.is_empty() {
+        return Err(malformed(key, MessageMalformed::Empty));
+    }
+    let Some(rest) = bytes.strip_prefix(QUEUE_MAGIC) else {
         return Err(malformed(
             key,
-            MessageMalformed::Document {
-                detail: "the document's id does not match the envelope".to_owned(),
-            },
+            MessageMalformed::Framing(FramingFault::Magic),
         ));
-    }
-    Ok((text.to_owned(), document))
+    };
+    let Some(header) = rest.get(..3) else {
+        return Err(malformed(
+            key,
+            MessageMalformed::Framing(FramingFault::Truncated),
+        ));
+    };
+    // The placeholder byte is written one and never read.
+    let (state, reason) = (header[1], header[2]);
+    let reference = std::str::from_utf8(&rest[3..]).map_err(|_| {
+        malformed(
+            key,
+            MessageMalformed::Record {
+                detail: "the reference is not UTF-8 text".to_owned(),
+            },
+        )
+    })?;
+    let decision = if state == QUEUE_PENDING && reason == 0 {
+        None
+    } else {
+        let decision = MessageOutcomeReason::from_code(reason).ok_or_else(|| {
+            malformed(
+                key,
+                MessageMalformed::Record {
+                    detail: "the record's reason is not one this build writes".to_owned(),
+                },
+            )
+        })?;
+        let expected = match decision.kind() {
+            MessageOutcomeKind::Refused => QUEUE_REFUSED,
+            MessageOutcomeKind::Dropped => QUEUE_DROPPED,
+        };
+        if state != expected {
+            return Err(malformed(
+                key,
+                MessageMalformed::Record {
+                    detail: "the record's state does not match its reason".to_owned(),
+                },
+            ));
+        }
+        Some(decision)
+    };
+    Ok(StoredQueue {
+        reference: reference.to_owned(),
+        decision,
+    })
 }
 
 fn waited(at: Timestamp, now: Timestamp) -> std::time::Duration {
@@ -1129,7 +1250,13 @@ impl store::Fault for MessageError {
     }
 
     fn too_large(key: &str, bytes: u64) -> Self {
-        malformed(key, MessageMalformed::TooLarge { bytes })
+        malformed(
+            key,
+            MessageMalformed::TooLarge {
+                bytes,
+                limit: MAX_RECORD_VALUE_BYTES,
+            },
+        )
     }
 
     fn framing(key: &str, fault: FramingFault) -> Self {

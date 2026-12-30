@@ -1240,16 +1240,10 @@ const WITNESSES: &[Witness] = &[
     witness!(
         "a_message_is_queued_and_stored_as_written",
         [
-            "library.peer.messages.compose",
-            "library.peer.messages.body_stored_as_written",
-            "library.peer.messages.queue_records",
-            "library.peer.messages.document",
-            "library.peer.messages.document_id",
-            "library.peer.messages.document_extra",
-            "library.peer.messages.document_duplicate_id",
-            "library.peer.messages.attachment_metadata",
-            "library.peer.messages.attachment_validation",
-            "library.peer.messages.attachment_metadata_cap"
+            "library.peer.messages.send_reference",
+            "library.peer.messages.reference_bound",
+            "library.peer.messages.no_provider",
+            "library.peer.messages.queue_records"
         ],
         messages::a_message_is_queued_and_stored_as_written
     ),
@@ -1270,7 +1264,12 @@ const WITNESSES: &[Witness] = &[
         "a_body_longer_than_the_cap_is_refused",
         [
             "library.peer.messages.body_bounded",
-            "library.peer.messages.document_ceilings"
+            "library.peer.messages.document_ceilings",
+            "library.peer.messages.document",
+            "library.peer.messages.document_id",
+            "library.peer.messages.document_duplicate_id",
+            "library.peer.messages.fields_validation",
+            "library.peer.messages.queue_moves_on"
         ],
         messages::a_body_longer_than_the_cap_is_refused
     ),
@@ -1295,7 +1294,7 @@ const WITNESSES: &[Witness] = &[
         messages::the_product_decides_a_queued_messages_lifetime
     ),
     witness!(
-        "a_withdrawn_trust_drops_the_queue",
+        slow: "a_withdrawn_trust_drops_the_queue",
         ["library.peer.messages.trust_withdrawn"],
         messages::a_withdrawn_trust_drops_the_queue
     ),
@@ -2014,6 +2013,56 @@ const WITNESSES: &[Witness] = &[
             "library.peer.messages.taken_bucket_rewrite"
         ],
         messages::taken_expiry_rewrites_only_changed_buckets
+    ),
+    witness!(
+        "typed_delivery_fields_cross_byte_exact",
+        [
+            "library.peer.messages.typed_delivery",
+            "library.peer.messages.metadata_verbatim",
+            "library.peer.messages.attachment_metadata"
+        ],
+        messages::typed_delivery_fields_cross_byte_exact
+    ),
+    witness!(
+        "provider_reference_round_trip_and_unfillable_drop",
+        [
+            "library.peer.messages.send_reference",
+            "library.peer.messages.provider_fields",
+            "library.peer.messages.unfillable",
+            "library.peer.messages.queue_moves_on"
+        ],
+        messages::provider_reference_round_trip_and_unfillable_drop
+    ),
+    witness!(
+        "outcomes_reasons_and_optional_callback",
+        [
+            "library.peer.messages.outcomes",
+            "library.peer.messages.outcomes_optional"
+        ],
+        messages::outcomes_reasons_and_optional_callback
+    ),
+    witness!(
+        "durable_decision_reports_again_without_offering",
+        [
+            "library.peer.messages.outcome_durable",
+            "library.peer.messages.outcome_at_least_once"
+        ],
+        messages::durable_decision_reports_again_without_offering
+    ),
+    witness!(
+        "attachment_retry_backs_off_and_drops_at_head",
+        [
+            "library.peer.messages.attachment_retry_backoff",
+            "library.peer.messages.attachment_retry_exhaustion",
+            "library.peer.messages.attachment_retry_head",
+            "library.peer.messages.queue_moves_on"
+        ],
+        messages::attachment_retry_backs_off_and_drops_at_head
+    ),
+    witness!(
+        "attachment_retry_resets_at_restart",
+        ["library.peer.messages.attachment_retry_resets_restart"],
+        messages::attachment_retry_resets_at_restart
     ),
     witness!(
         "a_product_refuses_folder_requests_and_streams",

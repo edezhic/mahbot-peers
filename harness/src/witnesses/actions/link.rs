@@ -18,7 +18,7 @@ use mahbot_peers::peer::Moment;
 
 use crate::clock::{block_on, block_on_slow};
 use crate::link::{FaultPlan, Rates};
-use crate::messages::{Messaging, document_content, draft, wait_for};
+use crate::messages::{Messaging, reference, wait_for};
 use crate::sim::{Sim, within, within_by};
 
 use super::super::connection::Managed;
@@ -62,13 +62,13 @@ pub(crate) fn a_message_and_an_action_share_one_connection() -> Result<(), Strin
         messages::send(
             &ready.laptop_messages.messages,
             &ready.main.fingerprint(),
-            draft(1, "a message"),
+            reference("a message"),
         )
         .str_err()?;
         messages::send(
             &ready.main_messages.messages,
             &ready.laptop.fingerprint(),
-            draft(2, "a message"),
+            reference("a message"),
         )
         .str_err()?;
         ready.main_messages.executions.run(b"done");
@@ -99,21 +99,20 @@ pub(crate) fn a_message_and_an_action_share_one_connection() -> Result<(), Strin
             return Err(format!("the action the main sent was answered `{back:?}`"));
         }
         let delivered = wait_for(&sim, &ready.main_messages.collected, 1, LONG).await?;
-        if document_content(&delivered[0].document)? != "a message"
+        if delivered[0].text.clone() != "a message"
             || delivered[0].sender != ready.laptop.fingerprint()
         {
             return Err(format!(
                 "the main's message sink was handed `{}` from {}",
-                delivered[0].document, delivered[0].sender
+                delivered[0].text, delivered[0].sender
             ));
         }
         let returned = wait_for(&sim, &ready.laptop_messages.collected, 1, LONG).await?;
-        if document_content(&returned[0].document)? != "a message"
-            || returned[0].sender != ready.main.fingerprint()
+        if returned[0].text.clone() != "a message" || returned[0].sender != ready.main.fingerprint()
         {
             return Err(format!(
                 "the laptop's message sink was handed `{}` from {}",
-                returned[0].document, returned[0].sender
+                returned[0].text, returned[0].sender
             ));
         }
         let handed = wait_for_executions(&sim, &ready.main_messages.executions, 1, LONG).await?;
@@ -254,14 +253,14 @@ pub(crate) fn a_flood_of_actions_is_throttled_and_messages_are_unaffected() -> R
         messages::send(
             &ready.laptop_messages.messages,
             &ready.main.fingerprint(),
-            draft(1, "a message beside the flood"),
+            reference("a message beside the flood"),
         )
         .str_err()?;
         let delivered = wait_for(&sim, &ready.main_messages.collected, 1, LONG).await?;
-        if document_content(&delivered[0].document)? != "a message beside the flood" {
+        if delivered[0].text.clone() != "a message beside the flood" {
             return Err(format!(
                 "the message beside the flood arrived as `{}`",
-                delivered[0].document
+                delivered[0].text
             ));
         }
         // A new window admits another call once the minute has passed.
@@ -979,7 +978,7 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
         match messages::send(
             &ready.laptop_messages.messages,
             &ready.main.fingerprint(),
-            draft(1, "behind a record that cannot be read"),
+            reference("behind a record that cannot be read"),
         ) {
             Err(error) => {
                 let words = error.to_string();

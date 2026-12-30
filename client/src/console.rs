@@ -8,9 +8,10 @@ use std::path::PathBuf;
 
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{
-    Acceptance, Deliveries, Delivery, HeldStatus, INVITATION_LIFETIME, Invitation, Label, Outcome,
+    Acceptance, DeliveredAttachment, Deliveries, Delivery, EnvelopeId, Gap, HeldStatus,
+    INVITATION_LIFETIME, Invitation, Label, MessageOutcome, MessageOutcomeKind, Outcome,
     PairedPeer, PeerState, Recovery, Refusal, Registration, Right, RightName, Rights, Route,
-    Standing,
+    Standing, Timestamp,
 };
 
 /// The right names this client declares and `client_rights` maps operations to.
@@ -95,7 +96,7 @@ pub fn help() {
 help                                  show this list
 pair <INVITATION>                     start a pairing with the machine that showed the invitation
 wait                                  show an invitation and answer a pairing, for {} minutes
-send <FINGERPRINT> <TEXT>             queue a JSON message with a generated UUID
+send <FINGERPRINT> <TEXT>             queue a message whose fields stay in memory
 send <FINGERPRINT> [--attach <PATH>...]
                                       enter the text over several lines; a line with only `.` ends it
 send <FINGERPRINT> --attach <PATH>... [-- <TEXT>]
@@ -293,71 +294,124 @@ impl Continuation {
     }
 }
 
-/// The most document bytes the operator's terminal is shown; the rest is only its size.
+/// The most bytes of a message's text or metadata the operator's terminal is shown; the rest is
+/// only its size.
 const MESSAGE_PREVIEW_BYTES: usize = 256;
 
-/// One attachment as the delivered document names it: its delivered name, its size in bytes and
-/// its receiving path after rewriting.
-#[derive(serde::Deserialize)]
-struct DeliveredAttachment {
-    path: String,
-    name: String,
-    size: u64,
+/// A delivered message split into the facts the printer shows, so its rendering can be tested
+/// without an envelope only the machine can mint.
+struct ShownDelivery<'a> {
+    sender: Fingerprint,
+    id: EnvelopeId,
+    count: u64,
+    composed_at: Timestamp,
+    text: &'a str,
+    attachments: &'a [DeliveredAttachment],
+    metadata: Option<&'a str>,
+    gap: Option<Gap>,
 }
 
-#[derive(serde::Deserialize)]
-struct DeliveredDocument {
-    #[serde(default)]
-    attachments: Vec<DeliveredAttachment>,
+impl<'a> ShownDelivery<'a> {
+    fn of(delivery: &'a Delivery) -> Self {
+        Self {
+            sender: delivery.sender,
+            id: delivery.envelope.id(),
+            count: delivery.envelope.count(),
+            composed_at: delivery.envelope.composed_at(),
+            text: &delivery.text,
+            attachments: &delivery.attachments,
+            metadata: delivery.metadata.as_deref(),
+            gap: delivery.gap,
+        }
+    }
+
+    fn render(&self) -> String {
+        let mut line = format!(
+            "message from {} id {} count {} composed at {} {}",
+            self.sender,
+            self.id.uuid_text(),
+            self.count,
+            self.composed_at,
+            preview(self.text),
+        );
+        if let Some(metadata) = self.metadata {
+            let _ = write!(line, "\n  metadata {}", preview(metadata));
+        }
+        for attachment in self.attachments {
+            let _ = write!(
+                line,
+                "\n  attachment {} (published {}, {} bytes, sha256 {}): {}",
+                escaped(&attachment.name),
+                escaped(&attachment.published),
+                attachment.size,
+                attachment.digest,
+                escaped(attachment.path.display()),
+            );
+        }
+        if let Some(gap) = self.gap {
+            let _ = write!(line, "\n  gap: {}", gap_text(gap));
+        }
+        line
+    }
 }
 
-/// The delivered document's attachments, or none when the document cannot be read that far: the
-/// preview is still shown and the message still taken.
-fn delivered_attachments(document: &str) -> Vec<DeliveredAttachment> {
-    serde_json::from_str::<DeliveredDocument>(document)
-        .map(|delivered| delivered.attachments)
-        .unwrap_or_default()
+/// An escaped, bounded preview of a message's text or metadata: at most the first
+/// `MESSAGE_PREVIEW_BYTES` bytes, with its full byte count and an ellipsis when cut.
+fn preview(text: &str) -> String {
+    let mut end = text.len().min(MESSAGE_PREVIEW_BYTES);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let preview = escaped(&text[..end]);
+    if text.len() > MESSAGE_PREVIEW_BYTES {
+        format!(
+            "({} bytes, first {MESSAGE_PREVIEW_BYTES} shown): {preview}…",
+            text.len()
+        )
+    } else {
+        format!("({} bytes): {preview}", text.len())
+    }
 }
 
+/// How the sender's count moved before a delivery that was not the next count.
+fn gap_text(gap: Gap) -> String {
+    match gap {
+        Gap::Missing { count } => {
+            format!("{count} messages before this one were not received")
+        }
+        Gap::Rewound => "the sender's count rewound; its queue was lost or restored".to_owned(),
+        _ => "the sender's count did not move by one".to_owned(),
+    }
+}
+
+/// Prints each received message's typed fields and takes it. The author is the connection's
+/// attested peer; a message may carry text and metadata of up to 4 MiB, so the terminal is shown
+/// bounded escaped previews of each, while the typed attachment list is shown in full.
 pub struct Printer;
 
 impl Deliveries for Printer {
     fn deliver(&self, delivery: Delivery) -> Acceptance {
-        // The author is the connection's attested peer, never anything in the document. A document
-        // may be about 25 MiB, so the terminal is shown a bounded escaped preview and its size,
-        // with only the attachment list in full.
-        println!("{}", message_line(&delivery.sender, &delivery.document));
+        println!("{}", ShownDelivery::of(&delivery).render());
         Acceptance::Taken
     }
 }
 
-fn message_line(sender: &Fingerprint, document: &str) -> String {
-    let mut end = document.len().min(MESSAGE_PREVIEW_BYTES);
-    while !document.is_char_boundary(end) {
-        end -= 1;
-    }
-    let preview = escaped(&document[..end]);
-    let mut line = if document.len() > MESSAGE_PREVIEW_BYTES {
-        format!(
-            "message from {sender} ({} bytes, first {MESSAGE_PREVIEW_BYTES} shown): {preview}…",
-            document.len()
-        )
-    } else {
-        format!(
-            "message from {sender} ({} bytes): {preview}",
-            document.len()
-        )
+/// One queued message's terminal outcome as the operator sees it: the peer, the wire id, the
+/// product's reference and whether the receiver refused it or the sender dropped it and why.
+#[must_use]
+pub fn message_outcome(outcome: &MessageOutcome) -> String {
+    let kind = match outcome.reason.kind() {
+        MessageOutcomeKind::Refused => "refused",
+        MessageOutcomeKind::Dropped => "dropped",
+        _ => "ended",
     };
-    for attachment in delivered_attachments(document) {
-        let _ = write!(
-            line,
-            "\n  attachment {} ({} bytes): {}",
-            escaped(&attachment.name),
-            attachment.size,
-            escaped(&attachment.path)
-        );
-    }
-    line
+    format!(
+        "message {kind} for {}: id {}, reference {}, reason {}",
+        outcome.peer,
+        outcome.id.uuid_text(),
+        escaped(&outcome.reference),
+        escaped(outcome.reason.as_str()),
+    )
 }
 
 #[must_use]
@@ -533,6 +587,8 @@ pub fn peer_detail(
 mod tests {
     use super::*;
 
+    use mahbot_peers::peer::{Digest, MessageOutcomeReason};
+
     fn peer() -> String {
         "a".repeat(64)
     }
@@ -553,6 +609,40 @@ mod tests {
 
     fn sender() -> Fingerprint {
         Fingerprint::from_hex(&peer()).expect("fingerprint")
+    }
+
+    fn attachment(
+        name: &str,
+        published: &str,
+        size: u64,
+        digest: u8,
+        path: &str,
+    ) -> DeliveredAttachment {
+        DeliveredAttachment {
+            name: name.to_owned(),
+            published: published.to_owned(),
+            size,
+            digest: Digest::from_slice(&[digest; 32]).expect("32 bytes"),
+            path: PathBuf::from(path),
+        }
+    }
+
+    fn shown<'a>(
+        text: &'a str,
+        attachments: &'a [DeliveredAttachment],
+        metadata: Option<&'a str>,
+        gap: Option<Gap>,
+    ) -> ShownDelivery<'a> {
+        ShownDelivery {
+            sender: sender(),
+            id: EnvelopeId::parse_uuid("00000000-0000-4000-8000-000000000000").expect("uuid"),
+            count: 1,
+            composed_at: Timestamp::from_unix_seconds(1_000_000),
+            text,
+            attachments,
+            metadata,
+            gap,
+        }
     }
 
     #[test]
@@ -609,43 +699,109 @@ mod tests {
     #[test]
     fn delivered_attachments_are_listed_in_full() {
         let sender = sender();
-        let document = concat!(
-            r#"{"id":"00000000-0000-4000-8000-000000000000","content":"hello","attachments":["#,
-            r#"{"path":"/tmp/b/note.txt","name":"note.txt","size":4},"#,
-            r#"{"path":"/tmp/b/two words.txt","name":"two words.txt","size":8}]}"#
-        );
-        let line = message_line(&sender, document);
+        let attachments = [
+            attachment("note.txt", "note.txt", 4, 7, "/tmp/b/note.txt"),
+            attachment(
+                "two words.txt",
+                "two words-1.txt",
+                8,
+                9,
+                "/tmp/b/two words.txt",
+            ),
+        ];
+        let line = shown("hello", &attachments, None, None).render();
+        let id = EnvelopeId::parse_uuid("00000000-0000-4000-8000-000000000000").expect("uuid");
         assert!(line.starts_with(&format!("message from {sender}")));
-        assert!(line.contains("\n  attachment note.txt (4 bytes): /tmp/b/note.txt"));
-        assert!(line.contains("\n  attachment two words.txt (8 bytes): /tmp/b/two words.txt"));
+        assert!(line.contains(&format!(
+            "id {} count 1 composed at 1000000",
+            id.uuid_text()
+        )));
+        assert!(line.contains(&format!(
+            "\n  attachment note.txt (published note.txt, 4 bytes, sha256 {}): /tmp/b/note.txt",
+            attachments[0].digest,
+        )));
+        assert!(line.contains(&format!(
+            "\n  attachment two words.txt (published two words-1.txt, 8 bytes, sha256 {}): /tmp/b/two words.txt",
+            attachments[1].digest,
+        )));
     }
 
     #[test]
-    fn message_without_attachments_adds_no_lines() {
-        let sender = sender();
-        let absent = r#"{"id":"00000000-0000-4000-8000-000000000000","content":"hello"}"#;
-        assert_eq!(message_line(&sender, absent).lines().count(), 1);
-        let empty =
-            r#"{"id":"00000000-0000-4000-8000-000000000000","content":"hello","attachments":[]}"#;
-        assert_eq!(message_line(&sender, empty).lines().count(), 1);
-    }
-
-    #[test]
-    fn unreadable_attachments_leave_only_the_preview() {
-        let sender = sender();
-        let broken = r#"{"id":"x","content":"hello","attachments":[{"path":"/tmp/a"}]}"#;
-        let line = message_line(&sender, broken);
+    fn message_without_attachments_or_metadata_adds_no_lines() {
+        let line = shown("hello", &[], None, None).render();
         assert_eq!(line.lines().count(), 1);
-        assert!(line.contains("hello"));
+        assert!(line.contains("(5 bytes): hello"));
     }
 
     #[test]
-    fn attachment_values_are_escaped() {
-        let sender = sender();
-        let document = r#"{"id":"x","content":"hi","attachments":[{"path":"/tmp/b/a\u0007b","name":"a\nb","size":1}]}"#;
-        let line = message_line(&sender, document);
+    fn metadata_is_shown_as_supplied_and_previewed() {
+        let line = shown("hello", &[], Some(r#"{"room":"ops"}"#), None).render();
+        assert_eq!(line.lines().count(), 2);
+        assert!(line.contains("\n  metadata (14 bytes): {\"room\":\"ops\"}"));
+        let long = "x".repeat(MESSAGE_PREVIEW_BYTES + 4);
+        let line = shown("hello", &[], Some(&long), None).render();
+        assert!(line.contains(&format!(
+            "\n  metadata ({} bytes, first {MESSAGE_PREVIEW_BYTES} shown): {}…",
+            long.len(),
+            "x".repeat(MESSAGE_PREVIEW_BYTES),
+        )));
+    }
+
+    #[test]
+    fn long_text_is_cut_to_a_bounded_escaped_preview() {
+        let text = "é".repeat(MESSAGE_PREVIEW_BYTES);
+        let line = shown(&text, &[], None, None).render();
+        assert!(line.contains(&format!(
+            "({} bytes, first {MESSAGE_PREVIEW_BYTES} shown): ",
+            text.len(),
+        )));
+        assert!(line.ends_with('…'));
+    }
+
+    #[test]
+    fn attachment_and_metadata_values_are_escaped() {
+        let attachments = [attachment("a\nb", "a\u{7}b", 1, 1, "/tmp/b/a\u{7}b")];
+        let line = shown("hi", &attachments, Some("{\"k\":\"\u{7}\"}"), None).render();
         assert!(!line.contains('\u{7}'));
-        assert!(line.ends_with(r"  attachment a\nb (1 bytes): /tmp/b/a\u{7}b"));
+        assert!(line.contains("\n  attachment a\\nb (published a\\u{7}b, 1 bytes, sha256 "));
+        assert!(line.contains("): /tmp/b/a\\u{7}b"));
+        assert!(line.contains("\n  metadata (9 bytes): {\"k\":\"\\u{7}\"}"));
+    }
+
+    #[test]
+    fn a_gap_is_reported() {
+        let line = shown("hello", &[], None, Some(Gap::Missing { count: 2 })).render();
+        assert!(line.ends_with("\n  gap: 2 messages before this one were not received"));
+        let line = shown("hello", &[], None, Some(Gap::Rewound)).render();
+        assert!(
+            line.ends_with("\n  gap: the sender's count rewound; its queue was lost or restored")
+        );
+    }
+
+    #[test]
+    fn outcomes_name_kind_reason_peer_id_and_reference() {
+        let peer = sender();
+        let id = EnvelopeId::parse_uuid("00000000-0000-4000-8000-000000000000").expect("uuid");
+        let outcome = MessageOutcome {
+            peer,
+            id,
+            reference: "row-7".to_owned(),
+            reason: MessageOutcomeReason::Unfillable,
+        };
+        let line = message_outcome(&outcome);
+        assert!(line.contains(&format!("message dropped for {peer}")));
+        assert!(line.contains(&format!("id {}", id.uuid_text())));
+        assert!(line.contains("reference row-7"));
+        assert!(line.contains("reason unfillable"));
+        let refused = MessageOutcome {
+            peer,
+            id,
+            reference: "row-7".to_owned(),
+            reason: MessageOutcomeReason::Product,
+        };
+        let line = message_outcome(&refused);
+        assert!(line.contains("message refused"));
+        assert!(line.contains("reason product"));
     }
 
     #[test]

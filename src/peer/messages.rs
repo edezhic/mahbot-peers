@@ -1,21 +1,26 @@
-//! A message one machine composes for another: its JSON document, its attachments and what happens
-//! to them on the way.
+//! A message one machine sends another: the product's reference, the fields the product supplies
+//! for it when it is offered, the JSON document those fields become and what happens to
+//! attachments on the way.
 //!
 //! One record per queued message, one metadata record and sixty-four taken-identifier buckets per
-//! peer sit under the message keys of [`crate::peer::keys`]. The library never drops a queued message by
-//! age on its own: the product decides a queued message's lifetime with [`Messages::drop_message`] and
-//! [`Messages::prune`], and [`Messages::waiting`] reports how long each has waited; `TAKEN_RETENTION`
-//! ages taken identifiers as the backstop that keeps at-least-once delivery bounded. A message is
-//! delivered at least once: `Deliveries::deliver` runs before the identifier is recorded; only a
-//! remembered one suppresses, and a product's refusal drops it at the sender with a refusal event
-//! while a refusal a retry may pass keeps it queued. The message right and the floor are settled
-//! before the budget; an offered document is then charged to the peer's shared in-flight budget by
-//! its size before it is read, and a document the budget cannot hold is answered `Throttled` with
-//! the shortest retry wait. A message with attachments then settles its attachments operation once
-//! the document names them, before any attachment byte moves, and streams the files on the same
-//! stream after the document, resuming from the receiver's offsets, verifying a partial or a
-//! previously published copy by digest and reusing a copy only when its recorded identity, size
-//! and digest still match.
+//! peer sit under the message keys of [`crate::peer::keys`]. The product keeps its own message
+//! body: it queues an opaque reference up to [`MAX_REFERENCE_BYTES`] and a [`MessageProvider`]
+//! supplies the fields when the message is about to be offered, on every attempt. The library
+//! never drops a queued message by age on its own: the product decides a queued message's lifetime
+//! with [`Messages::drop_message`] and [`Messages::prune`], and [`Messages::waiting`] reports how
+//! long each has waited; `TAKEN_RETENTION` ages taken identifiers as the backstop that keeps
+//! at-least-once delivery bounded. A message is delivered at least once: `Deliveries::deliver` runs
+//! before the identifier is recorded; only a remembered one suppresses, and a permanent refusal,
+//! an unfillable reference, invalid fields or exhausted attachment retries drop the message while
+//! a refusal a retry may pass keeps it queued: each terminal outcome is recorded on the queue
+//! record, reported through the product's [`Outcomes`] callback and a tracing event, and then
+//! removed. The message right and the floor are settled before the budget; an offered document is
+//! then charged to the peer's shared in-flight budget by its size before it is read, and a document
+//! the budget cannot hold is answered `Throttled` with the shortest retry wait. A message with
+//! attachments settles its attachments operation once the document names them, before any
+//! attachment byte moves, and streams the files on the same stream after the document, resuming
+//! from the receiver's offsets, verifying a partial or a previously published copy by digest and
+//! reusing a copy only when its recorded identity, size and digest still match.
 
 pub(crate) mod document;
 pub(crate) mod files;
@@ -26,13 +31,12 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::convert::Infallible;
 use std::fmt;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use quinn::{Connection, Endpoint, RecvStream, Runtime, SendStream, VarInt};
-use serde::de::{self, Deserializer, IgnoredAny, MapAccess, Visitor};
 
 use crate::beacon::{sleep, timeout};
 use crate::hex;
@@ -44,14 +48,14 @@ use crate::peer::connect::{Connections, TRUST_POLL, Traffic};
 use crate::peer::event;
 use crate::peer::file::{Digest, FILE_CHUNK, FILE_STALL, FILE_WAIT, MAX_FILE_BYTES};
 use crate::peer::messages::document::{Attachment, Document};
-use crate::peer::messages::store::{Begin, Claim, MessageStore, Outcome};
+use crate::peer::messages::store::{Begin, Claim, Enqueue, MessageStore, Queued, Recorded};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp, Untrusted};
 use crate::peer::recovery::ConnectFailure;
 use crate::peer::rights::{
     Admission, Floor, Operation, Refusal, Rights, RightsConfig, RightsError, Supplies, Writing,
 };
-use crate::peer::storage::{MAX_RECORD_VALUE_BYTES, Storage, StorageError};
+use crate::peer::storage::{Storage, StorageError};
 use crate::peer::store::Damage;
 use crate::peer::stream;
 use crate::peer::stream::REQUEST_BUDGET;
@@ -59,12 +63,15 @@ use crate::peer::sweep::Due;
 use crate::peer::window::Windows;
 use crate::retry::Retry;
 
-/// The most bytes the product's content and extra fields together may have, as it hands them over
-/// before the document is encoded as JSON.
+/// The most bytes the product's text and metadata together may have, as the provider hands them
+/// over before the document is encoded as JSON.
 pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 /// The most bytes the document's attachments array may have.
 pub const MAX_ATTACHMENT_METADATA_BYTES: usize = 1024 * 1024;
+
+/// The most bytes a product's message reference may have: an opaque text the product chooses.
+pub const MAX_REFERENCE_BYTES: usize = 1024;
 
 /// The smallest attachment object and its separating comma in the metadata array: `path` and
 /// `name` are non-empty, so `{"path":"/","name":"a","size":0},` is 33 bytes.
@@ -74,8 +81,8 @@ const MIN_ATTACHMENT_ENTRY_BYTES: usize = 33;
 pub(crate) const MAX_ATTACHMENTS_BY_METADATA: usize =
     (MAX_ATTACHMENT_METADATA_BYTES - 1) / MIN_ATTACHMENT_ENTRY_BYTES;
 
-/// The most bytes one message document may have: the worst JSON escaping of the content and extra
-/// fields, the attachment metadata and the fixed fields around them.
+/// The most bytes one message document may have: the worst JSON escaping of the text and
+/// metadata, the attachment metadata and the fixed fields around them.
 pub const MAX_DOCUMENT_BYTES: usize = 6 * MAX_BODY_BYTES + MAX_ATTACHMENT_METADATA_BYTES + 256;
 
 /// The bytes in an envelope's identifier.
@@ -96,9 +103,26 @@ pub const MAX_OFFERS_PER_WINDOW: u32 = 1024;
 /// How long the service waits between rounds when there is nothing to offer.
 pub(crate) const MESSAGE_POLL: Duration = Duration::from_secs(1);
 
-/// How long a message whose attachment failed waits before it is offered again, so a missing or
-/// changed file is not re-hashed and re-streamed every poll.
-const ATTACHMENT_RETRY: Duration = Duration::from_secs(5);
+/// How many times a message whose attachment failed is offered again before it is dropped: the
+/// first failed offer plus this many retries.
+pub const ATTACHMENT_RETRIES: u32 = 5;
+
+/// How long a message waits after its first attachment failure before it is offered again.
+pub const ATTACHMENT_RETRY_FIRST: Duration = Duration::from_secs(5);
+
+/// How much the attachment retry wait grows after each further failure.
+pub const ATTACHMENT_RETRY_GROWTH: u32 = 2;
+
+/// The longest wait between two offers of a message whose attachment keeps failing.
+pub const ATTACHMENT_RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// The wait after `failures` consecutive attachment failures: the first wait, grown for each
+/// further failure, capped at the maximum.
+fn attachment_retry_wait(failures: u32) -> Duration {
+    ATTACHMENT_RETRY_FIRST
+        .saturating_mul(ATTACHMENT_RETRY_GROWTH.saturating_pow(failures.saturating_sub(1)))
+        .min(ATTACHMENT_RETRY_MAX)
+}
 
 /// How long one maximum-size offer and its answer may take on a slow path, measured by the
 /// injected runtime: about thirty-four KiB/s, the same allowance the action and folder wires give
@@ -122,8 +146,11 @@ const _: () = assert!(
 /// How many bytes of an answer this build reads; a longer one is no answer at all.
 const ANSWER_WIRE_BYTES: usize = 256;
 
-/// The name of an envelope: the 16 bytes of the product's UUID text, which a receiver deduplicates
-/// on.
+/// How many wire identifiers one send may mint before it gives up.
+const MINT_ATTEMPTS: usize = 4;
+
+/// The name of an envelope: the 16 bytes of the wire id's UUID text, which a receiver
+/// deduplicates on.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EnvelopeId([u8; ENVELOPE_ID_BYTES]);
 
@@ -143,8 +170,16 @@ impl EnvelopeId {
     pub fn parse_uuid(text: &str) -> Option<Self> {
         document::parse_uuid(text)
     }
+
+    /// The wire id's text: the standard lowercase hyphenated UUID form of its bytes, the spelling
+    /// the document carries.
+    #[must_use]
+    pub fn uuid_text(&self) -> String {
+        document::uuid_text(self)
+    }
 }
 
+/// The 32-hex spelling the tracing events carry.
 impl fmt::Display for EnvelopeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         hex::write(f, &self.0)
@@ -152,7 +187,6 @@ impl fmt::Display for EnvelopeId {
 }
 
 impl fmt::Debug for EnvelopeId {
-    /// The identifier's one spelling, not a second one.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)
     }
@@ -169,6 +203,12 @@ impl Envelope {
     #[must_use]
     pub const fn id(&self) -> EnvelopeId {
         self.id
+    }
+
+    /// The message's wire id as standard lowercase hyphenated UUID text.
+    #[must_use]
+    pub fn wire_id(&self) -> String {
+        self.id.uuid_text()
     }
 
     /// The message's count: one for the first message to this peer, then one more each.
@@ -191,9 +231,8 @@ pub struct Waiting {
     pub waited: Duration,
 }
 
-/// One message as it travels and waits in the queue: its envelope, its JSON document and its
-/// attachment metadata. The content and extra fields are read from the document only when a
-/// delivery with attachments rewrites it.
+/// One message as it travels: its envelope, its JSON document and its attachment metadata. The
+/// text and metadata are read from the document only when a delivery rewrites its text.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Message {
     envelope: Envelope,
@@ -201,189 +240,284 @@ pub struct Message {
     attachments: Arc<[Attachment]>,
 }
 
-/// One message the product composes: its UUID text, content, attached files and raw extra fields.
+/// The fields a product supplies for one queued message when the message is about to be offered:
+/// its text, the absolute paths of its attached files and its optional metadata object as JSON
+/// text.
 #[derive(Clone, PartialEq, Eq)]
-pub struct MessageDraft {
-    id: String,
-    content: String,
-    attachments: Vec<PathBuf>,
-    extra: Option<String>,
+pub struct MessageFields {
+    /// The message's text.
+    pub text: String,
+    /// The files attached to the message, in the order the receiver gets them.
+    pub attachments: Vec<PathBuf>,
+    /// The product's metadata object as text; it must be one JSON object, crosses the wire
+    /// byte-for-byte and is never interpreted by the library.
+    pub metadata: Option<String>,
 }
 
-impl fmt::Debug for MessageDraft {
-    /// The id and lengths, never the content or extra fields.
+impl fmt::Debug for MessageFields {
+    /// The lengths, never the text or metadata.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("MessageDraft")
-            .field("id", &self.id)
-            .field("content_len", &self.content.len())
+        f.debug_struct("MessageFields")
+            .field("text_len", &self.text.len())
             .field("attachments", &self.attachments.len())
-            .field("extra_len", &self.extra.as_deref().map_or(0, str::len))
-            .finish()
+            .field(
+                "metadata_len",
+                &self.metadata.as_deref().map_or(0, str::len),
+            )
+            .finish_non_exhaustive()
     }
 }
 
-impl MessageDraft {
-    /// `id` is the message's UUID in its standard hyphenated text form and `content` is its text.
+/// The product's message-fields provider: given a queued message's reference, it answers the
+/// message's fields as the product's own row holds them now, or `None` when the product can no
+/// longer fill that reference. It is called when the message is about to be offered and again on
+/// every attempt, with no lock held; it should not block.
+pub trait MessageProvider: Send + Sync {
+    fn fields(&self, reference: &str) -> Option<MessageFields>;
+}
+
+/// The product's outcomes callback: each terminal outcome of a queued message that was not taken
+/// is reported once with the message's reference and cause, before the queue record is removed.
+/// It runs with no lock held and should not block; a crash between the report and the removal
+/// reports the same outcome again after restart.
+pub trait Outcomes: Send + Sync {
+    fn outcome(&self, outcome: MessageOutcome);
+}
+
+/// One terminal outcome of a queued message that was not taken: its peer, its wire id, the
+/// product's reference and the cause.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageOutcome {
+    /// The peer the message was queued for.
+    pub peer: Fingerprint,
+    /// The message's wire id; `id.uuid_text()` is the envelope's wire spelling.
+    pub id: EnvelopeId,
+    /// The product's reference for the message.
+    pub reference: String,
+    /// Why the message was refused or dropped.
+    pub reason: MessageOutcomeReason,
+}
+
+/// Whether an outcome was the receiver's refusal or the sender's drop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MessageOutcomeKind {
+    /// The receiver decided against the message: its product refused it, its rights, floor or a
+    /// missing supply refused it, or the message was unreadable there.
+    Refused,
+    /// The message could not go out: the peer's queue was dropped after trust was withdrawn, the
+    /// product could no longer fill its reference, its fields failed validation, or its attachment
+    /// retries ran out.
+    Dropped,
+}
+
+/// Why a queued message ended without being taken, in the same vocabulary as the tracing events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MessageOutcomeReason {
+    /// The receiving product refused the message.
+    Product,
+    /// The receiver's rights refused it: a missing, unmapped, unknown, withdrawn or ended right.
+    Rights,
+    /// The receiver has no supply for the operation: no delivery sink or attachments folder.
+    NotSupplied,
+    /// The receiver's policy floor refused it.
+    Floor,
+    /// The receiver could not read the message.
+    Unreadable,
+    /// The peer's queued messages were dropped after trust was withdrawn.
+    TrustWithdrawn,
+    /// The product can no longer fill the message's reference.
+    Unfillable,
+    /// The fields the provider returned failed validation.
+    Invalid,
+    /// The message's attachment failures used up their bounded retries.
+    Attachment,
+}
+
+impl MessageOutcomeReason {
+    /// Whether the receiver refused the message or the sender dropped it.
     #[must_use]
-    pub fn new(id: impl Into<String>, content: impl Into<String>) -> Self {
-        Self {
-            id: id.into(),
-            content: content.into(),
-            attachments: Vec::new(),
-            extra: None,
+    pub const fn kind(self) -> MessageOutcomeKind {
+        match self {
+            Self::Product | Self::Rights | Self::NotSupplied | Self::Floor | Self::Unreadable => {
+                MessageOutcomeKind::Refused
+            }
+            Self::TrustWithdrawn | Self::Unfillable | Self::Invalid | Self::Attachment => {
+                MessageOutcomeKind::Dropped
+            }
         }
     }
 
-    /// Attach one file named by its absolute local path.
+    /// The reason's spelling in the tracing events.
     #[must_use]
-    pub fn attachment(mut self, path: impl Into<PathBuf>) -> Self {
-        self.attachments.push(path.into());
-        self
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Product => "product",
+            Self::Rights => "rights",
+            Self::NotSupplied => "not-supplied",
+            Self::Floor => "floor",
+            Self::Unreadable => "unreadable",
+            Self::TrustWithdrawn => "trust_withdrawn",
+            Self::Unfillable => "unfillable",
+            Self::Invalid => "invalid",
+            Self::Attachment => "attachment",
+        }
     }
 
-    /// Attach every file named by its absolute local path.
+    /// Whether a person's act can change this: every cause but the receiving product's own
+    /// refusal and a message the receiver could not read.
     #[must_use]
-    pub fn attachments<I, P>(mut self, paths: I) -> Self
-    where
-        I: IntoIterator<Item = P>,
-        P: Into<PathBuf>,
+    pub const fn person_can_help(self) -> bool {
+        !matches!(self, Self::Product | Self::Unreadable)
+    }
+
+    /// Trying the same message again never succeeds: a terminal outcome ends the message.
+    #[must_use]
+    pub const fn retry(self) -> Retry {
+        Retry::Never
+    }
+
+    /// The byte a queued record carries for this reason; zero is no reason.
+    const fn code(self) -> u8 {
+        match self {
+            Self::Product => 1,
+            Self::Rights => 2,
+            Self::NotSupplied => 3,
+            Self::Floor => 4,
+            Self::Unreadable => 5,
+            Self::TrustWithdrawn => 6,
+            Self::Unfillable => 7,
+            Self::Invalid => 8,
+            Self::Attachment => 9,
+        }
+    }
+
+    pub(crate) const fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            1 => Self::Product,
+            2 => Self::Rights,
+            3 => Self::NotSupplied,
+            4 => Self::Floor,
+            5 => Self::Unreadable,
+            6 => Self::TrustWithdrawn,
+            7 => Self::Unfillable,
+            8 => Self::Invalid,
+            9 => Self::Attachment,
+            _ => return None,
+        })
+    }
+}
+
+impl fmt::Display for MessageOutcomeReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A structural fault of the provider's fields, or the first attachment whose file on this disk
+/// failed, with its sender path.
+enum FieldsFault {
+    Invalid,
+    Attachment { path: String },
+}
+
+/// The fields' shape judged without the disk: the text, metadata and each attached path's text
+/// and base name.
+struct FieldsShape {
+    text: String,
+    metadata: Option<String>,
+    attachments: Vec<(String, String, PathBuf)>,
+}
+
+/// Check everything about the provider's fields that the files on disk are not needed for.
+fn shape_fields(fields: MessageFields) -> Result<FieldsShape, FieldsFault> {
+    let metadata_len = fields.metadata.as_deref().map_or(0, str::len);
+    if fields.text.len().saturating_add(metadata_len) > MAX_BODY_BYTES
+        || fields.attachments.len() > MAX_ATTACHMENTS_BY_METADATA
     {
-        self.attachments.extend(paths.into_iter().map(Into::into));
-        self
+        return Err(FieldsFault::Invalid);
     }
-
-    /// The product's extra fields as a JSON object's text, carried verbatim beside the three
-    /// document fields.
-    #[must_use]
-    pub fn extra_fields(mut self, fields: impl Into<String>) -> Self {
-        self.extra = Some(fields.into());
-        self
+    if let Some(metadata) = &fields.metadata
+        && !document::metadata_object(metadata)
+    {
+        return Err(FieldsFault::Invalid);
     }
-}
-
-/// Validate the product's extra fields as a JSON object and return its raw members without the
-/// outer braces, so they can be spliced verbatim.
-fn extra_members(text: &str) -> Result<String, MessageError> {
-    let mut reserved = None;
-    let mut deserializer = serde_json::Deserializer::from_str(text);
-    match deserializer.deserialize_map(ExtraVisitor {
-        reserved: &mut reserved,
-    }) {
-        Ok(()) => {
-            deserializer.end().map_err(|_| MessageError::Extra {
-                reason: ExtraFieldsError::NotJson,
-            })?;
-            let trimmed = text.trim();
-            let inner = &trimmed[1..trimmed.len() - 1];
-            Ok(if inner.trim().is_empty() {
-                String::new()
-            } else {
-                inner.to_owned()
-            })
-        }
-        Err(error) => {
-            if let Some(key) = reserved {
-                return Err(MessageError::Extra {
-                    reason: ExtraFieldsError::ReservedKey { key },
-                });
-            }
-            Err(MessageError::Extra {
-                reason: if error.classify() == serde_json::error::Category::Data {
-                    ExtraFieldsError::NotObject
-                } else {
-                    ExtraFieldsError::NotJson
-                },
-            })
-        }
-    }
-}
-
-/// Walks the extra fields' top-level keys without building their values.
-struct ExtraVisitor<'a> {
-    reserved: &'a mut Option<String>,
-}
-
-impl<'de> Visitor<'de> for ExtraVisitor<'_> {
-    type Value = ();
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a JSON object")
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        while let Some(key) = map.next_key::<String>()? {
-            if matches!(key.as_str(), "id" | "content" | "attachments") {
-                *self.reserved = Some(key);
-                return Err(de::Error::custom("reserved key"));
-            }
-            map.next_value::<IgnoredAny>()?;
-        }
-        Ok(())
-    }
-}
-
-/// Validate the product's attachment paths at send time: each absolute, ordinary and existing,
-/// with a bare name and a total size at most one gibibyte.
-fn draft_attachments(paths: &[PathBuf]) -> Result<Vec<Attachment>, MessageError> {
-    let mut attachments = Vec::with_capacity(paths.len());
-    let mut total = 0u64;
-    for path in paths {
+    let mut attachments = Vec::with_capacity(fields.attachments.len());
+    for path in fields.attachments {
         if !path.is_absolute() {
-            return Err(AttachmentError::Relative { path: path.clone() }.into());
+            return Err(FieldsFault::Invalid);
         }
-        let path_text = path
-            .to_str()
-            .ok_or_else(|| AttachmentError::NotUtf8 { path: path.clone() })?
-            .to_owned();
-        let handle = match crate::durable::open_no_follow(path) {
-            Ok(handle) => handle,
-            Err(_) if is_symlink(path) => {
-                return Err(AttachmentError::NotFile { path: path.clone() }.into());
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(AttachmentError::Missing { path: path.clone() }.into());
-            }
-            Err(_) => return Err(AttachmentError::Unreadable { path: path.clone() }.into()),
-        };
-        let metadata = crate::durable::ordinary_metadata(&handle)
-            .ok_or_else(|| AttachmentError::NotFile { path: path.clone() })?;
-        let size = metadata.len();
-        let next = total.checked_add(size);
-        let Some(next) = next.filter(|next| *next <= MAX_FILE_BYTES) else {
-            return Err(AttachmentError::TotalTooLarge {
-                bytes: total.saturating_add(size),
-                limit: MAX_FILE_BYTES,
-            }
-            .into());
-        };
-        total = next;
+        let path_text = path.to_str().ok_or(FieldsFault::Invalid)?.to_owned();
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
             .filter(|name| document::bare_name(name))
-            .ok_or_else(|| AttachmentError::InvalidName { path: path.clone() })?;
+            .ok_or(FieldsFault::Invalid)?
+            .to_owned();
+        attachments.push((path_text, name, path));
+    }
+    Ok(FieldsShape {
+        text: fields.text,
+        metadata: fields.metadata,
+        attachments,
+    })
+}
+
+/// Build one message's document and wire message from the fields the provider returned. A
+/// structural fault answers `Invalid`, judged even beside a failed file; a file that is missing,
+/// unreadable or not an ordinary file answers the first failed attachment's path.
+fn fields_message(envelope: &Envelope, fields: MessageFields) -> Result<Message, FieldsFault> {
+    let shape = shape_fields(fields)?;
+    let mut attachments = Vec::with_capacity(shape.attachments.len());
+    let mut first_failure = None;
+    let mut total = 0u64;
+    for (path_text, name, path) in shape.attachments {
+        let size = crate::durable::open_no_follow(&path)
+            .ok()
+            .and_then(|handle| crate::durable::ordinary_metadata(&handle).map(|m| m.len()));
+        let size = if let Some(size) = size {
+            total = total.saturating_add(size);
+            size
+        } else {
+            // A failed file still contributes its path and name; a zero size is a lower bound
+            // on the metadata it would have added and lets the structural ceilings be judged
+            // before the attachment failure is reported.
+            if first_failure.is_none() {
+                first_failure = Some(FieldsFault::Attachment {
+                    path: path_text.clone(),
+                });
+            }
+            0
+        };
         attachments.push(Attachment {
             path: path_text,
-            name: name.to_owned(),
+            name,
             size,
         });
     }
-    if !attachments.is_empty() {
-        let bytes = document::attachments_len(&attachments);
-        if bytes > MAX_ATTACHMENT_METADATA_BYTES {
-            return Err(AttachmentError::MetadataTooLarge {
-                bytes,
-                limit: MAX_ATTACHMENT_METADATA_BYTES,
-            }
-            .into());
-        }
+    if total > MAX_FILE_BYTES
+        || (!attachments.is_empty()
+            && document::attachments_len(&attachments) > MAX_ATTACHMENT_METADATA_BYTES)
+    {
+        return Err(FieldsFault::Invalid);
     }
-    Ok(attachments)
-}
-
-/// Whether `path` itself is a symbolic link, which `open_no_follow` refuses as an I/O fault.
-fn is_symlink(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+    if let Some(failure) = first_failure {
+        return Err(failure);
+    }
+    let document = Document {
+        id_text: document::uuid_text(&envelope.id()),
+        id: envelope.id(),
+        text: shape.text,
+        attachments: attachments.clone(),
+        metadata: shape.metadata,
+    }
+    .encode();
+    Ok(Message {
+        envelope: *envelope,
+        document,
+        attachments: attachments.into(),
+    })
 }
 
 impl Message {
@@ -410,20 +544,6 @@ impl Message {
             document,
             attachments: parsed.attachments.clone().into(),
         })
-    }
-
-    /// Build a message from a queue record whose document was already validated when the queue was
-    /// scanned, carrying the attachment metadata parsed then.
-    pub(crate) fn from_queued(
-        envelope: Envelope,
-        document: String,
-        attachments: Arc<[Attachment]>,
-    ) -> Self {
-        Self {
-            envelope,
-            document,
-            attachments,
-        }
     }
 
     #[must_use]
@@ -493,12 +613,14 @@ impl RefusedCause {
             _ => Self::Rights,
         }
     }
+}
 
-    const fn reason(self) -> &'static str {
-        match self {
-            Self::Rights => "rights",
-            Self::NotSupplied => "not-supplied",
-            Self::Floor => "floor",
+impl From<RefusedCause> for MessageOutcomeReason {
+    fn from(cause: RefusedCause) -> Self {
+        match cause {
+            RefusedCause::Rights => Self::Rights,
+            RefusedCause::NotSupplied => Self::NotSupplied,
+            RefusedCause::Floor => Self::Floor,
         }
     }
 }
@@ -527,8 +649,9 @@ pub enum Answer {
     Unreadable,
     /// The receiver admitted the message and asks for its attachments on the same stream.
     Ready,
-    /// The attachment at `index` could not be delivered; the sender keeps the message queued and
-    /// emits a refusal event naming that file.
+    /// The attachment at `index` could not be delivered; the sender keeps the message queued,
+    /// emits a refusal event naming that file and counts a retry, dropping the message once its
+    /// bounded retries run out.
     AttachmentFailed {
         index: u32,
     },
@@ -544,24 +667,53 @@ impl Answer {
     }
 }
 
+/// One attachment of a delivered message as the receiver holds it: the sender's file name, the
+/// name it was published under in the attachments directory (carrying a collision suffix when
+/// one was needed), its size, its SHA-256 digest and the absolute path it was published at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveredAttachment {
+    pub name: String,
+    pub published: String,
+    pub size: u64,
+    pub digest: Digest,
+    pub path: PathBuf,
+}
+
+/// One received message's typed fields before they are handed to the product's delivery sink.
+pub(crate) struct Delivered {
+    pub text: String,
+    pub attachments: Vec<DeliveredAttachment>,
+    pub metadata: Option<String>,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Delivery {
     /// The transport's attested peer: the author, taken from the connection.
     pub sender: Fingerprint,
     pub envelope: Envelope,
-    /// The delivered JSON document, with every attachment path already rewritten.
-    pub document: String,
+    /// The message's text, with every attachment path already rewritten for this machine.
+    pub text: String,
+    /// The message's attachments in the sender's order, published in the attachments directory;
+    /// empty when the message names none.
+    pub attachments: Vec<DeliveredAttachment>,
+    /// The product's metadata object exactly as the sender supplied it, when present.
+    pub metadata: Option<String>,
     /// How the sender's count moved before this message, when it did not move by one.
     pub gap: Option<Gap>,
 }
 
 impl fmt::Debug for Delivery {
-    /// The envelope and the document's length, never the document.
+    /// The envelope and the lengths, never the text or metadata.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Delivery")
             .field("sender", &self.sender)
             .field("envelope", &self.envelope)
-            .field("document_len", &self.document.len())
+            .field("text_len", &self.text.len())
+            .field("attachments", &self.attachments.len())
+            .field(
+                "metadata_len",
+                &self.metadata.as_deref().map_or(0, str::len),
+            )
             .field("gap", &self.gap)
             .finish()
     }
@@ -626,6 +778,12 @@ pub struct Messages {
     moment: Arc<dyn Moment>,
     /// Where an inbound message goes; `None` on a machine that takes none.
     deliveries: Option<Arc<dyn Deliveries>>,
+    /// Where a terminal outcome of a queued message goes; `None` leaves outcomes to the tracing
+    /// events.
+    outcomes: Option<Arc<dyn Outcomes>>,
+    /// Where a message's fields come from when it is about to be offered; `None` on a machine
+    /// that sends nothing.
+    provider: Option<Arc<dyn MessageProvider>>,
     /// Where a received message's attachments land; `None` on a machine that takes none.
     attachments_dir: Option<PathBuf>,
     runtime: Arc<dyn Runtime>,
@@ -637,10 +795,20 @@ pub struct Messages {
     /// The bytes this peer holds in flight across every service, shared with the other layers.
     budget: Arc<Budget>,
     /// Attachment failures already reported to the sender's product, keyed by peer, message and
-    /// attachment index, so a file that stays missing is named once rather than on every attempt.
-    notified: Mutex<BTreeSet<(Fingerprint, EnvelopeId, u32)>>,
-    /// When a message whose attachment failed may be offered again, by peer.
-    attachment_retry: Mutex<BTreeMap<Fingerprint, (EnvelopeId, Timestamp)>>,
+    /// failing sender path, so a file that stays missing is named once rather than on every
+    /// attempt while an edited path still gets its own notice.
+    notified: Mutex<BTreeSet<(Fingerprint, EnvelopeId, String)>>,
+    /// The head message's attachment failures, in memory only: each restart begins the bounded
+    /// retries afresh.
+    attachment_retry: Mutex<BTreeMap<Fingerprint, AttachmentRetry>>,
+}
+
+/// One message's consecutive attachment failures and when it may be offered again.
+#[derive(Clone, Copy)]
+struct AttachmentRetry {
+    id: EnvelopeId,
+    failures: u32,
+    until: Timestamp,
 }
 
 impl fmt::Debug for Messages {
@@ -694,6 +862,8 @@ impl Messages {
         floor: Arc<dyn Floor>,
         moment: Arc<dyn Moment>,
         deliveries: Option<Arc<dyn Deliveries>>,
+        outcomes: Option<Arc<dyn Outcomes>>,
+        provider: Option<Arc<dyn MessageProvider>>,
         attachments_dir: Option<PathBuf>,
         runtime: Arc<dyn Runtime>,
         budget: Arc<Budget>,
@@ -709,6 +879,8 @@ impl Messages {
             floor,
             moment,
             deliveries,
+            outcomes,
+            provider,
             attachments_dir,
             runtime,
             store,
@@ -743,45 +915,40 @@ impl Messages {
         self.store.record(sender, id, count, now)
     }
 
-    /// Compose a message document for `peer` and queue it. The record is re-read first, so a
-    /// forgotten, untrusted or closed peer is refused before anything is written; the queue
-    /// appends it, refusing an identifier already queued for that peer.
+    /// Queue one message for `peer` by the product's reference and answer its envelope. The record
+    /// is re-read first, so a forgotten, untrusted or closed peer is refused before anything is
+    /// written; queuing needs a message-fields provider and a reference at most
+    /// [`MAX_REFERENCE_BYTES`] bytes. The wire id is minted here; the fields are read from the
+    /// provider only when the message is about to be offered.
     pub(crate) fn send(
         &self,
         peer: &Fingerprint,
-        draft: MessageDraft,
+        reference: impl Into<String>,
     ) -> Result<Envelope, MessageError> {
         if let Some(why) = self.rights.untrusted(peer)? {
             return Err(why.into());
         }
-        let id = EnvelopeId::parse_uuid(&draft.id).ok_or(MessageError::Id {
-            reason: MessageIdError::NotUuid,
-        })?;
-        let handed = draft
-            .content
-            .len()
-            .saturating_add(draft.extra.as_deref().map_or(0, str::len));
-        if handed > MAX_BODY_BYTES {
-            return Err(MessageError::Body {
-                bytes: handed,
-                limit: MAX_BODY_BYTES,
+        if self.provider.is_none() {
+            return Err(MessageError::NoProvider { peer: *peer });
+        }
+        let reference = reference.into();
+        if reference.len() > MAX_REFERENCE_BYTES {
+            return Err(MessageError::Reference {
+                bytes: reference.len(),
+                limit: MAX_REFERENCE_BYTES,
             });
         }
-        let extra = match draft.extra.as_deref() {
-            None => String::new(),
-            Some(text) => extra_members(text)?,
-        };
-        let attachments = draft_attachments(&draft.attachments)?;
-        let document = Document {
-            id_text: draft.id,
-            id,
-            content: draft.content,
-            attachments,
-            extra,
-        }
-        .encode();
         let now = self.moment.now();
-        self.store.enqueue(peer, id, now, &document)
+        for _ in 0..MINT_ATTEMPTS {
+            let Some(id) = document::mint_id() else {
+                return Err(MessageError::WireId { peer: *peer });
+            };
+            match self.store.enqueue(peer, id, now, &reference)? {
+                Enqueue::Enqueued(envelope) => return Ok(envelope),
+                Enqueue::Duplicate => {}
+            }
+        }
+        Err(MessageError::WireId { peer: *peer })
     }
 
     pub fn pending(&self, peer: &Fingerprint) -> Result<Vec<Envelope>, MessageError> {
@@ -794,9 +961,10 @@ impl Messages {
         self.store.taken(peer)
     }
 
-    /// The next queued message for `peer`, document included.
+    /// The next queued message for `peer`: its envelope, the product's reference and any stored
+    /// decision.
     #[cfg_attr(not(feature = "internals"), allow(dead_code))]
-    pub(crate) fn head(&self, peer: &Fingerprint) -> Result<Option<Message>, MessageError> {
+    pub(crate) fn head(&self, peer: &Fingerprint) -> Result<Option<Queued>, MessageError> {
         self.store.head(peer)
     }
 
@@ -842,8 +1010,10 @@ impl Messages {
             Writing::Allowed(_) => {
                 let throttled = self.throttled_until(peer).filter(|until| *until > now);
                 let attachment = match self.attachment_retry_wait(peer) {
-                    Some((id, until)) if until > now && self.store.has_queued_id(peer, id)? => {
-                        Some(until)
+                    Some(retry)
+                        if retry.until > now && self.store.has_queued_id(peer, retry.id)? =>
+                    {
+                        Some(retry.until)
                     }
                     _ => None,
                 };
@@ -896,6 +1066,10 @@ impl Messages {
     /// Offer `peer`'s queue over the pair's live connection, one message at a time. A round that
     /// took nothing off the queue waits `MESSAGE_POLL`, so a peer that resets each stream costs
     /// a round a second, not a spin. The binding exchange runs first, so the first stream is free.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one queue round's gate, fill, offer and settle stay in one place so their order is visible"
+    )]
     pub(crate) async fn offer_loop(
         self: Arc<Self>,
         connections: Arc<Connections>,
@@ -912,30 +1086,37 @@ impl Messages {
                     Err(error) => return Err(error),
                 }
             }
+            let head = self.store.head(&peer)?;
+            if let Some(queued) = &head
+                && queued.decision.is_some()
+            {
+                // A decided record left behind by a crash reports the same outcome again and is
+                // never offered.
+                self.report_decided(&peer, queued)?;
+                continue;
+            }
             let Some(traffic) = connections.traffic(&peer) else {
                 // A waiting message is a reason to dial, paced by the pair's retry policy.
                 let mut wait = MESSAGE_POLL;
-                match self.store.depth(&peer) {
-                    Ok(0) => kept.asked = false,
-                    Ok(_) => {
-                        if !kept.asked {
-                            connections.hurry(&peer);
-                            kept.asked = true;
-                        }
-                        let (_, refused) = connections.ensure(endpoint, &peer).await;
-                        if matches!(refused, Some(ConnectFailure::NotTrusted { .. })) {
-                            // A record that refuses trust is a decision, not a network state.
-                            wait = TRUST_POLL;
-                        }
+                if head.is_some() {
+                    if !kept.asked {
+                        connections.hurry(&peer);
+                        kept.asked = true;
                     }
-                    Err(error) => return Err(error),
+                    let (_, refused) = connections.ensure(endpoint, &peer).await;
+                    if matches!(refused, Some(ConnectFailure::NotTrusted { .. })) {
+                        // A record that refuses trust is a decision, not a network state.
+                        wait = TRUST_POLL;
+                    }
+                } else {
+                    kept.asked = false;
                 }
                 sleep(&*self.runtime, wait).await;
                 continue;
             };
-            // The gate before the queue: a pair that may not be spoken to pays for no head read.
-            // A failed record read is paced with the pair's episode: the gate answers the fault
-            // recorded until the policy's wait is over, without reading the record again.
+            // The gate before the queue: a pair that may not be spoken to is never filled or
+            // offered. A failed record read is paced with the pair's episode: the gate answers the
+            // fault recorded until the policy's wait is over, without reading the record again.
             let writing = match self.rights.writing(&peer) {
                 Ok(writing) => writing,
                 Err(RightsError::Paced(_)) => {
@@ -959,45 +1140,59 @@ impl Messages {
                 sleep(&*self.runtime, MESSAGE_POLL).await;
                 continue;
             }
-            // A read takes no lock; `head` reads storage, so this is its state at the moment the
-            // offer starts. With an attachment wait pending the identifier is checked first, so
-            // a failed attachment's wait does not parse a large document every round.
-            let retry_pending = self
-                .attachment_retry()
-                .get(&peer)
-                .is_some_and(|(_, until)| *until > now);
-            if retry_pending {
-                let Some((failed_id, until)) = self.attachment_retry_wait(&peer) else {
-                    kept.asked = false;
-                    sleep(&*self.runtime, MESSAGE_POLL).await;
-                    continue;
-                };
-                if !self.store.has_queued_id(&peer, failed_id)? {
-                    self.remove_attachment_retry(&peer, failed_id);
-                    kept.asked = false;
-                    sleep(&*self.runtime, MESSAGE_POLL).await;
-                    continue;
-                }
-                if until > now {
-                    sleep(&*self.runtime, MESSAGE_POLL).await;
-                    continue;
-                }
-            }
-            let message = match self.store.head(&peer) {
-                Ok(Some(message)) => message,
-                Ok(None) => {
-                    kept.asked = false;
-                    sleep(&*self.runtime, MESSAGE_POLL).await;
-                    continue;
-                }
-                Err(error) => return Err(error),
+            let Some(queued) = head else {
+                kept.asked = false;
+                self.keep_attachment_retry(&peer, None);
+                sleep(&*self.runtime, MESSAGE_POLL).await;
+                continue;
             };
-            self.clear_stale_attachment_retry(&peer, message.envelope().id());
+            // An attachment failure holds the head while its wait has not passed, and a retry
+            // entry for any other message is dropped.
+            if let Some(wait) = self.keep_attachment_retry(&peer, Some(queued.envelope.id()))
+                && wait.until > now
+            {
+                sleep(&*self.runtime, MESSAGE_POLL).await;
+                continue;
+            }
+            let message = match self.fill(&peer, &queued)? {
+                None => {
+                    // The product can no longer fill the reference: the message is dropped.
+                    self.conclude(
+                        &peer,
+                        queued.envelope,
+                        &queued.reference,
+                        MessageOutcomeReason::Unfillable,
+                    )?;
+                    continue;
+                }
+                Some(Ok(message)) => message,
+                Some(Err(FieldsFault::Invalid)) => {
+                    self.conclude(
+                        &peer,
+                        queued.envelope,
+                        &queued.reference,
+                        MessageOutcomeReason::Invalid,
+                    )?;
+                    continue;
+                }
+                Some(Err(FieldsFault::Attachment { path })) => {
+                    if !self.attachment_failed(
+                        &peer,
+                        queued.envelope,
+                        &queued.reference,
+                        &path,
+                        now,
+                    )? {
+                        sleep(&*self.runtime, MESSAGE_POLL).await;
+                    }
+                    continue;
+                }
+            };
             let answer = {
                 let _round = traffic.round();
                 self.offer(&traffic, &message).await
             };
-            let left = self.settle(&peer, &traffic, &message, answer)?;
+            let left = self.settle(&peer, &traffic, &queued.reference, &message, answer)?;
             // A round that took nothing off the queue waits a round, so a resetting peer costs
             // a second, not a spin through this machine's queue records.
             if !left {
@@ -1006,8 +1201,9 @@ impl Messages {
         }
     }
 
-    /// Sweep one peer's queue: a withdrawn peer's messages are dropped, and taken identifiers age
-    /// out.
+    /// Sweep one peer's queue: a withdrawn peer's messages are decided dropped, reported and
+    /// removed, and taken identifiers age out. A damaged record is reported with the dropped
+    /// event and removed without an outcome, since its reference cannot be read.
     fn sweep_peer(&self, peer: &Fingerprint) -> Result<Sweep, MessageError> {
         let now = self.moment.now();
         let withdrawn = self
@@ -1016,39 +1212,54 @@ impl Messages {
             .is_some_and(|record| record.is_withdrawn());
         let mut sweep = Sweep::default();
         if withdrawn {
-            let (dropped, done) = self.store.drop_queue(peer);
-            for envelope in &dropped {
-                self.forget_message(peer, envelope.id());
-                event::message_dropped(peer, envelope.id(), envelope.count(), "trust_withdrawn");
+            let (readings, done) = self.store.queue_readings(peer);
+            let mut dropped = 0usize;
+            for reading in readings {
+                if self.finish(
+                    peer,
+                    reading.envelope,
+                    reading.reference.as_deref(),
+                    MessageOutcomeReason::TrustWithdrawn,
+                )? {
+                    dropped += 1;
+                }
             }
             done?;
-            sweep.withdrawn = dropped.len();
+            sweep.withdrawn = dropped;
         }
         self.store.expire(peer, now)?;
         Ok(sweep)
     }
 
-    /// Apply one offer's answer to the queue, answering whether the head left it. A queue that
-    /// cannot be written is not a queue that lost the message, so that refusal goes to whoever
-    /// started the service; a permanent refusal's event is emitted before the message leaves.
+    /// Apply one offer's answer to the queue, answering whether the head left it. A queue record
+    /// that cannot be written is not a message that was lost, so that refusal goes to whoever
+    /// started the service; a terminal outcome is recorded before its report and event, so a crash
+    /// before removal reports it again and never retries the message.
     fn settle(
         &self,
         peer: &Fingerprint,
         traffic: &Traffic,
+        reference: &str,
         message: &Message,
         answer: Option<Answer>,
     ) -> Result<bool, MessageError> {
         let now = self.moment.now();
-        let id = message.envelope().id();
-        let count = message.envelope().count();
-        let refusal = match answer {
+        let envelope = *message.envelope();
+        let id = envelope.id();
+        let count = envelope.count();
+        match answer {
             // The peer took it: the pair's use, and `AlreadyTaken` counts the same.
             Some(Answer::Taken | Answer::AlreadyTaken) => {
                 traffic.took();
-                None
+                if self.store.remove_offered(peer, &id, count)? {
+                    self.forget_message(peer, id);
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
             }
-            // A refusal a retry may pass keeps the message queued; a permanent one drops and
-            // emits a refusal event.
+            // A refusal a retry may pass keeps the message queued; a permanent one is reported and
+            // ends the message.
             Some(Answer::Refused { retry, .. }) if retry.possible() => {
                 if let Some(wait) = retry.wait()
                     && !wait.is_zero()
@@ -1056,67 +1267,214 @@ impl Messages {
                     let until = now.plus(wait.clamp(MIN_THROTTLE_WAIT, MESSAGE_WINDOW));
                     self.throttled().insert(*peer, until);
                 }
-                return Ok(false);
+                Ok(false)
             }
-            Some(Answer::Refused { cause, .. }) => Some(cause.reason()),
-            Some(Answer::RefusedByProduct) => Some("product"),
+            Some(Answer::Refused { cause, .. }) => {
+                self.conclude(peer, envelope, reference, cause.into())
+            }
+            Some(Answer::RefusedByProduct) => {
+                self.conclude(peer, envelope, reference, MessageOutcomeReason::Product)
+            }
             // `Ready` belongs to the attachment handshake and is consumed there; reaching here
             // means the answer is not one this build reads.
-            Some(Answer::Unreadable | Answer::Ready) => Some("unreadable"),
-            // An attachment failed: the message stays queued and its product is told once which
-            // file failed; it is offered again only after the retry wait. An answer naming no
-            // attachment of the message is not one this build reads.
+            Some(Answer::Unreadable | Answer::Ready) => {
+                self.conclude(peer, envelope, reference, MessageOutcomeReason::Unreadable)
+            }
+            // An attachment failed: the product is told once which file failed, and the message
+            // holds the head through its retry wait until its bounded retries run out. An answer
+            // naming no attachment of the message is not one this build reads.
             Some(Answer::AttachmentFailed { index }) => {
-                if self.note_attachment_failure(peer, message, index) {
-                    self.attachment_retry()
-                        .insert(*peer, (id, now.plus(ATTACHMENT_RETRY)));
-                    return Ok(false);
-                }
-                Some("unreadable")
+                let Some(attachment) = message.attachments().get(index as usize) else {
+                    return self.conclude(
+                        peer,
+                        envelope,
+                        reference,
+                        MessageOutcomeReason::Unreadable,
+                    );
+                };
+                self.attachment_failed(peer, envelope, reference, &attachment.path, now)
             }
             // Nothing left the queue: the peer asked this machine to wait, or no answer came.
             Some(Answer::Throttled { retry_after }) => {
                 let until = now.plus(retry_after);
                 self.throttled().insert(*peer, until);
-                return Ok(false);
+                Ok(false)
             }
-            None => return Ok(false),
-        };
-        if let Some(reason) = refusal {
-            event::message_refused(peer, id, count, reason, None);
-        }
-        match self.store.remove_offered(peer, &id, count) {
-            Ok(true) => {
-                self.forget_message(peer, id);
-                Ok(true)
-            }
-            Ok(false) => Ok(false),
-            Err(error) => Err(error),
+            None => Ok(false),
         }
     }
 
-    /// Emit one attachment refusal naming the file at `index`, once for that message and file;
-    /// answers false when the answer named no attachment of the message.
-    fn note_attachment_failure(&self, peer: &Fingerprint, message: &Message, index: u32) -> bool {
-        let Some(attachment) = message.attachments().get(index as usize) else {
-            return false;
+    /// Read the head's fields from the provider and build its message: `None` when the product can
+    /// no longer fill the reference (or this machine has no provider), `Err` when the provider
+    /// panicked.
+    fn fill(
+        &self,
+        peer: &Fingerprint,
+        queued: &Queued,
+    ) -> Result<Option<Result<Message, FieldsFault>>, MessageError> {
+        let Some(provider) = self.provider.as_ref() else {
+            return Ok(None);
         };
-        let key = (*peer, message.envelope().id(), index);
+        let Some(fields) = stream::caught_option(|| provider.fields(&queued.reference)) else {
+            return Err(MessageError::Provider { peer: *peer });
+        };
+        let Some(fields) = fields else {
+            return Ok(None);
+        };
+        Ok(Some(fields_message(&queued.envelope, fields)))
+    }
+
+    /// End the head message with `reason`: record the decision on its queue record, report its
+    /// outcome and event, then remove the record. Answers whether the head left the queue; a
+    /// record that vanished meanwhile is forgotten without an outcome.
+    fn conclude(
+        &self,
+        peer: &Fingerprint,
+        envelope: Envelope,
+        reference: &str,
+        reason: MessageOutcomeReason,
+    ) -> Result<bool, MessageError> {
+        self.finish(peer, envelope, Some(reference), reason)?;
+        Ok(true)
+    }
+
+    /// Decide, report, remove and forget one queued message; `None` reports only its event for a
+    /// damaged record whose reference cannot be read. Answers whether a decision was reached on a
+    /// record that was still there.
+    fn finish(
+        &self,
+        peer: &Fingerprint,
+        envelope: Envelope,
+        reference: Option<&str>,
+        reason: MessageOutcomeReason,
+    ) -> Result<bool, MessageError> {
+        let Some(reference) = reference else {
+            event::message_dropped(peer, envelope.id(), envelope.count(), reason.as_str());
+            self.store
+                .remove_offered(peer, &envelope.id(), envelope.count())?;
+            self.forget_message(peer, envelope.id());
+            return Ok(true);
+        };
+        let Some(effective) =
+            self.store
+                .record_outcome(peer, envelope.id(), envelope.count(), reason)?
+        else {
+            self.forget_message(peer, envelope.id());
+            return Ok(false);
+        };
+        self.report_outcome(peer, envelope, reference, effective)?;
+        self.store
+            .remove_offered(peer, &envelope.id(), envelope.count())?;
+        self.forget_message(peer, envelope.id());
+        Ok(true)
+    }
+
+    /// Report a message whose queue record already holds its decision, after a crash between the
+    /// decision and its removal, and remove it.
+    fn report_decided(&self, peer: &Fingerprint, queued: &Queued) -> Result<(), MessageError> {
+        let Some(reason) = queued.decision else {
+            return Ok(());
+        };
+        self.finish(peer, queued.envelope, Some(&queued.reference), reason)?;
+        Ok(())
+    }
+
+    /// Handle one attachment failure of a message: name the failing file once per message and path,
+    /// count the failure and hold the message for its retry wait, or drop it once its bounded
+    /// retries run out. Answers whether the message left the queue.
+    fn attachment_failed(
+        &self,
+        peer: &Fingerprint,
+        envelope: Envelope,
+        reference: &str,
+        path: &str,
+        now: Timestamp,
+    ) -> Result<bool, MessageError> {
+        self.note_attachment(peer, envelope.id(), envelope.count(), path);
+        match self.count_attachment_failure(peer, envelope.id(), now) {
+            Some(_) => Ok(false),
+            None => self.conclude(peer, envelope, reference, MessageOutcomeReason::Attachment),
+        }
+    }
+
+    /// Report one terminal outcome: the product's callback first, then the matching tracing event.
+    /// A panicking callback leaves the record decided and removes nothing, so the next run reports
+    /// it again.
+    fn report_outcome(
+        &self,
+        peer: &Fingerprint,
+        envelope: Envelope,
+        reference: &str,
+        reason: MessageOutcomeReason,
+    ) -> Result<(), MessageError> {
+        if let Some(outcomes) = self.outcomes.as_ref() {
+            let outcome = MessageOutcome {
+                peer: *peer,
+                id: envelope.id(),
+                reference: reference.to_owned(),
+                reason,
+            };
+            if stream::caught_option(|| outcomes.outcome(outcome)).is_none() {
+                return Err(MessageError::Outcomes { peer: *peer });
+            }
+        }
+        match reason.kind() {
+            MessageOutcomeKind::Refused => {
+                event::message_refused(
+                    peer,
+                    envelope.id(),
+                    envelope.count(),
+                    reason.as_str(),
+                    None,
+                );
+            }
+            MessageOutcomeKind::Dropped => {
+                event::message_dropped(peer, envelope.id(), envelope.count(), reason.as_str());
+            }
+        }
+        Ok(())
+    }
+
+    /// Emit one attachment refusal naming `path`, once for that message and file.
+    fn note_attachment(&self, peer: &Fingerprint, id: EnvelopeId, count: u64, path: &str) {
         let fresh = self
             .notified
             .lock()
             .expect("the attachment notices are not poisoned")
-            .insert(key);
+            .insert((*peer, id, path.to_owned()));
         if fresh {
-            event::message_refused(
-                peer,
-                message.envelope().id(),
-                message.envelope().count(),
-                "attachment",
-                Some(&attachment.path),
-            );
+            event::message_refused(peer, id, count, "attachment", Some(path));
         }
-        true
+    }
+
+    /// Count one attachment failure of the head message: the first failure starts a fresh count,
+    /// each further failure grows the wait, and a failure past [`ATTACHMENT_RETRIES`] answers
+    /// `None` so the message is dropped with the attachment reason.
+    fn count_attachment_failure(
+        &self,
+        peer: &Fingerprint,
+        id: EnvelopeId,
+        now: Timestamp,
+    ) -> Option<Timestamp> {
+        let mut retry = self.attachment_retry();
+        let failures = match retry.get(peer) {
+            Some(entry) if entry.id == id => entry.failures.saturating_add(1),
+            _ => 1,
+        };
+        if failures > ATTACHMENT_RETRIES {
+            retry.remove(peer);
+            return None;
+        }
+        let until = now.plus(attachment_retry_wait(failures));
+        retry.insert(
+            *peer,
+            AttachmentRetry {
+                id,
+                failures,
+                until,
+            },
+        );
+        Some(until)
     }
 
     fn forget_message(&self, peer: &Fingerprint, id: EnvelopeId) {
@@ -1125,43 +1483,36 @@ impl Messages {
             .expect("the attachment notices are not poisoned")
             .retain(|(each_peer, each_id, _)| !(each_peer == peer && *each_id == id));
         let mut retry = self.attachment_retry();
-        if retry
-            .get(peer)
-            .is_some_and(|(failed_id, _)| *failed_id == id)
-        {
+        if retry.get(peer).is_some_and(|entry| entry.id == id) {
             retry.remove(peer);
         }
     }
 
     /// The attachment retry wait for `peer`, read without changing the map so a state projection
     /// stays read-only.
-    fn attachment_retry_wait(&self, peer: &Fingerprint) -> Option<(EnvelopeId, Timestamp)> {
+    fn attachment_retry_wait(&self, peer: &Fingerprint) -> Option<AttachmentRetry> {
         self.attachment_retry().get(peer).copied()
     }
 
-    /// Drop the retry wait belonging to `id` once that message is no longer queued.
-    fn remove_attachment_retry(&self, peer: &Fingerprint, id: EnvelopeId) {
+    /// Drop a retry entry that belongs to a message other than `id`, keeping the map bounded, and
+    /// answer the entry `id` holds when one is held.
+    fn keep_attachment_retry(
+        &self,
+        peer: &Fingerprint,
+        id: Option<EnvelopeId>,
+    ) -> Option<AttachmentRetry> {
         let mut retry = self.attachment_retry();
-        if retry
-            .get(peer)
-            .is_some_and(|(failed_id, _)| *failed_id == id)
-        {
-            retry.remove(peer);
+        match retry.get(peer) {
+            Some(entry) if Some(entry.id) == id => Some(*entry),
+            Some(_) => {
+                retry.remove(peer);
+                None
+            }
+            None => None,
         }
     }
 
-    /// Drop a retry wait that belongs to a message no longer at the head, keeping the map bounded.
-    fn clear_stale_attachment_retry(&self, peer: &Fingerprint, id: EnvelopeId) {
-        let mut retry = self.attachment_retry();
-        if retry
-            .get(peer)
-            .is_some_and(|(failed_id, _)| *failed_id != id)
-        {
-            retry.remove(peer);
-        }
-    }
-
-    fn attachment_retry(&self) -> MutexGuard<'_, BTreeMap<Fingerprint, (EnvelopeId, Timestamp)>> {
+    fn attachment_retry(&self) -> MutexGuard<'_, BTreeMap<Fingerprint, AttachmentRetry>> {
         self.attachment_retry
             .lock()
             .expect("the attachment retry map is not poisoned")
@@ -1173,13 +1524,12 @@ impl Messages {
     fn handle(
         &self,
         peer: &Fingerprint,
-        message: Message,
+        message: &Message,
+        parsed: Document,
         (pair, right): (Pair, Right),
         now: Timestamp,
     ) -> Result<Handled, MessageError> {
-        let Message {
-            envelope, document, ..
-        } = message;
+        let envelope = *message.envelope();
         let claim = match self.store.begin(peer, envelope.id())? {
             Begin::AlreadyTaken => {
                 // The taken set and the high-water count are separate records; a retry of a take
@@ -1198,11 +1548,16 @@ impl Messages {
             }
             Begin::Claimed(claim) => claim,
         };
-        let accepted = self.deliver_document(&claim, peer, envelope, document, now);
+        let delivered = Delivered {
+            text: parsed.text,
+            attachments: Vec::new(),
+            metadata: parsed.metadata,
+        };
+        let accepted = self.deliver_document(&claim, peer, envelope, delivered, now);
         let answer = match accepted {
-            Ok(Outcome::Accepted) => Some(Answer::Taken),
-            Ok(Outcome::AlreadyTaken) => Some(Answer::AlreadyTaken),
-            Ok(Outcome::Refused) => {
+            Ok(Recorded::Accepted) => Some(Answer::Taken),
+            Ok(Recorded::AlreadyTaken) => Some(Answer::AlreadyTaken),
+            Ok(Recorded::Refused) => {
                 self.refuse_by_product(peer, &pair, &right, envelope.count())?
             }
             // The take could not record itself: answer nothing and keep the sender's copy queued.
@@ -1246,16 +1601,16 @@ impl Messages {
         }
     }
 
-    /// Hand one offered document to the product's delivery handler, answering its outcome. A
-    /// panicking handler is an error that ends the service.
+    /// Hand one offered message's typed fields to the product's delivery handler, answering its
+    /// outcome. A panicking handler is an error that ends the service.
     fn deliver_document(
         &self,
         claim: &Claim,
         peer: &Fingerprint,
         envelope: Envelope,
-        document: String,
+        delivered: Delivered,
         now: Timestamp,
-    ) -> Result<Outcome, DeliveryFailure> {
+    ) -> Result<Recorded, DeliveryFailure> {
         let deliveries = self
             .deliveries
             .as_ref()
@@ -1264,7 +1619,7 @@ impl Messages {
         let took = Cell::new(false);
         let accepted = self
             .store
-            .accept(claim, peer, envelope, document, now, |delivery| {
+            .accept(claim, peer, envelope, delivered, now, |delivery| {
                 let answer =
                     stream::caught_option(|| deliveries.deliver(delivery)).unwrap_or_else(|| {
                         panicked.set(true);
@@ -1389,7 +1744,7 @@ impl Messages {
         };
         drop(bytes);
         if message.attachments().is_empty() {
-            let handled = match self.handle(&peer, message, allowed, now) {
+            let handled = match self.handle(&peer, &message, parsed, allowed, now) {
                 Ok(handled) => handled,
                 // A damaged message record blocks this take only: answer nothing, so the sender
                 // keeps its copy and offers again once the record is repaired.
@@ -1540,21 +1895,26 @@ impl Messages {
                 return Ok(());
             }
         };
-        let Some(document) = rewritten_document(parsed, delivered) else {
+        let Some(text) = rewritten_text(&parsed, &delivered) else {
             discard(&partials, &finals);
             let _ = final_answer(runtime, &mut send, &Answer::Unreadable, deadline).await;
             return Ok(());
         };
-        let answer = match self.deliver_document(&claim, peer, envelope, document, now) {
-            Ok(Outcome::Accepted) => {
+        let delivered = Delivered {
+            text,
+            attachments: delivered,
+            metadata: parsed.metadata,
+        };
+        let answer = match self.deliver_document(&claim, peer, envelope, delivered, now) {
+            Ok(Recorded::Accepted) => {
                 remove_partials(&partials);
                 Answer::Taken
             }
-            Ok(Outcome::AlreadyTaken) => {
+            Ok(Recorded::AlreadyTaken) => {
                 discard(&partials, &finals);
                 Answer::AlreadyTaken
             }
-            Ok(Outcome::Refused) => {
+            Ok(Recorded::Refused) => {
                 remove_created_finals(&finals);
                 match self.refuse_by_product(peer, &pair, &right, envelope.count())? {
                     Some(answer) => {
@@ -1928,13 +2288,15 @@ fn publish_partials(
     slots: &AttachmentSlots,
     reused: &mut [Option<files::Published>],
     finals: &mut Vec<files::Published>,
-) -> Result<Vec<(String, String)>, usize> {
-    let mut delivered: Vec<(String, String)> = Vec::with_capacity(attachments.len());
+) -> Result<Vec<DeliveredAttachment>, usize> {
+    let mut delivered: Vec<DeliveredAttachment> = Vec::with_capacity(attachments.len());
     for (index, attachment) in attachments.iter().enumerate() {
         // A document naming the same sender path twice delivers one file and both attachment
         // entries name it.
         if slots.first_of[index] != index {
-            delivered.push(delivered[slots.first_of[index]].clone());
+            let mut shared = delivered[slots.first_of[index]].clone();
+            shared.name.clone_from(&attachment.name);
+            delivered.push(shared);
             continue;
         }
         let slot = slots.slot_of[index];
@@ -1947,40 +2309,37 @@ fn publish_partials(
             };
             published
         };
-        let Some(text) = files::path_text(&published.path) else {
+        if files::path_text(&published.path).is_none() {
             let _ = published.remove_created();
             remove_created_finals(finals);
             return Err(index);
+        }
+        let entry = DeliveredAttachment {
+            name: attachment.name.clone(),
+            published: published.name.clone(),
+            size: published.size,
+            digest: published.digest,
+            path: published.path.clone(),
         };
-        let name = published.name.clone();
         finals.push(published);
-        delivered.push((text, name));
+        delivered.push(entry);
     }
     Ok(delivered)
 }
 
-/// The delivered document with every attachment path rewritten, or `None` when it would exceed
-/// the document ceiling.
-fn rewritten_document(parsed: Document, delivered: Vec<(String, String)>) -> Option<String> {
+/// The delivered text with every attachment path rewritten for the receiver, or `None` when it
+/// would exceed the document ceiling.
+fn rewritten_text(parsed: &Document, delivered: &[DeliveredAttachment]) -> Option<String> {
     let replacements: Vec<(&str, &str)> = parsed
         .attachments
         .iter()
-        .zip(&delivered)
-        .map(|(attachment, (path, _))| (attachment.path.as_str(), path.as_str()))
-        .collect();
-    let content = document::rewrite_paths(&parsed.content, &replacements, MAX_DOCUMENT_BYTES)?;
-    let new_attachments = parsed
-        .attachments
-        .iter()
         .zip(delivered)
-        .map(|(attachment, (path, name))| Attachment {
-            path,
-            name,
-            size: attachment.size,
-        })
-        .collect();
-    let document = parsed.rewritten(content, new_attachments).encode();
-    (document.len() <= MAX_DOCUMENT_BYTES).then_some(document)
+        .map(|(attachment, delivered)| Some((attachment.path.as_str(), delivered.path.to_str()?)))
+        .collect::<Option<Vec<_>>>()?;
+    let limit = MAX_DOCUMENT_BYTES
+        .saturating_sub(parsed.metadata.as_deref().map_or(0, str::len))
+        .saturating_sub(MAX_ATTACHMENT_METADATA_BYTES);
+    document::rewrite_paths(&parsed.text, &replacements, limit)
 }
 
 /// The outcome of receiving, verifying and publishing one message's attachments after its plan.
@@ -1989,7 +2348,7 @@ enum FilesOutcome {
     Ready {
         partials: Vec<files::Partial>,
         finals: Vec<files::Published>,
-        delivered: Vec<(String, String)>,
+        delivered: Vec<DeliveredAttachment>,
     },
     /// The stream was lost; nothing is answered.
     Lost,
@@ -2213,18 +2572,38 @@ pub enum MessageError {
         key: String,
         reason: MessageMalformed,
     },
+    /// The queue for `peer` already holds [`MAX_QUEUE`] messages.
     Full {
         peer: Fingerprint,
         limit: usize,
     },
     /// The pair is not working: not paired, trust withdrawn, closed, or a floor refusal.
     Refused(Refusal),
-    Body {
+    /// This machine has no message-fields provider, so it queues nothing for sending.
+    NoProvider {
+        peer: Fingerprint,
+    },
+    /// The product's message reference is longer than [`MAX_REFERENCE_BYTES`].
+    Reference {
         bytes: usize,
         limit: usize,
     },
+    /// The library could not mint a fresh wire identifier for the queued message.
+    WireId {
+        peer: Fingerprint,
+    },
     /// The caller's [`Deliveries::deliver`] panicked; the message stays queued, the service stops.
     Delivery {
+        peer: Fingerprint,
+    },
+    /// The caller's [`MessageProvider::fields`] panicked; the message stays queued, the service
+    /// stops.
+    Provider {
+        peer: Fingerprint,
+    },
+    /// The caller's [`Outcomes::outcome`] panicked; the queue record stays decided and the service
+    /// stops.
+    Outcomes {
         peer: Fingerprint,
     },
     /// The peer's record refused, in its own words: a record that cannot be parsed keeps its cause.
@@ -2234,170 +2613,10 @@ pub enum MessageError {
     Frame {
         reason: FramingFault,
     },
-    /// The product's identifier is not a UUID in its standard hyphenated text form.
-    Id {
-        reason: MessageIdError,
-    },
-    /// Another message with this identifier is already queued for the peer.
-    DuplicateId {
-        id: EnvelopeId,
-    },
-    /// The product's extra fields are not a JSON object or use a reserved key.
-    Extra {
-        reason: ExtraFieldsError,
-    },
-    /// An attachment the product named could not be queued.
-    Attachment {
-        reason: AttachmentError,
-    },
     /// The bytes are not a message document this build can read.
     Document {
         detail: String,
     },
-}
-
-/// Why a message identifier was refused at send.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MessageIdError {
-    NotUuid,
-}
-
-impl MessageIdError {
-    #[must_use]
-    pub const fn retry(&self) -> Retry {
-        Retry::Never
-    }
-
-    #[must_use]
-    pub const fn person_can_help(&self) -> bool {
-        false
-    }
-}
-
-impl fmt::Display for MessageIdError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotUuid => f.write_str("a message id must be a UUID in hyphenated text form"),
-        }
-    }
-}
-
-impl std::error::Error for MessageIdError {}
-
-/// Why the product's extra fields were refused at send.
-#[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ExtraFieldsError {
-    NotJson,
-    NotObject,
-    ReservedKey { key: String },
-}
-
-impl ExtraFieldsError {
-    #[must_use]
-    pub const fn retry(&self) -> Retry {
-        Retry::Never
-    }
-
-    #[must_use]
-    pub const fn person_can_help(&self) -> bool {
-        false
-    }
-}
-
-impl fmt::Display for ExtraFieldsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NotJson => f.write_str("the extra fields are not JSON"),
-            Self::NotObject => f.write_str("the extra fields are not a JSON object"),
-            Self::ReservedKey { key } => {
-                write!(f, "the extra fields use the reserved key `{key}`")
-            }
-        }
-    }
-}
-
-impl std::error::Error for ExtraFieldsError {}
-
-/// Why an attachment the product named was refused at send.
-#[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AttachmentError {
-    /// The path is not absolute.
-    Relative { path: PathBuf },
-    /// No file exists at the path.
-    Missing { path: PathBuf },
-    /// The path's metadata could not be read.
-    Unreadable { path: PathBuf },
-    /// The path is not an ordinary file.
-    NotFile { path: PathBuf },
-    /// The path is not UTF-8 text.
-    NotUtf8 { path: PathBuf },
-    /// The file's name is not one ordinary `FolderPath` component.
-    InvalidName { path: PathBuf },
-    /// The attached files' total size is more than one gibibyte.
-    TotalTooLarge { bytes: u64, limit: u64 },
-    /// The encoded attachment metadata is more than the metadata ceiling.
-    MetadataTooLarge { bytes: usize, limit: usize },
-}
-
-impl AttachmentError {
-    #[must_use]
-    pub const fn retry(&self) -> Retry {
-        Retry::Never
-    }
-
-    #[must_use]
-    pub const fn person_can_help(&self) -> bool {
-        false
-    }
-}
-
-impl fmt::Display for AttachmentError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Relative { path } => {
-                write!(f, "{}: an attachment path must be absolute", path.display())
-            }
-            Self::Missing { path } => {
-                write!(f, "{}: the attachment does not exist", path.display())
-            }
-            Self::Unreadable { path } => {
-                write!(f, "{}: the attachment could not be read", path.display())
-            }
-            Self::NotFile { path } => write!(
-                f,
-                "{}: the attachment is not an ordinary file",
-                path.display()
-            ),
-            Self::NotUtf8 { path } => write!(
-                f,
-                "{}: the attachment path is not UTF-8 text",
-                path.display()
-            ),
-            Self::InvalidName { path } => write!(
-                f,
-                "{}: the attachment has no ordinary file name",
-                path.display()
-            ),
-            Self::TotalTooLarge { bytes, limit } => {
-                write!(f, "the attachments total {bytes} bytes, more than {limit}")
-            }
-            Self::MetadataTooLarge { bytes, limit } => write!(
-                f,
-                "the attachment metadata is {bytes} bytes, more than {limit}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for AttachmentError {}
-
-impl From<AttachmentError> for MessageError {
-    fn from(reason: AttachmentError) -> Self {
-        Self::Attachment { reason }
-    }
 }
 
 impl MessageError {
@@ -2442,17 +2661,18 @@ impl MessageError {
     pub fn retry(&self) -> Retry {
         match self {
             Self::Store { source, .. } => source.retry(),
-            Self::Full { .. } | Self::Delivery { .. } => Retry::Later,
+            Self::Full { .. }
+            | Self::Delivery { .. }
+            | Self::Provider { .. }
+            | Self::Outcomes { .. } => Retry::Later,
             Self::Refused(refusal) => refusal.retry(),
             Self::Record(error) => error.retry(),
             Self::Rights(error) => error.retry(),
             Self::Malformed { .. }
-            | Self::Body { .. }
+            | Self::NoProvider { .. }
+            | Self::Reference { .. }
+            | Self::WireId { .. }
             | Self::Frame { .. }
-            | Self::Id { .. }
-            | Self::DuplicateId { .. }
-            | Self::Extra { .. }
-            | Self::Attachment { .. }
             | Self::Document { .. } => Retry::Never,
         }
     }
@@ -2468,13 +2688,13 @@ impl MessageError {
             Self::Refused(refusal) => refusal.retry().possible(),
             Self::Malformed { .. }
             | Self::Full { .. }
-            | Self::Body { .. }
+            | Self::NoProvider { .. }
+            | Self::Reference { .. }
+            | Self::WireId { .. }
             | Self::Delivery { .. }
+            | Self::Provider { .. }
+            | Self::Outcomes { .. }
             | Self::Frame { .. }
-            | Self::Id { .. }
-            | Self::DuplicateId { .. }
-            | Self::Extra { .. }
-            | Self::Attachment { .. }
             | Self::Document { .. } => false,
         }
     }
@@ -2487,11 +2707,12 @@ pub enum MessageMalformed {
     Empty,
     TooLarge {
         bytes: u64,
+        limit: usize,
     },
     /// A fault of the record's framing: its magic, length or count.
     Framing(FramingFault),
-    /// A record body is not a valid message document.
-    Document {
+    /// A record body is not a queued record this build can read.
+    Record {
         detail: String,
     },
 }
@@ -2511,12 +2732,18 @@ impl fmt::Display for MessageError {
                 write!(f, "the queue for {peer} already holds {limit} messages")
             }
             Self::Refused(refusal) => refusal.fmt(f),
-            Self::Body { bytes, limit } => {
-                write!(
-                    f,
-                    "the content and extra fields together are {bytes} bytes, more than {limit}"
-                )
-            }
+            Self::NoProvider { peer } => write!(
+                f,
+                "this machine has no message-fields provider, so it cannot queue a message for {peer}"
+            ),
+            Self::Reference { bytes, limit } => write!(
+                f,
+                "the message reference is {bytes} bytes, more than {limit}"
+            ),
+            Self::WireId { peer } => write!(
+                f,
+                "a fresh wire id could not be minted for a message to {peer}"
+            ),
             Self::Frame { reason } => {
                 write!(f, "the bytes are not what this layer writes: {reason}")
             }
@@ -2524,14 +2751,16 @@ impl fmt::Display for MessageError {
                 f,
                 "the caller's delivery panicked, so the service stopped taking messages from {peer}"
             ),
+            Self::Provider { peer } => write!(
+                f,
+                "the caller's provider panicked, so the service stopped offering messages to {peer}"
+            ),
+            Self::Outcomes { peer } => write!(
+                f,
+                "the caller's outcomes callback panicked, so the service stopped reporting outcomes for {peer}"
+            ),
             Self::Record(error) => write!(f, "the peer's record: {error}"),
             Self::Rights(error) => write!(f, "the decision: {error}"),
-            Self::Id { reason } => reason.fmt(f),
-            Self::DuplicateId { id } => {
-                write!(f, "the message id {id} is already queued for the peer")
-            }
-            Self::Extra { reason } => reason.fmt(f),
-            Self::Attachment { reason } => reason.fmt(f),
             Self::Document { detail } => {
                 write!(f, "the message document is not valid: {detail}")
             }
@@ -2548,13 +2777,13 @@ impl std::error::Error for MessageError {
             Self::Malformed { .. }
             | Self::Full { .. }
             | Self::Refused(_)
-            | Self::Body { .. }
             | Self::Delivery { .. }
+            | Self::Provider { .. }
+            | Self::Outcomes { .. }
+            | Self::NoProvider { .. }
+            | Self::Reference { .. }
+            | Self::WireId { .. }
             | Self::Frame { .. }
-            | Self::Id { .. }
-            | Self::DuplicateId { .. }
-            | Self::Extra { .. }
-            | Self::Attachment { .. }
             | Self::Document { .. } => None,
         }
     }
@@ -2564,13 +2793,12 @@ impl fmt::Display for MessageMalformed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty => f.write_str("the record is empty"),
-            Self::TooLarge { bytes } => write!(
-                f,
-                "the record is {bytes} bytes, more than {MAX_RECORD_VALUE_BYTES}"
-            ),
+            Self::TooLarge { bytes, limit } => {
+                write!(f, "the record is {bytes} bytes, more than {limit}")
+            }
             Self::Framing(reason) => reason.fmt(f),
-            Self::Document { detail } => {
-                write!(f, "a record body is not a message document: {detail}")
+            Self::Record { detail } => {
+                write!(f, "a record body is not a queued record: {detail}")
             }
         }
     }
@@ -2596,8 +2824,8 @@ impl From<RightsError> for MessageError {
 impl MessageError {
     /// Whether a person's act can change this: a carried refusal's or malformation's rule. A busy
     /// or temporary fault is not a person's to repair, a frame is the sender's to mend, and a
-    /// panicked delivery, a bad document and a body or identifier refusal are not a person's to
-    /// repair.
+    /// panicked callback, an unavailable wire id and a bad document are not a person's to repair;
+    /// a full queue, a missing provider and an over-long reference are.
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
@@ -2606,14 +2834,12 @@ impl MessageError {
             Self::Rights(error) => error.person_can_help(),
             Self::Store { source, .. } => source.person_can_help(),
             Self::Malformed { reason, .. } => reason.person_can_help(),
-            Self::Full { .. } => true,
+            Self::Full { .. } | Self::NoProvider { .. } | Self::Reference { .. } => true,
             Self::Frame { .. }
             | Self::Delivery { .. }
-            | Self::Body { .. }
-            | Self::Id { .. }
-            | Self::DuplicateId { .. }
-            | Self::Extra { .. }
-            | Self::Attachment { .. }
+            | Self::Provider { .. }
+            | Self::Outcomes { .. }
+            | Self::WireId { .. }
             | Self::Document { .. } => false,
         }
     }

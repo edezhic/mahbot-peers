@@ -4,23 +4,31 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mahbot_peers::identity::Fingerprint;
-use mahbot_peers::internals::peer::messages;
+
+/// The rig's message seam: the internals calls the cases make.
+mod rig_messages {
+    pub use mahbot_peers::internals::peer::messages::{
+        attachment_place, decode_answer, head, plant_published_attempt, record_taken, send, taken,
+        uuid_text,
+    };
+}
 use mahbot_peers::internals::peer::refusal_step;
 use mahbot_peers::internals::peer::{
-    Answer, AttachmentError, Decision, Envelope, EnvelopeId, ExtraFieldsError, Floor, Gap,
-    MAX_ATTACHMENT_METADATA_BYTES, MAX_BODY_BYTES, MAX_DOCUMENT_BYTES, MAX_EXCHANGE_BYTES,
-    MAX_IN_FLIGHT_BYTES, MAX_OFFERS_PER_WINDOW, MAX_QUEUE, MESSAGE_WINDOW, Message, MessageError,
-    MessageIdError, MessageMalformed, NoFloor, Operation, Pair, Question, QueueState,
-    RECOVERY_DIALS, Refusal, RightName, Speaker, Timestamp, codec, keys,
+    ATTACHMENT_RETRIES, ATTACHMENT_RETRY_FIRST, ATTACHMENT_RETRY_GROWTH, ATTACHMENT_RETRY_MAX,
+    Answer, Decision, Envelope, EnvelopeId, Floor, Gap, MAX_BODY_BYTES, MAX_DOCUMENT_BYTES,
+    MAX_EXCHANGE_BYTES, MAX_IN_FLIGHT_BYTES, MAX_OFFERS_PER_WINDOW, MAX_QUEUE, MAX_REFERENCE_BYTES,
+    MESSAGE_WINDOW, Message, MessageError, MessageFields, MessageMalformed, MessageOutcomeKind,
+    MessageOutcomeReason, NoFloor, Operation, Pair, Question, QueueState, RECOVERY_DIALS, Refusal,
+    RightName, Speaker, Timestamp, codec, keys,
 };
 use mahbot_peers::peer::{
-    FileStorage, Folder, FolderName, MAX_FILE_BYTES, MAX_RECORD_VALUE_BYTES, MAX_TAKEN,
-    MIN_THROTTLE_WAIT, MessageDraft, Retry, TAKEN_RETENTION,
+    FileStorage, Folder, FolderName, MAX_ATTACHMENT_METADATA_BYTES, MAX_FILE_BYTES,
+    MAX_RECORD_VALUE_BYTES, MAX_TAKEN, MIN_THROTTLE_WAIT, Retry, TAKEN_RETENTION,
 };
 use quinn::Connection;
 
@@ -30,7 +38,7 @@ use crate::connect::TrustSet;
 use crate::folders::MemoryFolder;
 use crate::machine::Machine;
 use crate::messages::{
-    Messaging, NOW, attachments_dir, document_content, draft, uuid_text, wait_for, wait_throttled,
+    Messaging, NOW, attachments_dir, reference, wait_for, wait_for_outcomes, wait_throttled,
 };
 use crate::pairing;
 use crate::runner::Supplies;
@@ -39,9 +47,9 @@ use crate::sim::{Sim, within};
 use super::connection::Managed;
 use super::rights::{label, paired_machines, person};
 use super::support::{
-    Captured, Ready, StrErr, exchange_frame, holds_bytes, io_error, main_binding, messaging_pair,
-    named, offer_frame, pair, pair_both, ready, ready_with_attachments, single_ending,
-    spawn_keeper, wait_live, world,
+    Captured, Ready, StrErr, exchange_frame, io_error, main_binding, messaging_pair, named,
+    offer_frame, pair, pair_both, ready, ready_with_attachments, single_ending, spawn_keeper,
+    wait_live, world,
 };
 
 async fn dial_pair(
@@ -70,7 +78,7 @@ async fn offer_raw(connection: &Connection, message: &Message) -> Result<Answer,
 }
 
 async fn offer_bytes(connection: &Connection, bytes: &[u8]) -> Result<Answer, String> {
-    messages::decode_answer(&offer_frame(connection, bytes, ANSWER_BYTES).await?).str_err()
+    rig_messages::decode_answer(&offer_frame(connection, bytes, ANSWER_BYTES).await?).str_err()
 }
 
 /// Comfortably more than the longest answer this build writes, so a longer answer does not turn
@@ -84,6 +92,10 @@ const PROMPT: Duration = Duration::from_secs(5);
 const LONG: Duration = Duration::from_secs(120);
 
 const MESSAGE_MAGIC: &[u8] = b"mahbot-peer-message";
+
+fn uuid_text(n: u64) -> String {
+    format!("00000000-0000-4000-8000-{n:012x}")
+}
 
 fn id_bytes(n: u64) -> [u8; 16] {
     *EnvelopeId::parse_uuid(&uuid_text(n))
@@ -104,18 +116,69 @@ fn uuid_of(id: &[u8; 16]) -> String {
 
 fn document_with_id(id: &[u8; 16], content: &str) -> String {
     format!(
-        "{{\"id\":{},\"content\":{}}}",
+        "{{\"id\":{},\"text\":{}}}",
         serde_json::to_string(&uuid_of(id)).expect("a UUID text is JSON"),
         serde_json::to_string(content).expect("content is JSON")
     )
 }
 
-fn document_text(n: u64, content: &str) -> String {
-    document_with_id(&id_bytes(n), content)
+fn document_for(envelope: &Envelope, content: &str) -> String {
+    document_with_id(envelope.id().as_bytes(), content)
 }
 
-fn queued_document(id: &[u8; 16], content: &str) -> Vec<u8> {
-    document_with_id(id, content).into_bytes()
+fn document_fields(
+    envelope: &Envelope,
+    text: &str,
+    attachments: &[(&str, &str, u64)],
+    metadata: Option<&str>,
+) -> String {
+    let mut out = format!(
+        "{{\"id\":{},\"text\":{}",
+        serde_json::to_string(&mahbot_peers::internals::peer::messages::uuid_text(
+            envelope.id()
+        ))
+        .expect("UUID text is JSON"),
+        serde_json::to_string(text).expect("text is JSON"),
+    );
+    if !attachments.is_empty() {
+        out.push_str(",\"attachments\":[");
+        for (index, (path, name, size)) in attachments.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"path\":{},\"name\":{},\"size\":{size}}}",
+                serde_json::to_string(path).expect("path is JSON"),
+                serde_json::to_string(name).expect("name is JSON"),
+            ));
+        }
+        out.push(']');
+    }
+    if let Some(metadata) = metadata {
+        out.push_str(",\"metadata\":");
+        out.push_str(metadata);
+    }
+    out.push('}');
+    out
+}
+
+fn attachment_document_for(
+    envelope: &Envelope,
+    content: &str,
+    path: &str,
+    name: &str,
+    size: u64,
+) -> String {
+    format!(
+        "{{\"id\":{},\"text\":{},\"attachments\":[{{\"path\":{},\"name\":{},\"size\":{size}}}]}}",
+        serde_json::to_string(&mahbot_peers::internals::peer::messages::uuid_text(
+            envelope.id()
+        ))
+        .expect("UUID text is JSON"),
+        serde_json::to_string(content).expect("content is JSON"),
+        serde_json::to_string(path).expect("path is JSON"),
+        serde_json::to_string(name).expect("name is JSON")
+    )
 }
 
 fn numbered_id(index: u64) -> [u8; 16] {
@@ -175,15 +238,22 @@ fn plant_queue_record(
     machine.storage().write_key(&key, value).map_err(io_error)
 }
 
-fn plant_queue_document(
+fn plant_queued_reference(
     machine: &Machine,
     peer: &Fingerprint,
     id: &[u8; 16],
     count: u64,
     at: Timestamp,
-    content: &str,
+    reference: &str,
 ) -> Result<(), String> {
-    plant_queue_record(machine, peer, id, count, at, &queued_document(id, content))
+    plant_queue_record(
+        machine,
+        peer,
+        id,
+        count,
+        at,
+        &codec::message_queue(reference, None),
+    )
 }
 
 fn restore_snapshot(machine: &Machine, snapshot: &[(String, Vec<u8>)]) -> Result<(), String> {
@@ -225,16 +295,6 @@ fn plant_taken_entries(
 const PLAN_MAGIC: &[u8] = b"mahbot-peer-attachment-plan";
 const RESUME_MAGIC: &[u8] = b"mahbot-peer-attachment-resume";
 const ANSWER_MAGIC: &[u8] = b"mahbot-peer-answer";
-
-fn attachment_document(n: u64, content: &str, path: &str, name: &str, size: u64) -> String {
-    format!(
-        "{{\"id\":{},\"content\":{},\"attachments\":[{{\"path\":{},\"name\":{},\"size\":{size}}}]}}",
-        serde_json::to_string(&uuid_text(n)).expect("UUID text is JSON"),
-        serde_json::to_string(content).expect("content is JSON"),
-        serde_json::to_string(path).expect("path is JSON"),
-        serde_json::to_string(name).expect("name is JSON")
-    )
-}
 
 fn short_frame(magic: &[u8], entries: &[&[u8]]) -> Vec<u8> {
     let mut body = Vec::new();
@@ -304,16 +364,36 @@ fn digest_of(bytes: &[u8]) -> [u8; 32] {
     out
 }
 
-fn delivered_attachment_name(document: &str) -> Result<Option<String>, String> {
-    let value: serde_json::Value = serde_json::from_str(document)
-        .map_err(|error| format!("the delivered document is not JSON: {error}"))?;
-    Ok(value
-        .get("attachments")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|attachments| attachments.first())
-        .and_then(|attachment| attachment.get("name"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned))
+async fn expect_outcome(
+    sim: &Sim,
+    connected: &Ready,
+    count: usize,
+    envelope: &Envelope,
+    reference: &str,
+    reason: MessageOutcomeReason,
+    what: &str,
+) -> Result<(), String> {
+    let outcomes = wait_for_outcomes(
+        sim,
+        &connected.laptop_messages.collected,
+        count,
+        Duration::from_secs(60),
+    )
+    .await?;
+    let peer = connected.main.fingerprint();
+    match outcomes.iter().find(|outcome| outcome.id == envelope.id()) {
+        Some(outcome)
+            if outcome.peer == peer
+                && outcome.reference == reference
+                && outcome.reason == reason
+                && outcome.reason.kind() == reason.kind() =>
+        {
+            Ok(())
+        }
+        other => Err(format!(
+            "{what} reported {other:?}, not one {reason:?} outcome for `{reference}`"
+        )),
+    }
 }
 
 async fn read_wire_frame(
@@ -353,7 +433,7 @@ async fn attachment_start(
         .await
         .str_err()?;
     let answer_frame = read_wire_frame(&mut recv, ANSWER_MAGIC, ANSWER_BYTES).await?;
-    let answer = messages::decode_answer(&answer_frame).str_err()?;
+    let answer = rig_messages::decode_answer(&answer_frame).str_err()?;
     if answer != Answer::Ready {
         return Err(format!(
             "an attachment offer was answered `{answer:?}`, not ready"
@@ -382,7 +462,6 @@ fn partial_length(dir: &std::path::Path) -> Result<Option<u64>, String> {
 fn manual_attachment(
     connected: &Ready,
     sender_files: &tempfile::TempDir,
-    number: u64,
     content: &str,
     name: &str,
     bytes: &[u8],
@@ -394,10 +473,10 @@ fn manual_attachment(
         .ok_or("the manual attachment path is not UTF-8")?
         .to_owned();
     let peer = connected.main.fingerprint();
-    let envelope = messages::send(
+    let envelope = rig_messages::send(
         &connected.laptop_messages.messages,
         &peer,
-        draft(number, content).attachment(file),
+        reference(content).attachment(file),
     )
     .str_err()?;
     connected
@@ -407,7 +486,7 @@ fn manual_attachment(
         .str_err()?;
     Message::new(
         envelope,
-        attachment_document(number, content, &text, name, bytes.len() as u64),
+        attachment_document_for(&envelope, content, &text, name, bytes.len() as u64),
     )
     .str_err()
 }
@@ -491,8 +570,8 @@ pub(crate) fn a_message_is_queued_and_stored_as_written() -> Result<(), String> 
         let (_sim, main, laptop, messaging) = messaging_pair()?;
         let peer = main.fingerprint();
         let body = "first line\ncaf\u{e9}\tand a tab\n";
-        let first = messages::send(&messaging.messages, &peer, draft(1, body)).str_err()?;
-        let second = messages::send(&messaging.messages, &peer, draft(2, body)).str_err()?;
+        let first = rig_messages::send(&messaging.messages, &peer, reference(body)).str_err()?;
+        let second = rig_messages::send(&messaging.messages, &peer, reference(body)).str_err()?;
         if first.count() != 1 || second.count() != 2 {
             return Err(format!(
                 "the two messages were counted {} and {}, not one and two",
@@ -505,6 +584,17 @@ pub(crate) fn a_message_is_queued_and_stored_as_written() -> Result<(), String> 
         }
         if first.composed_at() != NOW || second.composed_at() != NOW {
             return Err("a message was not recorded at the moment it was composed".to_owned());
+        }
+        let wire = first.wire_id();
+        if wire != first.id().uuid_text()
+            || wire.len() != 36
+            || EnvelopeId::parse_uuid(&wire) != Some(first.id())
+            || first.id().to_string().len() != 32
+        {
+            return Err(format!(
+                "the envelope's wire id {wire} and 32-hex id {} disagree",
+                first.id()
+            ));
         }
         let pending = messaging.messages.pending(&peer).str_err()?;
         if pending != vec![first, second] {
@@ -519,388 +609,88 @@ pub(crate) fn a_message_is_queued_and_stored_as_written() -> Result<(), String> 
                 stored.len()
             ));
         }
-        for n in [1, 2] {
-            let expected = document_text(n, body);
-            let key = queue_key(&peer, n, NOW, &id_bytes(n));
-            if stored[usize::try_from(n - 1).expect("n is one or two")]
-                != (key.clone(), expected.as_bytes().to_vec())
-            {
+        let keys = queue_keys_of(&laptop, &peer)?;
+        for (index, body) in [body, body].into_iter().enumerate() {
+            let value = &stored[index].1;
+            if value != &codec::message_queue(body, None) {
                 return Err(format!(
-                    "the queue does not hold the exact document {expected} in its own record \
-                     under {key}: the JSON shape changed or was rendered"
+                    "the queue record for message {} does not hold the reference as written: {value:?}",
+                    index + 1
                 ));
             }
         }
-        let stored_bytes: Vec<u8> = stored
-            .iter()
-            .flat_map(|(_, value)| value.iter().copied())
-            .collect();
-        if !holds_bytes(&stored_bytes, "caf\u{e9}".as_bytes()) {
-            return Err("the queue record does not hold the content as UTF-8 text".to_owned());
-        }
-        if holds_bytes(&stored_bytes, b"\\u00e9") {
-            return Err("the queue record escaped the content's UTF-8 text".to_owned());
-        }
-        if holds_bytes(&stored_bytes, b"\"attachments\"") {
-            return Err("a message with no attachments carries an attachments key".to_owned());
-        }
-
-        // An empty attachment list is the same as none: no attachments key.
-        messages::send(
-            &messaging.messages,
-            &peer,
-            draft(3, "empty list").attachments(Vec::<PathBuf>::new()),
-        )
-        .str_err()?;
-        let stored = last_queue_value(&laptop, &peer)?;
-        if stored != document_text(3, "empty list").into_bytes()
-            || holds_bytes(&stored, b"\"attachments\"")
-        {
-            return Err("an empty attachment list added an attachments key".to_owned());
-        }
-
-        // Empty content is a document with an empty string, not an absent field.
-        messages::send(&messaging.messages, &peer, draft(8, "")).str_err()?;
-        let stored = last_queue_value(&laptop, &peer)?;
-        let empty_document = format!(
-            "{{\"id\":{},\"content\":\"\"}}",
-            serde_json::to_string(&uuid_text(8)).expect("UUID text is JSON")
-        );
-        if stored != empty_document.as_bytes() {
+        let head = rig_messages::head(&messaging.messages, &peer)
+            .str_err()?
+            .ok_or("the queue has no head")?;
+        if head.envelope != first || head.reference != body || head.decision.is_some() {
             return Err(format!(
-                "an empty-content message did not store {empty_document}"
+                "the head reads {head:?}, not the first envelope and its pending reference"
             ));
         }
-
-        // A document that repeats a known key is not one this build reads.
-        for duplicate in [
-            format!(
-                "{{\"id\":{},\"content\":\"a\",\"content\":\"b\"}}",
-                serde_json::to_string(&uuid_text(1)).expect("UUID text is JSON")
-            ),
-            format!(
-                "{{\"id\":{},\"id\":{},\"content\":\"a\"}}",
-                serde_json::to_string(&uuid_text(1)).expect("UUID text is JSON"),
-                serde_json::to_string(&uuid_text(1)).expect("UUID text is JSON")
-            ),
-            format!(
-                "{{\"id\":{},\"content\":\"a\",\"attachments\":[],\"attachments\":[]}}",
-                serde_json::to_string(&uuid_text(1)).expect("UUID text is JSON")
-            ),
-            format!(
-                "{{\"id\":{},\"content\":\"a\",\"attachments\":[{{\"path\":\"/a\",\"name\":\"a\",\
-                 \"size\":1,\"size\":2}}]}}",
-                serde_json::to_string(&uuid_text(1)).expect("UUID text is JSON")
-            ),
-            format!(
-                "{{\"id\":{},\"content\":\"a\",\"attachments\":[{{\"path\":\"/a\",\"path\":\"/b\",\
-                 \"name\":\"a\",\"size\":1}}]}}",
-                serde_json::to_string(&uuid_text(1)).expect("UUID text is JSON")
-            ),
-        ] {
-            match Message::new(first, duplicate.clone()) {
-                Err(MessageError::Document { .. }) => {}
-                other => {
-                    return Err(format!(
-                        "a document repeating a known key was answered {other:?}: {duplicate}"
-                    ));
-                }
-            }
+        if keys.len() != 2 {
+            return Err("the queue keys do not name one record per message".to_owned());
         }
-
-        // The attachments field is present only when there are attachments; an empty array is not
-        // a document this build reads.
-        let empty_attachments = format!(
-            "{{\"id\":{},\"content\":\"a\",\"attachments\":[]}}",
-            serde_json::to_string(&uuid_text(1)).expect("UUID text is JSON")
-        );
-        match Message::new(first, empty_attachments.clone()) {
-            Err(MessageError::Document { .. }) => {}
-            other => {
-                return Err(format!(
-                    "a document with an empty attachments array was answered {other:?}: \
-                     {empty_attachments}"
-                ));
-            }
-        }
-
-        // An attachment path that is not absolute is not a document this build reads.
-        let relative_attachments = format!(
-            "{{\"id\":{},\"content\":\"a\",\"attachments\":[{{\"path\":\"note.txt\",\
-             \"name\":\"note.txt\",\"size\":1}}]}}",
-            serde_json::to_string(&uuid_text(1)).expect("UUID text is JSON")
-        );
-        match Message::new(first, relative_attachments.clone()) {
-            Err(MessageError::Document { .. }) => {}
-            other => {
-                return Err(format!(
-                    "a document with a relative attachment path was answered {other:?}: \
-                     {relative_attachments}"
-                ));
-            }
-        }
-
-        // Attachment metadata has the fixed path, name and size shape.
-        let send_dir = attachments_dir("send-attachments")?;
-        let note = send_dir.path().join("note.txt");
-        std::fs::write(&note, b"hello").map_err(io_error)?;
-        let note_text = note
-            .to_str()
-            .ok_or("the attachment path is not UTF-8")?
-            .to_owned();
-        messages::send(
-            &messaging.messages,
-            &peer,
-            draft(4, "see file").attachment(note.clone()),
-        )
-        .str_err()?;
-        let stored = last_queue_value(&laptop, &peer)?;
-        let attachment_document = format!(
-            "{{\"id\":{},\"content\":{},\"attachments\":[{{\"path\":{},\"name\":\"note.txt\",\"size\":5}}]}}",
-            serde_json::to_string(&uuid_text(4)).expect("UUID text is JSON"),
-            serde_json::to_string("see file").expect("content is JSON"),
-            serde_json::to_string(&note_text).expect("path is JSON")
-        );
-        if stored != attachment_document.as_bytes() {
-            return Err(format!(
-                "the queue record does not hold the attachment document {attachment_document}"
-            ));
-        }
-
-        // Extra fields are carried verbatim, in their own order and spacing.
-        let extra = r#"{ "b" : 2, "a": [1, 2] }"#;
-        messages::send(
-            &messaging.messages,
-            &peer,
-            draft(5, "with extra").extra_fields(extra),
-        )
-        .str_err()?;
-        let stored = last_queue_value(&laptop, &peer)?;
-        let trimmed = extra.trim();
-        let inner = &trimmed[1..trimmed.len() - 1];
-        let extra_document = format!(
-            "{{\"id\":{},\"content\":{},{inner}}}",
-            serde_json::to_string(&uuid_text(5)).expect("UUID text is JSON"),
-            serde_json::to_string("with extra").expect("content is JSON")
-        );
-        if stored != extra_document.as_bytes() {
-            return Err(format!(
-                "the queue record reformatted or reordered the extra fields: expected \
-                 {extra_document}"
-            ));
-        }
-
-        // The product's UUID text is preserved verbatim, including its case.
-        let upper = "AAAAAAAA-0000-4000-8000-00000000000A";
-        messages::send(
-            &messaging.messages,
-            &peer,
-            MessageDraft::new(upper, "upper"),
-        )
-        .str_err()?;
-        let stored = last_queue_value(&laptop, &peer)?;
-        let upper_document = format!("{{\"id\":\"{upper}\",\"content\":\"upper\"}}");
-        if stored != upper_document.as_bytes() {
-            return Err(format!(
-                "the queue record did not preserve the given UUID text: expected {upper_document}"
-            ));
-        }
-
-        // A duplicate queued identifier and an invalid one are refused before anything is written.
-        let before = queue_snapshot(&laptop, &peer)?;
-        let pending_before = messaging.messages.pending(&peer).str_err()?;
-        match messages::send(&messaging.messages, &peer, draft(1, "duplicate")) {
-            Err(MessageError::DuplicateId { id }) if id.as_bytes() == &id_bytes(1) => {}
-            Err(error) => {
-                return Err(format!(
-                    "a duplicate queued identifier was refused with `{error}`, not as duplicate"
-                ));
-            }
-            Ok(_) => return Err("a duplicate queued identifier was queued twice".to_owned()),
-        }
-        match messages::send(
-            &messaging.messages,
-            &peer,
-            MessageDraft::new("not-a-uuid", "bad id"),
-        ) {
-            Err(MessageError::Id {
-                reason: MessageIdError::NotUuid,
-            }) => {}
-            Err(error) => {
-                return Err(format!(
-                    "a non-UUID identifier was refused with `{error}`, not as not a UUID"
-                ));
-            }
-            Ok(_) => return Err("a non-UUID identifier was queued".to_owned()),
-        }
-        for (fields, key) in [
-            (r#"{"id":"other"}"#, "id"),
-            (r#"{"content":"other"}"#, "content"),
-            (r#"{"attachments":[]}"#, "attachments"),
-        ] {
-            match messages::send(
-                &messaging.messages,
-                &peer,
-                draft(6, "reserved").extra_fields(fields),
-            ) {
-                Err(MessageError::Extra {
-                    reason: ExtraFieldsError::ReservedKey { key: found },
-                }) if found == key => {}
-                Err(error) => {
-                    return Err(format!(
-                        "extra fields using `{key}` were refused with `{error}`, not as reserved"
-                    ));
-                }
-                Ok(_) => return Err(format!("extra fields using `{key}` were queued")).to_owned(),
-            }
-        }
-        match messages::send(
-            &messaging.messages,
-            &peer,
-            draft(6, "not json").extra_fields("not json"),
-        ) {
-            Err(MessageError::Extra {
-                reason: ExtraFieldsError::NotJson,
-            }) => {}
-            other => return Err(format!("non-JSON extra fields answered {other:?}")),
-        }
-        match messages::send(
-            &messaging.messages,
-            &peer,
-            draft(6, "not object").extra_fields("[1, 2]"),
-        ) {
-            Err(MessageError::Extra {
-                reason: ExtraFieldsError::NotObject,
-            }) => {}
-            other => return Err(format!("non-object extra fields answered {other:?}")),
-        }
-
-        // Send-time attachment validation: relative, missing, non-ordinary, total over the
-        // one-gibibyte cap and metadata over its cap.
-        let relative = "relative.txt";
-        match messages::send(
-            &messaging.messages,
-            &peer,
-            draft(7, "relative").attachment(relative),
-        ) {
-            Err(MessageError::Attachment {
-                reason: AttachmentError::Relative { .. },
-            }) => {}
-            other => return Err(format!("a relative attachment answered {other:?}")),
-        }
-        let missing = send_dir.path().join("missing.txt");
-        match messages::send(
-            &messaging.messages,
-            &peer,
-            draft(7, "missing").attachment(missing),
-        ) {
-            Err(MessageError::Attachment {
-                reason: AttachmentError::Missing { .. },
-            }) => {}
-            other => return Err(format!("a missing attachment answered {other:?}")),
-        }
-        let folder = send_dir.path().join("folder");
-        std::fs::create_dir(&folder).map_err(io_error)?;
-        match messages::send(
-            &messaging.messages,
-            &peer,
-            draft(7, "folder").attachment(folder),
-        ) {
-            Err(MessageError::Attachment {
-                reason: AttachmentError::NotFile { .. },
-            }) => {}
-            other => return Err(format!("a directory attachment answered {other:?}")),
-        }
-        #[cfg(unix)]
-        {
-            let bad_name = send_dir.path().join("bad.");
-            std::fs::write(&bad_name, b"x").map_err(io_error)?;
-            match messages::send(
-                &messaging.messages,
-                &peer,
-                draft(7, "bad name").attachment(bad_name),
-            ) {
-                Err(MessageError::Attachment {
-                    reason: AttachmentError::InvalidName { .. },
-                }) => {}
-                other => return Err(format!("a non-ordinary file name answered {other:?}")),
-            }
-            let target = send_dir.path().join("target.txt");
-            std::fs::write(&target, b"x").map_err(io_error)?;
-            let link = send_dir.path().join("link.txt");
-            std::os::unix::fs::symlink(&target, &link).map_err(io_error)?;
-            match messages::send(
-                &messaging.messages,
-                &peer,
-                draft(7, "symlink").attachment(link),
-            ) {
-                Err(MessageError::Attachment {
-                    reason: AttachmentError::NotFile { .. },
-                }) => {}
-                other => return Err(format!("a symlinked attachment answered {other:?}")),
-            }
-            use std::os::unix::ffi::OsStringExt;
-            let non_utf8 = PathBuf::from(std::ffi::OsString::from_vec(vec![
-                b'/', b't', b'm', b'p', b'/', b'b', b'a', b'd', 0xff,
-            ]));
-            match messages::send(
-                &messaging.messages,
-                &peer,
-                draft(7, "non-UTF-8 path").attachment(non_utf8),
-            ) {
-                Err(MessageError::Attachment {
-                    reason: AttachmentError::NotUtf8 { .. },
-                }) => {}
-                other => return Err(format!("a non-UTF-8 attachment path answered {other:?}")),
-            }
-        }
-        let huge = send_dir.path().join("huge.bin");
-        let file = std::fs::File::create(&huge).map_err(io_error)?;
-        file.set_len(MAX_FILE_BYTES + 1).map_err(io_error)?;
-        drop(file);
-        match messages::send(
-            &messaging.messages,
-            &peer,
-            draft(7, "huge").attachment(huge),
-        ) {
-            Err(MessageError::Attachment {
-                reason: AttachmentError::TotalTooLarge { limit, .. },
-            }) if limit == MAX_FILE_BYTES => {}
-            other => return Err(format!("an over-cap attachment total answered {other:?}")),
-        }
-        let long_dir = send_dir
-            .path()
-            .join("a".repeat(200))
-            .join("b".repeat(200))
-            .join("c".repeat(200));
-        std::fs::create_dir_all(&long_dir).map_err(io_error)?;
-        let long_file = long_dir.join(format!("{}.txt", "d".repeat(100)));
-        std::fs::write(&long_file, b"x").map_err(io_error)?;
-        let long_len = long_file
-            .to_str()
-            .ok_or("the long attachment path is not UTF-8")?
-            .len();
-        let repeat = MAX_ATTACHMENT_METADATA_BYTES / long_len.max(1) + 32;
-        let many = vec![long_file; repeat];
-        match messages::send(
-            &messaging.messages,
-            &peer,
-            draft(7, "many").attachments(many),
-        ) {
-            Err(MessageError::Attachment {
-                reason: AttachmentError::MetadataTooLarge { limit, .. },
-            }) if limit == MAX_ATTACHMENT_METADATA_BYTES => {}
-            other => return Err(format!("over-cap attachment metadata answered {other:?}")),
-        }
-        if messaging.messages.pending(&peer).str_err()? != pending_before
-            || queue_snapshot(&laptop, &peer)? != before
-        {
-            return Err("a refused send changed the queue".to_owned());
-        }
-
-        let state = messaging.messages.state(&peer).str_err()?;
-        if state == QueueState::Empty {
+        if messaging.messages.state(&peer).str_err()? == QueueState::Empty {
             return Err("a machine with queued messages reports an empty queue".to_owned());
+        }
+
+        // An empty reference is a reference like any other.
+        let empty = rig_messages::send(&messaging.messages, &peer, "").str_err()?;
+        let stored = last_queue_value(&laptop, &peer)?;
+        if stored != codec::message_queue("", None) {
+            return Err("an empty reference was not stored as an empty reference".to_owned());
+        }
+        if empty.count() != 3 {
+            return Err(format!(
+                "the third message counted {}, not three",
+                empty.count()
+            ));
+        }
+
+        // A reference at the cap is queued; one byte over is refused before anything is written.
+        let at_cap = "r".repeat(MAX_REFERENCE_BYTES);
+        let capped = rig_messages::send(&messaging.messages, &peer, at_cap.clone()).str_err()?;
+        if capped.count() != 4 {
+            return Err("a reference at the cap was not queued".to_owned());
+        }
+        let before = queue_snapshot(&laptop, &peer)?;
+        let over = "s".repeat(MAX_REFERENCE_BYTES + 1);
+        match rig_messages::send(&messaging.messages, &peer, over.clone()) {
+            Err(MessageError::Reference { bytes, limit })
+                if bytes == MAX_REFERENCE_BYTES + 1 && limit == MAX_REFERENCE_BYTES => {}
+            Err(error) => {
+                return Err(format!(
+                    "an over-long reference was refused with `{error}`, not as over the cap"
+                ));
+            }
+            Ok(_) => return Err("an over-long reference was queued".to_owned()),
+        }
+        if queue_snapshot(&laptop, &peer)? != before
+            || messaging.messages.pending(&peer).str_err()?.len() != 4
+        {
+            return Err("an over-long reference changed the queue".to_owned());
+        }
+
+        // A machine with no provider queues nothing for sending.
+        let silent = Messaging::open_without_provider(
+            &_sim,
+            &laptop,
+            Arc::new(NoFloor),
+            None,
+            crate::rights::standard(),
+        )?;
+        match rig_messages::send(&silent.messages, &peer, "no provider") {
+            Err(MessageError::NoProvider { peer: named }) if named == peer => {}
+            Err(error) => {
+                return Err(format!(
+                    "sending without a provider answered `{error}`, not `no provider`"
+                ));
+            }
+            Ok(_) => return Err("a machine with no provider queued a message".to_owned()),
+        }
+        // The old machine's queue is unchanged by the silent one's open.
+        if queue_snapshot(&laptop, &peer)?.len() != 4 {
+            return Err("opening a silent machine changed the queue".to_owned());
         }
         Ok(())
     })
@@ -908,77 +698,127 @@ pub(crate) fn a_message_is_queued_and_stored_as_written() -> Result<(), String> 
 
 pub(crate) fn a_body_longer_than_the_cap_is_refused() -> Result<(), String> {
     block_on(async {
-        let (_sim, main, laptop, messaging) = messaging_pair()?;
-        let peer = main.fingerprint();
+        let (sim, beacon) = world()?;
+        let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
+        connected.serve_laptop();
+        connected.serve_main();
+        let main = connected.main.fingerprint();
+        let send = |reference: &str, fields: MessageFields| {
+            connected.laptop_messages.providers.set(reference, fields);
+            rig_messages::send(
+                &connected.laptop_messages.messages,
+                &main,
+                reference.to_owned(),
+            )
+            .str_err()
+        };
+        // A body of exactly MAX_BODY_BYTES is offered and delivered.
         let at_cap = "a".repeat(MAX_BODY_BYTES);
-        let envelope =
-            messages::send(&messaging.messages, &peer, draft(1, at_cap)).map_err(|error| {
-                format!("a body of exactly {MAX_BODY_BYTES} bytes was refused: {error}")
-            })?;
-        let before = queue_snapshot(&laptop, &peer)?;
-        let over = "b".repeat(MAX_BODY_BYTES + 1);
-        match messages::send(&messaging.messages, &peer, draft(2, over.clone())) {
-            Err(MessageError::Body { bytes, limit })
-                if bytes == MAX_BODY_BYTES + 1 && limit == MAX_BODY_BYTES => {}
-            Err(error) => {
-                return Err(format!(
-                    "a body of {} bytes was refused with `{error}`, not as over the \
-                     {MAX_BODY_BYTES}-byte cap",
-                    over.len()
-                ));
-            }
-            Ok(queued) => {
-                return Err(format!(
-                    "a body of {} bytes was queued as count {}",
-                    over.len(),
-                    queued.count()
-                ));
-            }
-        }
-        let pending = messaging.messages.pending(&peer).str_err()?;
-        if pending != vec![envelope] {
-            return Err(format!(
-                "the queue holds {pending:?} after a refusal, not the one message at the cap"
-            ));
-        }
-        let after = queue_snapshot(&laptop, &peer)?;
-        if after != before {
-            return Err("a refused body changed the queue records".to_owned());
+        let envelope = send(
+            "at-cap",
+            MessageFields {
+                text: at_cap.clone(),
+                attachments: Vec::new(),
+                metadata: None,
+            },
+        )?;
+        let delivered = wait_for(
+            &sim,
+            &connected.main_messages.collected,
+            1,
+            Duration::from_secs(60),
+        )
+        .await?;
+        if delivered.len() != 1
+            || delivered[0].envelope.id() != envelope.id()
+            || delivered[0].text != at_cap
+        {
+            return Err("a body of exactly MAX_BODY_BYTES did not arrive byte-exact".to_owned());
         }
 
-        // The cap counts content and extra fields together, as the product hands them over.
-        let extra = format!("{{\"note\":\"{}\"}}", "e".repeat(1000));
-        let room = MAX_BODY_BYTES - extra.len();
-        let with_extra = messages::send(
-            &messaging.messages,
-            &peer,
-            draft(3, "c".repeat(room)).extra_fields(extra.clone()),
+        // One byte over the body ceiling is dropped as invalid when the message is offered.
+        let over = "b".repeat(MAX_BODY_BYTES + 1);
+        let refused = send(
+            "over-cap",
+            MessageFields {
+                text: over,
+                attachments: Vec::new(),
+                metadata: None,
+            },
+        )?;
+        let outcomes = wait_for_outcomes(
+            &sim,
+            &connected.laptop_messages.collected,
+            1,
+            Duration::from_secs(60),
         )
-        .map_err(|error| {
-            format!(
-                "content and extra fields of exactly {MAX_BODY_BYTES} bytes were refused: {error}"
-            )
-        })?;
-        match messages::send(
-            &messaging.messages,
-            &peer,
-            draft(4, "c".repeat(room + 1)).extra_fields(extra),
-        ) {
-            Err(MessageError::Body { bytes, limit })
-                if bytes == MAX_BODY_BYTES + 1 && limit == MAX_BODY_BYTES => {}
-            Err(error) => {
+        .await?;
+        match outcomes.as_slice() {
+            [outcome]
+                if outcome.peer == main
+                    && outcome.id == refused.id()
+                    && outcome.reference == "over-cap"
+                    && outcome.reason == MessageOutcomeReason::Invalid
+                    && outcome.reason.kind() == MessageOutcomeKind::Dropped
+                    && outcome.reason.as_str() == "invalid" => {}
+            other => {
                 return Err(format!(
-                    "content and extra fields one byte over the cap were refused with `{error}`"
+                    "a body past the cap reported {other:?}, not one invalid dropped outcome"
                 ));
             }
-            Ok(_) => {
-                return Err("content and extra fields over the cap were queued".to_owned());
-            }
         }
-        let pending = messaging.messages.pending(&peer).str_err()?;
-        if pending != vec![envelope, with_extra] {
+        if connected.main_messages.collected.len() != 1 {
+            return Err("a body past the cap was delivered anyway".to_owned());
+        }
+        if !connected
+            .laptop_messages
+            .messages
+            .pending(&main)
+            .str_err()?
+            .is_empty()
+        {
+            return Err("an invalid message stayed queued".to_owned());
+        }
+
+        // The body ceiling counts text and metadata together.
+        let metadata = format!("{{\"note\":\"{}\"}}", "e".repeat(1000));
+        let room = MAX_BODY_BYTES - metadata.len();
+        send(
+            "together",
+            MessageFields {
+                text: "c".repeat(room),
+                attachments: Vec::new(),
+                metadata: Some(metadata.clone()),
+            },
+        )?;
+        wait_for(
+            &sim,
+            &connected.main_messages.collected,
+            2,
+            Duration::from_secs(60),
+        )
+        .await?;
+        let combined = send(
+            "together-over",
+            MessageFields {
+                text: "c".repeat(room + 1),
+                attachments: Vec::new(),
+                metadata: Some(metadata),
+            },
+        )?;
+        let outcomes = wait_for_outcomes(
+            &sim,
+            &connected.laptop_messages.collected,
+            2,
+            Duration::from_secs(60),
+        )
+        .await?;
+        if outcomes.len() != 2
+            || outcomes[1].id != combined.id()
+            || outcomes[1].reason != MessageOutcomeReason::Invalid
+        {
             return Err(format!(
-                "the queue holds {pending:?} after a refusal, not the two messages at the cap"
+                "text and metadata one byte over the cap reported {outcomes:?}"
             ));
         }
         if MAX_DOCUMENT_BYTES + 256 > MAX_IN_FLIGHT_BYTES {
@@ -990,38 +830,224 @@ pub(crate) fn a_body_longer_than_the_cap_is_refused() -> Result<(), String> {
 
         // The worst-case escaped document — a body of control characters, each expanded sixfold —
         // travels and arrives byte-exact within the document ceiling.
-        let (sim2, beacon) = world()?;
-        let connected = ready(&sim2, &beacon, false, Arc::new(NoFloor)).await?;
-        connected.serve_laptop();
-        connected.serve_main();
         let full = "\u{0001}".repeat(MAX_BODY_BYTES);
-        let sent = messages::send(
+        let escaped = 6 * MAX_BODY_BYTES;
+        if escaped > MAX_DOCUMENT_BYTES {
+            return Err("the escaped document ceiling is under six times the body cap".to_owned());
+        }
+        connected.laptop_messages.providers.set(
+            "escaped",
+            MessageFields {
+                text: full.clone(),
+                attachments: Vec::new(),
+                metadata: None,
+            },
+        );
+        let sent = rig_messages::send(
             &connected.laptop_messages.messages,
-            &connected.main.fingerprint(),
-            draft(1, full.clone()),
+            &main,
+            "escaped".to_owned(),
         )
         .str_err()?;
         let delivered = wait_for(
-            &sim2,
+            &sim,
             &connected.main_messages.collected,
-            1,
+            3,
             Duration::from_secs(60),
         )
         .await?;
-        let escaped = 6 * MAX_BODY_BYTES;
-        if delivered.len() != 1
-            || delivered[0].envelope.id() != sent.id()
-            || delivered[0].document.len() < escaped
-            || delivered[0].document.len() > MAX_DOCUMENT_BYTES
-            || document_content(&delivered[0].document)? != full
+        if delivered.len() != 3
+            || delivered[2].envelope.id() != sent.id()
+            || delivered[2].text != full
         {
-            return Err(format!(
-                "the worst-case escaped document arrived as {} bytes, not byte-exact within \
-                 {MAX_DOCUMENT_BYTES}",
-                delivered
-                    .first()
-                    .map_or(0, |delivery| delivery.document.len())
-            ));
+            return Err(
+                "the worst-case escaped body did not arrive byte-exact within the ceiling"
+                    .to_owned(),
+            );
+        }
+
+        // The document layout itself is validated: a hand-built document past the body ceiling or
+        // in another layout is refused as a document fault.
+        let small = rig_messages::send(
+            &connected.laptop_messages.messages,
+            &main,
+            "document-check".to_owned(),
+        )
+        .str_err()?;
+        let envelope = small;
+        let id_text = rig_messages::uuid_text(envelope.id());
+        let bad_metadata = format!(
+            "{{\"id\":{},\"text\":\"x\",\"metadata\":[1]}}",
+            serde_json::to_string(&id_text).expect("UUID text is JSON")
+        );
+        if !matches!(
+            Message::new(envelope, bad_metadata),
+            Err(MessageError::Document { .. })
+        ) {
+            return Err("a non-object metadata document was not refused as a document".to_owned());
+        }
+        let duplicate = format!(
+            "{{\"id\":{0},\"text\":\"a\",\"text\":\"b\"}}",
+            serde_json::to_string(&id_text).expect("UUID text is JSON")
+        );
+        if !matches!(
+            Message::new(envelope, duplicate),
+            Err(MessageError::Document { .. })
+        ) {
+            return Err("a document repeating a key was not refused as a document".to_owned());
+        }
+        let wrong_id = document_with_id(&id_bytes(999), "wrong id");
+        if !matches!(
+            Message::new(envelope, wrong_id),
+            Err(MessageError::Document { .. })
+        ) {
+            return Err("a document whose id names another envelope was accepted".to_owned());
+        }
+        let metadata_over = format!(
+            "{{\"id\":{},\"text\":\"{}\",\"metadata\":{{\"note\":\"x\"}}}}",
+            serde_json::to_string(&id_text).expect("UUID text is JSON"),
+            "m".repeat(MAX_BODY_BYTES)
+        );
+        if !matches!(
+            Message::new(envelope, metadata_over),
+            Err(MessageError::Document { .. })
+        ) {
+            return Err("a document over the body ceiling was not a document fault".to_owned());
+        }
+
+        // The provider's structural faults are invalid drops, not retryable attachment failures.
+        let mut expected = connected.laptop_messages.collected.outcome_len();
+        for (label, fields) in [
+            (
+                "non-object metadata",
+                MessageFields {
+                    text: "x".to_owned(),
+                    attachments: Vec::new(),
+                    metadata: Some("[1, 2]".to_owned()),
+                },
+            ),
+            (
+                "relative attachment",
+                MessageFields {
+                    text: "x".to_owned(),
+                    attachments: vec![PathBuf::from("relative.bin")],
+                    metadata: None,
+                },
+            ),
+            (
+                "oversized attachment name",
+                MessageFields {
+                    text: "x".to_owned(),
+                    attachments: vec![PathBuf::from(format!("/{}", "n".repeat(256)))],
+                    metadata: None,
+                },
+            ),
+        ] {
+            let envelope = send(label, fields)?;
+            expected += 1;
+            expect_outcome(
+                &sim,
+                &connected,
+                expected,
+                &envelope,
+                label,
+                MessageOutcomeReason::Invalid,
+                label,
+            )
+            .await?;
+        }
+
+        // Attachment metadata over its ceiling is invalid even when a file is missing.
+        let long_dir = attachments_dir("validation-long-paths")?;
+        let mut nested = long_dir.path().to_path_buf();
+        for _ in 0..4 {
+            nested = nested.join("d".repeat(200));
+        }
+        std::fs::create_dir_all(&nested).map_err(io_error)?;
+        let long_file = nested.join("edge.bin");
+        std::fs::write(&long_file, b"x").map_err(io_error)?;
+        let long_text = long_file
+            .to_str()
+            .ok_or("the long attachment path is not UTF-8")?;
+        let repeats = MAX_ATTACHMENT_METADATA_BYTES / long_text.len().max(1) + 8;
+        let envelope = send(
+            "over-attachment-metadata",
+            MessageFields {
+                text: "x".to_owned(),
+                attachments: vec![long_file.clone(); repeats],
+                metadata: None,
+            },
+        )?;
+        expected += 1;
+        expect_outcome(
+            &sim,
+            &connected,
+            expected,
+            &envelope,
+            "over-attachment-metadata",
+            MessageOutcomeReason::Invalid,
+            "attachment metadata over one MiB",
+        )
+        .await?;
+        let missing = long_dir.path().join("missing.bin");
+        let mut paths = vec![missing];
+        paths.extend(std::iter::repeat_n(long_file, repeats));
+        let envelope = send(
+            "missing-with-oversized-metadata",
+            MessageFields {
+                text: "x".to_owned(),
+                attachments: paths,
+                metadata: None,
+            },
+        )?;
+        expected += 1;
+        expect_outcome(
+            &sim,
+            &connected,
+            expected,
+            &envelope,
+            "missing-with-oversized-metadata",
+            MessageOutcomeReason::Invalid,
+            "a missing file beside oversized attachment metadata",
+        )
+        .await?;
+
+        // A total over one gibibyte is invalid even when a file is missing.
+        let big_dir = attachments_dir("validation-total-files")?;
+        let big_file = big_dir.path().join("big.bin");
+        let file = std::fs::File::create(&big_file).map_err(io_error)?;
+        file.set_len(2 * 1024 * 1024).map_err(io_error)?;
+        let copies = usize::try_from(MAX_FILE_BYTES / (2 * 1024 * 1024)).unwrap_or(0) + 1;
+        let missing = big_dir.path().join("missing.bin");
+        let mut paths = vec![missing];
+        paths.extend(std::iter::repeat_n(big_file, copies));
+        let envelope = send(
+            "missing-with-over-total",
+            MessageFields {
+                text: "x".to_owned(),
+                attachments: paths,
+                metadata: None,
+            },
+        )?;
+        expected += 1;
+        expect_outcome(
+            &sim,
+            &connected,
+            expected,
+            &envelope,
+            "missing-with-over-total",
+            MessageOutcomeReason::Invalid,
+            "a missing file beside an attachment total over one gibibyte",
+        )
+        .await?;
+        if !connected
+            .laptop_messages
+            .messages
+            .pending(&main)
+            .str_err()?
+            .is_empty()
+        {
+            return Err("an invalid message stayed queued".to_owned());
         }
         Ok(())
     })
@@ -1039,7 +1065,7 @@ pub(crate) fn a_full_queue_is_refused() -> Result<(), String> {
         }
         for index in 0..MAX_QUEUE {
             let id = numbered_id(index as u64);
-            plant_queue_document(&laptop, &peer, &id, index as u64 + 1, NOW, "x")?;
+            plant_queued_reference(&laptop, &peer, &id, index as u64 + 1, NOW, "x")?;
         }
         let before = queue_snapshot(&laptop, &peer)?;
         if before.len() != MAX_QUEUE {
@@ -1048,7 +1074,7 @@ pub(crate) fn a_full_queue_is_refused() -> Result<(), String> {
                 before.len()
             ));
         }
-        match messages::send(&messaging.messages, &peer, draft(1, "one too many")) {
+        match rig_messages::send(&messaging.messages, &peer, reference("one too many")) {
             Err(MessageError::Full { limit, .. }) if limit == MAX_QUEUE => {}
             Err(error) => {
                 return Err(format!(
@@ -1088,13 +1114,9 @@ pub(crate) fn the_queue_survives_the_senders_restart() -> Result<(), String> {
         let bodies: [&str; 2] = ["the first thing said", "the second thing said"];
         {
             let before = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
-            for (index, body) in bodies.iter().enumerate() {
-                messages::send(
-                    &before.messages,
-                    &main.fingerprint(),
-                    draft(index as u64 + 1, *body),
-                )
-                .str_err()?;
+            for body in bodies {
+                rig_messages::send(&before.messages, &main.fingerprint(), reference(body))
+                    .str_err()?;
             }
         }
         let _moved = laptop.restart().await?;
@@ -1121,8 +1143,8 @@ pub(crate) fn the_queue_survives_the_senders_restart() -> Result<(), String> {
             ));
         }
         for (index, body) in bodies.iter().enumerate() {
-            if stored[index] != document_text(index as u64 + 1, body).into_bytes() {
-                return Err("a reopened queue lost a document".to_owned());
+            if stored[index] != codec::message_queue(body, None) {
+                return Err("a reopened queue lost a reference".to_owned());
             }
         }
         Ok(())
@@ -1143,12 +1165,12 @@ pub(crate) fn a_queue_that_cannot_grow_is_refused() -> Result<(), String> {
             .write_key(&key, &vec![0u8; oversized])
             .map_err(io_error)?;
         let path = laptop.root.key_path(&key).map_err(io_error)?;
-        let error = match messages::head(&messaging.messages, &peer) {
+        let error = match rig_messages::head(&messaging.messages, &peer) {
             Err(error) => error,
             Ok(other) => {
                 return Err(format!(
                     "a record past the value bound was read as {:?}",
-                    other.map(|message| message.envelope().id())
+                    other.map(|queued| queued.envelope.id())
                 ));
             }
         };
@@ -1186,13 +1208,11 @@ pub(crate) fn a_queue_that_cannot_grow_is_refused() -> Result<(), String> {
         }
         laptop.storage().delete_key(&key).map_err(io_error)?;
         let repaired =
-            messages::send(&messaging.messages, &peer, draft(1, "after repair")).str_err()?;
-        let head = messages::head(&messaging.messages, &peer)
+            rig_messages::send(&messaging.messages, &peer, reference("after repair")).str_err()?;
+        let head = rig_messages::head(&messaging.messages, &peer)
             .str_err()?
             .ok_or("deleting the oversized record left no head")?;
-        if head.envelope().id() != repaired.id()
-            || head.document() != document_text(1, "after repair")
-        {
+        if head.envelope != repaired || head.reference != "after repair" {
             return Err("deleting the oversized record did not repair the queue".to_owned());
         }
         Ok(())
@@ -1203,7 +1223,7 @@ pub(crate) fn the_product_decides_a_queued_messages_lifetime() -> Result<(), Str
     block_on(async {
         let (_sim, main, laptop, messaging) = messaging_pair()?;
         let peer = main.fingerprint();
-        let first = messages::send(&messaging.messages, &peer, draft(1, "first")).str_err()?;
+        let first = rig_messages::send(&messaging.messages, &peer, reference("first")).str_err()?;
         let state = messaging.messages.state(&peer).str_err()?;
         if state != QueueState::WaitingForPair {
             return Err(format!(
@@ -1211,7 +1231,8 @@ pub(crate) fn the_product_decides_a_queued_messages_lifetime() -> Result<(), Str
             ));
         }
         messaging.moment.shift(Duration::from_secs(10));
-        let second = messages::send(&messaging.messages, &peer, draft(2, "second")).str_err()?;
+        let second =
+            rig_messages::send(&messaging.messages, &peer, reference("second")).str_err()?;
         let waiting = messaging.messages.waiting(&peer).str_err()?;
         if waiting.len() != 2
             || waiting[0].envelope != first
@@ -1270,9 +1291,10 @@ pub(crate) fn the_product_decides_a_queued_messages_lifetime() -> Result<(), Str
             .drop_message(&peer, &second.id())
             .str_err()?;
 
-        let third = messages::send(&messaging.messages, &peer, draft(3, "third")).str_err()?;
+        let third = rig_messages::send(&messaging.messages, &peer, reference("third")).str_err()?;
         messaging.moment.shift(Duration::from_hours(100));
-        let fourth = messages::send(&messaging.messages, &peer, draft(4, "fourth")).str_err()?;
+        let fourth =
+            rig_messages::send(&messaging.messages, &peer, reference("fourth")).str_err()?;
         let sweep = messaging.messages.sweep().str_err()?;
         if sweep.withdrawn != 0
             || messaging.messages.pending(&peer).str_err()? != vec![third, fourth]
@@ -1297,8 +1319,8 @@ pub(crate) fn the_product_decides_a_queued_messages_lifetime() -> Result<(), Str
             );
         }
 
-        let fifth = messages::send(&messaging.messages, &peer, draft(5, "fifth")).str_err()?;
-        messages::send(&messaging.messages, &peer, draft(6, "sixth")).str_err()?;
+        let fifth = rig_messages::send(&messaging.messages, &peer, reference("fifth")).str_err()?;
+        rig_messages::send(&messaging.messages, &peer, reference("sixth")).str_err()?;
         laptop
             .rights()?
             .withdraw_trust(&peer, person("owner")?)
@@ -1328,10 +1350,10 @@ pub(crate) fn a_withdrawn_trust_drops_the_queue() -> Result<(), String> {
     block_on(async {
         let (_sim, main, laptop, messaging) = messaging_pair()?;
         let main_peer = main.fingerprint();
-        let envelope = messages::send(
+        let envelope = rig_messages::send(
             &messaging.messages,
             &main_peer,
-            draft(1, "said to a machine no longer trusted"),
+            reference("said to a machine no longer trusted"),
         )
         .str_err()?;
         let captured = Captured::default();
@@ -1357,10 +1379,23 @@ pub(crate) fn a_withdrawn_trust_drops_the_queue() -> Result<(), String> {
                 "a queue for a machine this one no longer trusts is still there".to_owned(),
             );
         }
-        match messages::send(
+        match messaging.collected.outcomes().as_slice() {
+            [outcome]
+                if outcome.peer == main_peer
+                    && outcome.id == envelope.id()
+                    && outcome.reference == "said to a machine no longer trusted"
+                    && outcome.reason == MessageOutcomeReason::TrustWithdrawn
+                    && outcome.reason.kind() == MessageOutcomeKind::Dropped => {}
+            other => {
+                return Err(format!(
+                    "a withdrawn trust drop reported {other:?}, not one trust_withdrawn outcome"
+                ));
+            }
+        }
+        match rig_messages::send(
             &messaging.messages,
             &main.fingerprint(),
-            draft(2, "still there?"),
+            reference("still there?"),
         ) {
             Err(MessageError::Refused(Refusal::TrustWithdrawn)) => {}
             Err(error) => {
@@ -1377,7 +1412,7 @@ pub(crate) fn a_withdrawn_trust_drops_the_queue() -> Result<(), String> {
         for index in 0..MAX_QUEUE {
             let id = numbered_id(index as u64);
             let count = index as u64 + 1;
-            plant_queue_document(&laptop, &second_peer, &id, count, NOW, "x")?;
+            plant_queued_reference(&laptop, &second_peer, &id, count, NOW, "x")?;
         }
         laptop
             .rights()?
@@ -1441,10 +1476,10 @@ pub(crate) fn the_service_sweeps_its_own_queue() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
         let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
-        messages::send(
+        rig_messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            draft(1, "for a machine this one stops trusting"),
+            reference("for a machine this one stops trusting"),
         )
         .str_err()?;
         connected.serve_laptop();
@@ -1482,10 +1517,10 @@ pub(crate) fn a_message_for_a_closed_pair_is_refused() -> Result<(), String> {
         if !store.is_closed(&main.fingerprint()) {
             return Err("three failed comparisons did not close the pair".to_owned());
         }
-        match messages::send(
+        match rig_messages::send(
             &messaging.messages,
             &main.fingerprint(),
-            draft(1, "to a pair nobody can reopen"),
+            reference("to a pair nobody can reopen"),
         ) {
             Err(MessageError::Refused(Refusal::Closed)) => {}
             Err(error) => {
@@ -1512,10 +1547,10 @@ pub(crate) fn a_message_for_a_closed_pair_is_refused() -> Result<(), String> {
             .rights()?
             .withdraw_trust(&main.fingerprint(), person("owner")?)
             .str_err()?;
-        match messages::send(
+        match rig_messages::send(
             &messaging.messages,
             &main.fingerprint(),
-            draft(2, "to a machine no longer trusted"),
+            reference("to a machine no longer trusted"),
         ) {
             Err(MessageError::Refused(Refusal::TrustWithdrawn)) => Ok(()),
             Err(error) => Err(format!(
@@ -1547,13 +1582,13 @@ pub(crate) fn the_same_envelope_reaches_the_caller_once() -> Result<(), String> 
         let laptop_messages = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
         let connection = dial_pair(&sim, &main, &laptop, &main_managed, &laptop_managed).await?;
         main_messages.serve(&main_managed.connections, &laptop);
-        let envelope = messages::send(
+        let envelope = rig_messages::send(
             &laptop_messages.messages,
             &main.fingerprint(),
-            draft(1, "hello"),
+            reference("hello"),
         )
         .str_err()?;
-        let message = Message::new(envelope, document_text(1, "hello")).str_err()?;
+        let message = Message::new(envelope, document_for(&envelope, "hello")).str_err()?;
         let answers = within(&sim, Duration::from_secs(60), async {
             let mut answers = Vec::with_capacity(3);
             for _ in 0..3 {
@@ -1641,7 +1676,7 @@ pub(crate) fn the_same_envelope_reaches_the_caller_once() -> Result<(), String> 
         let delivery = &delivered[0];
         if delivery.envelope.id() != envelope.id()
             || delivery.envelope.count() != envelope.count()
-            || document_content(&delivery.document)? != "hello"
+            || delivery.text.clone() != "hello"
             || delivery.sender != laptop.fingerprint()
         {
             return Err(format!(
@@ -1655,14 +1690,14 @@ pub(crate) fn the_same_envelope_reaches_the_caller_once() -> Result<(), String> 
             .messages
             .drop_message(&main.fingerprint(), &envelope.id())
             .str_err()?;
-        let again = messages::send(
+        let again = rig_messages::send(
             &laptop_messages.messages,
             &main.fingerprint(),
-            MessageDraft::new(uuid_text(1), "hello again"),
+            reference("hello again"),
         )
         .str_err()?;
-        if again.id() != envelope.id() {
-            return Err("the reused UUID text named another identifier".to_owned());
+        if again.id() == envelope.id() {
+            return Err("a fresh send reused an earlier wire identifier".to_owned());
         }
         laptop_messages.serve(&laptop_managed.connections, &main);
         crate::messages::wait_empty(
@@ -1672,11 +1707,17 @@ pub(crate) fn the_same_envelope_reaches_the_caller_once() -> Result<(), String> 
             Duration::from_secs(60),
         )
         .await?;
-        if main_messages.collected.len() != 2 {
+        if main_messages.collected.len() != 3 {
             return Err(format!(
-                "an already-taken identifier was delivered again: the receiver's caller holds {} \
-                 messages, not two",
+                "the receiver's caller holds {} messages, not the raw pair and the fresh send",
                 main_messages.collected.len()
+            ));
+        }
+        let last = main_messages.collected.deliveries();
+        if last[2].text != "hello again" || last[2].envelope.count() != 2 {
+            return Err(format!(
+                "the fresh message after the raw offers arrived as {:?}",
+                last[2]
             ));
         }
         Ok(())
@@ -1711,13 +1752,13 @@ async fn taken_identifiers_survive_restart() -> Result<(), String> {
     let laptop_managed = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
     let laptop_messages = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
     let connection = dial_pair(&sim, &main, &laptop, &main_managed, &laptop_managed).await?;
-    let envelope = messages::send(
+    let envelope = rig_messages::send(
         &laptop_messages.messages,
         &main.fingerprint(),
-        draft(1, "taken once"),
+        reference("taken once"),
     )
     .str_err()?;
-    let message = Message::new(envelope, document_text(1, "taken once")).str_err()?;
+    let message = Message::new(envelope, document_for(&envelope, "taken once")).str_err()?;
     {
         let before = Messaging::open(&sim, &main, Arc::new(NoFloor))?;
         before.serve(&main_managed.connections, &laptop);
@@ -1839,10 +1880,10 @@ async fn attachment_transfers_survive_restart() -> Result<AttachmentRig, String>
         .to_str()
         .ok_or("the resume attachment path is not UTF-8")?
         .to_owned();
-    let big_envelope = messages::send(
+    let big_envelope = rig_messages::send(
         &connected.laptop_messages.messages,
         &peer,
-        draft(1, "resume").attachment(big_file.clone()),
+        reference("resume").attachment(big_file.clone()),
     )
     .str_err()?;
     connected
@@ -1852,7 +1893,13 @@ async fn attachment_transfers_survive_restart() -> Result<AttachmentRig, String>
         .str_err()?;
     let big_message = Message::new(
         big_envelope,
-        attachment_document(1, "resume", &big_text, "big.bin", big.len() as u64),
+        attachment_document_for(
+            &big_envelope,
+            "resume",
+            &big_text,
+            "big.bin",
+            big.len() as u64,
+        ),
     )
     .str_err()?;
     let big_plan = plan_frame(&digest_of(&big), big.len() as u64);
@@ -1918,7 +1965,7 @@ async fn attachment_transfers_survive_restart() -> Result<AttachmentRig, String>
     send.write_all(&big[cut_len as usize..]).await.str_err()?;
     send.finish().str_err()?;
     let final_frame = read_wire_frame(&mut recv, ANSWER_MAGIC, ANSWER_BYTES).await?;
-    let final_answer = messages::decode_answer(&final_frame).str_err()?;
+    let final_answer = rig_messages::decode_answer(&final_frame).str_err()?;
     if final_answer != Answer::Taken {
         return Err(format!(
             "a resumed attachment was answered `{final_answer:?}`, not taken"
@@ -1932,7 +1979,7 @@ async fn attachment_transfers_survive_restart() -> Result<AttachmentRig, String>
         return Err("a resumed attachment left its partial file behind".to_owned());
     }
     let first_delivery = receiver.collected.deliveries();
-    if first_delivery.len() != 1 || document_content(&first_delivery[0].document)? != "resume" {
+    if first_delivery.len() != 1 || first_delivery[0].text.clone() != "resume" {
         return Err(format!(
             "a resumed attachment delivered {first_delivery:?}, not one rewritten document"
         ));
@@ -1948,10 +1995,10 @@ async fn attachment_transfers_survive_restart() -> Result<AttachmentRig, String>
         .to_str()
         .ok_or("the changed attachment path is not UTF-8")?
         .to_owned();
-    let changed_envelope = messages::send(
+    let changed_envelope = rig_messages::send(
         &connected.laptop_messages.messages,
         &peer,
-        draft(2, "changed").attachment(changed_file.clone()),
+        reference("changed").attachment(changed_file.clone()),
     )
     .str_err()?;
     connected
@@ -1961,8 +2008,8 @@ async fn attachment_transfers_survive_restart() -> Result<AttachmentRig, String>
         .str_err()?;
     let changed_message = Message::new(
         changed_envelope,
-        attachment_document(
-            2,
+        attachment_document_for(
+            &changed_envelope,
             "changed",
             &changed_text,
             "changed.bin",
@@ -2019,7 +2066,7 @@ async fn attachment_transfers_survive_restart() -> Result<AttachmentRig, String>
     send.write_all(&new_bytes).await.str_err()?;
     send.finish().str_err()?;
     let final_frame = read_wire_frame(&mut recv, ANSWER_MAGIC, ANSWER_BYTES).await?;
-    let final_answer = messages::decode_answer(&final_frame).str_err()?;
+    let final_answer = rig_messages::decode_answer(&final_frame).str_err()?;
     if final_answer != Answer::Taken {
         return Err(format!(
             "a changed attachment was answered `{final_answer:?}`, not taken"
@@ -2034,7 +2081,7 @@ async fn attachment_transfers_survive_restart() -> Result<AttachmentRig, String>
         );
     }
     let deliveries = receiver.collected.deliveries();
-    if deliveries.len() != 2 || document_content(&deliveries[1].document)? != "changed" {
+    if deliveries.len() != 2 || deliveries[1].text.clone() != "changed" {
         return Err(format!(
             "a changed attachment delivered {deliveries:?}, not a second rewritten document"
         ));
@@ -2053,10 +2100,10 @@ async fn attachment_transfers_survive_restart() -> Result<AttachmentRig, String>
         .to_str()
         .ok_or("the mismatch attachment path is not UTF-8")?
         .to_owned();
-    let mismatch_envelope = messages::send(
+    let mismatch_envelope = rig_messages::send(
         &connected.laptop_messages.messages,
         &peer,
-        draft(3, "mismatch").attachment(mismatch_file.clone()),
+        reference("mismatch").attachment(mismatch_file.clone()),
     )
     .str_err()?;
     connected
@@ -2066,8 +2113,8 @@ async fn attachment_transfers_survive_restart() -> Result<AttachmentRig, String>
         .str_err()?;
     let mismatch_message = Message::new(
         mismatch_envelope,
-        attachment_document(
-            3,
+        attachment_document_for(
+            &mismatch_envelope,
             "mismatch",
             &mismatch_text,
             "mismatch.bin",
@@ -2087,7 +2134,7 @@ async fn attachment_transfers_survive_restart() -> Result<AttachmentRig, String>
     send.write_all(evil_bytes).await.str_err()?;
     send.finish().str_err()?;
     let final_frame = read_wire_frame(&mut recv, ANSWER_MAGIC, ANSWER_BYTES).await?;
-    let final_answer = messages::decode_answer(&final_frame).str_err()?;
+    let final_answer = rig_messages::decode_answer(&final_frame).str_err()?;
     if final_answer != (Answer::AttachmentFailed { index: 0 }) {
         return Err(format!(
             "a digest mismatch was answered `{final_answer:?}`, not an attachment failure"
@@ -2131,10 +2178,10 @@ async fn publish_failure_is_answered_as_attachment_failure(
         .to_str()
         .ok_or("the publish attachment path is not UTF-8")?
         .to_owned();
-    let publish_envelope = messages::send(
+    let publish_envelope = rig_messages::send(
         &connected.laptop_messages.messages,
         &peer,
-        draft(4, "publish").attachment(publish_file.clone()),
+        reference("publish").attachment(publish_file.clone()),
     )
     .str_err()?;
     connected
@@ -2144,8 +2191,8 @@ async fn publish_failure_is_answered_as_attachment_failure(
         .str_err()?;
     let publish_message = Message::new(
         publish_envelope,
-        attachment_document(
-            4,
+        attachment_document_for(
+            &publish_envelope,
             "publish",
             &publish_text,
             "publish.bin",
@@ -2187,7 +2234,7 @@ async fn publish_failure_is_answered_as_attachment_failure(
         send.write_all(&publish_bytes[cut..]).await.str_err()?;
         send.finish().str_err()?;
         let frame = read_wire_frame(&mut recv, ANSWER_MAGIC, ANSWER_BYTES).await?;
-        messages::decode_answer(&frame).str_err()
+        rig_messages::decode_answer(&frame).str_err()
     }
     .await;
     std::fs::set_permissions(
@@ -2219,7 +2266,6 @@ async fn reused_published_copy_is_verified(rig: &AttachmentRig) -> Result<(), St
     let bytes = b"marker bytes";
     let reused = planted_reuse_attempt(
         rig,
-        20,
         "reuse-marker.bin",
         "reused.bin",
         bytes,
@@ -2234,31 +2280,16 @@ async fn reused_published_copy_is_verified(rig: &AttachmentRig) -> Result<(), St
         ));
     }
     let deliveries = receiver.collected.deliveries();
-    let reused_document: serde_json::Value = serde_json::from_str(&deliveries[2].document)
-        .map_err(|error| format!("the reused document is not JSON: {error}"))?;
-    let reused_attachment = reused_document
-        .get("attachments")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|attachments| attachments.first())
-        .ok_or("the reused document names no attachment")?;
-    if reused_attachment
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        != Some("reused.bin")
-        || reused_attachment
-            .get("path")
-            .and_then(serde_json::Value::as_str)
-            != Some(
-                main_attachments
-                    .path()
-                    .join("reused.bin")
-                    .to_str()
-                    .ok_or("the reused path is not UTF-8")?,
-            )
+    let reused_attachment = deliveries[2]
+        .attachments
+        .first()
+        .ok_or("the reused message names no attachment")?;
+    if reused_attachment.published != "reused.bin"
+        || reused_attachment.path != main_attachments.path().join("reused.bin")
         || main_attachments.path().join("reuse-marker.bin").exists()
     {
         return Err(format!(
-            "a recorded copy was not reused by identity: {reused_attachment}"
+            "a recorded copy was not reused by identity: {reused_attachment:?}"
         ));
     }
     let _ = receiver.collected.pop();
@@ -2267,7 +2298,6 @@ async fn reused_published_copy_is_verified(rig: &AttachmentRig) -> Result<(), St
     let inplace_changed = b"modified data";
     let inplace = planted_reuse_attempt(
         rig,
-        23,
         "inplace-marker.bin",
         "inplace.bin",
         inplace_bytes,
@@ -2282,7 +2312,10 @@ async fn reused_published_copy_is_verified(rig: &AttachmentRig) -> Result<(), St
         ));
     }
     let deliveries = receiver.collected.deliveries();
-    let inplace_name = delivered_attachment_name(&deliveries[2].document)?;
+    let inplace_name = deliveries[2]
+        .attachments
+        .first()
+        .map(|attachment| attachment.published.clone());
     if inplace_name.as_deref() != Some("inplace-marker.bin")
         || std::fs::read(main_attachments.path().join("inplace.bin")).map_err(io_error)?
             != inplace_changed
@@ -2298,7 +2331,6 @@ async fn reused_published_copy_is_verified(rig: &AttachmentRig) -> Result<(), St
     let identity_bytes = b"identity bytes";
     let wrong_identity = planted_reuse_attempt(
         rig,
-        24,
         "identity-marker.bin",
         "identity.bin",
         identity_bytes,
@@ -2313,7 +2345,10 @@ async fn reused_published_copy_is_verified(rig: &AttachmentRig) -> Result<(), St
         ));
     }
     let deliveries = receiver.collected.deliveries();
-    let identity_name = delivered_attachment_name(&deliveries[2].document)?;
+    let identity_name = deliveries[2]
+        .attachments
+        .first()
+        .map(|attachment| attachment.published.clone());
     if identity_name.as_deref() != Some("identity-marker.bin")
         || std::fs::read(main_attachments.path().join("identity.bin")).map_err(io_error)?
             != identity_bytes
@@ -2330,7 +2365,6 @@ async fn reused_published_copy_is_verified(rig: &AttachmentRig) -> Result<(), St
     let mismatch_digest = digest_of(b"another digest");
     let mismatch = planted_reuse_attempt(
         rig,
-        21,
         "mismatch-marker.bin",
         "mismatch.bin",
         mismatch_bytes,
@@ -2345,15 +2379,11 @@ async fn reused_published_copy_is_verified(rig: &AttachmentRig) -> Result<(), St
         ));
     }
     let deliveries = receiver.collected.deliveries();
-    let mismatch_document: serde_json::Value = serde_json::from_str(&deliveries[2].document)
-        .map_err(|error| format!("the mismatch document is not JSON: {error}"))?;
-    let mismatch_name = mismatch_document
-        .get("attachments")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|attachments| attachments.first())
-        .and_then(|attachment| attachment.get("name"))
-        .and_then(serde_json::Value::as_str);
-    if mismatch_name != Some("mismatch-marker.bin")
+    let mismatch_name = deliveries[2]
+        .attachments
+        .first()
+        .map(|attachment| attachment.published.clone());
+    if mismatch_name.as_deref() != Some("mismatch-marker.bin")
         || std::fs::read(main_attachments.path().join("mismatch.bin")).map_err(io_error)?
             != mismatch_bytes
         || std::fs::read(main_attachments.path().join("mismatch-marker.bin")).map_err(io_error)?
@@ -2368,7 +2398,6 @@ async fn reused_published_copy_is_verified(rig: &AttachmentRig) -> Result<(), St
     let refused_bytes = b"kept bytes";
     let refused = planted_reuse_attempt(
         rig,
-        22,
         "kept-marker.bin",
         "kept.bin",
         refused_bytes,
@@ -2419,13 +2448,8 @@ enum PlantedChange {
 
 /// Plant a complete partial, its state and a recorded published copy, then drive one offer so the
 /// receiver resumes at the end and publishes through the recorded marker.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one argument per field the planted attempt varies"
-)]
 async fn planted_reuse_attempt(
     rig: &AttachmentRig,
-    number: u64,
     original: &str,
     destination: &str,
     bytes: &[u8],
@@ -2445,10 +2469,10 @@ async fn planted_reuse_attempt(
         .to_str()
         .ok_or("the planted reuse attachment path is not UTF-8")?
         .to_owned();
-    let envelope = messages::send(
+    let envelope = rig_messages::send(
         &connected.laptop_messages.messages,
         &peer,
-        draft(number, "planted reuse").attachment(sender_file),
+        reference("planted reuse").attachment(sender_file),
     )
     .str_err()?;
     connected
@@ -2459,13 +2483,19 @@ async fn planted_reuse_attempt(
     let id = envelope.id();
     let message = Message::new(
         envelope,
-        attachment_document(number, "planted reuse", &text, original, bytes.len() as u64),
+        attachment_document_for(
+            &envelope,
+            "planted reuse",
+            &text,
+            original,
+            bytes.len() as u64,
+        ),
     )
     .str_err()?;
     let digest = digest_of(bytes);
     let dir = main_attachments.path();
-    let place = messages::attachment_place(dir, &laptop_peer, id, 0);
-    messages::plant_published_attempt(
+    let place = rig_messages::attachment_place(dir, &laptop_peer, id, 0);
+    rig_messages::plant_published_attempt(
         dir,
         &laptop_peer,
         id,
@@ -2509,7 +2539,7 @@ async fn planted_reuse_attempt(
     }
     send.finish().str_err()?;
     let frame = read_wire_frame(&mut recv, ANSWER_MAGIC, ANSWER_BYTES).await?;
-    let answer = messages::decode_answer(&frame).str_err()?;
+    let answer = rig_messages::decode_answer(&frame).str_err()?;
     if refuse {
         receiver.collected.allow();
     }
@@ -2550,10 +2580,11 @@ async fn streaming_write_failure_is_answered_as_attachment_failure(
         .to_str()
         .ok_or("the second streaming path is not UTF-8")?
         .to_owned();
-    let stream_envelope = messages::send(
+    let stream_envelope = rig_messages::send(
         &connected.laptop_messages.messages,
         &peer,
-        draft(6, "stream write failure").attachments([stream_first.clone(), stream_second.clone()]),
+        reference("stream write failure")
+            .attachments([stream_first.clone(), stream_second.clone()]),
     )
     .str_err()?;
     connected
@@ -2561,14 +2592,14 @@ async fn streaming_write_failure_is_answered_as_attachment_failure(
         .messages
         .drop_message(&peer, &stream_envelope.id())
         .str_err()?;
-    let stream_document = format!(
-        "{{\"id\":{},\"content\":{},\"attachments\":[{{\"path\":{},\"name\":\"stream-first.bin\",\"size\":{}}},{{\"path\":{},\"name\":\"stream-second.bin\",\"size\":{}}}]}}",
-        serde_json::to_string(&uuid_text(6)).expect("UUID text is JSON"),
-        serde_json::to_string("stream write failure").expect("content is JSON"),
-        serde_json::to_string(&first_text).expect("path is JSON"),
-        first_bytes.len(),
-        serde_json::to_string(&second_text).expect("path is JSON"),
-        second_bytes.len()
+    let stream_document = document_fields(
+        &stream_envelope,
+        "stream write failure",
+        &[
+            (&first_text, "stream-first.bin", first_bytes.len() as u64),
+            (&second_text, "stream-second.bin", second_bytes.len() as u64),
+        ],
+        None,
     );
     let stream_message = Message::new(stream_envelope, stream_document).str_err()?;
     let stream_plan = plan_frame_entries(&[
@@ -2583,7 +2614,7 @@ async fn streaming_write_failure_is_answered_as_attachment_failure(
             "a streaming write-failure attempt resumed from {offsets:?}, not zeroes"
         ));
     }
-    let second_partial = messages::attachment_place(
+    let second_partial = rig_messages::attachment_place(
         main_attachments.path(),
         &laptop_peer,
         stream_message.envelope().id(),
@@ -2597,7 +2628,7 @@ async fn streaming_write_failure_is_answered_as_attachment_failure(
         .map_err(io_error)?;
     send.write_all(first_bytes).await.str_err()?;
     let frame = read_wire_frame(&mut recv, ANSWER_MAGIC, ANSWER_BYTES).await?;
-    let answer = messages::decode_answer(&frame).str_err()?;
+    let answer = rig_messages::decode_answer(&frame).str_err()?;
     std::fs::set_permissions(&second_partial, std::fs::Permissions::from_mode(0o600))
         .map_err(io_error)?;
     if answer != (Answer::AttachmentFailed { index: 1 }) {
@@ -2624,10 +2655,10 @@ async fn plan_total_overflow_is_refused_at_plan(rig: &AttachmentRig) -> Result<(
     let peer = rig.peer;
     let plan_over_file = sender_files.path().join("plan-over.bin");
     std::fs::write(&plan_over_file, b"plan").map_err(io_error)?;
-    let plan_over_envelope = messages::send(
+    let plan_over_envelope = rig_messages::send(
         &connected.laptop_messages.messages,
         &peer,
-        draft(8, "plan total over").attachment(plan_over_file),
+        reference("plan total over").attachment(plan_over_file),
     )
     .str_err()?;
     connected
@@ -2636,10 +2667,11 @@ async fn plan_total_overflow_is_refused_at_plan(rig: &AttachmentRig) -> Result<(
         .drop_message(&peer, &plan_over_envelope.id())
         .str_err()?;
     let large = MAX_FILE_BYTES * 3 / 5;
-    let plan_over_document = format!(
-        "{{\"id\":{},\"content\":{},\"attachments\":[{{\"path\":\"/a\",\"name\":\"a.bin\",\"size\":{large}}},{{\"path\":\"/b\",\"name\":\"b.bin\",\"size\":{large}}}]}}",
-        serde_json::to_string(&uuid_text(8)).expect("UUID text is JSON"),
-        serde_json::to_string("plan total over").expect("content is JSON")
+    let plan_over_document = document_fields(
+        &plan_over_envelope,
+        "plan total over",
+        &[("/a", "a.bin", large), ("/b", "b.bin", large)],
+        None,
     );
     let plan_over_message = Message::new(plan_over_envelope, plan_over_document).str_err()?;
     let plan_over_plan = plan_frame_entries(&[(&[0u8; 32], large), (&[0u8; 32], large)]);
@@ -2649,7 +2681,7 @@ async fn plan_total_overflow_is_refused_at_plan(rig: &AttachmentRig) -> Result<(
         .await
         .str_err()?;
     let ready_frame = read_wire_frame(&mut recv, ANSWER_MAGIC, ANSWER_BYTES).await?;
-    if messages::decode_answer(&ready_frame).str_err()? != Answer::Ready {
+    if rig_messages::decode_answer(&ready_frame).str_err()? != Answer::Ready {
         return Err("a plan-over-cap offer was not answered ready first".to_owned());
     }
     send.write_all(&plan_over_plan).await.str_err()?;
@@ -2670,10 +2702,10 @@ async fn plan_total_overflow_is_refused_at_plan(rig: &AttachmentRig) -> Result<(
     }
     let duplicate_file = sender_files.path().join("plan-duplicate.bin");
     std::fs::write(&duplicate_file, b"plan").map_err(io_error)?;
-    let duplicate_envelope = messages::send(
+    let duplicate_envelope = rig_messages::send(
         &connected.laptop_messages.messages,
         &peer,
-        draft(9, "plan duplicate")
+        reference("plan duplicate")
             .attachment(duplicate_file.clone())
             .attachment(duplicate_file),
     )
@@ -2683,10 +2715,11 @@ async fn plan_total_overflow_is_refused_at_plan(rig: &AttachmentRig) -> Result<(
         .messages
         .drop_message(&peer, &duplicate_envelope.id())
         .str_err()?;
-    let duplicate_document = format!(
-        "{{\"id\":{},\"content\":{},\"attachments\":[{{\"path\":\"/a\",\"name\":\"a.bin\",\"size\":4}},{{\"path\":\"/a\",\"name\":\"a.bin\",\"size\":4}}]}}",
-        serde_json::to_string(&uuid_text(9)).expect("UUID text is JSON"),
-        serde_json::to_string("plan duplicate").expect("content is JSON")
+    let duplicate_document = document_fields(
+        &duplicate_envelope,
+        "plan duplicate",
+        &[("/a", "a.bin", 4), ("/a", "a.bin", 4)],
+        None,
     );
     let duplicate_message = Message::new(duplicate_envelope, duplicate_document).str_err()?;
     let duplicate_plan = plan_frame_entries(&[(&[0u8; 32], 4), (&[1u8; 32], 4)]);
@@ -2695,7 +2728,7 @@ async fn plan_total_overflow_is_refused_at_plan(rig: &AttachmentRig) -> Result<(
         .await
         .str_err()?;
     let ready_frame = read_wire_frame(&mut recv, ANSWER_MAGIC, ANSWER_BYTES).await?;
-    if messages::decode_answer(&ready_frame).str_err()? != Answer::Ready {
+    if rig_messages::decode_answer(&ready_frame).str_err()? != Answer::Ready {
         return Err("a duplicate-path offer was not answered ready first".to_owned());
     }
     send.write_all(&duplicate_plan).await.str_err()?;
@@ -2725,12 +2758,11 @@ async fn malformed_plan_is_answered_unreadable(rig: &AttachmentRig) -> Result<()
     let message = manual_attachment(
         connected,
         sender_files,
-        25,
         "malformed plan",
         "malformed-plan.bin",
         bytes,
     )?;
-    let place = messages::attachment_place(
+    let place = rig_messages::attachment_place(
         main_attachments.path(),
         &laptop_peer,
         message.envelope().id(),
@@ -2743,7 +2775,7 @@ async fn malformed_plan_is_answered_unreadable(rig: &AttachmentRig) -> Result<()
         .await
         .str_err()?;
     let ready = read_wire_frame(&mut recv, ANSWER_MAGIC, ANSWER_BYTES).await?;
-    if messages::decode_answer(&ready).str_err()? != Answer::Ready {
+    if rig_messages::decode_answer(&ready).str_err()? != Answer::Ready {
         return Err("a malformed-plan offer was not answered ready first".to_owned());
     }
     send.write_all(&short_frame(PLAN_MAGIC, &[&[0u8; 4]]))
@@ -2778,12 +2810,11 @@ async fn already_taken_attachment_clears_hidden(rig: &AttachmentRig) -> Result<(
     let message = manual_attachment(
         connected,
         sender_files,
-        1,
         "already taken hidden",
         "taken-hidden.bin",
         bytes,
     )?;
-    let place = messages::attachment_place(
+    let place = rig_messages::attachment_place(
         main_attachments.path(),
         &laptop_peer,
         message.envelope().id(),
@@ -2792,6 +2823,14 @@ async fn already_taken_attachment_clears_hidden(rig: &AttachmentRig) -> Result<(
     for hidden in [&place.partial, &place.state, &place.copy, &place.published] {
         std::fs::write(hidden, b"stale").map_err(io_error)?;
     }
+    rig_messages::record_taken(
+        &receiver.messages,
+        &laptop_peer,
+        *message.envelope().id().as_bytes(),
+        1,
+        NOW,
+    )
+    .str_err()?;
     let baseline = receiver.collected.deliveries().len();
     let connection = wait_live(&rig.sim, &connected.laptop_managed.connections, &peer).await?;
     let (mut send, mut recv) = connection.open_bi().await.str_err()?;
@@ -2800,7 +2839,7 @@ async fn already_taken_attachment_clears_hidden(rig: &AttachmentRig) -> Result<(
         .str_err()?;
     send.finish().str_err()?;
     let frame = read_wire_frame(&mut recv, ANSWER_MAGIC, ANSWER_BYTES).await?;
-    let answer = messages::decode_answer(&frame).str_err()?;
+    let answer = rig_messages::decode_answer(&frame).str_err()?;
     if answer != Answer::AlreadyTaken
         || receiver.collected.deliveries().len() != baseline
         || !main_attachments.path().join("big.bin").exists()
@@ -2828,7 +2867,7 @@ async fn zero_byte_attachment_delivers(rig: &AttachmentRig) -> Result<(), String
     let sender_files = &rig.sender_files;
     let receiver = &rig.receiver;
     let peer = rig.peer;
-    let message = manual_attachment(connected, sender_files, 26, "zero byte", "empty.bin", b"")?;
+    let message = manual_attachment(connected, sender_files, "zero byte", "empty.bin", b"")?;
     let plan = plan_frame(&digest_of(b""), 0);
     let baseline = receiver.collected.deliveries().len();
     let connection = wait_live(&rig.sim, &connected.laptop_managed.connections, &peer).await?;
@@ -2840,7 +2879,7 @@ async fn zero_byte_attachment_delivers(rig: &AttachmentRig) -> Result<(), String
     }
     send.finish().str_err()?;
     let frame = read_wire_frame(&mut recv, ANSWER_MAGIC, ANSWER_BYTES).await?;
-    let answer = messages::decode_answer(&frame).str_err()?;
+    let answer = rig_messages::decode_answer(&frame).str_err()?;
     let published = main_attachments.path().join("empty.bin");
     let deliveries = receiver.collected.deliveries();
     if answer != Answer::Taken
@@ -2851,14 +2890,10 @@ async fn zero_byte_attachment_delivers(rig: &AttachmentRig) -> Result<(), String
             "a zero-byte attachment was answered `{answer:?}` or published wrong bytes"
         ));
     }
-    let document: serde_json::Value = serde_json::from_str(&deliveries[baseline].document)
-        .map_err(|error| format!("the zero-byte document is not JSON: {error}"))?;
-    let size = document
-        .get("attachments")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|attachments| attachments.first())
-        .and_then(|attachment| attachment.get("size"))
-        .and_then(serde_json::Value::as_u64);
+    let size = deliveries[baseline]
+        .attachments
+        .first()
+        .map(|attachment| attachment.size);
     if size != Some(0) {
         return Err(format!(
             "a zero-byte attachment was delivered with size {size:?}"
@@ -2881,13 +2916,12 @@ async fn panicking_delivery_keeps_partial(rig: &AttachmentRig) -> Result<(), Str
     let message = manual_attachment(
         connected,
         sender_files,
-        27,
         "panic delivery",
         "panic.bin",
         bytes,
     )?;
     let plan = plan_frame(&digest_of(bytes), bytes.len() as u64);
-    let place = messages::attachment_place(
+    let place = rig_messages::attachment_place(
         main_attachments.path(),
         &laptop_peer,
         message.envelope().id(),
@@ -2959,10 +2993,10 @@ async fn receiver_write_failure_keeps_message_queued(rig: &AttachmentRig) -> Res
     .map_err(io_error)?;
     let captured = Captured::default();
     let _guard = tracing::subscriber::set_default(captured.clone());
-    let write_envelope = messages::send(
+    let write_envelope = rig_messages::send(
         &connected.laptop_messages.messages,
         &peer,
-        draft(5, "write failure").attachment(write_file.clone()),
+        reference("write failure").attachment(write_file.clone()),
     )
     .str_err()?;
     connected.serve_laptop();
@@ -3055,10 +3089,10 @@ async fn non_utf8_attachments_folder_is_refused() -> Result<(), String> {
         .to_owned();
     let captured = Captured::default();
     let _guard = tracing::subscriber::set_default(captured.clone());
-    let envelope = messages::send(
+    let envelope = rig_messages::send(
         &connected.laptop_messages.messages,
         &peer,
-        draft(7, "non-UTF-8 attachments folder").attachment(file),
+        reference("non-UTF-8 attachments folder").attachment(file),
     )
     .str_err()?;
     connected.serve_laptop();
@@ -3153,10 +3187,10 @@ pub(crate) fn a_message_the_receiver_took_is_never_recorded_as_a_drop() -> Resul
     block_on(async {
         let (sim, beacon) = world()?;
         let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
-        messages::send(
+        rig_messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            draft(1, "taken once"),
+            reference("taken once"),
         )
         .str_err()?;
         let queue = queue_snapshot(&connected.laptop, &connected.main.fingerprint())?;
@@ -3192,10 +3226,10 @@ pub(crate) fn a_rewound_count_is_declared_and_the_message_is_delivered() -> Resu
         let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
         connected.serve_laptop();
         connected.serve_main();
-        let first = messages::send(
+        let first = rig_messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            draft(1, "the first"),
+            reference("the first"),
         )
         .str_err()?;
         wait_for(
@@ -3222,16 +3256,16 @@ pub(crate) fn a_rewound_count_is_declared_and_the_message_is_delivered() -> Resu
         if !reopened.messages.pending(&peer).str_err()?.is_empty() {
             return Err("a queue whose records were all deleted opened with messages".to_owned());
         }
-        if !messages::taken(&reopened.messages, &peer)
+        if !rig_messages::taken(&reopened.messages, &peer)
             .str_err()?
             .is_empty()
         {
             return Err("a missing taken bucket was reported as not empty".to_owned());
         }
-        let second = messages::send(
+        let second = rig_messages::send(
             &connected.laptop_messages.messages,
             &peer,
-            draft(2, "the second"),
+            reference("the second"),
         )
         .str_err()?;
         if second.count() != 1 || second.id() == first.id() {
@@ -3299,23 +3333,17 @@ pub(crate) fn the_queue_waits_for_the_pair_and_a_message_composed_while_away_arr
         reserved_internal_name_is_renamed(&connected, &sim2, &main_attachments).await?;
         existing_file_with_same_bytes_is_not_replaced(&connected, &sim2, &main_attachments).await?;
         long_reserved_name_fits_component_ceiling(&connected, &sim2, &main_attachments).await?;
-        busy_accept_keeps_published_copy(&connected, &sim2, &main_attachments, &sender_files, 7)
+        busy_accept_keeps_published_copy(&connected, &sim2, &main_attachments, &sender_files)
             .await?;
-        let connection = busy_begin_leaves_offer_unanswered(
-            &connected,
-            &sim2,
-            &main_attachments,
-            &sender_files,
-            8,
-        )
-        .await?;
+        let connection =
+            busy_begin_leaves_offer_unanswered(&connected, &sim2, &main_attachments, &sender_files)
+                .await?;
         pre_delivery_busy_keeps_partial_and_resumes(
             &connection,
             &connected,
             &sim2,
             &main_attachments,
             &sender_files,
-            9,
         )
         .await?;
         product_refusal_busy_keeps_partial_and_resumes(
@@ -3324,7 +3352,6 @@ pub(crate) fn the_queue_waits_for_the_pair_and_a_message_composed_while_away_arr
             &sim2,
             &main_attachments,
             &sender_files,
-            10,
         )
         .await?;
         Ok(())
@@ -3352,11 +3379,11 @@ async fn waiting_messages_arrive_in_order() -> Result<(), String> {
     let main_messages = Messaging::open(&sim, &main, Arc::new(NoFloor))?;
     let laptop_messages = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
     let bodies: [&str; 3] = ["composed while away", "", "and a second one"];
-    for (index, body) in bodies.iter().enumerate() {
-        messages::send(
+    for body in bodies {
+        rig_messages::send(
             &laptop_messages.messages,
             &main.fingerprint(),
-            draft(index as u64 + 1, *body),
+            reference(body),
         )
         .str_err()?;
     }
@@ -3383,10 +3410,10 @@ async fn waiting_messages_arrive_in_order() -> Result<(), String> {
     )
     .await?;
     for (delivery, body) in delivered.iter().zip(bodies) {
-        if document_content(&delivery.document)? != body {
+        if delivery.text.clone() != body {
             return Err(format!(
                 "the deliveries are out of order: `{}` arrived where `{}` was composed",
-                delivery.document, body
+                delivery.text, body
             ));
         }
     }
@@ -3399,8 +3426,8 @@ async fn waiting_messages_arrive_in_order() -> Result<(), String> {
     Ok(())
 }
 
-/// The sender's file is read at delivery time, the receiver's document names its own path, every
-/// path in the content is rewritten and extra fields stay byte-exact.
+/// The sender's file is read at delivery time, the receiver's delivered fields name its own path,
+/// every sender path in the text is rewritten and metadata stays byte-exact.
 async fn delivery_reads_file_and_rewrites_paths(
     connected: &Ready,
     sim: &Sim,
@@ -3413,18 +3440,17 @@ async fn delivery_reads_file_and_rewrites_paths(
         .to_str()
         .ok_or("the sender's attachment path is not UTF-8")?
         .to_owned();
-    let extra = r#"{ "tag" : "x", "n": 1 }"#;
-    messages::send(
+    let product_metadata = r#"{ "tag" : "x", "n": 1 }"#;
+    rig_messages::send(
         &connected.laptop_messages.messages,
         &connected.main.fingerprint(),
-        draft(1, format!("see {first_text} and {first_text}"))
+        reference(format!("see {first_text} and {first_text}"))
             .attachment(first_file.clone())
             .attachment(first_file.clone())
-            .extra_fields(extra),
+            .metadata(product_metadata),
     )
     .str_err()?;
-    // The file changes after the message is queued and before it is offered; delivery reads
-    // the file as it is then, with the size the document recorded.
+    // The file changes after the message is queued; the next offer reads it as it is then.
     std::fs::write(&first_file, b"HELLO").map_err(io_error)?;
     let first_delivered = wait_for(
         sim,
@@ -3433,76 +3459,64 @@ async fn delivery_reads_file_and_rewrites_paths(
         Duration::from_secs(60),
     )
     .await?;
-    let first_document: serde_json::Value = serde_json::from_str(&first_delivered[0].document)
-        .map_err(|error| format!("the delivered attachment document is not JSON: {error}"))?;
-    let first_attachment = first_document
-        .get("attachments")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|attachments| attachments.first())
-        .ok_or("the delivered document names no attachment")?;
+    let first_delivery = &first_delivered[0];
+    let first_attachments = &first_delivery.attachments;
+    if first_attachments.len() != 2 {
+        return Err(format!(
+            "the same sender path attached twice delivered {} entries, not two",
+            first_attachments.len()
+        ));
+    }
+    let first_attachment = &first_attachments[0];
     let received_path = first_attachment
-        .get("path")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("the delivered attachment has no string path")?
+        .path
+        .to_str()
+        .ok_or("the receiver's attachment path is not UTF-8")?
         .to_owned();
-    if first_attachment
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        != Some("report.txt")
-        || first_attachment
-            .get("size")
-            .and_then(serde_json::Value::as_u64)
-            != Some(5)
+    if first_attachment.name != "report.txt"
+        || first_attachment.published != "report.txt"
+        || first_attachment.size != 5
         || received_path
             != main_attachments
                 .path()
                 .join("report.txt")
                 .to_str()
                 .ok_or("the receiver's attachment path is not UTF-8")?
+        || first_attachments[1] != *first_attachment
     {
         return Err(format!(
-            "the delivered attachment metadata is {first_attachment}, not the receiver's \
-             report.txt of five bytes"
-        ));
-    }
-    let first_attachments = first_document
-        .get("attachments")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("the delivered document names no attachments")?;
-    if first_attachments.len() != 2 || first_attachments[1] != first_attachments[0] {
-        return Err(format!(
-            "the same sender path attached twice did not deliver one file: {first_attachments:?}"
+            "the delivered attachment metadata is {:?}, not the receiver's report.txt of five \
+             bytes shared by both entries",
+            first_attachments
         ));
     }
     if main_attachments.path().join("report-1.txt").exists() {
         return Err("the same sender path attached twice published two copies".to_owned());
     }
-    let expected_content = format!("see {received_path} and {received_path}");
-    if first_document
-        .get("content")
-        .and_then(serde_json::Value::as_str)
-        != Some(expected_content.as_str())
-        || first_delivered[0].document.contains(&first_text)
-    {
+    let expected_text = format!("see {received_path} and {received_path}");
+    if first_delivery.text != expected_text || first_delivery.text.contains(&first_text) {
         return Err(format!(
-            "the delivered content did not rewrite every sender path: {}",
-            first_delivered[0].document
+            "the delivered text did not rewrite every sender path: {}",
+            first_delivery.text
         ));
     }
-    let trimmed = extra.trim();
-    let inner = &trimmed[1..trimmed.len() - 1];
-    if !first_delivered[0]
-        .document
-        .ends_with(&format!(",{inner}}}"))
-        || first_document
-            .get("tag")
+    let metadata = first_delivery.metadata.as_deref();
+    let parsed_metadata: Option<serde_json::Value> =
+        metadata.and_then(|text| serde_json::from_str(text).ok());
+    if metadata != Some(product_metadata)
+        || parsed_metadata
+            .as_ref()
+            .and_then(|value| value.get("tag"))
             .and_then(serde_json::Value::as_str)
             != Some("x")
-        || first_document.get("n").and_then(serde_json::Value::as_u64) != Some(1)
+        || parsed_metadata
+            .as_ref()
+            .and_then(|value| value.get("n"))
+            .and_then(serde_json::Value::as_u64)
+            != Some(1)
     {
         return Err(format!(
-            "the delivered document did not carry the extra fields byte-exact: {}",
-            first_delivered[0].document
+            "the delivered metadata was {metadata:?}, not the product's object byte-exact"
         ));
     }
     if std::fs::read(&received_path).map_err(io_error)? != b"HELLO" {
@@ -3522,10 +3536,10 @@ async fn colliding_attachment_gets_a_suffix(
     let second_dir = attachments_dir("sender-files-two")?;
     let second_file = second_dir.path().join("report.txt");
     std::fs::write(&second_file, b"second").map_err(io_error)?;
-    messages::send(
+    rig_messages::send(
         &connected.laptop_messages.messages,
         &connected.main.fingerprint(),
-        draft(2, format!("again {second_file:?}")).attachment(second_file),
+        reference(format!("again {second_file:?}")).attachment(second_file),
     )
     .str_err()?;
     let delivered = wait_for(
@@ -3535,35 +3549,28 @@ async fn colliding_attachment_gets_a_suffix(
         Duration::from_secs(60),
     )
     .await?;
-    let second_document: serde_json::Value = serde_json::from_str(&delivered[1].document)
-        .map_err(|error| format!("the second delivered document is not JSON: {error}"))?;
-    let second_attachment = second_document
-        .get("attachments")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|attachments| attachments.first())
-        .ok_or("the second delivered document names no attachment")?;
-    let second_name = second_attachment
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("the second attachment has no string name")?;
+    let second_attachment = delivered[1]
+        .attachments
+        .first()
+        .ok_or("the second delivered message names no attachment")?;
     let second_path = second_attachment
-        .get("path")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("the second attachment has no string path")?;
-    if second_name != "report-1.txt"
+        .path
+        .to_str()
+        .ok_or("the second attachment's path is not UTF-8")?
+        .to_owned();
+    if second_attachment.name != "report.txt"
+        || second_attachment.published != "report-1.txt"
+        || second_attachment.size != 6
         || second_path
             != main_attachments
                 .path()
                 .join("report-1.txt")
                 .to_str()
                 .ok_or("the receiver's suffixed path is not UTF-8")?
-        || second_attachment
-            .get("size")
-            .and_then(serde_json::Value::as_u64)
-            != Some(6)
     {
         return Err(format!(
-            "a colliding attachment was named {second_name} at {second_path}, not report-1.txt"
+            "a colliding attachment was published as {:?} at {second_path}, not report-1.txt",
+            second_attachment
         ));
     }
     if std::fs::read(second_path).map_err(io_error)? != b"second" {
@@ -3587,10 +3594,10 @@ async fn overlapping_path_prefix_is_rewritten(connected: &Ready, sim: &Sim) -> R
         .to_str()
         .ok_or("the long attachment path is not UTF-8")?
         .to_owned();
-    messages::send(
+    rig_messages::send(
         &connected.laptop_messages.messages,
         &connected.main.fingerprint(),
-        draft(3, format!("{long_text} and {short_text}"))
+        reference(format!("{long_text} and {short_text}"))
             .attachment(short_file)
             .attachment(long_file),
     )
@@ -3602,35 +3609,25 @@ async fn overlapping_path_prefix_is_rewritten(connected: &Ready, sim: &Sim) -> R
         Duration::from_secs(60),
     )
     .await?;
-    let third: serde_json::Value = serde_json::from_str(&delivered[2].document)
-        .map_err(|error| format!("the overlapping-path document is not JSON: {error}"))?;
-    let attachments = third
-        .get("attachments")
-        .and_then(serde_json::Value::as_array)
-        .ok_or("the overlapping-path document names no attachments")?;
+    let third_delivery = &delivered[2];
     let path_of = |name: &str| -> Option<String> {
-        attachments
+        third_delivery
+            .attachments
             .iter()
-            .find(|attachment| {
-                attachment.get("name").and_then(serde_json::Value::as_str) == Some(name)
-            })
-            .and_then(|attachment| attachment.get("path"))
-            .and_then(serde_json::Value::as_str)
+            .find(|attachment| attachment.name == name)
+            .and_then(|attachment| attachment.path.to_str())
             .map(str::to_owned)
     };
     let short_received = path_of("note").ok_or("the short attachment has no path")?;
     let long_received = path_of("note.txt").ok_or("the long attachment has no path")?;
     let expected = format!("{long_received} and {short_received}");
-    if third.get("content").and_then(serde_json::Value::as_str) != Some(expected.as_str())
-        || delivered[2].document.contains(&short_text)
-        || delivered[2].document.contains(&long_text)
+    if third_delivery.text != expected
+        || third_delivery.text.contains(&short_text)
+        || third_delivery.text.contains(&long_text)
     {
         return Err(format!(
             "an overlapping attachment path was rewritten as `{}`, not `{expected}`",
-            third
-                .get("content")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
+            third_delivery.text
         ));
     }
     Ok(())
@@ -3649,7 +3646,7 @@ async fn reserved_internal_name_is_renamed(
     let internal_dir = attachments_dir("sender-files-internal")?;
     let unused_id = EnvelopeId::parse_uuid(&uuid_text(99))
         .ok_or("the internal-name message UUID is invalid")?;
-    let place = messages::attachment_place(
+    let place = rig_messages::attachment_place(
         main_attachments.path(),
         &connected.laptop.fingerprint(),
         unused_id,
@@ -3665,10 +3662,10 @@ async fn reserved_internal_name_is_renamed(
     let internal_name = lowercase_hidden.to_ascii_uppercase();
     let internal_file = internal_dir.path().join(&internal_name);
     std::fs::write(&internal_file, b"internal").map_err(io_error)?;
-    messages::send(
+    rig_messages::send(
         &connected.laptop_messages.messages,
         &connected.main.fingerprint(),
-        draft(4, "internal name").attachment(internal_file),
+        reference("internal name").attachment(internal_file),
     )
     .str_err()?;
     let delivered = wait_for(
@@ -3678,21 +3675,15 @@ async fn reserved_internal_name_is_renamed(
         Duration::from_secs(60),
     )
     .await?;
-    let fourth: serde_json::Value = serde_json::from_str(&delivered[3].document)
-        .map_err(|error| format!("the internal-name document is not JSON: {error}"))?;
-    let fourth_attachment = fourth
-        .get("attachments")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|attachments| attachments.first())
-        .ok_or("the internal-name document names no attachment")?;
-    let fourth_name = fourth_attachment
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("the internal-name attachment has no string name")?;
+    let fourth_attachment = delivered[3]
+        .attachments
+        .first()
+        .ok_or("the internal-name message names no attachment")?;
+    let fourth_name = fourth_attachment.published.as_str();
     let fourth_path = fourth_attachment
-        .get("path")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("the internal-name attachment has no string path")?;
+        .path
+        .to_str()
+        .ok_or("the internal-name attachment path is not UTF-8")?;
     if fourth_name != format!("_{internal_name}")
         || fourth_path
             != main_attachments
@@ -3743,10 +3734,10 @@ async fn existing_file_with_same_bytes_is_not_replaced(
     std::fs::write(&collision_file, b"taken").map_err(io_error)?;
     let collision_target = main_attachments.path().join("taken.bin");
     std::fs::write(&collision_target, b"taken").map_err(io_error)?;
-    messages::send(
+    rig_messages::send(
         &connected.laptop_messages.messages,
         &connected.main.fingerprint(),
-        draft(5, "collision").attachment(collision_file),
+        reference("collision").attachment(collision_file),
     )
     .str_err()?;
     let delivered = wait_for(
@@ -3756,32 +3747,26 @@ async fn existing_file_with_same_bytes_is_not_replaced(
         Duration::from_secs(60),
     )
     .await?;
-    let fifth: serde_json::Value = serde_json::from_str(&delivered[4].document)
-        .map_err(|error| format!("the collision document is not JSON: {error}"))?;
-    let fifth_attachment = fifth
-        .get("attachments")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|attachments| attachments.first())
-        .ok_or("the collision document names no attachment")?;
-    let fifth_name = fifth_attachment
-        .get("name")
-        .and_then(serde_json::Value::as_str);
+    let fifth_attachment = delivered[4]
+        .attachments
+        .first()
+        .ok_or("the collision message names no attachment")?;
+    let fifth_name = fifth_attachment.published.as_str();
     let fifth_path = fifth_attachment
-        .get("path")
-        .and_then(serde_json::Value::as_str);
+        .path
+        .to_str()
+        .ok_or("the collision path is not UTF-8")?;
     let suffixed = main_attachments.path().join("taken-1.bin");
-    if fifth_name != Some("taken-1.bin")
+    if fifth_name != "taken-1.bin"
         || fifth_path
-            != Some(
-                suffixed
-                    .to_str()
-                    .ok_or("the suffixed collision path is not UTF-8")?,
-            )
+            != suffixed
+                .to_str()
+                .ok_or("the suffixed collision path is not UTF-8")?
         || std::fs::read(&collision_target).map_err(io_error)? != b"taken"
         || std::fs::read(&suffixed).map_err(io_error)? != b"taken"
     {
         return Err(format!(
-            "a pre-existing file was not suffixed or was replaced: {fifth_attachment}"
+            "a pre-existing file was not suffixed or was replaced: {fifth_attachment:?}"
         ));
     }
     Ok(())
@@ -3802,10 +3787,10 @@ async fn long_reserved_name_fits_component_ceiling(
     }
     let long_file = long_dir.path().join(&long_name);
     std::fs::write(&long_file, b"long").map_err(io_error)?;
-    messages::send(
+    rig_messages::send(
         &connected.laptop_messages.messages,
         &connected.main.fingerprint(),
-        draft(6, "long internal name").attachment(long_file),
+        reference("long internal name").attachment(long_file),
     )
     .str_err()?;
     let delivered = wait_for(
@@ -3815,17 +3800,11 @@ async fn long_reserved_name_fits_component_ceiling(
         Duration::from_secs(60),
     )
     .await?;
-    let sixth: serde_json::Value = serde_json::from_str(&delivered[5].document)
-        .map_err(|error| format!("the long internal document is not JSON: {error}"))?;
-    let sixth_attachment = sixth
-        .get("attachments")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|attachments| attachments.first())
-        .ok_or("the long internal document names no attachment")?;
-    let sixth_name = sixth_attachment
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("the long internal attachment has no string name")?;
+    let sixth_attachment = delivered[5]
+        .attachments
+        .first()
+        .ok_or("the long internal message names no attachment")?;
+    let sixth_name = sixth_attachment.published.as_str();
     let expected_long = format!("_{}", &long_name[..254]);
     if sixth_name != expected_long
         || sixth_name.len() != 255
@@ -3849,7 +3828,6 @@ async fn busy_accept_keeps_published_copy(
     sim: &Sim,
     main_attachments: &tempfile::TempDir,
     sender_files: &tempfile::TempDir,
-    number: u64,
 ) -> Result<(), String> {
     let peer = connected.main.fingerprint();
     let busy_file = sender_files.path().join("busy.bin");
@@ -3869,10 +3847,10 @@ async fn busy_accept_keeps_published_copy(
             armed_hook.store(true, Ordering::SeqCst);
         });
     let baseline = connected.main_messages.collected.len();
-    let envelope = messages::send(
+    let envelope = rig_messages::send(
         &connected.laptop_messages.messages,
         &peer,
-        draft(number, "busy accept").attachment(busy_file.clone()),
+        reference("busy accept").attachment(busy_file.clone()),
     )
     .str_err()?;
     let mut waited = Duration::ZERO;
@@ -3930,29 +3908,24 @@ async fn busy_accept_keeps_published_copy(
         .wait_laptop_empty(sim, Duration::from_secs(60))
         .await?;
     let deliveries = connected.main_messages.collected.deliveries();
-    let first: serde_json::Value = serde_json::from_str(&deliveries[baseline].document)
-        .map_err(|error| format!("the busy-accept document is not JSON: {error}"))?;
-    let second: serde_json::Value = serde_json::from_str(&deliveries[baseline + 1].document)
-        .map_err(|error| format!("the retried busy-accept document is not JSON: {error}"))?;
-    let name_of = |document: &serde_json::Value| {
-        document
-            .get("attachments")
-            .and_then(serde_json::Value::as_array)
-            .and_then(|attachments| attachments.first())
-            .and_then(|attachment| attachment.get("name"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
+    let name_of = |delivery: &mahbot_peers::peer::Delivery| {
+        delivery
+            .attachments
+            .first()
+            .map(|attachment| attachment.published.clone())
     };
-    if name_of(&first).as_deref() != Some("busy.bin")
-        || name_of(&second).as_deref() != Some("busy-1.bin")
+    let first = &deliveries[baseline];
+    let second = &deliveries[baseline + 1];
+    if name_of(first).as_deref() != Some("busy.bin")
+        || name_of(second).as_deref() != Some("busy-1.bin")
         || std::fs::read(&published).map_err(io_error)? != busy_bytes
         || std::fs::read(main_attachments.path().join("busy-1.bin")).map_err(io_error)?
             != busy_bytes
     {
         return Err(format!(
             "a busy-accept retry did not deliver beside the kept copy: {:?}, {:?}",
-            name_of(&first),
-            name_of(&second)
+            name_of(first),
+            name_of(second)
         ));
     }
     Ok(())
@@ -3965,7 +3938,6 @@ async fn busy_begin_leaves_offer_unanswered(
     sim: &Sim,
     main_attachments: &tempfile::TempDir,
     sender_files: &tempfile::TempDir,
-    number: u64,
 ) -> Result<Connection, String> {
     let peer = connected.main.fingerprint();
     let laptop_peer = connected.laptop.fingerprint();
@@ -3976,10 +3948,10 @@ async fn busy_begin_leaves_offer_unanswered(
         .to_str()
         .ok_or("the begin-busy attachment path is not UTF-8")?
         .to_owned();
-    let begin_envelope = messages::send(
+    let begin_envelope = rig_messages::send(
         &connected.laptop_messages.messages,
         &peer,
-        draft(number, "busy begin").attachment(begin_file),
+        reference("busy begin").attachment(begin_file),
     )
     .str_err()?;
     connected
@@ -3989,8 +3961,8 @@ async fn busy_begin_leaves_offer_unanswered(
         .str_err()?;
     let begin_message = Message::new(
         begin_envelope,
-        attachment_document(
-            number,
+        attachment_document_for(
+            &begin_envelope,
             "busy begin",
             &begin_text,
             "begin.bin",
@@ -4000,7 +3972,7 @@ async fn busy_begin_leaves_offer_unanswered(
     .str_err()?;
     let connection = wait_live(sim, &connected.laptop_managed.connections, &peer).await?;
     let begin_baseline = connected.main_messages.collected.len();
-    let begin_place = messages::attachment_place(
+    let begin_place = rig_messages::attachment_place(
         main_attachments.path(),
         &laptop_peer,
         begin_envelope.id(),
@@ -4011,7 +3983,7 @@ async fn busy_begin_leaves_offer_unanswered(
     let (mut first_send, mut first_recv) = connection.open_bi().await.str_err()?;
     first_send.write_all(&encoded).await.str_err()?;
     let ready_frame = read_wire_frame(&mut first_recv, ANSWER_MAGIC, ANSWER_BYTES).await?;
-    let ready = messages::decode_answer(&ready_frame).str_err()?;
+    let ready = rig_messages::decode_answer(&ready_frame).str_err()?;
     if ready != Answer::Ready {
         return Err(format!(
             "the first offer was answered `{ready:?}`, not ready"
@@ -4063,20 +4035,18 @@ async fn pre_delivery_busy_keeps_partial_and_resumes(
     sim: &Sim,
     main_attachments: &tempfile::TempDir,
     sender_files: &tempfile::TempDir,
-    number: u64,
 ) -> Result<(), String> {
     let laptop_peer = connected.laptop.fingerprint();
     let partial_bytes = b"busy partial bytes";
     let partial_message = manual_attachment(
         connected,
         sender_files,
-        number,
         "busy before delivery",
         "partial.bin",
         partial_bytes,
     )?;
     let partial_plan = plan_frame(&digest_of(partial_bytes), partial_bytes.len() as u64);
-    let partial_place = messages::attachment_place(
+    let partial_place = rig_messages::attachment_place(
         main_attachments.path(),
         &laptop_peer,
         partial_message.envelope().id(),
@@ -4148,7 +4118,7 @@ async fn pre_delivery_busy_keeps_partial_and_resumes(
     }
     send.finish().str_err()?;
     let frame = read_wire_frame(&mut recv, ANSWER_MAGIC, ANSWER_BYTES).await?;
-    let answer = messages::decode_answer(&frame).str_err()?;
+    let answer = rig_messages::decode_answer(&frame).str_err()?;
     if answer != Answer::Taken
         || connected.main_messages.collected.len() != partial_baseline + 1
         || std::fs::read(main_attachments.path().join("partial.bin")).map_err(io_error)?
@@ -4184,20 +4154,18 @@ async fn product_refusal_busy_keeps_partial_and_resumes(
     sim: &Sim,
     main_attachments: &tempfile::TempDir,
     sender_files: &tempfile::TempDir,
-    number: u64,
 ) -> Result<(), String> {
     let laptop_peer = connected.laptop.fingerprint();
     let bytes = b"refused busy partial bytes";
     let message = manual_attachment(
         connected,
         sender_files,
-        number,
         "refused busy",
         "refused-busy.bin",
         bytes,
     )?;
     let plan = plan_frame(&digest_of(bytes), bytes.len() as u64);
-    let place = messages::attachment_place(
+    let place = rig_messages::attachment_place(
         main_attachments.path(),
         &laptop_peer,
         message.envelope().id(),
@@ -4259,7 +4227,7 @@ async fn product_refusal_busy_keeps_partial_and_resumes(
     }
     send.finish().str_err()?;
     let frame = read_wire_frame(&mut recv, ANSWER_MAGIC, ANSWER_BYTES).await?;
-    let answer = messages::decode_answer(&frame).str_err()?;
+    let answer = rig_messages::decode_answer(&frame).str_err()?;
     connected.main_messages.collected.allow();
     if answer != Answer::RefusedByProduct {
         return Err(format!(
@@ -4310,16 +4278,16 @@ pub(crate) fn order_is_kept_within_a_pair_and_two_peers_do_not_share_it() -> Res
         let first_messages = Messaging::open(&sim, &first, Arc::new(NoFloor))?;
         let second_messages = Messaging::open(&sim, &second, Arc::new(NoFloor))?;
         for round in 0..3u64 {
-            messages::send(
+            rig_messages::send(
                 &first_messages.messages,
                 &receiver.fingerprint(),
-                draft(round + 1, format!("first {round}")),
+                reference(format!("first {round}")),
             )
             .str_err()?;
-            messages::send(
+            rig_messages::send(
                 &second_messages.messages,
                 &receiver.fingerprint(),
-                draft(round + 1, format!("second {round}")),
+                reference(format!("second {round}")),
             )
             .str_err()?;
         }
@@ -4378,22 +4346,22 @@ pub(crate) fn a_dropped_message_is_declared_as_a_gap() -> Result<(), String> {
         let laptop_managed = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
         let main_messages = Messaging::open(&sim, &main, Arc::new(NoFloor))?;
         let laptop_messages = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
-        let first = messages::send(
+        let first = rig_messages::send(
             &laptop_messages.messages,
             &main.fingerprint(),
-            draft(1, "first"),
+            reference("first"),
         )
         .str_err()?;
-        let lost = messages::send(
+        let lost = rig_messages::send(
             &laptop_messages.messages,
             &main.fingerprint(),
-            draft(2, "lost on the way"),
+            reference("lost on the way"),
         )
         .str_err()?;
-        let third = messages::send(
+        let third = rig_messages::send(
             &laptop_messages.messages,
             &main.fingerprint(),
-            draft(3, "third"),
+            reference("third"),
         )
         .str_err()?;
         if lost.count() != 2 || third.count() != 3 {
@@ -4401,8 +4369,8 @@ pub(crate) fn a_dropped_message_is_declared_as_a_gap() -> Result<(), String> {
         }
         let connection = dial_pair(&sim, &main, &laptop, &main_managed, &laptop_managed).await?;
         main_messages.serve(&main_managed.connections, &laptop);
-        let one = Message::new(first, document_text(1, "first")).str_err()?;
-        let three = Message::new(third, document_text(3, "third")).str_err()?;
+        let one = Message::new(first, document_for(&first, "first")).str_err()?;
+        let three = Message::new(third, document_for(&third, "third")).str_err()?;
         for (message, expected) in [(&one, "taken"), (&three, "taken")] {
             let answer = within(
                 &sim,
@@ -4447,10 +4415,10 @@ pub(crate) fn a_damaged_record_blocks_its_operation_and_the_service_continues() 
     block_on(async {
         let (sim, beacon) = world()?;
         let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
-        messages::send(
+        rig_messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            draft(1, "a message the receiver's taken memory cannot hold"),
+            reference("a message the receiver's taken memory cannot hold"),
         )
         .str_err()?;
         let connection = wait_live(
@@ -4479,7 +4447,10 @@ pub(crate) fn a_damaged_record_blocks_its_operation_and_the_service_continues() 
             .ok_or("the sender's queue lost the message the case composed")?;
         let message = Message::new(
             envelope,
-            document_text(1, "a message the receiver's taken memory cannot hold"),
+            document_for(
+                &envelope,
+                "a message the receiver's taken memory cannot hold",
+            ),
         )
         .str_err()?;
         let offered = within(
@@ -4539,10 +4510,10 @@ pub(crate) fn a_damaged_record_blocks_its_operation_and_the_service_continues() 
 
         // A damaged taken record on the sender does not stop its offers: its queue sweep skips
         // the damaged record and the next message is delivered.
-        messages::send(
+        let second = rig_messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            draft(2, "a second message from a sender with a damaged record"),
+            reference("a second message from a sender with a damaged record"),
         )
         .str_err()?;
         let sender_key = keys::message_taken(&connected.main.fingerprint(), 0);
@@ -4559,9 +4530,8 @@ pub(crate) fn a_damaged_record_blocks_its_operation_and_the_service_continues() 
             Duration::from_secs(60),
         )
         .await?;
-        if delivered[1].envelope.id().as_bytes() != &id_bytes(2)
-            || document_content(&delivered[1].document)?
-                != "a second message from a sender with a damaged record"
+        if delivered[1].envelope.id() != second.id()
+            || delivered[1].text != "a second message from a sender with a damaged record"
         {
             return Err(format!(
                 "a sender with a damaged taken record delivered {delivered:?}"
@@ -4710,10 +4680,10 @@ pub(crate) fn a_failing_queue_store_does_not_stop_the_service() -> Result<(), St
         let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
         connected.serve_laptop();
         connected.serve_main();
-        messages::send(
+        rig_messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            draft(1, "queued while the record store fails"),
+            reference("queued while the record store fails"),
         )
         .str_err()?;
         connected
@@ -4775,10 +4745,10 @@ pub(crate) fn a_failing_queue_store_does_not_stop_the_service() -> Result<(), St
             .str_err()?;
         let captured = Captured::default();
         let _guard = tracing::subscriber::set_default(captured.clone());
-        messages::send(
+        rig_messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            draft(2, "refused while the queue is held"),
+            reference("refused while the queue is held"),
         )
         .str_err()?;
         connected
@@ -4794,31 +4764,44 @@ pub(crate) fn a_failing_queue_store_does_not_stop_the_service() -> Result<(), St
             tokio::task::yield_now().await;
         }
         let events = captured.events();
-        let refusals = named(&events, "message_refused").len();
-        if refusals == 0 {
-            return Err("a refusal met while the queue was held emitted no event".to_owned());
-        }
-        if refusals > 15 {
-            return Err(format!(
-                "a failing queue store was refused {refusals} times in ten seconds: the \
-                 service is spinning through its queue records"
-            ));
-        }
-        connected.laptop.storage().allow_all();
-        sim.clock().advance(Duration::from_secs(3)).await;
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
+        if !named(&events, "message_refused").is_empty() {
+            return Err(
+                "a refusal whose decision could not be recorded was reported anyway".to_owned(),
+            );
         }
         let pending = connected
             .laptop_messages
             .messages
             .pending(&connected.main.fingerprint())
             .str_err()?;
-        if !pending.is_empty() {
+        if pending.len() != 1 {
             return Err(format!(
-                "the queue still holds {} refused messages after the other writer let go",
+                "a refused message whose decision could not be recorded left {} entries, not one",
                 pending.len()
             ));
+        }
+        connected.laptop.storage().allow_all();
+        let mut waited = Duration::ZERO;
+        loop {
+            let pending = connected
+                .laptop_messages
+                .messages
+                .pending(&connected.main.fingerprint())
+                .str_err()?;
+            if pending.is_empty() && !named(&captured.events(), "message_refused").is_empty() {
+                break;
+            }
+            if waited >= Duration::from_secs(60) {
+                return Err(format!(
+                    "after the queue store recovered the refusal was not settled: {} pending",
+                    pending.len()
+                ));
+            }
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            sim.clock().advance(Duration::from_millis(100)).await;
+            waited += Duration::from_millis(100);
         }
         if connected.main_messages.collected.len() != 1 {
             return Err(format!(
@@ -4836,10 +4819,10 @@ pub(crate) fn a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot
     block_on(async {
         let (sim, beacon) = world()?;
         let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
-        messages::send(
+        rig_messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            draft(1, "taken into a queue that cannot shrink"),
+            reference("taken into a queue that cannot shrink"),
         )
         .str_err()?;
         // Removing a taken message deletes its record in the records directory, so a directory no
@@ -5010,10 +4993,10 @@ pub(crate) fn the_hosts_floor_refuses_a_message_and_its_words_stay_local() -> Re
         let connected = ready(&sim, &beacon, false, floor).await?;
         let captured = Captured::default();
         let _guard = tracing::subscriber::set_default(captured.clone());
-        messages::send(
+        let envelope = rig_messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            draft(1, "will you take this?"),
+            reference("will you take this?"),
         )
         .str_err()?;
         connected.serve_laptop();
@@ -5026,6 +5009,19 @@ pub(crate) fn the_hosts_floor_refuses_a_message_and_its_words_stay_local() -> Re
                 "a host whose floor refuses messages was handed {} of them",
                 connected.main_messages.collected.len()
             ));
+        }
+        match connected.laptop_messages.collected.outcomes().as_slice() {
+            [outcome]
+                if outcome.peer == connected.main.fingerprint()
+                    && outcome.id == envelope.id()
+                    && outcome.reference == "will you take this?"
+                    && outcome.reason == MessageOutcomeReason::Floor
+                    && outcome.reason.kind() == MessageOutcomeKind::Refused => {}
+            other => {
+                return Err(format!(
+                    "a host's floor refusal reported {other:?}, not one floor outcome"
+                ));
+            }
         }
         let events = captured.events();
         let sender = format!("peer={}", connected.main.fingerprint());
@@ -5091,12 +5087,12 @@ async fn rights_refusal_drops_and_queue_moves_on() -> Result<(), String> {
         .str_err()?;
     let bodies: [&str; 2] = ["refused one", "refused two"];
     let mut envelopes = Vec::new();
-    for (index, body) in bodies.iter().enumerate() {
+    for body in bodies {
         envelopes.push(
-            messages::send(
+            rig_messages::send(
                 &connected.laptop_messages.messages,
                 &connected.main.fingerprint(),
-                draft(index as u64 + 1, *body),
+                reference(body),
             )
             .str_err()?,
         );
@@ -5119,15 +5115,34 @@ async fn rights_refusal_drops_and_queue_moves_on() -> Result<(), String> {
     if !connected.main_messages.collected.is_empty() {
         return Err("a refused message reached the receiver's caller".to_owned());
     }
+    let outcomes = connected.laptop_messages.collected.outcomes();
+    for (envelope, body) in envelopes.iter().zip(bodies) {
+        let matching: Vec<_> = outcomes
+            .iter()
+            .filter(|outcome| outcome.id == envelope.id())
+            .collect();
+        match matching.as_slice() {
+            [outcome]
+                if outcome.peer == connected.main.fingerprint()
+                    && outcome.reference == body
+                    && outcome.reason == MessageOutcomeReason::Rights
+                    && outcome.reason.kind() == MessageOutcomeKind::Refused => {}
+            other => {
+                return Err(format!(
+                    "a rights refusal reported {other:?}, not one rights outcome for `{body}`"
+                ));
+            }
+        }
+    }
     connected
         .main
         .rights()?
         .grant(&pair, crate::rights::write(), owner, None)
         .str_err()?;
-    messages::send(
+    rig_messages::send(
         &connected.laptop_messages.messages,
         &connected.main.fingerprint(),
-        draft(3, "and this one"),
+        reference("and this one"),
     )
     .str_err()?;
     let delivered = wait_for(
@@ -5138,7 +5153,7 @@ async fn rights_refusal_drops_and_queue_moves_on() -> Result<(), String> {
     )
     .await?;
     let delivery = &delivered[0];
-    if document_content(&delivery.document)? != "and this one" {
+    if delivery.text.clone() != "and this one" {
         return Err("the message after the refusals did not arrive".to_owned());
     }
     if delivery.envelope.count() != 3 || delivery.gap != Some(Gap::Missing { count: 2 }) {
@@ -5157,10 +5172,14 @@ async fn rights_refusal_drops_and_queue_moves_on() -> Result<(), String> {
         .withdraw(&pair, crate::rights::write(), person("owner")?)
         .str_err()?;
     let large = "\u{1}".repeat(2 * 1024 * 1024);
-    let large_envelope = messages::send(
+    connected
+        .laptop_messages
+        .providers
+        .set_text("large-refused", large);
+    let large_envelope = rig_messages::send(
         &connected.laptop_messages.messages,
         &connected.main.fingerprint(),
-        draft(4, large),
+        "large-refused".to_owned(),
     )
     .str_err()?;
     if large_envelope.count() != 4 {
@@ -5179,10 +5198,18 @@ async fn rights_refusal_drops_and_queue_moves_on() -> Result<(), String> {
     let large_file_dir = attachments_dir("large-refusal-files")?;
     let large_file = large_file_dir.path().join("large.bin");
     std::fs::write(&large_file, b"attachment").map_err(io_error)?;
-    let large_attachment = messages::send(
+    connected.laptop_messages.providers.set(
+        "large-refused-attachment",
+        MessageFields {
+            text: "\u{1}".repeat(2 * 1024 * 1024),
+            attachments: vec![large_file],
+            metadata: None,
+        },
+    );
+    let large_attachment = rig_messages::send(
         &connected.laptop_messages.messages,
         &connected.main.fingerprint(),
-        draft(5, "\u{1}".repeat(2 * 1024 * 1024)).attachment(large_file),
+        "large-refused-attachment".to_owned(),
     )
     .str_err()?;
     if large_attachment.count() != 5 {
@@ -5227,10 +5254,10 @@ async fn attachment_failure_stays_queued_and_emits_once() -> Result<(), String> 
         .to_str()
         .ok_or("the missing attachment path is not UTF-8")?
         .to_owned();
-    messages::send(
+    rig_messages::send(
         &connected.laptop_messages.messages,
         &peer,
-        draft(1, "missing at delivery").attachment(missing_file.clone()),
+        reference("missing at delivery").attachment(missing_file.clone()),
     )
     .str_err()?;
     std::fs::remove_file(&missing_file).map_err(io_error)?;
@@ -5292,54 +5319,6 @@ async fn attachment_failure_stays_queued_and_emits_once() -> Result<(), String> 
         .drop_message(&peer, &id)
         .str_err()?;
 
-    // A file whose size changed after queueing is refused the same way.
-    let changed_file = sender_files.path().join("changed.bin");
-    std::fs::write(&changed_file, b"12345").map_err(io_error)?;
-    let changed_text = changed_file
-        .to_str()
-        .ok_or("the changed attachment path is not UTF-8")?
-        .to_owned();
-    messages::send(
-        &connected.laptop_messages.messages,
-        &peer,
-        draft(2, "changed at delivery").attachment(changed_file.clone()),
-    )
-    .str_err()?;
-    std::fs::write(&changed_file, b"123456").map_err(io_error)?;
-    sim2.clock().advance(Duration::from_secs(5)).await;
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
-    if count_named(&changed_text) != 1
-        || !connected.main_messages.collected.is_empty()
-        || connected
-            .laptop_messages
-            .messages
-            .pending(&peer)
-            .str_err()?
-            .len()
-            != 1
-    {
-        return Err(format!(
-            "a changed-size attachment emitted {} refusal events and stayed queued: \
-                 expected one refusal and one queued message",
-            count_named(&changed_text)
-        ));
-    }
-    let queued = connected
-        .laptop_messages
-        .messages
-        .pending(&peer)
-        .str_err()?;
-    let id = queued
-        .first()
-        .ok_or("the changed-attachment message left the queue")?
-        .id();
-    connected
-        .laptop_messages
-        .messages
-        .drop_message(&peer, &id)
-        .str_err()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -5349,10 +5328,10 @@ async fn attachment_failure_stays_queued_and_emits_once() -> Result<(), String> 
             .to_str()
             .ok_or("the unreadable attachment path is not UTF-8")?
             .to_owned();
-        messages::send(
+        rig_messages::send(
             &connected.laptop_messages.messages,
             &peer,
-            draft(3, "unreadable at delivery").attachment(unreadable_file.clone()),
+            reference("unreadable at delivery").attachment(unreadable_file.clone()),
         )
         .str_err()?;
         std::fs::set_permissions(&unreadable_file, std::fs::Permissions::from_mode(0o000))
@@ -5398,9 +5377,9 @@ async fn attachment_failure_stays_queued_and_emits_once() -> Result<(), String> 
     Ok(())
 }
 
-async fn delivery_total_overflow_stays_queued_and_emits_once() -> Result<(), String> {
-    // A queued document whose attachment sizes each match their files but total more than
-    // one gibibyte is refused at delivery naming the file that crossed the cap.
+async fn attachment_total_overflow_is_an_invalid_drop() -> Result<(), String> {
+    // Structural validation before any byte moves: attachments whose sizes total more than one
+    // gibibyte are dropped as invalid and the queue moves on.
     let (sim_overflow, beacon_overflow) = world()?;
     let overflow_main = attachments_dir("overflow-main")?;
     let overflow_laptop = attachments_dir("overflow-laptop")?;
@@ -5422,79 +5401,52 @@ async fn delivery_total_overflow_stays_queued_and_emits_once() -> Result<(), Str
         let file = std::fs::File::create(path).map_err(io_error)?;
         file.set_len(large).map_err(io_error)?;
     }
-    let overflow_first_text = overflow_first
-        .to_str()
-        .ok_or("the first overflowing attachment path is not UTF-8")?
-        .to_owned();
-    let overflow_second_text = overflow_second
-        .to_str()
-        .ok_or("the second overflowing attachment path is not UTF-8")?
-        .to_owned();
-    let overflow_document = format!(
-        "{{\"id\":{},\"content\":{},\"attachments\":[{{\"path\":{},\"name\":\"overflow-first.bin\",\"size\":{large}}},{{\"path\":{},\"name\":\"overflow-second.bin\",\"size\":{large}}}]}}",
-        serde_json::to_string(&uuid_text(4)).expect("UUID text is JSON"),
-        serde_json::to_string("overflowing total").expect("content is JSON"),
-        serde_json::to_string(&overflow_first_text).expect("path is JSON"),
-        serde_json::to_string(&overflow_second_text).expect("path is JSON")
+    overflow_pair.laptop_messages.providers.set(
+        "overflowing total",
+        MessageFields {
+            text: "overflowing total".to_owned(),
+            attachments: vec![overflow_first, overflow_second],
+            metadata: None,
+        },
     );
-    let overflow_id = id_bytes(4);
-    let overflow_key = queue_key(&overflow_peer, 1, NOW, &overflow_id);
-    overflow_pair
-        .laptop
-        .storage()
-        .write_key(&overflow_key, overflow_document.as_bytes())
-        .map_err(io_error)?;
     let overflow_captured = Captured::default();
     let _overflow_guard = tracing::subscriber::set_default(overflow_captured.clone());
     overflow_pair.serve_laptop();
     overflow_pair.serve_main();
-    sim_overflow.clock().advance(Duration::from_secs(5)).await;
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
+    rig_messages::send(
+        &overflow_pair.laptop_messages.messages,
+        &overflow_peer,
+        "overflowing total".to_owned(),
+    )
+    .str_err()?;
+    let outcomes = wait_for_outcomes(
+        &sim_overflow,
+        &overflow_pair.laptop_messages.collected,
+        1,
+        Duration::from_secs(60),
+    )
+    .await?;
+    if outcomes.len() != 1
+        || outcomes[0].reference != "overflowing total"
+        || outcomes[0].reason != MessageOutcomeReason::Invalid
+        || outcomes[0].reason.kind() != MessageOutcomeKind::Dropped
+    {
+        return Err(format!(
+            "an attachment total over one gibibyte reported {outcomes:?}, not an invalid drop"
+        ));
     }
-    let overflow_sender_field = format!("peer={overflow_peer}");
-    let overflow_named = |file: &str| -> usize {
-        named(&overflow_captured.events(), "message_refused")
-            .into_iter()
-            .filter(|fields| {
-                fields.contains(&overflow_sender_field)
-                    && fields.contains("reason=\"attachment\"")
-                    && fields.contains(file)
-            })
-            .count()
-    };
-    if overflow_named(&overflow_second_text) != 1
-        || overflow_named(&overflow_first_text) != 0
-        || !overflow_pair.main_messages.collected.is_empty()
-        || overflow_pair
+    if !overflow_pair.main_messages.collected.is_empty()
+        || !overflow_pair
             .laptop_messages
             .messages
             .pending(&overflow_peer)
             .str_err()?
-            .len()
-            != 1
+            .is_empty()
     {
-        return Err(format!(
-            "a delivery-time total overflow emitted {} refusal events naming the second file \
-                 and stayed queued: expected one refusal naming the overflowing file and one \
-                 queued message",
-            overflow_named(&overflow_second_text)
-        ));
+        return Err(
+            "an attachment total over one gibibyte was delivered or stayed queued".to_owned(),
+        );
     }
-    let queued = overflow_pair
-        .laptop_messages
-        .messages
-        .pending(&overflow_peer)
-        .str_err()?;
-    let id = queued
-        .first()
-        .ok_or("the overflow message left the queue")?
-        .id();
-    overflow_pair
-        .laptop_messages
-        .messages
-        .drop_message(&overflow_peer, &id)
-        .str_err()?;
     drop(_overflow_guard);
     Ok(())
 }
@@ -5518,10 +5470,13 @@ async fn receiver_without_attachments_folder_refuses() -> Result<(), String> {
     std::fs::write(&no_folder_file, b"no folder").map_err(io_error)?;
     let captured = Captured::default();
     let _guard = tracing::subscriber::set_default(captured.clone());
-    messages::send(
+    let sent_reference: String = reference("no attachments folder")
+        .attachment(no_folder_file)
+        .into();
+    let envelope = rig_messages::send(
         &no_folder.laptop_messages.messages,
         &no_folder.main.fingerprint(),
-        draft(1, "no attachments folder").attachment(no_folder_file),
+        sent_reference.clone(),
     )
     .str_err()?;
     no_folder.serve_laptop();
@@ -5533,6 +5488,19 @@ async fn receiver_without_attachments_folder_refuses() -> Result<(), String> {
         return Err(
             "a receiver without an attachments folder delivered an attachment message".to_owned(),
         );
+    }
+    match no_folder.laptop_messages.collected.outcomes().as_slice() {
+        [outcome]
+            if outcome.peer == no_folder.main.fingerprint()
+                && outcome.id == envelope.id()
+                && outcome.reference == sent_reference
+                && outcome.reason == MessageOutcomeReason::NotSupplied
+                && outcome.reason.kind() == MessageOutcomeKind::Refused => {}
+        other => {
+            return Err(format!(
+                "a receiver without a supply reported {other:?}, not one not-supplied outcome"
+            ));
+        }
     }
     let events = captured.events();
     let sender = format!("peer={}", no_folder.main.fingerprint());
@@ -5603,10 +5571,10 @@ async fn unmapped_or_ungranted_attachments_right_refuses() -> Result<(), String>
         std::fs::write(&file, b"right").map_err(io_error)?;
         let captured = Captured::default();
         let _guard = tracing::subscriber::set_default(captured.clone());
-        messages::send(
+        rig_messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            draft(1, what).attachment(file),
+            reference(what).attachment(file),
         )
         .str_err()?;
         connected.serve_laptop();
@@ -5639,78 +5607,6 @@ async fn unmapped_or_ungranted_attachments_right_refuses() -> Result<(), String>
         receiver.stop();
         drop(_guard);
     }
-    // An id the receiver already took is answered as taken even when the attachments operation is
-    // now unmapped: the id is the message's identity, not a new request to admit.
-    let (sim6, beacon6) = world()?;
-    let main_taken = attachments_dir("main-taken-attachments")?;
-    let laptop_taken = attachments_dir("laptop-taken-attachments")?;
-    let sender_taken = attachments_dir("sender-taken-files")?;
-    let connected = ready_with_attachments(
-        &sim6,
-        &beacon6,
-        false,
-        Arc::new(NoFloor),
-        Some(main_taken.path().to_path_buf()),
-        Some(laptop_taken.path().to_path_buf()),
-    )
-    .await?;
-    let peer = connected.main.fingerprint();
-    let taken_file = sender_taken.path().join("taken.bin");
-    std::fs::write(&taken_file, b"taken").map_err(io_error)?;
-    connected.serve_laptop();
-    connected.serve_main();
-    messages::send(
-        &connected.laptop_messages.messages,
-        &peer,
-        draft(1, "taken").attachment(taken_file.clone()),
-    )
-    .str_err()?;
-    wait_for(
-        &sim6,
-        &connected.main_messages.collected,
-        1,
-        Duration::from_secs(60),
-    )
-    .await?;
-    connected
-        .wait_laptop_empty(&sim6, Duration::from_secs(60))
-        .await?;
-    connected.main_messages.stop();
-    let receiver = Messaging::open_with_config(
-        &sim6,
-        &connected.main,
-        Arc::new(NoFloor),
-        Some(main_taken.path().to_path_buf()),
-        crate::rights::without_receive_attachments(),
-    )?;
-    receiver.serve(&connected.main_managed.connections, &connected.laptop);
-    let captured = Captured::default();
-    let _guard = tracing::subscriber::set_default(captured.clone());
-    messages::send(
-        &connected.laptop_messages.messages,
-        &peer,
-        draft(1, "taken again").attachment(taken_file),
-    )
-    .str_err()?;
-    connected
-        .wait_laptop_empty(&sim6, Duration::from_secs(60))
-        .await?;
-    let events = captured.events();
-    let sender = format!("peer={peer}");
-    if named(&events, "message_refused")
-        .iter()
-        .any(|fields| fields.contains(&sender))
-        || !receiver.collected.is_empty()
-        || connected.main_messages.collected.len() != 1
-    {
-        return Err(format!(
-            "an already-taken attachment message with an unmapped attachments operation was \
-             refused or delivered again: {:?}",
-            named(&events, "message_refused")
-        ));
-    }
-    drop(_guard);
-    receiver.stop();
     Ok(())
 }
 
@@ -5733,10 +5629,10 @@ async fn granted_attachments_right_delivers() -> Result<(), String> {
     std::fs::write(&granted_file, b"granted").map_err(io_error)?;
     granted.serve_laptop();
     granted.serve_main();
-    messages::send(
+    rig_messages::send(
         &granted.laptop_messages.messages,
         &granted.main.fingerprint(),
-        draft(1, "granted attachments").attachment(granted_file),
+        reference("granted attachments").attachment(granted_file),
     )
     .str_err()?;
     let delivered = wait_for(
@@ -5746,7 +5642,12 @@ async fn granted_attachments_right_delivers() -> Result<(), String> {
         Duration::from_secs(60),
     )
     .await?;
-    if delivered.len() != 1 || !delivered[0].document.contains("granted.bin") {
+    if delivered.len() != 1
+        || delivered[0]
+            .attachments
+            .first()
+            .is_none_or(|attachment| attachment.name != "granted.bin")
+    {
         return Err(
             "a granted attachment right did not deliver the attachment document".to_owned(),
         );
@@ -5777,10 +5678,10 @@ async fn attachment_retry_throttle_clears_on_drop_prune_and_withdraw() -> Result
     connected.serve_main();
     let throttle_file = throttle_sender.path().join("throttle.bin");
     std::fs::write(&throttle_file, b"throttle").map_err(io_error)?;
-    messages::send(
+    rig_messages::send(
         &connected.laptop_messages.messages,
         &peer,
-        draft(1, "throttled retry").attachment(throttle_file.clone()),
+        reference("throttled retry").attachment(throttle_file.clone()),
     )
     .str_err()?;
     std::fs::remove_file(&throttle_file).map_err(io_error)?;
@@ -5819,10 +5720,10 @@ async fn attachment_retry_throttle_clears_on_drop_prune_and_withdraw() -> Result
 
     let drop_missing = throttle_sender.path().join("throttle-drop.bin");
     std::fs::write(&drop_missing, b"drop").map_err(io_error)?;
-    let drop_envelope = messages::send(
+    let drop_envelope = rig_messages::send(
         &connected.laptop_messages.messages,
         &peer,
-        draft(2, "drop clears retry").attachment(drop_missing.clone()),
+        reference("drop clears retry").attachment(drop_missing.clone()),
     )
     .str_err()?;
     std::fs::remove_file(&drop_missing).map_err(io_error)?;
@@ -5841,10 +5742,10 @@ async fn attachment_retry_throttle_clears_on_drop_prune_and_withdraw() -> Result
         .messages
         .drop_message(&peer, &drop_envelope.id())
         .str_err()?;
-    let after_drop = messages::send(
+    let after_drop = rig_messages::send(
         &connected.laptop_messages.messages,
         &peer,
-        draft(3, "after drop"),
+        reference("after drop"),
     )
     .str_err()?;
     if !matches!(
@@ -5861,10 +5762,10 @@ async fn attachment_retry_throttle_clears_on_drop_prune_and_withdraw() -> Result
 
     let prune_missing = throttle_sender.path().join("throttle-prune.bin");
     std::fs::write(&prune_missing, b"prune").map_err(io_error)?;
-    messages::send(
+    rig_messages::send(
         &connected.laptop_messages.messages,
         &peer,
-        draft(4, "prune clears retry").attachment(prune_missing.clone()),
+        reference("prune clears retry").attachment(prune_missing.clone()),
     )
     .str_err()?;
     std::fs::remove_file(&prune_missing).map_err(io_error)?;
@@ -5887,10 +5788,10 @@ async fn attachment_retry_throttle_clears_on_drop_prune_and_withdraw() -> Result
     {
         return Err("pruning the failed message removed something else".to_owned());
     }
-    let after_prune = messages::send(
+    let after_prune = rig_messages::send(
         &connected.laptop_messages.messages,
         &peer,
-        draft(5, "after prune"),
+        reference("after prune"),
     )
     .str_err()?;
     if !matches!(
@@ -5907,10 +5808,10 @@ async fn attachment_retry_throttle_clears_on_drop_prune_and_withdraw() -> Result
 
     let withdraw_missing = throttle_sender.path().join("throttle-withdraw.bin");
     std::fs::write(&withdraw_missing, b"withdraw").map_err(io_error)?;
-    messages::send(
+    rig_messages::send(
         &connected.laptop_messages.messages,
         &peer,
-        draft(6, "withdraw clears retry").attachment(withdraw_missing.clone()),
+        reference("withdraw clears retry").attachment(withdraw_missing.clone()),
     )
     .str_err()?;
     std::fs::remove_file(&withdraw_missing).map_err(io_error)?;
@@ -5935,10 +5836,10 @@ async fn attachment_retry_throttle_clears_on_drop_prune_and_withdraw() -> Result
         .rights()?
         .restore_trust(&pair(&connected.main, &admin), person("owner")?)
         .str_err()?;
-    let after_withdraw = messages::send(
+    let after_withdraw = rig_messages::send(
         &connected.laptop_messages.messages,
         &peer,
-        draft(7, "after withdrawal"),
+        reference("after withdrawal"),
     )
     .str_err()?;
     if matches!(
@@ -5959,7 +5860,7 @@ pub(crate) fn a_refusal_is_final_and_the_queue_moves_on() -> Result<(), String> 
     block_on(async {
         rights_refusal_drops_and_queue_moves_on().await?;
         attachment_failure_stays_queued_and_emits_once().await?;
-        delivery_total_overflow_stays_queued_and_emits_once().await?;
+        attachment_total_overflow_is_an_invalid_drop().await?;
         receiver_without_attachments_folder_refuses().await?;
         unmapped_or_ungranted_attachments_right_refuses().await?;
         granted_attachments_right_delivers().await?;
@@ -5985,13 +5886,13 @@ pub(crate) fn a_flood_is_throttled_and_the_sender_is_told() -> Result<(), String
         )
         .await?;
         connected.serve_main();
-        let envelope = messages::send(
+        let envelope = rig_messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            draft(1, "flood"),
+            reference("flood"),
         )
         .str_err()?;
-        let message = Message::new(envelope, document_text(1, "flood")).str_err()?;
+        let message = Message::new(envelope, document_for(&envelope, "flood")).str_err()?;
         let answers = within(&sim, LONG, async {
             let mut answers = Vec::with_capacity(MAX_OFFERS_PER_WINDOW as usize + 1);
             for _ in 0..=MAX_OFFERS_PER_WINDOW {
@@ -6076,10 +5977,10 @@ pub(crate) fn a_taken_message_is_the_pairs_traffic() -> Result<(), String> {
         connected.serve_main();
         let mut delivered = 0usize;
         for round in 0..=RECOVERY_DIALS {
-            messages::send(
+            rig_messages::send(
                 &connected.laptop_messages.messages,
                 &connected.main.fingerprint(),
-                draft(u64::from(round) + 1, format!("round {round}")),
+                reference(format!("round {round}")),
             )
             .str_err()?;
             delivered += 1;
@@ -6128,7 +6029,7 @@ pub(crate) fn a_message_file_is_private_to_the_account() -> Result<(), String> {
                 "the records directory the store creates is {mode:o}, not 0700"
             ));
         }
-        messages::send(&opened.messages, &peer, draft(1, "private")).str_err()?;
+        rig_messages::send(&opened.messages, &peer, reference("private")).str_err()?;
         drop(opened);
         laptop
             .storage()
@@ -6158,12 +6059,12 @@ pub(crate) fn a_message_file_is_private_to_the_account() -> Result<(), String> {
             .set_key_mode(&queue_key, 0o644)
             .map_err(io_error)?;
         let reopened = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
-        let head_error = match messages::head(&reopened.messages, &peer) {
+        let head_error = match rig_messages::head(&reopened.messages, &peer) {
             Err(error) => error,
             Ok(other) => {
                 return Err(format!(
                     "a queue record another account can read was read as {:?}",
-                    other.map(|message| message.envelope().id())
+                    other.map(|queued| queued.envelope.id())
                 ));
             }
         };
@@ -6201,13 +6102,13 @@ pub(crate) fn a_message_file_is_private_to_the_account() -> Result<(), String> {
             .storage()
             .set_key_mode(&queue_key, 0o600)
             .map_err(io_error)?;
-        let head = messages::head(&reopened.messages, &peer)
+        let head = rig_messages::head(&reopened.messages, &peer)
             .str_err()?
             .ok_or("the repaired queue record left no head")?;
-        if head.document() != document_text(1, "private") {
+        if head.reference != "private" {
             return Err(format!(
-                "the repaired queue record holds {:?}, not the private document",
-                head.document()
+                "the repaired queue record holds {:?}, not the private reference",
+                head.reference
             ));
         }
         if reopened.messages.pending(&peer).str_err()?.len() != 1 {
@@ -6231,21 +6132,22 @@ pub(crate) fn a_message_file_is_private_to_the_account() -> Result<(), String> {
 }
 
 /// Records carry their own magic and placeholder one, a record this build cannot read is named
-/// as malformed and left for a person to delete, a damaged queued document is skipped by head,
+/// as malformed and left for a person to delete, a damaged queued record is skipped by head,
 /// and deleting a damaged record repairs the peer.
 pub(crate) fn a_message_file_writes_version_one_and_damage_is_refused() -> Result<(), String> {
     block_on(async {
         let (_sim, main, laptop, messaging) = messaging_pair()?;
         let peer = main.fingerprint();
 
-        // One queue record per message, holding the exact document bytes, and metadata with magic,
+        // One queue record per message, holding the reference, and metadata with magic,
         // placeholder one and the next and last counts big-endian.
-        let first = messages::send(&messaging.messages, &peer, draft(1, "the first")).str_err()?;
+        let first =
+            rig_messages::send(&messaging.messages, &peer, reference("the first")).str_err()?;
         let first_key = queue_key(&peer, 1, NOW, first.id().as_bytes());
-        let first_document = document_text(1, "the first").into_bytes();
-        if laptop.storage().read_key(&first_key).map_err(io_error)? != Some(first_document) {
+        let first_record = codec::message_queue("the first", None);
+        if laptop.storage().read_key(&first_key).map_err(io_error)? != Some(first_record) {
             return Err(format!(
-                "the queue record {first_key} does not hold the first message's exact document"
+                "the queue record {first_key} does not hold the first message's reference record"
             ));
         }
         let meta_key = keys::message_meta(&peer);
@@ -6275,7 +6177,7 @@ pub(crate) fn a_message_file_writes_version_one_and_damage_is_refused() -> Resul
             return Err("a metadata record with placeholder 4 was not read".to_owned());
         }
         let second =
-            messages::send(&messaging.messages, &peer, draft(2, "the second")).str_err()?;
+            rig_messages::send(&messaging.messages, &peer, reference("the second")).str_err()?;
         if second.count() != 2 {
             return Err(format!(
                 "a metadata placeholder 4 changed the second count to {}",
@@ -6293,7 +6195,7 @@ pub(crate) fn a_message_file_writes_version_one_and_damage_is_refused() -> Resul
 
         // Taken buckets carry their own magic, placeholder one, count and entries; a missing
         // bucket is simply empty.
-        if !messages::taken(&messaging.messages, &peer)
+        if !rig_messages::taken(&messaging.messages, &peer)
             .str_err()?
             .is_empty()
         {
@@ -6311,7 +6213,7 @@ pub(crate) fn a_message_file_writes_version_one_and_damage_is_refused() -> Resul
             .storage()
             .write_key(&taken_key, &taken_value)
             .map_err(io_error)?;
-        let taken = messages::taken(&messaging.messages, &peer).str_err()?;
+        let taken = rig_messages::taken(&messaging.messages, &peer).str_err()?;
         if taken.len() != 1 || taken[0].as_bytes() != &taken_id {
             return Err(format!(
                 "a taken bucket holding one identifier read as {taken:?}"
@@ -6332,7 +6234,8 @@ pub(crate) fn a_message_file_writes_version_one_and_damage_is_refused() -> Resul
             "does not begin with the magic",
         )?;
         laptop.storage().delete_key(&meta_key).map_err(io_error)?;
-        let third = messages::send(&messaging.messages, &peer, draft(3, "the third")).str_err()?;
+        let third =
+            rig_messages::send(&messaging.messages, &peer, reference("the third")).str_err()?;
         if third.count() != 3 {
             return Err(format!(
                 "deleting the malformed metadata record counted the next message {} not 3",
@@ -6351,7 +6254,7 @@ pub(crate) fn a_message_file_writes_version_one_and_damage_is_refused() -> Resul
         )?;
         laptop.storage().delete_key(&meta_key).map_err(io_error)?;
         let fourth =
-            messages::send(&messaging.messages, &peer, draft(4, "the fourth")).str_err()?;
+            rig_messages::send(&messaging.messages, &peer, reference("the fourth")).str_err()?;
         if fourth.count() != 4 {
             return Err(format!(
                 "deleting a short metadata record counted the next message {} not 4",
@@ -6367,7 +6270,8 @@ pub(crate) fn a_message_file_writes_version_one_and_damage_is_refused() -> Resul
             "the record is empty",
         )?;
         laptop.storage().delete_key(&meta_key).map_err(io_error)?;
-        let fifth = messages::send(&messaging.messages, &peer, draft(5, "the fifth")).str_err()?;
+        let fifth =
+            rig_messages::send(&messaging.messages, &peer, reference("the fifth")).str_err()?;
         if fifth.count() != 5 {
             return Err(format!(
                 "deleting an empty metadata record counted the next message {} not 5",
@@ -6387,7 +6291,7 @@ pub(crate) fn a_message_file_writes_version_one_and_damage_is_refused() -> Resul
             "does not begin with the magic",
         )?;
         laptop.storage().delete_key(&bad_taken).map_err(io_error)?;
-        if !messages::taken(&messaging.messages, &peer)
+        if !rig_messages::taken(&messaging.messages, &peer)
             .str_err()?
             .is_empty()
         {
@@ -6406,14 +6310,14 @@ pub(crate) fn a_message_file_writes_version_one_and_damage_is_refused() -> Resul
             "its body is 31 bytes where its count names 24",
         )?;
         laptop.storage().delete_key(&bad_taken).map_err(io_error)?;
-        if !messages::taken(&messaging.messages, &peer)
+        if !rig_messages::taken(&messaging.messages, &peer)
             .str_err()?
             .is_empty()
         {
             return Err("deleting a short taken bucket did not leave it empty".to_owned());
         }
 
-        // A valid queue record whose document body is damaged is skipped by head and left
+        // A valid queue record whose reference body is damaged is skipped by head and left
         // untouched; a later valid record is still delivered.
         let (_sim2, beacon2) = world()?;
         let connected = ready(&_sim2, &beacon2, false, Arc::new(NoFloor)).await?;
@@ -6428,11 +6332,13 @@ pub(crate) fn a_message_file_writes_version_one_and_damage_is_refused() -> Resul
             .map_err(io_error)?;
         let valid_id = id_bytes(91);
         let valid_key = queue_key(&delivery_peer, 2, NOW, &valid_id);
-        let valid_document = document_with_id(&valid_id, "after the damaged record");
         connected
             .laptop
             .storage()
-            .write_key(&valid_key, valid_document.as_bytes())
+            .write_key(
+                &valid_key,
+                &codec::message_queue("after the damaged record", None),
+            )
             .map_err(io_error)?;
         let pending = connected
             .laptop_messages
@@ -6444,12 +6350,14 @@ pub(crate) fn a_message_file_writes_version_one_and_damage_is_refused() -> Resul
                 "the queue keys do not name the damaged record first: {pending:?}"
             ));
         }
-        let head = messages::head(&connected.laptop_messages.messages, &delivery_peer)
+        let head = rig_messages::head(&connected.laptop_messages.messages, &delivery_peer)
             .str_err()?
             .ok_or("the damaged head record left no valid head")?;
-        if head.envelope().id().as_bytes() != &valid_id || head.document() != valid_document {
+        if head.envelope.id().as_bytes() != &valid_id
+            || head.reference != "after the damaged record"
+        {
             return Err(format!(
-                "head did not skip the damaged document to the valid record: {head:?}"
+                "head did not skip the damaged record to the valid one: {head:?}"
             ));
         }
         if connected
@@ -6459,7 +6367,7 @@ pub(crate) fn a_message_file_writes_version_one_and_damage_is_refused() -> Resul
             .map_err(io_error)?
             != Some(damaged_value.clone())
         {
-            return Err("skipping a damaged queued document rewrote its record".to_owned());
+            return Err("skipping a damaged queued record rewrote it".to_owned());
         }
         connected.serve_laptop();
         connected.serve_main();
@@ -6471,7 +6379,7 @@ pub(crate) fn a_message_file_writes_version_one_and_damage_is_refused() -> Resul
         )
         .await?;
         if delivered[0].envelope.id().as_bytes() != &valid_id
-            || document_content(&delivered[0].document)? != "after the damaged record"
+            || delivered[0].text.clone() != "after the damaged record"
         {
             return Err(format!(
                 "the valid record after a damaged one delivered {delivered:?}"
@@ -6551,7 +6459,7 @@ pub(crate) fn deleted_queue_records_leave_only_live_messages() -> Result<(), Str
         for index in 0..pairs {
             let id = id_bytes(index + 1);
             let count = index + 1;
-            plant_queue_document(&laptop, &peer, &id, count, NOW, "x")?;
+            plant_queued_reference(&laptop, &peer, &id, count, NOW, "x")?;
             if index == survivor {
                 surviving_key = queue_key(&peer, count, NOW, &id);
                 surviving_id = id;
@@ -6564,7 +6472,7 @@ pub(crate) fn deleted_queue_records_leave_only_live_messages() -> Result<(), Str
             let key = queue_key(&peer, index + 1, NOW, &id_bytes(index + 1));
             laptop.storage().delete_key(&key).map_err(io_error)?;
         }
-        let after = messages::send(&messaging.messages, &peer, draft(9000, "after alternating"))
+        let after = rig_messages::send(&messaging.messages, &peer, reference("after alternating"))
             .str_err()?;
         if after.count() != survivor + 2 {
             return Err(format!(
@@ -6606,7 +6514,7 @@ fn refused_and_kept(
         .storage()
         .write_key(key, planted)
         .map_err(io_error)?;
-    let error = match messages::send(&messaging.messages, peer, draft(77, "one more")) {
+    let error = match rig_messages::send(&messaging.messages, peer, reference("one more")) {
         Err(error) => error,
         Ok(envelope) => {
             return Err(format!(
@@ -6667,7 +6575,7 @@ fn taken_refused_and_kept(
         .storage()
         .write_key(key, planted)
         .map_err(io_error)?;
-    let error = match messages::taken(&messaging.messages, peer) {
+    let error = match rig_messages::taken(&messaging.messages, peer) {
         Err(error) => error,
         Ok(ids) => {
             return Err(format!(
@@ -6728,12 +6636,15 @@ async fn send_and_settle(
     sim: &Sim,
     connected: &Ready,
     peer: &Fingerprint,
-    n: u64,
     content: &str,
     delivered: usize,
 ) -> Result<Envelope, String> {
-    let envelope =
-        messages::send(&connected.laptop_messages.messages, peer, draft(n, content)).str_err()?;
+    let envelope = rig_messages::send(
+        &connected.laptop_messages.messages,
+        peer,
+        reference(content),
+    )
+    .str_err()?;
     wait_for(
         sim,
         &connected.main_messages.collected,
@@ -6754,7 +6665,7 @@ pub(crate) fn a_taken_identifier_ages_out_after_the_week_even_when_withdrawn() -
     block_on(async {
         let (sim, beacon) = world()?;
         let (connected, peer) = serving(&sim, &beacon).await?;
-        let envelope = send_and_settle(&sim, &connected, &peer, 1, "taken", 1).await?;
+        let envelope = send_and_settle(&sim, &connected, &peer, "taken", 1).await?;
         let sender = connected.laptop.fingerprint();
         connected
             .main
@@ -6767,7 +6678,7 @@ pub(crate) fn a_taken_identifier_ages_out_after_the_week_even_when_withdrawn() -
                 .ok_or("the taken retention is shorter than an hour")?,
         );
         connected.main_messages.messages.sweep().str_err()?;
-        let taken = messages::taken(&connected.main_messages.messages, &sender).str_err()?;
+        let taken = rig_messages::taken(&connected.main_messages.messages, &sender).str_err()?;
         if taken != [envelope.id()] {
             return Err(format!(
                 "a withdrawn peer's taken identifier an hour short of the week was {taken:?}, not the one taken"
@@ -6778,7 +6689,7 @@ pub(crate) fn a_taken_identifier_ages_out_after_the_week_even_when_withdrawn() -
             .moment
             .shift(Duration::from_hours(2));
         connected.main_messages.messages.sweep().str_err()?;
-        if !messages::taken(&connected.main_messages.messages, &sender)
+        if !rig_messages::taken(&connected.main_messages.messages, &sender)
             .str_err()?
             .is_empty()
         {
@@ -6834,10 +6745,10 @@ fn keeps_newest(max: usize) -> Result<(), String> {
         let new_bucket = u8::try_from(cap % 64).expect("a bucket fits a u8");
         let new_id = id_in_bucket(new_bucket, cap);
         let at = Timestamp::from_unix_seconds(base + cap);
-        if messages::record_taken(&messaging.messages, &peer, new_id, 1, at).str_err()? {
+        if rig_messages::record_taken(&messaging.messages, &peer, new_id, 1, at).str_err()? {
             return Err("a fresh identifier at the cap was reported already taken".to_owned());
         }
-        let kept = messages::taken(&messaging.messages, &peer).str_err()?;
+        let kept = rig_messages::taken(&messaging.messages, &peer).str_err()?;
         if kept.len() != max {
             return Err(format!(
                 "a taken memory holding {cap} identifiers kept {} after one more take, not {max}",
@@ -6888,14 +6799,14 @@ fn keeps_newest(max: usize) -> Result<(), String> {
         let backwards_bucket = u8::try_from((cap + 1) % 64).expect("a bucket fits a u8");
         let backwards_id = id_in_bucket(backwards_bucket, cap + 1);
         let backwards_at = Timestamp::from_unix_seconds(1);
-        if messages::record_taken(&messaging.messages, &peer, backwards_id, 1, backwards_at)
+        if rig_messages::record_taken(&messaging.messages, &peer, backwards_id, 1, backwards_at)
             .str_err()?
         {
             return Err(
                 "a fresh identifier under a backwards clock was reported already taken".to_owned(),
             );
         }
-        let kept = messages::taken(&messaging.messages, &peer).str_err()?;
+        let kept = rig_messages::taken(&messaging.messages, &peer).str_err()?;
         if kept.len() != max || !kept.iter().any(|id| id.as_bytes() == &backwards_id) {
             return Err(format!(
                 "a take under a backwards clock kept {} identifiers and {} its own identifier",
@@ -6915,7 +6826,7 @@ fn keeps_newest(max: usize) -> Result<(), String> {
             .storage()
             .write_key(&meta_key, &codec::message_meta(2, 0))
             .map_err(io_error)?;
-        if !messages::record_taken(&messaging.messages, &peer, backwards_id, 5, backwards_at)
+        if !rig_messages::record_taken(&messaging.messages, &peer, backwards_id, 5, backwards_at)
             .str_err()?
         {
             return Err(
@@ -6969,14 +6880,17 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
         let connection = wait_live(&sim, &connected.laptop_managed.connections, &peer).await?;
         connected.serve_main();
         connected.main_messages.collected.refuse();
-        let envelope = messages::send(
+        let envelope = rig_messages::send(
             &connected.laptop_messages.messages,
             &peer,
-            draft(1, "the product will not take this"),
+            reference("the product will not take this"),
         )
         .str_err()?;
-        let message =
-            Message::new(envelope, document_text(1, "the product will not take this")).str_err()?;
+        let message = Message::new(
+            envelope,
+            document_for(&envelope, "the product will not take this"),
+        )
+        .str_err()?;
         let answer = within(
             &sim,
             Duration::from_secs(60),
@@ -6998,11 +6912,24 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
         if !connected.main_messages.collected.is_empty() {
             return Err("a refused message reached the receiving product".to_owned());
         }
+        match connected.laptop_messages.collected.outcomes().as_slice() {
+            [outcome]
+                if outcome.peer == peer
+                    && outcome.id == envelope.id()
+                    && outcome.reference == "the product will not take this"
+                    && outcome.reason == MessageOutcomeReason::Product
+                    && outcome.reason.kind() == MessageOutcomeKind::Refused => {}
+            other => {
+                return Err(format!(
+                    "a product refusal reported {other:?}, not one product outcome"
+                ));
+            }
+        }
         connected.main_messages.collected.allow();
-        messages::send(
+        rig_messages::send(
             &connected.laptop_messages.messages,
             &peer,
-            draft(2, "the product will take this one"),
+            reference("the product will take this one"),
         )
         .str_err()?;
         let delivered = wait_for(
@@ -7044,10 +6971,10 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
         connected.main_messages.collected.refuse();
         let captured = Captured::default();
         let _guard = tracing::subscriber::set_default(captured.clone());
-        messages::send(
+        rig_messages::send(
             &connected.laptop_messages.messages,
             &peer,
-            draft(1, "refused attachment").attachment(refused_file),
+            reference("refused attachment").attachment(refused_file),
         )
         .str_err()?;
         connected.serve_laptop();
@@ -7140,15 +7067,37 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
         let _guard = tracing::subscriber::set_default(captured.clone());
         connected.serve_laptop();
         connected.serve_main();
-        messages::send(
+        connected.laptop_messages.providers.set(
+            "ceiling-message",
+            MessageFields {
+                text: content,
+                attachments: vec![ceiling_file],
+                metadata: None,
+            },
+        );
+        let envelope = rig_messages::send(
             &connected.laptop_messages.messages,
             &peer,
-            draft(1, content).attachment(ceiling_file),
+            "ceiling-message".to_owned(),
         )
         .str_err()?;
         connected
             .wait_laptop_empty(&sim3, Duration::from_secs(120))
             .await?;
+        match connected.laptop_messages.collected.outcomes().as_slice() {
+            [outcome]
+                if outcome.peer == peer
+                    && outcome.id == envelope.id()
+                    && outcome.reference == "ceiling-message"
+                    && outcome.reason == MessageOutcomeReason::Unreadable
+                    && outcome.reason.kind() == MessageOutcomeKind::Refused => {}
+            other => {
+                return Err(format!(
+                    "an over-ceiling rewritten document reported {other:?}, not one unreadable \
+                     outcome"
+                ));
+            }
+        }
         let events = captured.events();
         let refusals = named(&events, "message_refused");
         if !refusals
@@ -7174,84 +7123,6 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
             );
         }
 
-        // Dropping an in-flight message and queueing another with the same product-chosen id
-        // keeps the new one when the old offer settles a refusal: removal matches the offered
-        // count, not just the id.
-        let (sim4, beacon4) = world()?;
-        let connected = ready(&sim4, &beacon4, false, Arc::new(NoFloor)).await?;
-        let peer = connected.main.fingerprint();
-        let sender = connected.laptop_messages.messages.clone();
-        let receiver = connected.main_messages.collected.clone();
-        connected.serve_laptop();
-        connected.serve_main();
-        let envelope = messages::send(
-            &connected.laptop_messages.messages,
-            &peer,
-            draft(1, "first in flight"),
-        )
-        .str_err()?;
-        let old_id = envelope.id();
-        let old_count = envelope.count();
-        let sender_hook = Arc::clone(&sender);
-        receiver.during_next_delivery(move || {
-            sender_hook
-                .drop_message(&peer, &old_id)
-                .expect("the in-flight message drops");
-            let replacement = messages::send(&sender_hook, &peer, draft(1, "replacement"))
-                .expect("the replacement queues");
-            assert_eq!(replacement.count(), old_count + 1);
-        });
-        receiver.refuse();
-        let captured = Captured::default();
-        let _guard = tracing::subscriber::set_default(captured.clone());
-        let mut waited = Duration::ZERO;
-        loop {
-            let refused = named(&captured.events(), "message_refused")
-                .iter()
-                .any(|fields| fields.contains(&format!("message_id={old_id}")));
-            if refused {
-                break;
-            }
-            if waited >= Duration::from_secs(60) {
-                return Err("an in-flight refusal was never settled".to_owned());
-            }
-            for _ in 0..16 {
-                tokio::task::yield_now().await;
-            }
-            sim4.clock().advance(Duration::from_millis(100)).await;
-            waited += Duration::from_millis(100);
-        }
-        for _ in 0..64 {
-            tokio::task::yield_now().await;
-        }
-        let pending = sender.pending(&peer).str_err()?;
-        if pending.len() != 1 || pending[0].id() != old_id || pending[0].count() != old_count + 1 {
-            return Err(format!(
-                "settling an in-flight refusal removed the replacement queued under the same id: \
-                 {pending:?}"
-            ));
-        }
-        drop(_guard);
-        receiver.allow();
-        let delivered = wait_for(
-            &sim4,
-            &connected.main_messages.collected,
-            1,
-            Duration::from_secs(60),
-        )
-        .await?;
-        if delivered[0].envelope.id() != old_id
-            || delivered[0].envelope.count() != old_count + 1
-            || document_content(&delivered[0].document)? != "replacement"
-        {
-            return Err(format!(
-                "the replacement queued under the refused id was not delivered: {:?}",
-                delivered[0]
-            ));
-        }
-        connected
-            .wait_laptop_empty(&sim4, Duration::from_secs(60))
-            .await?;
         Ok(())
     })
 }
@@ -7265,11 +7136,11 @@ pub(crate) fn the_queue_keeps_one_record_per_message_and_skips_damage() -> Resul
         let peer = main.fingerprint();
         let bodies = ["first", "second"];
         let queue_before;
+        let mut sent = Vec::new();
         {
             let before = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
-            for (index, body) in bodies.iter().enumerate() {
-                messages::send(&before.messages, &peer, draft(index as u64 + 1, *body))
-                    .str_err()?;
+            for body in bodies {
+                sent.push(rig_messages::send(&before.messages, &peer, reference(body)).str_err()?);
             }
             queue_before = queue_snapshot(&laptop, &peer)?;
             if queue_before.len() != bodies.len() {
@@ -7281,12 +7152,12 @@ pub(crate) fn the_queue_keeps_one_record_per_message_and_skips_damage() -> Resul
             for (index, body) in bodies.iter().enumerate() {
                 let count = index as u64 + 1;
                 let expected = (
-                    queue_key(&peer, count, NOW, &id_bytes(count)),
-                    document_text(count, body).into_bytes(),
+                    queue_key(&peer, count, NOW, sent[index].id().as_bytes()),
+                    codec::message_queue(body, None),
                 );
                 if queue_before[index] != expected {
                     return Err(format!(
-                        "the queue record for message {count} is not its exact document"
+                        "the queue record for message {count} is not its exact reference record"
                     ));
                 }
             }
@@ -7308,13 +7179,13 @@ pub(crate) fn the_queue_keeps_one_record_per_message_and_skips_damage() -> Resul
         if queue_snapshot(&laptop, &peer)? != queue_before {
             return Err("the queue records changed across the restart".to_owned());
         }
-        let head = messages::head(&after.messages, &peer)
+        let head = rig_messages::head(&after.messages, &peer)
             .str_err()?
             .ok_or("the reopened queue has no head")?;
-        if head.document() != document_text(1, "first") {
+        if head.reference != "first" {
             return Err(format!(
-                "the reopened queue's head is {:?}, not the first document",
-                head.document()
+                "the reopened queue's head is {:?}, not the first reference",
+                head.reference
             ));
         }
         for envelope in &pending {
@@ -7331,7 +7202,7 @@ pub(crate) fn the_queue_keeps_one_record_per_message_and_skips_damage() -> Resul
         let delivery_peer = connected.main.fingerprint();
         let damaged_id = id_bytes(90);
         let damaged_key = queue_key(&delivery_peer, 1, NOW, &damaged_id);
-        let damaged_value = b"a torn document that is not a message".to_vec();
+        let damaged_value = b"a torn record that is not a queued message".to_vec();
         connected
             .laptop
             .storage()
@@ -7339,11 +7210,13 @@ pub(crate) fn the_queue_keeps_one_record_per_message_and_skips_damage() -> Resul
             .map_err(io_error)?;
         let valid_id = id_bytes(91);
         let valid_key = queue_key(&delivery_peer, 2, NOW, &valid_id);
-        let valid_document = document_with_id(&valid_id, "after the torn record");
         connected
             .laptop
             .storage()
-            .write_key(&valid_key, valid_document.as_bytes())
+            .write_key(
+                &valid_key,
+                &codec::message_queue("after the torn record", None),
+            )
             .map_err(io_error)?;
         let keys = queue_keys_of(&connected.laptop, &delivery_peer)?;
         if keys != vec![damaged_key.clone(), valid_key] {
@@ -7351,10 +7224,10 @@ pub(crate) fn the_queue_keeps_one_record_per_message_and_skips_damage() -> Resul
                 "the queue keys are {keys:?}, not the damaged record and the valid one"
             ));
         }
-        let head = messages::head(&connected.laptop_messages.messages, &delivery_peer)
+        let head = rig_messages::head(&connected.laptop_messages.messages, &delivery_peer)
             .str_err()?
             .ok_or("the damaged head record left no valid head")?;
-        if head.envelope().id().as_bytes() != &valid_id || head.document() != valid_document {
+        if head.envelope.id().as_bytes() != &valid_id || head.reference != "after the torn record" {
             return Err("head did not skip the damaged record to the valid one".to_owned());
         }
         if connected
@@ -7377,7 +7250,7 @@ pub(crate) fn the_queue_keeps_one_record_per_message_and_skips_damage() -> Resul
         .await?;
         if delivered[0].envelope.id().as_bytes() != &valid_id
             || delivered[0].envelope.count() != 2
-            || document_content(&delivered[0].document)? != "after the torn record"
+            || delivered[0].text.clone() != "after the torn record"
         {
             return Err(format!(
                 "the valid record after a damaged one delivered {delivered:?}"
@@ -7404,11 +7277,9 @@ pub(crate) fn the_queue_keeps_its_counts_and_survivors_across_a_reopen() -> Resu
         let peer = main.fingerprint();
         let bodies = ["first", "second", "third"];
         let mut envelopes = Vec::new();
-        for (index, body) in bodies.iter().enumerate() {
-            envelopes.push(
-                messages::send(&messaging.messages, &peer, draft(index as u64 + 1, *body))
-                    .str_err()?,
-            );
+        for body in bodies {
+            envelopes
+                .push(rig_messages::send(&messaging.messages, &peer, reference(body)).str_err()?);
         }
         let meta_key = keys::message_meta(&peer);
         let meta_before = laptop
@@ -7452,16 +7323,17 @@ pub(crate) fn the_queue_keeps_its_counts_and_survivors_across_a_reopen() -> Resu
         if laptop.storage().read_key(&meta_key).map_err(io_error)? != Some(meta_before) {
             return Err("the queue metadata record changed across the reopen".to_owned());
         }
-        let head = messages::head(&reopened.messages, &peer)
+        let head = rig_messages::head(&reopened.messages, &peer)
             .str_err()?
             .ok_or("the reopened queue has no head")?;
-        if head.document() != document_text(1, "first") {
+        if head.reference != "first" {
             return Err(format!(
-                "the reopened queue's head is {:?}, not the first document",
-                head.document()
+                "the reopened queue's head is {:?}, not the first reference",
+                head.reference
             ));
         }
-        let fourth = messages::send(&reopened.messages, &peer, draft(4, "fourth")).str_err()?;
+        let fourth =
+            rig_messages::send(&reopened.messages, &peer, reference("fourth")).str_err()?;
         if fourth.count() != 4 {
             return Err(format!(
                 "the append after the reopen counted {}, not the persisted next count 4",
@@ -7478,10 +7350,10 @@ pub(crate) fn the_queue_keeps_its_counts_and_survivors_across_a_reopen() -> Resu
             );
         }
         let fourth_key = queue_key(&peer, 4, fourth.composed_at(), fourth.id().as_bytes());
-        let fourth_document = document_text(4, "fourth").into_bytes();
-        if final_snapshot[2] != (fourth_key.clone(), fourth_document) {
+        let fourth_record = codec::message_queue("fourth", None);
+        if final_snapshot[2] != (fourth_key.clone(), fourth_record) {
             return Err(
-                "the fourth message is not the exact document under its count key".to_owned(),
+                "the fourth message is not the exact queued record under its count key".to_owned(),
             );
         }
         let expected_keys = vec![after_drop[0].0.clone(), after_drop[1].0.clone(), fourth_key];
@@ -7507,7 +7379,7 @@ pub(crate) fn the_queue_refuses_at_its_cap_leaving_every_record() -> Result<(), 
         let peer = main.fingerprint();
         for index in 0..MAX_QUEUE {
             let id = numbered_id(index as u64);
-            plant_queue_document(&laptop, &peer, &id, index as u64 + 1, NOW, "x")?;
+            plant_queued_reference(&laptop, &peer, &id, index as u64 + 1, NOW, "x")?;
         }
         let before = queue_snapshot(&laptop, &peer)?;
         if before.len() != MAX_QUEUE {
@@ -7516,7 +7388,7 @@ pub(crate) fn the_queue_refuses_at_its_cap_leaving_every_record() -> Result<(), 
                 before.len()
             ));
         }
-        match messages::send(&messaging.messages, &peer, draft(1, "one too many")) {
+        match rig_messages::send(&messaging.messages, &peer, reference("one too many")) {
             Err(MessageError::Full { limit, .. }) if limit == MAX_QUEUE => {}
             Err(error) => {
                 return Err(format!(
@@ -7555,7 +7427,7 @@ pub(crate) fn a_full_queue_churns_without_rewriting_every_message() -> Result<()
         let peer = main.fingerprint();
         for index in 0..MAX_QUEUE {
             let id = numbered_id(index as u64);
-            plant_queue_document(&laptop, &peer, &id, index as u64 + 1, NOW, "x")?;
+            plant_queued_reference(&laptop, &peer, &id, index as u64 + 1, NOW, "x")?;
         }
         let before = queue_snapshot(&laptop, &peer)?;
         if before.len() != MAX_QUEUE {
@@ -7566,7 +7438,7 @@ pub(crate) fn a_full_queue_churns_without_rewriting_every_message() -> Result<()
         }
         #[cfg(unix)]
         let before_inodes = queue_inodes(&laptop, &before)?;
-        match messages::send(&messaging.messages, &peer, draft(1, "one too many")) {
+        match rig_messages::send(&messaging.messages, &peer, reference("one too many")) {
             Err(MessageError::Full { limit, .. }) if limit == MAX_QUEUE => {}
             Err(error) => {
                 return Err(format!(
@@ -7606,7 +7478,7 @@ pub(crate) fn a_full_queue_churns_without_rewriting_every_message() -> Result<()
         }
 
         let replacement =
-            messages::send(&messaging.messages, &peer, draft(5000, "replacement")).str_err()?;
+            rig_messages::send(&messaging.messages, &peer, reference("replacement")).str_err()?;
         if replacement.count() != MAX_QUEUE as u64 + 1 {
             return Err(format!(
                 "the enqueue into a churned queue counted {}, not {}",
@@ -7624,8 +7496,8 @@ pub(crate) fn a_full_queue_churns_without_rewriting_every_message() -> Result<()
             replacement.composed_at(),
             replacement.id().as_bytes(),
         );
-        let new_document = document_text(5000, "replacement").into_bytes();
-        if after_send[MAX_QUEUE - 1] != (new_key, new_document) {
+        let new_record = codec::message_queue("replacement", None);
+        if after_send[MAX_QUEUE - 1] != (new_key, new_record) {
             return Err("the churned queue's new record is not the exact replacement".to_owned());
         }
         #[cfg(unix)]
@@ -7714,7 +7586,7 @@ pub(crate) fn taken_expiry_rewrites_only_changed_buckets() -> Result<(), String>
                 "expiry did not rewrite the mixed taken bucket to its fresh entry alone".to_owned(),
             );
         }
-        let taken = messages::taken(&messaging.messages, &peer).str_err()?;
+        let taken = rig_messages::taken(&messaging.messages, &peer).str_err()?;
         if taken.len() != 3
             || taken[0].as_bytes() != &fresh_one
             || taken[1].as_bytes() != &fresh_two
@@ -7754,6 +7626,986 @@ pub(crate) fn taken_expiry_rewrites_only_changed_buckets() -> Result<(), String>
         {
             return Err("a second sweep recreated the deleted empty taken bucket".to_owned());
         }
+        Ok(())
+    })
+}
+
+/// The receiving product is handed typed fields: sender, envelope, rewritten text, attachments
+/// in sender order with their published names and digests, and metadata byte-exact.
+pub(crate) fn typed_delivery_fields_cross_byte_exact() -> Result<(), String> {
+    block_on(async {
+        let (sim, beacon) = world()?;
+        let sender_files = attachments_dir("typed-sender-files")?;
+        let main_attachments = attachments_dir("typed-main-attachments")?;
+        let laptop_attachments = attachments_dir("typed-laptop-attachments")?;
+        let connected = ready_with_attachments(
+            &sim,
+            &beacon,
+            false,
+            Arc::new(NoFloor),
+            Some(main_attachments.path().to_path_buf()),
+            Some(laptop_attachments.path().to_path_buf()),
+        )
+        .await?;
+        let first = sender_files.path().join("alpha.txt");
+        let second = sender_files.path().join("beta.bin");
+        std::fs::write(&first, b"alpha bytes").map_err(io_error)?;
+        std::fs::write(&second, b"beta").map_err(io_error)?;
+        let first_text = first
+            .to_str()
+            .ok_or("the first typed attachment path is not UTF-8")?
+            .to_owned();
+        let second_text = second
+            .to_str()
+            .ok_or("the second typed attachment path is not UTF-8")?
+            .to_owned();
+        let metadata = r#"{ "z": 1, "a" : [true, null], "key with space": "v" }"#;
+        let peer = connected.main.fingerprint();
+        connected.laptop_messages.providers.set(
+            "typed-reference",
+            MessageFields {
+                text: format!("one {first_text} two {second_text} again {first_text}"),
+                attachments: vec![first.clone(), second.clone(), first.clone()],
+                metadata: Some(metadata.to_owned()),
+            },
+        );
+        let envelope = rig_messages::send(
+            &connected.laptop_messages.messages,
+            &peer,
+            "typed-reference".to_owned(),
+        )
+        .str_err()?;
+        connected.serve_laptop();
+        connected.serve_main();
+        let delivered = wait_for(
+            &sim,
+            &connected.main_messages.collected,
+            1,
+            Duration::from_secs(60),
+        )
+        .await?;
+        let delivery = &delivered[0];
+        if delivery.sender != connected.laptop.fingerprint()
+            || delivery.envelope != envelope
+            || delivery.gap.is_some()
+            || delivery.metadata.as_deref() != Some(metadata)
+        {
+            return Err(format!(
+                "the typed delivery is {delivery:?}, not the sender, envelope, metadata and no gap"
+            ));
+        }
+        if delivery.attachments.len() != 3 {
+            return Err(format!(
+                "three sender attachments arrived as {} entries",
+                delivery.attachments.len()
+            ));
+        }
+        let first_delivered = &delivery.attachments[0];
+        let second_delivered = &delivery.attachments[1];
+        if first_delivered.name != "alpha.txt"
+            || first_delivered.published != "alpha.txt"
+            || first_delivered.size != 11
+            || first_delivered.digest.as_bytes() != &digest_of(b"alpha bytes")
+            || first_delivered.path != main_attachments.path().join("alpha.txt")
+            || std::fs::read(&first_delivered.path).map_err(io_error)? != b"alpha bytes"
+        {
+            return Err(format!(
+                "the first delivered attachment is {first_delivered:?}"
+            ));
+        }
+        if second_delivered.name != "beta.bin"
+            || second_delivered.published != "beta.bin"
+            || second_delivered.size != 4
+            || second_delivered.digest.as_bytes() != &digest_of(b"beta")
+            || second_delivered.path != main_attachments.path().join("beta.bin")
+            || std::fs::read(&second_delivered.path).map_err(io_error)? != b"beta"
+        {
+            return Err(format!(
+                "the second delivered attachment is {second_delivered:?}"
+            ));
+        }
+        if delivery.attachments[2] != *first_delivered {
+            return Err(
+                "the duplicate sender path did not share the one published file".to_owned(),
+            );
+        }
+        if main_attachments.path().join("alpha-1.txt").exists() {
+            return Err("the duplicate sender path published a second copy".to_owned());
+        }
+        let first_received = first_delivered
+            .path
+            .to_str()
+            .ok_or("the first delivered path is not UTF-8")?;
+        let second_received = second_delivered
+            .path
+            .to_str()
+            .ok_or("the second delivered path is not UTF-8")?;
+        let expected_text =
+            format!("one {first_received} two {second_received} again {first_received}");
+        if delivery.text != expected_text
+            || delivery.text.contains(&first_text)
+            || delivery.text.contains(&second_text)
+        {
+            return Err(format!(
+                "the delivered text is `{}`, not `{expected_text}`",
+                delivery.text
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// Send takes only the opaque reference: the provider is called with it on every attempt, its
+/// edited fields go out on a retry, and a reference the product no longer fills drops the message.
+pub(crate) fn provider_reference_round_trip_and_unfillable_drop() -> Result<(), String> {
+    block_on(async {
+        let (sim, beacon) = world()?;
+        let main_attachments = attachments_dir("provider-main-attachments")?;
+        let laptop_attachments = attachments_dir("provider-laptop-attachments")?;
+        let sender_files = attachments_dir("provider-sender-files")?;
+        let connected = ready_with_attachments(
+            &sim,
+            &beacon,
+            false,
+            Arc::new(NoFloor),
+            Some(main_attachments.path().to_path_buf()),
+            Some(laptop_attachments.path().to_path_buf()),
+        )
+        .await?;
+        let peer = connected.main.fingerprint();
+        let missing = sender_files.path().join("not-yet.bin");
+        connected.laptop_messages.providers.set(
+            "retry-ref",
+            MessageFields {
+                text: "first attempt".to_owned(),
+                attachments: vec![missing],
+                metadata: None,
+            },
+        );
+        rig_messages::send(
+            &connected.laptop_messages.messages,
+            &peer,
+            "retry-ref".to_owned(),
+        )
+        .str_err()?;
+        connected.serve_laptop();
+        connected.serve_main();
+        let retry = wait_throttled(
+            &sim,
+            &connected.laptop_messages.messages,
+            &peer,
+            Duration::from_secs(30),
+        )
+        .await?;
+        if retry > ATTACHMENT_RETRY_FIRST || retry < ATTACHMENT_RETRY_FIRST - Duration::from_secs(3)
+        {
+            return Err(format!(
+                "the first failed attempt waited {retry:?}, not about {ATTACHMENT_RETRY_FIRST:?}"
+            ));
+        }
+        if !connected.main_messages.collected.is_empty() {
+            return Err("a failed first attempt was delivered anyway".to_owned());
+        }
+        let calls = connected.laptop_messages.providers.calls();
+        if !calls.contains(&"retry-ref".to_owned()) {
+            return Err(format!(
+                "the provider was not called with the reference alone: {calls:?}"
+            ));
+        }
+        // The product edits its row before the retry goes out: the retry sends the new fields.
+        connected.laptop_messages.providers.set(
+            "retry-ref",
+            MessageFields {
+                text: "second attempt".to_owned(),
+                attachments: Vec::new(),
+                metadata: None,
+            },
+        );
+        sim.clock()
+            .advance(ATTACHMENT_RETRY_FIRST + Duration::from_secs(2))
+            .await;
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        let delivered = wait_for(
+            &sim,
+            &connected.main_messages.collected,
+            1,
+            Duration::from_secs(30),
+        )
+        .await?;
+        if delivered[0].text != "second attempt" || !delivered[0].attachments.is_empty() {
+            return Err(format!(
+                "the retry delivered {:?}, not the fields the product edited in",
+                delivered[0]
+            ));
+        }
+        let attempts = connected
+            .laptop_messages
+            .providers
+            .calls()
+            .into_iter()
+            .filter(|each| each == "retry-ref")
+            .count();
+        if attempts < 2 {
+            return Err(format!(
+                "the provider was called {attempts} times for two attempts"
+            ));
+        }
+
+        // A reference the product can no longer fill is dropped, reported once and moves on.
+        let captured = Captured::default();
+        let _guard = tracing::subscriber::set_default(captured.clone());
+        connected.laptop_messages.providers.deny("unfillable-ref");
+        let unfillable = rig_messages::send(
+            &connected.laptop_messages.messages,
+            &peer,
+            "unfillable-ref".to_owned(),
+        )
+        .str_err()?;
+        let outcomes = wait_for_outcomes(
+            &sim,
+            &connected.laptop_messages.collected,
+            1,
+            Duration::from_secs(30),
+        )
+        .await?;
+        if outcomes.as_slice().len() != 1
+            || outcomes[0].peer != peer
+            || outcomes[0].id != unfillable.id()
+            || outcomes[0].reference != "unfillable-ref"
+            || outcomes[0].reason != MessageOutcomeReason::Unfillable
+            || outcomes[0].reason.kind() != MessageOutcomeKind::Dropped
+            || outcomes[0].reason.as_str() != "unfillable"
+        {
+            return Err(format!("an unfillable reference reported {outcomes:?}"));
+        }
+        if !connected
+            .laptop_messages
+            .messages
+            .pending(&peer)
+            .str_err()?
+            .is_empty()
+        {
+            return Err("an unfillable reference stayed queued".to_owned());
+        }
+        if connected.main_messages.collected.len() != 1 {
+            return Err("an unfillable reference was delivered".to_owned());
+        }
+        let events = captured.events();
+        let dropped = named(&events, "message_dropped");
+        if dropped.len() != 1
+            || !dropped[0].contains(&format!("message_id={}", unfillable.id()))
+            || !dropped[0].contains("reason=\"unfillable\"")
+        {
+            return Err(format!(
+                "an unfillable drop emitted {dropped:?}, not one matching event"
+            ));
+        }
+        // The queue moves on to the next message.
+        rig_messages::send(
+            &connected.laptop_messages.messages,
+            &peer,
+            "after-unfillable".to_owned(),
+        )
+        .str_err()?;
+        let delivered = wait_for(
+            &sim,
+            &connected.main_messages.collected,
+            2,
+            Duration::from_secs(30),
+        )
+        .await?;
+        if delivered[1].text != "after-unfillable" {
+            return Err("the message after an unfillable drop did not arrive".to_owned());
+        }
+        drop(_guard);
+
+        // A panicking provider stops the service, leaves the message queued and reports nothing.
+        let (sim_panic, beacon_panic) = world()?;
+        let panicking = ready(&sim_panic, &beacon_panic, false, Arc::new(NoFloor)).await?;
+        let panic_peer = panicking.main.fingerprint();
+        panicking.laptop_messages.providers.panic("provider-panic");
+        let queued = rig_messages::send(
+            &panicking.laptop_messages.messages,
+            &panic_peer,
+            "provider-panic".to_owned(),
+        )
+        .str_err()?;
+        panicking.serve_laptop();
+        let mut waited = Duration::ZERO;
+        while panicking.laptop_messages.running() {
+            if waited >= Duration::from_secs(60) {
+                return Err("a provider panic did not stop the message service".to_owned());
+            }
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            sim_panic.clock().advance(Duration::from_millis(100)).await;
+            waited += Duration::from_millis(100);
+        }
+        match panicking.laptop_messages.endings().await.as_slice() {
+            [Err(error)] if error.contains("provider panicked") => {}
+            other => {
+                return Err(format!("a provider panic ended the service with {other:?}"));
+            }
+        }
+        if !panicking
+            .laptop_messages
+            .messages
+            .pending(&panic_peer)
+            .str_err()?
+            .iter()
+            .any(|envelope| envelope.id() == queued.id())
+        {
+            return Err("a provider panic lost the queued message".to_owned());
+        }
+        if panicking.laptop_messages.collected.outcome_len() != 0 {
+            return Err("a provider panic reported a terminal outcome".to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// Every outcome reason answers its kind, spelling, person-can-help and retry; a machine with no
+/// outcomes callback still reports the terminal outcome as a tracing event and moves on.
+pub(crate) fn outcomes_reasons_and_optional_callback() -> Result<(), String> {
+    block_on(async {
+        let reasons = [
+            (
+                MessageOutcomeReason::Product,
+                "product",
+                MessageOutcomeKind::Refused,
+                false,
+            ),
+            (
+                MessageOutcomeReason::Rights,
+                "rights",
+                MessageOutcomeKind::Refused,
+                true,
+            ),
+            (
+                MessageOutcomeReason::NotSupplied,
+                "not-supplied",
+                MessageOutcomeKind::Refused,
+                true,
+            ),
+            (
+                MessageOutcomeReason::Floor,
+                "floor",
+                MessageOutcomeKind::Refused,
+                true,
+            ),
+            (
+                MessageOutcomeReason::Unreadable,
+                "unreadable",
+                MessageOutcomeKind::Refused,
+                false,
+            ),
+            (
+                MessageOutcomeReason::TrustWithdrawn,
+                "trust_withdrawn",
+                MessageOutcomeKind::Dropped,
+                true,
+            ),
+            (
+                MessageOutcomeReason::Unfillable,
+                "unfillable",
+                MessageOutcomeKind::Dropped,
+                true,
+            ),
+            (
+                MessageOutcomeReason::Invalid,
+                "invalid",
+                MessageOutcomeKind::Dropped,
+                true,
+            ),
+            (
+                MessageOutcomeReason::Attachment,
+                "attachment",
+                MessageOutcomeKind::Dropped,
+                true,
+            ),
+        ];
+        for (reason, spelling, kind, help) in reasons {
+            if reason.kind() != kind
+                || reason.as_str() != spelling
+                || reason.person_can_help() != help
+                || reason.retry() != Retry::Never
+            {
+                return Err(format!(
+                    "outcome reason {reason:?} answered kind {:?}, `{}`, help {} and retry {:?}",
+                    reason.kind(),
+                    reason.as_str(),
+                    reason.person_can_help(),
+                    reason.retry()
+                ));
+            }
+        }
+
+        let (sim, beacon) = world()?;
+        let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
+        let peer = connected.main.fingerprint();
+        let sender = Messaging::open_without_outcomes(
+            &sim,
+            &connected.laptop,
+            Arc::new(NoFloor),
+            None,
+            crate::rights::standard(),
+        )?;
+        connected
+            .main_messages
+            .serve(&connected.main_managed.connections, &connected.laptop);
+        sender.serve(&connected.laptop_managed.connections, &connected.main);
+        let captured = Captured::default();
+        let _guard = tracing::subscriber::set_default(captured.clone());
+        sender.providers.deny("optional-drop");
+        let dropped_envelope =
+            rig_messages::send(&sender.messages, &peer, "optional-drop".to_owned()).str_err()?;
+        let mut waited = Duration::ZERO;
+        loop {
+            if sender.messages.pending(&peer).str_err()?.is_empty() {
+                break;
+            }
+            if waited >= Duration::from_secs(60) {
+                return Err(
+                    "an unfillable drop without an outcomes callback never settled".to_owned(),
+                );
+            }
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            sim.clock().advance(Duration::from_millis(100)).await;
+            waited += Duration::from_millis(100);
+        }
+        if sender.collected.outcome_len() != 0 {
+            return Err("an outcomes callback was called on a machine without one".to_owned());
+        }
+        let events = captured.events();
+        let dropped = named(&events, "message_dropped");
+        if !dropped.iter().any(|fields| {
+            fields.contains(&format!("message_id={}", dropped_envelope.id()))
+                && fields.contains("reason=\"unfillable\"")
+        }) {
+            return Err(format!(
+                "a drop without an outcomes callback emitted no matching event: {dropped:?}"
+            ));
+        }
+
+        // A receiver's refusal without an outcomes callback still emits the sender's event.
+        let admin = label("admin")?;
+        let owner = person("egor")?;
+        connected
+            .main
+            .rights()?
+            .withdraw(
+                &pair(&connected.laptop, &admin),
+                crate::rights::write(),
+                owner,
+            )
+            .str_err()?;
+        let refused_envelope =
+            rig_messages::send(&sender.messages, &peer, "optional-refused".to_owned()).str_err()?;
+        let mut waited = Duration::ZERO;
+        loop {
+            let pending = sender.messages.pending(&peer).str_err()?;
+            let events = captured.events();
+            let seen = named(&events, "message_refused")
+                .iter()
+                .any(|fields| fields.contains(&format!("message_id={}", refused_envelope.id())));
+            if pending.is_empty() && seen {
+                break;
+            }
+            if waited >= Duration::from_secs(60) {
+                return Err("a refusal without an outcomes callback never settled".to_owned());
+            }
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            sim.clock().advance(Duration::from_millis(100)).await;
+            waited += Duration::from_millis(100);
+        }
+        if sender.collected.outcome_len() != 0 {
+            return Err(
+                "a refusal called an outcomes callback on a machine without one".to_owned(),
+            );
+        }
+        let events = captured.events();
+        let refused = named(&events, "message_refused");
+        if !refused.iter().any(|fields| {
+            fields.contains(&format!("message_id={}", refused_envelope.id()))
+                && fields.contains("reason=\"rights\"")
+        }) {
+            return Err(format!(
+                "a refusal without an outcomes callback emitted no matching event: {refused:?}"
+            ));
+        }
+        if !connected.main_messages.collected.is_empty() {
+            return Err("a refused message reached the receiver's caller".to_owned());
+        }
+        drop(_guard);
+
+        // A panicking outcomes callback leaves the decision recorded and removes nothing; a fresh
+        // service reports the same outcome again and removes the record.
+        let (sim_panic, beacon_panic) = world()?;
+        let panicking = ready(&sim_panic, &beacon_panic, false, Arc::new(NoFloor)).await?;
+        let panic_peer = panicking.main.fingerprint();
+        panicking.laptop_messages.providers.deny("outcome-panic");
+        let queued = rig_messages::send(
+            &panicking.laptop_messages.messages,
+            &panic_peer,
+            "outcome-panic".to_owned(),
+        )
+        .str_err()?;
+        panicking
+            .laptop_messages
+            .collected
+            .during_next_outcome(|| panic!("the test outcomes callback panicked on purpose"));
+        panicking.serve_laptop();
+        let mut waited = Duration::ZERO;
+        while panicking.laptop_messages.running() {
+            if waited >= Duration::from_secs(60) {
+                return Err("an outcomes callback panic did not stop the service".to_owned());
+            }
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            sim_panic.clock().advance(Duration::from_millis(100)).await;
+            waited += Duration::from_millis(100);
+        }
+        match panicking.laptop_messages.endings().await.as_slice() {
+            [Err(error)] if error.contains("outcomes callback panicked") => {}
+            other => {
+                return Err(format!(
+                    "an outcomes callback panic ended the service with {other:?}"
+                ));
+            }
+        }
+        let head = rig_messages::head(&panicking.laptop_messages.messages, &panic_peer)
+            .str_err()?
+            .ok_or("an outcomes callback panic removed the decided record")?;
+        if head.envelope.id() != queued.id()
+            || head.reference != "outcome-panic"
+            || head.decision != Some(MessageOutcomeReason::Unfillable)
+        {
+            return Err(format!(
+                "an outcomes callback panic left {head:?}, not the decided record"
+            ));
+        }
+        if panicking.laptop_messages.collected.outcome_len() != 0 {
+            return Err("a panicking outcomes callback still recorded an outcome".to_owned());
+        }
+        panicking.laptop_messages.stop();
+        let fresh = Messaging::open(&sim_panic, &panicking.laptop, Arc::new(NoFloor))?;
+        fresh.serve(&panicking.laptop_managed.connections, &panicking.main);
+        let again =
+            wait_for_outcomes(&sim_panic, &fresh.collected, 1, Duration::from_secs(60)).await?;
+        if again.len() != 1
+            || again[0].peer != panic_peer
+            || again[0].id != queued.id()
+            || again[0].reference != "outcome-panic"
+            || again[0].reason != MessageOutcomeReason::Unfillable
+        {
+            return Err(format!(
+                "a fresh service reported {again:?}, not the same unfillable outcome"
+            ));
+        }
+        if !fresh.messages.pending(&panic_peer).str_err()?.is_empty() {
+            return Err("a fresh service left the re-reported decided record".to_owned());
+        }
+        fresh.stop();
+        Ok(())
+    })
+}
+
+/// A queue record already holding a terminal decision is reported again after a restart and
+/// removed without being offered; while the callback runs the decision is still on the record.
+pub(crate) fn durable_decision_reports_again_without_offering() -> Result<(), String> {
+    block_on(async {
+        let (sim, beacon) = world()?;
+        let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
+        let peer = connected.main.fingerprint();
+        let id = id_bytes(240);
+        let key = queue_key(&peer, 1, NOW, &id);
+        let record = codec::message_queue("planted decision", Some(MessageOutcomeReason::Product));
+        let record_for_hook = record.clone();
+        connected
+            .laptop
+            .storage()
+            .write_key(&key, &record)
+            .map_err(io_error)?;
+
+        let observed = Arc::new(Mutex::new(None::<Result<(), String>>));
+        let observed_hook = Arc::clone(&observed);
+        let sender_for_hook = Arc::clone(&connected.laptop_messages.messages);
+        let storage_for_hook = connected.laptop.storage_handle();
+        let key_for_hook = key.clone();
+        connected
+            .laptop_messages
+            .collected
+            .during_next_outcome(move || {
+                let result = (|| -> Result<(), String> {
+                    let pending = sender_for_hook
+                        .pending(&peer)
+                        .map_err(|error| error.to_string())?;
+                    if !pending.iter().any(|queued| queued.id().as_bytes() == &id) {
+                        return Err("the callback saw the decided record already gone".to_owned());
+                    }
+                    let value = storage_for_hook
+                        .read(&key_for_hook)
+                        .map_err(|error| error.to_string())?;
+                    if value.as_deref() != Some(record_for_hook.as_slice()) {
+                        return Err(format!(
+                            "the callback saw the record as {value:?}, not its decision"
+                        ));
+                    }
+                    Ok(())
+                })();
+                *observed_hook
+                    .lock()
+                    .expect("the outcome observation is not poisoned") = Some(result);
+            });
+        connected
+            .laptop_messages
+            .serve(&connected.laptop_managed.connections, &connected.main);
+        let outcomes = wait_for_outcomes(
+            &sim,
+            &connected.laptop_messages.collected,
+            1,
+            Duration::from_secs(60),
+        )
+        .await?;
+        match observed
+            .lock()
+            .expect("the outcome observation is not poisoned")
+            .as_ref()
+        {
+            Some(Ok(())) => {}
+            Some(Err(why)) => return Err(why.clone()),
+            None => return Err("the outcomes callback never ran".to_owned()),
+        }
+        if outcomes.len() != 1
+            || outcomes[0].peer != peer
+            || outcomes[0].id.as_bytes() != &id
+            || outcomes[0].reference != "planted decision"
+            || outcomes[0].reason != MessageOutcomeReason::Product
+            || outcomes[0].reason.kind() != MessageOutcomeKind::Refused
+        {
+            return Err(format!(
+                "a planted decision reported {outcomes:?}, not one product refusal"
+            ));
+        }
+        if connected
+            .laptop
+            .storage()
+            .read_key(&key)
+            .map_err(io_error)?
+            .is_some()
+        {
+            return Err("a reported decision left its queue record behind".to_owned());
+        }
+        if !connected.main_messages.collected.is_empty() {
+            return Err("a decided message was offered and delivered".to_owned());
+        }
+        if connected
+            .laptop_messages
+            .providers
+            .calls()
+            .iter()
+            .any(|reference| reference == "planted decision")
+        {
+            return Err("a decided message was filled from the provider".to_owned());
+        }
+        connected.laptop_messages.stop();
+
+        // A fresh machine over the same storage reports the same planted decision again.
+        connected
+            .laptop
+            .storage()
+            .write_key(&key, &record)
+            .map_err(io_error)?;
+        let fresh = Messaging::open(&sim, &connected.laptop, Arc::new(NoFloor))?;
+        fresh.serve(&connected.laptop_managed.connections, &connected.main);
+        let again = wait_for_outcomes(&sim, &fresh.collected, 1, Duration::from_secs(60)).await?;
+        if again.len() != 1
+            || again[0].id.as_bytes() != &id
+            || again[0].reference != "planted decision"
+            || again[0].reason != MessageOutcomeReason::Product
+        {
+            return Err(format!(
+                "a restarted machine reported {again:?}, not the same planted decision"
+            ));
+        }
+        if connected
+            .laptop
+            .storage()
+            .read_key(&key)
+            .map_err(io_error)?
+            .is_some()
+        {
+            return Err("a restarted machine left the reported decision record".to_owned());
+        }
+        if !connected.main_messages.collected.is_empty() {
+            return Err("a restarted machine offered a decided message".to_owned());
+        }
+        fresh.stop();
+        Ok(())
+    })
+}
+
+/// An attachment that keeps failing waits its growing backoff, holds the head (nothing behind
+/// it goes first) and drops after its bounded retries; the queue then moves on.
+pub(crate) fn attachment_retry_backs_off_and_drops_at_head() -> Result<(), String> {
+    block_on(async {
+        let (sim, beacon) = world()?;
+        let main_attachments = attachments_dir("backoff-main-attachments")?;
+        let laptop_attachments = attachments_dir("backoff-laptop-attachments")?;
+        let sender_files = attachments_dir("backoff-sender-files")?;
+        let connected = ready_with_attachments(
+            &sim,
+            &beacon,
+            false,
+            Arc::new(NoFloor),
+            Some(main_attachments.path().to_path_buf()),
+            Some(laptop_attachments.path().to_path_buf()),
+        )
+        .await?;
+        let peer = connected.main.fingerprint();
+        let missing = sender_files.path().join("always-missing.bin");
+        let missing_text = missing
+            .to_str()
+            .ok_or("the missing attachment path is not UTF-8")?
+            .to_owned();
+        connected.laptop_messages.providers.set(
+            "retrying-head",
+            MessageFields {
+                text: "retrying-head".to_owned(),
+                attachments: vec![missing],
+                metadata: None,
+            },
+        );
+        let captured = Captured::default();
+        let _guard = tracing::subscriber::set_default(captured.clone());
+        let head_envelope = rig_messages::send(
+            &connected.laptop_messages.messages,
+            &peer,
+            "retrying-head".to_owned(),
+        )
+        .str_err()?;
+        rig_messages::send(
+            &connected.laptop_messages.messages,
+            &peer,
+            "behind-it".to_owned(),
+        )
+        .str_err()?;
+        connected.serve_laptop();
+        connected.serve_main();
+        let mut expected = Vec::new();
+        let mut wait = ATTACHMENT_RETRY_FIRST;
+        for _ in 1..=ATTACHMENT_RETRIES {
+            expected.push(wait);
+            wait = wait
+                .saturating_mul(ATTACHMENT_RETRY_GROWTH)
+                .min(ATTACHMENT_RETRY_MAX);
+        }
+        for (round, wait) in expected.iter().enumerate() {
+            let retry = wait_throttled(
+                &sim,
+                &connected.laptop_messages.messages,
+                &peer,
+                Duration::from_secs(90),
+            )
+            .await?;
+            if retry > *wait || retry < wait.saturating_sub(Duration::from_secs(4)) {
+                return Err(format!(
+                    "attachment failure {} waited {retry:?}, not about {wait:?}",
+                    round + 1
+                ));
+            }
+            let head = rig_messages::head(&connected.laptop_messages.messages, &peer)
+                .str_err()?
+                .ok_or("the failing head left the queue early")?;
+            if head.reference != "retrying-head" {
+                return Err(format!(
+                    "round {} offered {:?} ahead of the failing head",
+                    round + 1,
+                    head.reference
+                ));
+            }
+            if !connected.main_messages.collected.is_empty() {
+                return Err("a message behind the failing head was delivered".to_owned());
+            }
+            sim.clock().advance(retry + Duration::from_secs(2)).await;
+            for _ in 0..32 {
+                tokio::task::yield_now().await;
+            }
+        }
+        let outcomes = wait_for_outcomes(
+            &sim,
+            &connected.laptop_messages.collected,
+            1,
+            Duration::from_secs(30),
+        )
+        .await?;
+        if outcomes.len() != 1
+            || outcomes[0].peer != peer
+            || outcomes[0].id != head_envelope.id()
+            || outcomes[0].reference != "retrying-head"
+            || outcomes[0].reason != MessageOutcomeReason::Attachment
+            || outcomes[0].reason.kind() != MessageOutcomeKind::Dropped
+        {
+            return Err(format!(
+                "exhausted attachment retries reported {outcomes:?}"
+            ));
+        }
+        let attempts = connected
+            .laptop_messages
+            .providers
+            .calls()
+            .into_iter()
+            .filter(|each| each == "retrying-head")
+            .count();
+        if attempts != usize::try_from(ATTACHMENT_RETRIES).unwrap_or(0) + 1 {
+            return Err(format!(
+                "the provider was called {attempts} times for the bounded retries"
+            ));
+        }
+        let events = captured.events();
+        let dropped = named(&events, "message_dropped");
+        if dropped.len() != 1
+            || !dropped[0].contains(&format!("message_id={}", head_envelope.id()))
+            || !dropped[0].contains("reason=\"attachment\"")
+        {
+            return Err(format!(
+                "an exhausted attachment drop emitted {dropped:?}, not one matching event"
+            ));
+        }
+        let refused = named(&events, "message_refused");
+        let named_attachment: Vec<&str> = refused
+            .into_iter()
+            .filter(|fields| {
+                fields.contains("reason=\"attachment\"") && fields.contains(&missing_text)
+            })
+            .collect();
+        if named_attachment.len() != 1 {
+            return Err(format!(
+                "the missing attachment was named {} times, not once",
+                named_attachment.len()
+            ));
+        }
+        let delivered = wait_for(
+            &sim,
+            &connected.main_messages.collected,
+            1,
+            Duration::from_secs(60),
+        )
+        .await?;
+        if delivered[0].text != "behind-it" || delivered[0].envelope.count() != 2 {
+            return Err(format!(
+                "the message behind the dropped head arrived as {:?}",
+                delivered[0]
+            ));
+        }
+        if !connected
+            .laptop_messages
+            .messages
+            .pending(&peer)
+            .str_err()?
+            .is_empty()
+        {
+            return Err("the queue did not empty after the drop and delivery".to_owned());
+        }
+        drop(_guard);
+        Ok(())
+    })
+}
+
+/// The attachment retry count lives in memory only: a restart begins the bounded retries afresh
+/// and the message delivers as soon as its file is back.
+pub(crate) fn attachment_retry_resets_at_restart() -> Result<(), String> {
+    block_on(async {
+        let (sim, beacon) = world()?;
+        let main_attachments = attachments_dir("reset-main-attachments")?;
+        let laptop_attachments = attachments_dir("reset-laptop-attachments")?;
+        let sender_files = attachments_dir("reset-sender-files")?;
+        let connected = ready_with_attachments(
+            &sim,
+            &beacon,
+            false,
+            Arc::new(NoFloor),
+            Some(main_attachments.path().to_path_buf()),
+            Some(laptop_attachments.path().to_path_buf()),
+        )
+        .await?;
+        let peer = connected.main.fingerprint();
+        let late = sender_files.path().join("late.bin");
+        connected.laptop_messages.providers.set(
+            "resets",
+            MessageFields {
+                text: "resets".to_owned(),
+                attachments: vec![late.clone()],
+                metadata: None,
+            },
+        );
+        rig_messages::send(
+            &connected.laptop_messages.messages,
+            &peer,
+            "resets".to_owned(),
+        )
+        .str_err()?;
+        connected
+            .laptop_messages
+            .serve(&connected.laptop_managed.connections, &connected.main);
+        let first = wait_throttled(
+            &sim,
+            &connected.laptop_messages.messages,
+            &peer,
+            Duration::from_secs(30),
+        )
+        .await?;
+        if first > ATTACHMENT_RETRY_FIRST || first < ATTACHMENT_RETRY_FIRST - Duration::from_secs(3)
+        {
+            return Err(format!(
+                "the first failure waited {first:?}, not about {ATTACHMENT_RETRY_FIRST:?}"
+            ));
+        }
+        connected.laptop_messages.stop();
+        let fresh = Messaging::open(&sim, &connected.laptop, Arc::new(NoFloor))?;
+        if fresh.messages.state(&peer).str_err()? != QueueState::Ready {
+            return Err(
+                "a restarted sender kept the old in-memory attachment retry wait".to_owned(),
+            );
+        }
+        std::fs::write(&late, b"late bytes").map_err(io_error)?;
+        fresh.providers.set(
+            "resets",
+            MessageFields {
+                text: "resets".to_owned(),
+                attachments: vec![late],
+                metadata: None,
+            },
+        );
+        fresh.serve(&connected.laptop_managed.connections, &connected.main);
+        connected
+            .main_messages
+            .serve(&connected.main_managed.connections, &connected.laptop);
+        let delivered = wait_for(
+            &sim,
+            &connected.main_messages.collected,
+            1,
+            Duration::from_secs(60),
+        )
+        .await?;
+        if delivered[0].text != "resets"
+            || delivered[0].attachments.len() != 1
+            || delivered[0].attachments[0].name != "late.bin"
+        {
+            return Err(format!(
+                "the restarted sender did not deliver the restored attachment: {:?}",
+                delivered[0]
+            ));
+        }
+        fresh.stop();
         Ok(())
     })
 }

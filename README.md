@@ -9,10 +9,10 @@ key material sealed under the secret, every pairing flight and coordination payl
 end-to-end to its recipient, and a tunnel is paired by two mutual handle requests.
 They remember each other by key. This crate is the network half — keys, addresses, byte counts,
 the durable records behind a host-supplied storage interface, the JSON message documents one
-machine queues for another (with their attachments), the actions one asks another to run, named
-folder operations over product-supplied folders, and raw byte streams. The product knows people,
-accounts, rights, what a message's content and extra fields mean, what an action runs and which
-directory receives a file.
+machine builds for another from product-supplied fields (with their attachments), the actions one
+asks another to run, named folder operations over product-supplied folders, and raw byte streams.
+The product knows people, accounts, rights, its own message rows and what a message's text,
+metadata and attachments mean, what an action runs and which directory receives a file.
 
 The seam is `mahbot_peers::peer`. `mahbot_peers::identity` and `mahbot_peers::peer` are the public
 modules, and no public submodules remain; every other module is private, the beacon's included.
@@ -28,8 +28,9 @@ are `peer`'s.
 cannot run without — the `peer::Storage` its durable records live in, the `peer::AsyncUdpSocket`
 and `peer::Runtime` the endpoint runs over, the `Moment` every layer records from and the host's
 `Floor` — and a named method adds each supply the product may add: `.beacon`, `.deliveries`,
-`.executor`, `.listings`, `.folder(name, folder)`, `.fetch_sink(name, sink)`, `.streams`,
-`.rights(config)`, `.declared`, `.limits`, `.transport`, `.attachments(path)` and `.binding`.
+`.outcomes`, `.provider`, `.executor`, `.listings`, `.folder(name, folder)`, `.fetch_sink(name,
+sink)`, `.streams`, `.rights(config)`, `.declared`, `.limits`, `.transport`, `.attachments(path)`
+and `.binding`.
 Folders and fetch destinations are fixed at open, each under a short printable ASCII label unique
 per machine, at most 1024 of each; a duplicate name or more than the ceiling is a
 `MachineError::Folders` the open call refuses. The fields are private, so a field added later breaks
@@ -51,22 +52,26 @@ default `findings()` for non-fatal findings (a `FileStorage` root reports leftov
 files that are not records). The library performs reads, writes, deletes and lists while the guard
 is alive, so a host storage's section must let those calls through — a thread-reentrant lock or a
 separate lock — and the guard is `'static` (`StorageGuard::held` takes `Box<dyn Send + Sync>`).
-Values never exceed `MAX_RECORD_VALUE_BYTES`, the largest message document (`MAX_DOCUMENT_BYTES`,
-about 25 MiB); a host store must accept values up to that bound and may refuse a larger one as a
-store failure. A write is atomic for its record and returns only once the value is durable; the
-library never trusts an unconfirmed write, and no cross-record transaction is promised. One storage
-belongs to one running machine at a time; the library takes no lifetime lock over a host-supplied
-storage or over a file-backed root, while `FileStorage` keeps its root-directory ownership and
-permission checks, its root lock and its temporary sweep internally. A self-update overlap keeps
+Values never exceed `MAX_RECORD_VALUE_BYTES`, still defined as the largest message document
+(`MAX_DOCUMENT_BYTES`, about 25 MiB); a host store must accept values up to that bound and may
+refuse a larger one as a store failure. The durable records this build now writes are far smaller
+— a queued message record holds only the product's reference, at most `MAX_REFERENCE_BYTES` (1024)
+bytes, and the largest record is a peer record capped at 10 MiB. A write is atomic for its record
+and returns only once the value is durable; the library never trusts an unconfirmed write, and no
+cross-record transaction is promised. One storage belongs to one running machine at a time; the
+library takes no lifetime lock over a host-supplied storage or over a file-backed root, while
+`FileStorage` keeps its root-directory ownership and permission checks, its root lock and its
+temporary sweep internally. A self-update overlap keeps
 every write whole and keeps one operation's read-decide-write sequence from interleaving, so a
 pairing is not dropped, an action does not run twice and no message is lost; one machine per root
 stays the documented rule. Host implementations should keep each call short, because the library
 calls synchronously from asynchronous contexts. A record value can hold the machine's identity
-secrets and message content, and the library does not encrypt it. `StorageError` is one store
-failure: a host store's failure is unclassified, answered as retryable (`Retry::Now`) and not a
-person's repair, while `FileStorage` classifies its records-directory and record-file conditions
-from the condition it met, so the same condition carries the same retry and person-can-help answer
-on every surface; a record whose bytes the library cannot parse is not a store error — the library's
+secrets and the product's message references, and the library does not encrypt it.
+`StorageError` is one store failure: a host store's failure is unclassified, answered as retryable
+(`Retry::Now`) and not a person's repair, while `FileStorage` classifies its records-directory and
+record-file conditions from the condition it met, so the same condition carries the same retry and
+person-can-help answer on every surface; a record whose bytes the library cannot parse is not a
+store error — the library's
 reader calls it damaged.
 
 `Machine::run(self: &Arc<Self>)` is the accept loop and the 30-second cadence;
@@ -205,98 +210,144 @@ receiving product checks the name is one it declared and that the pair holds tha
 
 ## Messages
 
-A message is a JSON document the library builds, carries on the wire and in its durable queue, and
-rewrites only its attachment paths — in the `attachments` objects and inside `content` — and an
-attachment's delivered `name` when the file collided, on delivery. The product's receiving side
-reads the document itself, and the library never interprets what `content` or the product's extra
-fields mean. The document has:
+The product keeps its own message rows. A message is queued by an opaque reference the product
+chooses — UTF-8 text of at most `MAX_REFERENCE_BYTES` (1024) bytes that the library never
+interprets — and the library reads the message's fields from the product's `MessageProvider` only
+when the message is about to be offered, and again on every attempt; no message text, attachment
+path or metadata is kept in the durable queue. `Machine::send(peer, reference)` reads the peer's
+record first and refuses a forgotten, untrusted or closed peer as `MessageError::Refused`; it
+refuses an over-long reference as `MessageError::Reference`, a machine with no configured provider
+as `MessageError::NoProvider`, and a queue already holding `MAX_QUEUE` (1024) messages as
+`MessageError::Full`. The library mints the message's 128-bit wire id as a version-four UUID at
+enqueue and returns an `Envelope` (`id: EnvelopeId`, `count`, `composed_at`): `count` is one for
+the first message to that peer and one more for each after it, persisted so a dropped message
+never reuses its count, and `composed_at` is the moment it was queued. `Envelope::id()` is the
+16-byte form the receiver deduplicates on; `Envelope::wire_id()` (or `EnvelopeId::uuid_text()`)
+is the standard lowercase hyphenated UUID text the document carries, while `EnvelopeId`'s
+`Display`/`Debug` keeps the 32-hex spelling the tracing events' `message_id` carries. An outcome's
+`id` is the same `EnvelopeId`, so `id.uuid_text()` names the envelope's wire spelling.
 
-- `id` — the message's UUID in standard hyphenated text form. The product supplies it in a
-  `MessageDraft`; the library takes its 16 bytes as the message's identifier (`EnvelopeId`) on the
-  wire and in the queue, and writes the product's text into `id` exactly as given. A non-UUID id is
-  refused at send, and an id already queued for that peer is refused as `MessageError::DuplicateId`.
-  The id is the message's identity: a product that reuses the id of a message the receiver already
-  took gets the already-taken answer and the sender treats the message as delivered; uniqueness of
-  ids is the product's responsibility. The receiver keeps remembering taken ids by sender and id
-  for `TAKEN_RETENTION`.
-- `content` — the message text; always present, may be empty.
+`MessageProvider::fields(&self, reference: &str) -> Option<MessageFields>` answers the fields as
+the product's row holds them now, or `None` when the product can no longer fill that reference
+(the message is then dropped with reason `unfillable`). `MessageFields` holds `text: String`, the
+absolute `attachments: Vec<PathBuf>` in the order the receiver gets them, and an optional
+`metadata: Option<String>` — one JSON object (any keys and nesting; surrounding whitespace is
+allowed), carried byte-for-byte and never interpreted or changed by the library, including on
+delivery. The provider runs with no lock held and should not block; it is called again on every
+attempt, so the fields it returns may change between attempts. A structural fault of the fields is
+a permanent drop with reason `invalid`: `text` and `metadata` together over `MAX_BODY_BYTES` (4
+MiB) before JSON encoding, `metadata` not one JSON object, an attachment path that is not absolute
+or not UTF-8, an attachment file name that is not one ordinary `FolderPath` component of at most
+255 bytes, attachment metadata over `MAX_ATTACHMENT_METADATA_BYTES` (1 MiB), or attachment sizes
+totalling over `MAX_FILE_BYTES` (1 GiB, counting a path named more than once once per entry). A
+structural fault is reported as `invalid` even when an attached file is also missing. A missing,
+unreadable, non-ordinary or symbolic-linked file, a file whose size changed, and every
+receiver-side attachment failure are attachment failures, retried as described below, not invalid
+fields.
+
+The library builds the message's JSON document only for the wire, from the fields the provider
+returned, in one fixed layout:
+
+- `id` — the wire id as standard hyphenated UUID text, written lowercase; it must name the
+  envelope's identifier, and a mismatch makes the frame unreadable (the receiver accepts either
+  hex case in it).
+- `text` — the message text as a JSON string; always present, may be empty. On delivery every
+  occurrence of an attached sender path inside it is rewritten to that attachment's delivered
+  absolute path.
 - `attachments` — present only when the message has attachments: an array of
-  `{"path": ..., "name": ..., "size": ...}` objects, one per attached file, naming its path, its
-  name and its size in bytes.
-- the product's extra fields — a JSON object supplied as text with `MessageDraft::extra_fields`,
-  spliced beside the three fields exactly as the product wrote it (not reformatted or reordered)
-  and never interpreted by the library; it is parsed only to check the object and its reserved
-  keys and to keep the raw members unchanged. `id`, `content` and `attachments` may not appear as
-  extra keys.
+  `{"path": ..., "name": ..., "size": ...}` objects in the provider's order, naming each file's
+  absolute sender path, its ordinary file name and its size in bytes at the moment the message was
+  offered. An empty array is not this format; absent means no attachments.
+- `metadata` — present only when the provider supplied one: its JSON object text embedded
+  byte-for-byte at the end of the document, never reformatted, reordered or interpreted.
 
-`Machine::send(peer, draft)` takes a `MessageDraft::new(id, content)` with optional
-`.attachment(path)`/`.attachments(paths)` and `.extra_fields(json_object_text)`. The sizes are:
+The keys appear in that order, with no other members and no whitespace around the fixed fields;
+the metadata object keeps its own bytes exactly. The receiver accepts only that one canonical
+layout this build writes; a document in another layout, with duplicate or unknown members, a
+non-UUID id, an attachment path that is not absolute on either platform this crate runs on, an
+attachment name that is not an ordinary `FolderPath` component, or text and metadata together over
+`MAX_BODY_BYTES` is unreadable and refused as such. There is no compatibility with the former
+layout: old and new builds do not exchange messages, and an old queued record is not read.
 
-- `content` and the extra fields together are at most `MAX_BODY_BYTES` (4 MiB) as the product hands
-  them over, before the document is encoded as JSON.
+The sizes are:
+
+- `text` and `metadata` together are at most `MAX_BODY_BYTES` (4 MiB) as the provider hands them
+  over, before the document is encoded as JSON.
 - the `attachments` array is bounded separately at `MAX_ATTACHMENT_METADATA_BYTES` (1 MiB).
-- the document as it travels and sits in the queue may exceed 4 MiB: JSON escaping expands text up
-  to six times (quotes, backslashes, control characters), plus the id, the metadata and the braces —
-  `MAX_DOCUMENT_BYTES` is about 25 MiB (`6 * MAX_BODY_BYTES + MAX_ATTACHMENT_METADATA_BYTES + 256`).
-  The wire ceiling, the storage record ceiling (`MAX_RECORD_VALUE_BYTES`, the same bound as
-  `MAX_DOCUMENT_BYTES`) and the place one message takes in the 32 MiB in-flight ceiling are raised to
-  fit that; one maximum-size document still fits in `MAX_IN_FLIGHT_BYTES`. A peer's queue is bounded
-  by its `MAX_QUEUE` count cap and the per-record bound, not by a derived file ceiling. Attachment
-  bytes travel as a stream and are not charged to the in-flight ceiling.
-- after the receiver rewrites paths, the delivered document must also stay within
-  `MAX_DOCUMENT_BYTES` (not the 1 MiB metadata bound); a message whose delivered document would not
-  fit is refused as unreadable — the sender's product gets the refusal event and the message leaves
-  the queue, and the receiver removes the files this attempt published for it (leaving any reused
-  earlier copy).
+- the document as it travels may exceed 4 MiB: JSON escaping expands text up to six times (quotes,
+  backslashes, control characters), plus the id, the attachment metadata and the braces —
+  `MAX_DOCUMENT_BYTES` is about 25 MiB (`6 * MAX_BODY_BYTES + MAX_ATTACHMENT_METADATA_BYTES +
+  256`). The wire ceiling (`MAX_MESSAGE_BYTES`) and the place one message takes in the 32 MiB
+  in-flight ceiling are sized to fit that; one maximum-size document still fits in
+  `MAX_IN_FLIGHT_BYTES`. A peer's queue is bounded by its `MAX_QUEUE` count cap and the reference
+  bound, not by a derived file ceiling. Attachment bytes travel as a stream and are not charged to
+  the in-flight ceiling.
+- after the receiver rewrites paths, the delivered document must still fit within
+  `MAX_DOCUMENT_BYTES`; a message whose rewritten document would not is answered unreadable — the
+  sender records the `unreadable` outcome and drops the message, and the receiver removes the
+  files this attempt published for it and its hidden partials, leaving any reused earlier copy.
 
-The product names attached files by their absolute local paths at send; a relative path is refused
-at send, and a document whose attachment path is not absolute is not one this build reads. An
-attachment's name must be one ordinary `FolderPath` component: not empty, not `.` or `..`, no
-separator, no reserved character (`\`, `:`, `<`, `>`, `"`, `|`, `?`, `*`), no trailing dot or
-space, no control, line-breaking or bidi-reordering character, and at most 255 bytes; anything
-else is refused at send or, in a received document, refused as unreadable. The library checks that
-each is an existing ordinary file and that their total is at most `MAX_FILE_BYTES` (1 GiB),
-counting a path named more than once once per entry, and refuses the send otherwise. There is no
+The product names attached files by their absolute local paths when the provider supplies the
+fields; a relative path is a structural `invalid`, and a document whose attachment path is not
+absolute is not one this build reads. An attachment's name must be one ordinary `FolderPath`
+component: not empty, not `.` or `..`, no separator, no reserved character (`\`, `:`, `<`, `>`,
+`"`, `|`, `?`, `*`), no trailing dot or space, no control, line-breaking or bidi-reordering
+character, and at most 255 bytes; anything else is an `invalid` provider field or, in a received
+document, unreadable. The sender checks each attached file on the sender's disk when the message
+is offered: it must be an existing ordinary file of the size the document records, and their total
+at most `MAX_FILE_BYTES` (1 GiB), counting a path named more than once once per entry. There is no
 separate ceiling on the number of files; an empty list is no attachments. A message with
 attachments still waits in the queue and is delivered when the pair is connected: the files are
-read from the sender's disk at the moment of delivery. If a file is missing or unreadable then,
-the message is not delivered, the sender's product gets a `message_refused` event with reason
-`attachment` and `file` naming the file (emitted once, when the library finds it missing or
-unreadable, not on every attempt), and the message stays queued until the product drops it. A
-file that changed size between send and delivery, a delivery-time overflow of the 1 GiB total, a
-digest mismatch that cannot be resolved and a receiver-side write failure are handled the same
-way: the message is not delivered, the sender's product gets the refusal event, and the message
-stays queued until the product drops it.
+read from the sender's disk at the moment of delivery, and their bytes are hashed for the delivery
+digests only after the receiver asks for them.
+
+An attachment failure — on the sender's side a missing, unreadable, non-ordinary or
+symbolic-linked file, a file whose size changed, or a delivery-time overflow of the 1 GiB total;
+on the receiver's side a write fault, a digest mismatch that cannot be resolved, a publish failure
+or a size ceiling — does not deliver the message, does not lose it, and does not stall the queue.
+The sender tells its product once per message and failing file with a `message_refused` event
+carrying reason `attachment` and `file` naming the sender's file path (not on every retry), and
+retries the same message boundedly: `ATTACHMENT_RETRIES` (5) retries after the first failure, with
+waits of `ATTACHMENT_RETRY_FIRST` (5 s) multiplied by `ATTACHMENT_RETRY_GROWTH` (2) after each
+further failure, capped at `ATTACHMENT_RETRY_MAX` (60 s) — 5, 10, 20, 40 and 60 seconds; a sixth
+consecutive failure drops the message with outcome reason `attachment` and a `message_dropped`
+event with that reason. The retry count is in memory only, so a restart begins the bounded retries
+afresh. The failing message holds the head of its peer's queue through its wait, so nothing behind
+it is offered first and per-pair count order holds; a message dropped after its retries is the
+reported gap when the next one arrives. A message that is merely waiting — the peer offline, a
+reconnect, beacon throttling, the in-flight budget — holds the head without counting a retry, and
+so does a refusal a retry may pass.
 
 On the receiving machine the files land in one attachments folder configured with
-`.attachments(path)` when the machine opens; the library never creates that folder, resolves it once
-and judges it like the storage root, and never puts a path from the peer into a file name. A file
-keeps its original name; when that name is already taken in the folder, a suffix is added (for
-example `photo-1.jpg`), and a name the crate reserves for its own unfinished files
+`.attachments(path)` when the machine opens; the library never creates that folder, resolves it
+once and judges it like the storage root, and never puts a path from the peer into a file name. A
+file keeps its original name; when that name is already taken in the folder, a suffix is added
+(for example `photo-1.jpg`), and a name the crate reserves for its own unfinished files
 (`.mahbot-attachment-<64 hex>.<suffix>`, compared ignoring ASCII case so a case-insensitive folder
 cannot alias one) is renamed past that prefix. A verified file is published into the folder as a
 private copy through a temporary file, never replacing an existing name: the copy's length and
-digest are re-checked before it is published, and the copy is published by a no-replace rename where
-the filesystem supports one, or by a hard link and unlink of the copy otherwise. An existing file is
-never adopted by content, while a publish retried after a crash recognises its own earlier copy by
-its recorded original name, file identity when one was recorded, size and digest and reuses it
-instead of adding a suffix. A machine with no attachments folder configured refuses messages that
-carry attachments, and the sender's `message_refused` event names that cause `not-supplied` (it
-supplies no `Operation::ReceiveAttachments`); a receiver that does not hold the attachments right
-or does not map `Operation::ReceiveAttachments` to a declared right refuses the message like any
-ungranted request, and the sender's event names that cause `rights`;
-an id the receiver already took is answered taken before that admission. A message with attachments
-needs both the message operation and the attachments operation, while a message without attachments
-needs only the message operation. In the delivered document every path of an attached file — in the
-`attachments` objects and in every occurrence inside `content` — is the receiving machine's absolute
-path in the attachments folder, and `name` is the name the file actually got in that folder (the
-original, plus the suffix when it collided). That is how the file markers in the text are updated. A
-document naming the same sender path twice delivers one file, its bytes travel once, and both
-attachment entries name it. Attachment bytes travel on the message's stream after a plan of digests
-and sizes and a resume exchange of offsets; the receiver keeps an unfinished file and the digest
-state it belongs to in the attachments folder, so a connection dropped mid-attachment resumes from
-where it stopped even if the receiving machine restarted, and a partial is verified by its digest so
-a file that changed between attempts is not spliced onto the old partial. A copy an earlier attempt
+digest are re-checked before it is published, and the copy is published by a no-replace rename
+where the filesystem supports one, or by a hard link and unlink of the copy otherwise. An existing
+file is never adopted by content, while a publish retried after a crash recognises its own earlier
+copy by its recorded original name, file identity when one was recorded, size and digest and
+reuses it instead of adding a suffix. A machine with no attachments folder configured refuses
+messages that carry attachments, and the sender records the `not-supplied` outcome and emits
+`message_refused` with that reason (it supplies no `Operation::ReceiveAttachments`); a receiver
+that does not hold the attachments right or does not map `Operation::ReceiveAttachments` to a
+declared right refuses the message like any ungranted request, with the sender's outcome and event
+reason `rights`; an id the receiver already took is answered taken before that admission. A
+message with attachments needs both the message operation and the attachments operation, while a
+message without attachments needs only the message operation. In the delivered `Delivery` every
+attachment's `path` — and every occurrence inside `text` — is the receiving machine's absolute
+path in the attachments folder, and each `DeliveredAttachment` carries the sender's `name`, the
+`published` name the file actually got in that folder (the original, plus the suffix when it
+collided), its `size`, its SHA-256 `digest` and that absolute `path`. A document naming the same
+sender path twice delivers one file, its bytes travel once, and both attachment entries share the
+one published file. Attachment bytes travel on the message's stream after a plan of digests and
+sizes and a resume exchange of offsets; the receiver keeps an unfinished file and the digest state
+it belongs to in the attachments folder, so a connection dropped mid-attachment resumes from where
+it stopped even if the receiving machine restarted, and a partial is verified by its digest so a
+file that changed between attempts is not spliced onto the old partial. A copy an earlier attempt
 already published is reused only after its recorded file identity, size and digest are checked
 against the copy; a copy changed in place is not reused. The 1 GiB total is checked again when the
 files are read for delivery. The library hashes attachment files for these digests; folder
@@ -311,48 +362,94 @@ identity (or `-` when the platform names none) and the digest it was verified ag
 `.mahbot-attachment-<key>.published`, one field per line. The state file holds the magic
 `mahbot-attachment-state`, a version byte and the 32-byte digest. A state file that is unreadable,
 of another version or naming another digest is not resumed from: the partial starts over from zero
-and the state is rewritten.
+and the state is rewritten. If the receiving product takes a message but the receiving queue
+cannot be written, the files this attempt published stay with the product and the partials are
+removed; if the product took nothing, only the files this attempt published are removed (a copy
+reused from an earlier attempt stays) and the verified partials stay so the next offer resumes
+from their end. An offer and its answer are bounded by `MESSAGE_BUDGET` (750 s, about thirty-four
+KiB/s for a maximum-size document) on both sides, with each attachment additionally bounded by
+`FILE_WAIT` and `FILE_STALL`; an offer the in-flight budget cannot hold is answered `Throttled`
+with `BUDGET_RETRY` (at least `MIN_THROTTLE_WAIT`), and a peer's offer window admits at most 1024
+offers a minute (`MAX_OFFERS_PER_WINDOW` per `MESSAGE_WINDOW`).
 
-A message whose attachment failed at delivery is not offered again for `ATTACHMENT_RETRY` (5 s),
-and the sender's product is told once per message and attachment index with a `message_refused`
-event naming the file. If the receiving product takes a message but the receiving queue cannot be
-written, the published files stay with the product and the partials are removed; if the product
-took nothing, only the files this attempt published are
-removed (a copy reused from an earlier attempt stays) and the verified partials stay so the next
-offer resumes from their end. An offer and its answer are bounded by `MESSAGE_BUDGET` (750 s, about
-thirty-four KiB/s for a maximum-size document) on both sides, with each attachment additionally
-bounded by `FILE_WAIT` and `FILE_STALL`; an offer the in-flight budget cannot hold is answered
-`Throttled` with `BUDGET_RETRY` (at least `MIN_THROTTLE_WAIT`).
+`Deliveries::deliver` receives the message's typed fields in a `Delivery`: `sender` (the
+transport's attested peer), `envelope`, `text` with every attachment path already rewritten for
+this machine, `attachments: Vec<DeliveredAttachment>` in the sender's order, `metadata` exactly as
+the sender supplied it when present, and `gap` (how the sender's count moved before this message
+when it did not move by one: `Gap::Missing { count }` naming that many missing messages, or
+`Gap::Rewound` when the count did not move forward). Each `DeliveredAttachment` holds the sender's
+`name`, the `published` name it got in the attachments folder, its `size`, its SHA-256 `digest` and
+its absolute `path`; the product parses and interprets `text` and `metadata` itself, and the
+library never does. Its answer is `Acceptance::Taken` or `Acceptance::Refused`; there is no "not
+now" answer. `Refused` makes the sender record a `Product` outcome — reported through `Outcomes`
+when configured and a `message_refused` event with reason `product` — drop the message at once and
+never offer it again. The receiving library removes the files this attempt published for that
+message (checking each file's identity and size first) and its hidden partials, leaving any copy
+reused from an earlier attempt because it may already belong to the product. Once the sender has
+that refusal answer the message is not offered again, so its attachments are not re-transferred;
+if the answer itself is lost with a dropped connection the message is offered again, as
+at-least-once delivery allows. The files of a message the product took belong to the product; a
+message the sender dropped from its queue before the receiver took it can leave the receiver's
+hidden `.mahbot-attachment-*` partial, state, copy and publish-marker files and any published copy
+in the attachments folder, and cleaning those leftovers is the product's folder cleanup.
 
-`Deliveries::deliver` receives a `Delivery` holding the sender, the envelope, the delivered JSON
-document as text with every attachment path already rewritten, and the queue gap, and parses the
-document itself. Its answer is `Acceptance::Taken` or `Acceptance::Refused`; there is no "not now"
-answer. A product that does not take the message refuses it: the sender's product gets
-`message_refused` with reason `product`, the message leaves the sender's queue, and the receiving
-library removes the files this attempt published for that message (checking each file's identity
-and size first) and its hidden partials, leaving any copy reused from an earlier attempt because
-it may already belong to the product. Once the sender has that refusal answer the message is not
-offered again, so its attachments are not re-transferred; if the answer itself is lost with a
-dropped connection the message is offered again, as at-least-once delivery allows. The files of a
-message the product took belong to the product; a partial or published copy left by a message the
-sender dropped from its queue before the receiver took it stays in the product's folder.
+One queued message is one record under `message/<peer>/q/<count>-<composed>-<queued>-<id>`: its
+key carries the envelope's count, composed and queued moments and 16-byte identifier in the
+ordered-base64 fields that make key order the count order, and its value is the magic
+`mahbot-peer-queued`, the version placeholder byte (written 1, never read), a state byte (0
+pending, 1 refused, 2 dropped), a reason byte (0 while pending, otherwise the outcome reason's
+code: 1 `product`, 2 `rights`, 3 `not-supplied`, 4 `floor`, 5 `unreadable`, 6 `trust_withdrawn`,
+7 `unfillable`, 8 `invalid`, 9 `attachment`) and the product's reference as UTF-8 text. No document
+and no fields are stored in the queue. A queued value that is not a valid queued record — for
+instance one written by an older build — is a damaged record, like any record this build cannot
+read as its own; its repair is deleting that record, and nothing in it is offered. Queue occupancy
+is key-only: a damaged queued record still occupies its queue slot, counts toward `MAX_QUEUE` and
+appears in `pending` and `waiting` until it is deleted or dropped by its identifier, so
+`QueueState::Empty` means no queue record is held; the head skips the damaged record without
+rewriting it, losing only that message. A damaged metadata record refuses enqueuing and taking for
+that peer naming its key, while offering an already-queued message and dropping or pruning the
+queue still work; a damaged taken-identifier record blocks taking for that peer naming its key and
+no identifier is pretended remembered, while offering and queue drops still work. A take is
+recorded before the receiver answers it taken, and the sender deletes its queued record only when
+that answer arrives; a crash between the two leaves the message queued and the next offer is
+answered already-taken. There is no cross-record transaction: the take record and the sender's
+delete are separate writes.
 
-One queued message is one record; a queued value that is not a valid message document (for instance
-one written by an older build) is a damaged record, like any record this build cannot read as its
-own; its repair is deleting that record, and nothing in it is offered. Queue occupancy is key-only:
-a damaged queued record still occupies its queue slot, counts toward `MAX_QUEUE` and appears in
-`pending` and `waiting` until it is deleted or dropped by its identifier, so `QueueState::Empty`
-means no queue record is held; the head skips the damaged record without rewriting it, losing only
-that message; a damaged metadata record
-refuses enqueuing and taking for that peer naming its key, while offering an already-queued message
-and dropping or pruning the queue still work; a damaged taken-identifier record blocks taking for
-that peer naming its key and no identifier is pretended remembered, while offering and queue drops
-still work. The document's `id` must agree with the envelope's identifier on the wire and
-in the queue; a mismatch is damage there and an unreadable frame on the wire. A take is recorded
-before the receiver answers it taken, and the sender deletes its queued record only when that answer
-arrives; a crash between the two leaves the message queued and the next offer is answered
-already-taken. There is no cross-record transaction: the take record and the sender's delete are
-separate writes.
+Every terminal outcome of a queued message is recorded durably on its queue record first (state
+and reason), then reported — through `Outcomes::outcome(MessageOutcome { peer, id, reference,
+reason })` (its `id` is the envelope's `EnvelopeId`, and `id.uuid_text()` is its wire spelling)
+when the product supplied a callback, and always through the matching tracing event
+(`message_refused` for a refusal, `message_dropped` for a drop) — and then the record is removed.
+The outcome callback runs with no lock held, synchronously, and should not block; a panic in it
+stops the service leaving the record decided, while a panic in the provider or the delivery
+handler stops it leaving the message queued. A crash after the decision is recorded and before the
+record is removed reports the same outcome again after restart and never offers or retries the
+message. `MessageOutcomeReason` is the shared vocabulary: `kind()` (`MessageOutcomeKind`) is `Refused` for
+`Product`, `Rights`, `NotSupplied`, `Floor` and `Unreadable` and `Dropped` for `TrustWithdrawn`,
+`Unfillable`, `Invalid` and `Attachment`; `person_can_help()` is false only for `Product` and
+`Unreadable`; `retry()` is always `Never`. There is no outcome for a message the receiver took: the product reads
+its own queue state and its `Deliveries` takes. A permanent refusal, an unfillable reference,
+invalid fields and exhausted attachment retries each conclude the message so the queue moves on; a
+refusal a retry may pass keeps the message queued and, when it names a wait, throttles the peer for
+a wait clamped to at least `MIN_THROTTLE_WAIT` and at most the message window.
+
+`machine.messages()` gives the `Messages` handle: `pending(peer)` lists every queued envelope in
+count order (damaged records included), `waiting(peer)` lists each envelope with how long it has
+waited on this machine's clock, `state(peer)` answers `QueueState` (`Empty`, `WaitingForPair`,
+`Untrusted`, `Throttled { retry_after }` carrying the longest of the offer throttle and a failed
+attachment's retry wait, or `Ready`), `drop_message(peer, id)` drops one queued message by its
+identifier (an identifier that is not queued succeeds and does nothing), `prune(peer, older_than)`
+drops the peer's queued messages that have waited longer than that relative age and answers how
+many, and `sweep()` drops a withdrawn peer's queued messages with reason `TrustWithdrawn` and ages
+out taken identifiers. The machine's 30-second cadence runs the same sweep. Neither product drop
+verb is gated by trust, so a withdrawn peer's queue can still be dropped or pruned, and an offer
+already in flight may still be taken by the far side; those two drop the record without reporting
+an outcome. The library never drops a queued message by age on its own: a queued message's lifetime
+is the product's. The queue is bounded only by `MAX_QUEUE` and the reference bound, so a product
+that never prunes eventually gets `MessageError::Full` for a full queue. Withdrawing trust drops
+the peer's queue, records each dropped message's `TrustWithdrawn` outcome (reported through
+`Outcomes` when supplied and a `message_dropped` event with reason `trust_withdrawn`); a damaged
+queued record removed in that sweep emits only the event, since its reference cannot be read.
 
 ## What the product must obey
 
@@ -409,15 +506,18 @@ the root lock that guards that write. A root that still holds records of the old
 not inert: `FileStorage::open` refuses it as `FileStorageError::OldLayout { root, found }`, naming
 what was found, with no migration; the repair is deleting the old records. It never invents a
 label, and never executes a message, an action body or a file: an action goes to your `Executor`, a
-message is a JSON document the product's `Deliveries` handler reads, and a folder's bytes go only to
-the product's `Folder` and `FolderSink`. The library ships no folder, sink or fetch destination of
-its own, reads and writes no file for a folder operation, and hashes no file for a folder operation
-(attachment sender files, partials and reused copies are hashed for their delivery digests as
-described under Messages); the receiving machine's product reports the digest it computed for a
-folder file and the library compares it with the sender's. Where received folder files land, how
+message goes to your `Deliveries` handler as typed fields (the library builds its JSON document
+only for the wire), and a folder's bytes go only to the product's `Folder` and `FolderSink`. The
+library ships no folder, sink or fetch destination of its own, reads and writes no file for a
+folder operation, and hashes no file for a folder operation (attachment sender files, partials and
+reused copies are hashed for their delivery digests as described under Messages); the receiving
+machine's product reports the digest it computed for a folder file and the library compares it with
+the sender's. Where received folder files land, how
 they are published and how they are protected are the product's responsibility; leftover unfinished
 files from an earlier build, such as a `.unfinished` area, are the product's to clean. Received
-message attachments land in the configured `.attachments` folder as described under Messages.
+message attachments land in the configured `.attachments` folder as described under Messages, and
+the hidden `.mahbot-attachment-*` files and published copies a message the sender dropped before
+the receiver took it leaves there are the product's folder cleanup too.
 
 The library's 1024 ceilings are safety backstops, not product policy: they bound what a product that
 sets no limits can make the machine do, and the product's real limits are its refusals. Per peer and
@@ -437,28 +537,24 @@ not throttled while a flood is still answered `ActionAnswer::SlowDown`; every ot
 its own window. A peer's message queue keeps at most `MAX_TAKEN` (65,536) taken identifiers for the
 seven-day taken retention (`peer::TAKEN_RETENTION`), oldest by moment then id dropped at the cap,
 split across 64 bucket records per peer, and at most `MAX_QUEUE` (1024) queued message records,
-one record per message bounded by `MAX_DOCUMENT_BYTES` (and `MAX_RECORD_VALUE_BYTES`), a damaged
-record included until it is deleted or dropped. A metadata record per
-peer carries the next and last counts. The queue's storage is bounded by those count caps and the
-per-record bound, not by a separate file ceiling. The library never drops a queued message by age on
-its own: a queued message's lifetime is the product's. `Messages::drop_message` drops one queued message by its
-identifier (an identifier that is not queued succeeds and does nothing), `Messages::prune` drops a
-peer's queued messages that have waited longer than the product's relative age, and
-`Messages::waiting` reports how long each queued message has waited, a relative wait counted on this
-machine's clock from when it was queued. Neither product verb is gated by trust, so a withdrawn
-peer's queue can still be dropped or pruned, and an offer already in flight may still be taken by
-the far side. With no age-based drop the queue is bounded only by its 1024-message count and the
-per-record bound, so a product that never prunes eventually gets `MessageError::Full` for a full
-queue. Withdrawing trust still drops the peer's queue and emits a `message_dropped` event for each
-dropped message. The taken-identifier memory is the library's backstop for at-least-once delivery:
-`peer::MAX_TAKEN` identifiers are remembered, oldest forgotten first, and `peer::TAKEN_RETENTION`
-ages them out; past it the same message can be delivered again. Wire and format bounds (4 MiB content
-plus extra fields, 1 MiB attachment metadata, a `MAX_DOCUMENT_BYTES` message document of about
-25 MiB — the largest storage record, `MAX_RECORD_VALUE_BYTES` — 4 MiB action body and result, 1 GiB
-file, folder path limits, a 256 KiB folder read, a 16,384-entry / 8 MiB folder listing — the entry
-and byte ceilings are independent, so a folder with long paths can hit the byte ceiling first —
-retention times), liveness bounds (stall, silence, the file wait), pre-authentication flood bounds
-and the beacon's own limits stay technical.
+one record per message holding the product's reference and its state, bounded by
+`MAX_REFERENCE_BYTES` (1024 bytes) plus the fixed header, a damaged record included until it is
+deleted or dropped. A metadata record per peer carries the next and last counts. The queue's
+storage is bounded by those count caps and the reference bound, not by a separate file ceiling. The
+library never drops a queued message by age on its own: a queued message's lifetime is the
+product's, through `Messages::drop_message`, `Messages::prune` and `Messages::waiting` reached
+through `machine.messages()`; withdrawing trust drops the peer's queue and records each message's
+`TrustWithdrawn` outcome. The taken-identifier memory is the library's backstop for at-least-once
+delivery: `peer::MAX_TAKEN` identifiers are remembered, oldest forgotten first, and
+`peer::TAKEN_RETENTION` ages them out; past it the same message can be delivered again. Wire and
+format bounds (4 MiB text and metadata together, a 1024-byte `MAX_REFERENCE_BYTES` message
+reference, 1 MiB attachment metadata, a `MAX_DOCUMENT_BYTES` message document of about 25 MiB — the
+ceiling `MAX_RECORD_VALUE_BYTES` still names for a host store's values, though no durable record now
+approaches it — 4 MiB action body and result, 1 GiB file, folder path limits, a 256 KiB folder
+read, a 16,384-entry / 8 MiB folder listing — the entry and byte ceilings are independent, so a
+folder with long paths can hit the byte ceiling first — retention times), liveness bounds (stall,
+silence, the file wait), pre-authentication flood bounds and the beacon's own limits stay
+technical.
 
 One shared ceiling bounds what one peer can have in flight at once in one direction:
 `peer::MAX_IN_FLIGHT_BYTES`, 32 MiB, across every service that holds a decoded body or a frame —
@@ -554,21 +650,26 @@ digest of the peer, the message id and the attachment index) so a dropped transf
 restart. A folder operation adds no format. A file a folder moves is neither the crate's format nor
 under the root: the product's folder or fetch destination decides where it lands and how it is
 published, and any unfinished file an earlier build left in `.unfinished` beside it is the product's
-to clean. One record per peer holds a peer record, one record per queued message holds the message
-document in a key carrying the envelope's metadata, and a per-peer metadata record holds the next
-and last counts; each peer's taken identifiers are batched in 64 id buckets, and its action memory
-is batched in 64 buckets per family. A peer record is capped at 10 MiB (the internal
+to clean. One record per peer holds a peer record, one record per queued message holds the
+product's reference and its state and reason bytes in a key carrying the envelope's count, moments
+and identifier, and a per-peer metadata record holds the next and last counts; each peer's taken
+identifiers are batched in 64 id buckets, and its action memory is batched in 64 buckets per
+family. A peer record is capped at 10 MiB (the internal
 `MAX_RECORD_BYTES`): a write that would take it past that ceiling is refused as too large and leaves
-the record as it was. Values never exceed `MAX_RECORD_VALUE_BYTES`, the largest message document
-(`MAX_DOCUMENT_BYTES`, about 25 MiB); a host store must accept values up to that bound and may refuse
-a larger one as a store failure. The numbers retired with removed meanings stay retired
-and are never reused: the old closed capability encoding (including its retired byte 4), the
-record's default-marker tag 0x08, the screen answer's statuses 3 and 7, the action answer's statuses
-7, 11, 12 and 14 and its request field tags 0x02 and 0x04, the transfer wire's offer tags 0x01, 0x02 and
-0x03, answer tags 0x01 through 0x05, statuses 1 through 14 and limit bytes 1 through 4, the folder
+the record as it was. Values never exceed `MAX_RECORD_VALUE_BYTES`, still defined as the largest
+message document (`MAX_DOCUMENT_BYTES`, about 25 MiB); a host store must accept values up to that
+bound and may refuse a larger one as a store failure. The durable records this build now writes are
+far smaller: a queued message record holds only the product's reference, at most
+`MAX_REFERENCE_BYTES` (1024 bytes), and the largest record is a peer record capped at 10 MiB. The
+numbers retired with removed meanings stay retired and are never reused: the old closed capability
+encoding (including its retired byte 4), the record's default-marker tag 0x08, the screen answer's
+statuses 3 and 7, the action answer's statuses 7, 11, 12 and 14 and its request field tags 0x02 and
+0x04, the transfer wire's offer tags 0x01, 0x02 and 0x03, answer tags 0x01 through 0x05, statuses
+1 through 14 and limit bytes 1 through 4, the folder
 wire's request op 8, answer status 1 and its retired event frame (magic, tags, kinds, change kinds
 and end reasons), the message queue's record tag 0x03, and the beacon's refusal code 1. The message
-request's field 0x04 is not retired: it keeps its slot and now carries the JSON document. A record
+request's field 0x04 is not retired: it keeps its slot and now carries the message's JSON
+document in its one layout. A record
 of the old shape — one carrying a capability byte or a default marker — is damaged and mended by
 that record's existing rule. A paired record carries its rendezvous ratchet under tag 0x0f (chain
 state, high-water step, four previous-step handles and previous-step blob key); a paired record
@@ -608,7 +709,7 @@ dropped when the machine writes or deletes it or it leaves the listing; each sca
 its own round-robin cursor, so a peer's scan and the family-wide scan do not move each other's turn,
 a cursor advances past a record that left the listing and is dropped only when its scope holds no
 listed record; a failed read is kept as that record's outcome until its next turn, so a persistent
-store failure stays reported. A state call therefore does not read every queued document and action
+store failure stays reported. A state call therefore does not read every queued record and action
 bucket at the documented caps, while damage made outside the machine is still found; a damaged
 record is left in place and never rewritten, and no new durable file is introduced.
 
@@ -623,8 +724,9 @@ removal that fails does not block the open: the leftover is reported as a `Stora
 sweep's cause and reaches `MachineState.trouble` through `Storage::findings` until its path is
 deleted or its directory reads again; a file in `records/` that is not a record is likewise a
 finding. `findings` re-reads `records/` for leftovers and non-records and keeps the opening sweep
-failures, without scanning the configured temporary directory on every call. This build sweeps only the naming above; a leftover a previous binary
-wrote under another name is not removed. The beacon's key root is swept the same way when it opens,
+failures, without scanning the configured temporary directory on every call. This build sweeps
+only the naming above; a leftover a previous binary wrote under another name is not removed. The
+beacon's key root is swept the same way when it opens,
 and a failure there is printed to stderr. Attachment publishing's own temporary is the `.copy` file
 inside the attachments folder, removed with the message's other hidden files as described under
 Messages.
@@ -637,18 +739,22 @@ Windows (a file's own sync does not make its directory entry durable, and on mac
 not either). A host-supplied `Storage` promises the same in its own terms: a write returns only once
 the record is durable and atomic for that record, a delete is durable and idempotent, and the library
 never trusts an unconfirmed write. The covered changes are the identity record written, a peer record
-written or removed, a message queued, taken or dropped, a taken-identifier bucket written, a queue
-metadata record written, an action identifier remembered or forgotten, an action-memory bucket
-written, an attachment partial, state or publish marker written or removed, and an attempt in an
-existing record recorded or cleared. The guarantee begins when the crate records the change: a
-message is durable as taken once the crate records the take, not when the product's delivery
-callback returns — at-least-once delivery happens before the take is recorded — and a receiver
+written or removed, a message queued, its terminal outcome recorded on its queue record, taken or
+dropped, a taken-identifier bucket written, a queue metadata record written, an action identifier
+remembered or forgotten, an action-memory bucket written, an attachment partial, state or publish
+marker written or removed, and an attempt in an existing record recorded or cleared. The guarantee
+begins when the crate records the change: a message is durable as taken once the crate records the
+take, not when the product's delivery callback returns — at-least-once delivery happens before the
+take is recorded — and a receiver
 records an executed action identifier before running the action, so an unconfirmed write means the
 action is not run; the sender deletes its queued record only when the answer arrives, so a crash
-between take and delete leaves it queued and the retry is answered already-taken. Attempts for a
-peer with no record stay in memory by design. Background writes (address facts, attempt pruning)
-are covered like public calls. No cross-record transaction is promised: a crash may leave one record
-changed and another not. Only changes this build makes are covered; a record a previous binary
+between take and delete leaves it queued and the retry is answered already-taken. A terminal
+outcome is durable on the sender's queue record before it is reported and before the record is
+removed, so a crash between the two reports the same outcome again after restart and never retries
+the message. Attempts for a peer with no record stay in memory by design. Background writes
+(address facts, attempt pruning) are covered like public calls. No cross-record transaction is
+promised: a crash may leave one record changed and another not. Only changes this build makes are
+covered; a record a previous binary
 created is not retroactively flushed. If a directory flush fails after the create, rename or removal
 succeeded, the call reports an error — the crate never reports success for a change it could not
 make durable, though what was written may or may not survive a crash. Hidden attachment-file cleanup
@@ -659,18 +765,20 @@ again.
 
 Everything this build writes is version one: one shape, this build's, with a placeholder version
 byte of 1 in each format and wire message that carries one. The protocol and record format version
-bytes — the peer record, queue metadata, taken buckets and action-memory buckets — are written and
-never read; the attachment state file and publish marker check their own version and ignore a file
-that names another. The record headers' magics (`mahbot-peer-record`, `mahbot-peer-meta`,
-`mahbot-peer-taken`, `mahbot-peer-executed`, `mahbot-peer-unknown`), the identity container's
-`mahbot-peer-identity`, and the public-key, seal and key-blob headers are fixed format tags, not
-version fields, and keep their exact bytes; the identity record's tag is 2. There is no negotiation,
-no second edition and no compatibility path. A thing that does not match is damaged: a record whose
-key is recognised but whose bytes this build cannot read as its own format is damage, reported naming
-its key, and the repair is deleting that record; a record whose key this build does not recognise is
-trouble naming the key and is never read; a peer this build cannot read is not adopted and a beacon it
-cannot read is unreachable or malformed. A second version will be considered only after the peers are
-fully integrated, together with whatever machinery it then needs.
+bytes — the peer record, the queued message record, queue metadata, taken buckets and action-memory
+buckets — are written and never read; the attachment state file and publish marker check their own
+version and ignore a file that names another, and the message document is accepted only in its one
+canonical layout. The record headers' magics (`mahbot-peer-record`, `mahbot-peer-queued`,
+`mahbot-peer-meta`, `mahbot-peer-taken`, `mahbot-peer-executed`, `mahbot-peer-unknown`), the
+identity container's `mahbot-peer-identity`, and the public-key, seal and key-blob headers are
+fixed format tags, not version fields, and keep their exact bytes; the identity record's tag is 2.
+There is no negotiation, no second edition and no compatibility path. A thing that does not match
+is damaged: a record whose key is recognised but whose bytes this build cannot read as its own
+format is damage, reported naming its key, and the repair is deleting that record; a record whose
+key this build does not recognise is trouble naming the key and is never read; a peer this build
+cannot read is not adopted and a beacon it cannot read is unreachable or malformed. A second
+version will be considered only after the peers are fully integrated, together with whatever
+machinery it then needs.
 
 The beacon routes by opaque 32-byte handles derived from secrets, not from fingerprints. A pair's
 handle is `SHA-256(domain ‖ step ‖ secret ‖ fingerprint)` — one-way, different in every
@@ -769,8 +877,9 @@ authenticate, the library's supply check (an operation with no supply is refused
 step's answer before the right is read), the operation's right, the floor, then the product's
 supply decides per request; a product refusal is never a `Step::Floor` refusal, and the `Floor`
 stays the host's per-pair, per-right policy, asked with the right's name. A product refusal is its
-own typed outcome — the sender's product learns a message was refused from the `message_refused`
-event with reason `product`, `StreamError::RefusedByProduct` for a raw byte stream open,
+own typed outcome — the sender's product learns a message was refused through the message's
+`Product` outcome (its `Outcomes` callback and a `message_refused` event with reason `product`),
+`StreamError::RefusedByProduct` for a raw byte stream open,
 `FolderError::RefusedByProduct` for a folder request, a local fetch sink or a source it reads —
 distinct from a rights refusal, a floor refusal and a store failure;
 its `person_can_help` is false because the other machine's product decided. A product refusal is
@@ -781,20 +890,25 @@ refused. Events are best-effort: there is no write-before-effect, their order is
 nothing fails because a subscriber is absent or a log cannot be written.
 
 The supplies decide: `Deliveries::deliver` answers `Acceptance::{Taken, Refused}`; `Refused` makes
-the sender drop the message at once and emit `message_refused` with reason `product` so the sender's
-product can learn of it, and the receiving library removes the attachment files it wrote for that
-message — events are the only place the sender learns an asynchronous message refusal or a message
-dropped when trust was withdrawn; `Listings::refuses_folders` refuses the folder-name listing per
-peer; `Folder::refuses(peer, folder, FolderRequest)` refuses a folder listing, read, write, replace,
-delete or rename per peer and folder, and a folder's `Read::Refused` or `FolderDone::Refused` and a
-folder's or fetch sink's `Stored::Refused` carry the same class when decided during the operation;
+the sender record a `Product` outcome and drop the message at once, reported through
+`Outcomes::outcome` when the product supplies it and always through `message_refused` with reason
+`product`, and the receiving library removes the files this attempt published for that message
+(checking identity and size) and its hidden partials, leaving any reused copy — a message's
+terminal outcome is reported through the optional `Outcomes` callback and the tracing event, and
+without the callback the events are the only notice; `Listings::refuses_folders` refuses the
+folder-name listing per peer; `Folder::refuses(peer, folder, FolderRequest)` refuses a folder
+listing, read, write, replace, delete or rename per peer and folder, and a folder's `Read::Refused`
+or `FolderDone::Refused` and a folder's or fetch sink's `Stored::Refused` carry the same class when
+decided during the operation;
 `StreamHandler::refuses(peer, right)` refuses an incoming byte stream before it is allowed, with the
 right's name the request carried. Fetch is covered too: the source folder may refuse the read, and
 the requester's own `FolderSink` may refuse locally with `Stored::Refused`. A store failure stays a
 store failure: `Stored::Failed`, `FolderDone::Failed`, a panicking supply, or a missing digest are
 still `StoreFailed`. A panic in a refusal supply is caught and treated as a refusal, never as a
-grant. A sender-side attachment refusal keeps the message queued and emits `message_refused` with
-reason `attachment` and the file's path.
+grant. A sender-side attachment refusal keeps the message queued for its bounded retries (holding
+the head of the queue) and emits `message_refused` with reason `attachment` and the file's path
+once per message and file; when the retries run out the message is dropped with outcome reason
+`attachment` and a `message_dropped` event with that reason.
 
 A machine may name no label of its own: it calls no `.binding(...)`. A finished ceremony then
 leaves the pair unbound and invents no label, and the far side's claim is what names the pair,
@@ -825,13 +939,16 @@ a subscriber is absent or a destination cannot be written. An event is emitted o
 locks, so a subscriber never runs while a record lock is held, and an event for a completed act is
 emitted only after the effect it names has happened: a failed write and a product refusal emit no
 success event, and `action_executed` follows the executor's `Ran` answer, so a declined action and a
-run that timed out or panicked emit no success event. A permanently refused offer emits
-`message_refused` once per refused attempt; while the sender's storage cannot record the queue the
-message stays queued and is retried, so the same `message_id` may appear once per attempt. A missing
-or unreadable attachment emits `message_refused` once for that message and file, not on every retry.
-Bodies and results are never carried: message content and extra fields, action bodies and action
-results stay out of every event; an attachment failure's `message_refused` names only the file's
-path in its `file` field.
+run that timed out or panicked emit no success event. A queued message's terminal outcome is
+recorded on its queue record first, then reported once per message through the product's `Outcomes`
+callback when one is supplied and through the matching event (`message_refused` for a refusal,
+`message_dropped` for a drop), and then its record is removed; a crash between the report and the
+removal reports the same outcome again after restart rather than retrying the message. A missing or
+unreadable attachment emits `message_refused` once for that message and file, not on every retry,
+and its bounded retries end with the message's `attachment` outcome plus a `message_dropped` event
+with reason `attachment`. Bodies and results are never carried: message text and metadata, action
+bodies and action results stay out of every event; an attachment failure's `message_refused` names
+only the sender file's path in its `file` field.
 
 Every event carries `peer`, the peer's fingerprint as 64 lowercase hex characters. Events about a
 pair also carry `label` (the pair's label) and `right` (the right's name, empty when the refusal
@@ -849,8 +966,8 @@ each event's own fields beyond those.
 | `trust_withdrawn` | `by`, `rights` (the count of rights cleared) |
 | `trust_restored` | `by` |
 | `attempt_lock_cleared` | `by` |
-| `message_refused` | `message_id` (32 hex), `count`, `reason` (`rights`, `not-supplied`, `floor`, `product`, `unreadable` or `attachment`), `file` (the attachment's path when one could not be delivered; absent for other refusals) |
-| `message_dropped` | `message_id` (32 hex), `count`, `reason` (`trust_withdrawn`); one event per dropped message |
+| `message_refused` | `message_id` (32 hex), `count`, `reason` (`rights`, `not-supplied`, `floor`, `product`, `unreadable` or `attachment`), `file` (the sender's attachment path when one could not be delivered; absent for other refusals) |
+| `message_dropped` | `message_id` (32 hex), `count`, `reason` (`trust_withdrawn`, `unfillable`, `invalid` or `attachment`); one event per dropped message |
 | `action_executed` | `action_id` (32 hex) |
 | `stream_opened` | — |
 | `folder_listed` | `folder` (absent for a folder-name listing), `count` |
@@ -862,16 +979,21 @@ each event's own fields beyond those.
 | `file_renamed` | `folder`, `file` (the old name), `to` (the new name) |
 
 A refusal is a typed fact returned to the caller and visible in the state projection; only the
-durable record of it is the product's business. Two facts are learned from events only, because the
-sender's product has no returned value for them: that the receiver refused an offered message
-(`message_refused`) and that the sender dropped queued messages because trust was withdrawn
-(`message_dropped`).
+durable record of it is the product's business. A queued message's terminal outcome travels the
+same vocabulary through the optional `Outcomes::outcome(MessageOutcome { peer, id, reference,
+reason })` callback, which runs with no lock held and should not block, and through the matching
+tracing event, which is always emitted: `message_refused` carries a receiver's refusal (`product`,
+`rights`, `not-supplied`, `floor` or `unreadable`) and `message_dropped` a drop (`trust_withdrawn`,
+`unfillable`, `invalid` or `attachment`), once per message. There is no outcome for a message the
+receiver took — the product reads its queue state and its `Deliveries` takes — and a per-file
+attachment failure before the message ends is reported by its `message_refused` event with reason
+`attachment`, and the message stays queued through its retry.
 
 ## The client
 
 The member `client` (`mahbot-peers-client`) is the program an operator runs on two machines to reach a
-working pair over a real network. It is not a product — it supplies only a label and runs no
-actions — and is macOS and Linux only.
+working pair over a real network. It is not a product — it keeps a message's fields in memory
+only and runs no actions — and is macOS and Linux only.
 
 ```sh
 cargo build -p mahbot-peers-client   # add --release for a real path
@@ -913,33 +1035,37 @@ The client declares its own right names — `write`, `take-files`, `work` and `p
 the operations to them, and after a pairing it applies its own default by granting `write`; the
 library grants nothing by itself. Receiving a message and receiving its attachments are both mapped
 to `write`, so a paired operator needs no further grant for either. `send <fingerprint> <text>`
-composes a JSON message document with a UUID the client generates itself and the text as `content`.
-`send <fingerprint> --attach <path>... [-- <text>]` attaches one or more files named by their
-absolute paths on the sender's machine; quote a path with spaces in `"`, with `\"` and `\\` escaping
-a quote and a backslash, and `-- <text>` carries text that starts with `--attach`. A trailing `--`
-with nothing after it sends empty text in one line, so `send <fingerprint> --attach <path> --`
-sends empty text with the file. `send <fingerprint>` with nothing after it — and `send <fingerprint>
---attach <path>...` with nothing after it — enters the message text over several lines instead:
-the text ends at a line that is exactly `.`, the lines before it are the text joined with newlines,
-the `.` line is not part of the text, and the text may be empty. End of input or a read error before
-that line sends nothing. The files are read from the sender's disk at delivery, not at send: keep
-them in place until the receiver takes the message. The receiver gets each file under its original
-name in its attachments directory, with a suffix when the name is already taken. On delivery the
-client shows the same escaped, bounded preview of the document text as for a plain message — with
-the attachment paths rewritten to the receiving machine's attachments directory — and next to it
-the complete list of the delivered document's attachments, each with its name, its size and its
-path, escaped the same way; a message without attachments adds nothing, and a document whose
-attachments cannot be read still shows the preview. The list is bounded by the 1 MiB attachment
-metadata bound rather than the document's size. The attached files are in that directory. `grant`
-and `withdraw` accept any declared right name; the client exposes no folder, executor or stream
-handler, so only `write` has a supply and `grant` answers `NotSupplied` for the other declared
-names. A name the client did not declare is refused as an unknown right. `peers` also prints the
-rights the peer granted to this machine, as it last reported them. Every word a far side can write
-— a delivered message document, a refusal's wording, a right's name — is escaped before it is
-printed, so nothing a peer wrote can forge a line or move the cursor. A message document may be up
-to `MAX_DOCUMENT_BYTES` (about 25 MiB), so the client prints a bounded escaped preview of its first
-bytes and the document's size rather than dumping the whole document to the terminal; only the
-attachment list is shown in full.
+queues a message by a reference the client keeps in memory with the fields the operator gave; the
+library mints the wire UUID and builds the document when the message is about to be offered, and
+the client prints the queued id, count and composed moment. `send <fingerprint> --attach <path>...
+[-- <text>]` attaches one or more files named by their absolute paths on the sender's machine;
+quote a path with spaces in `"`, with `\"` and `\\` escaping a quote and a backslash, and `-- <text>`
+carries text that starts with `--attach`. A trailing `--` with nothing after it sends empty text in
+one line, so `send <fingerprint> --attach <path> --` sends empty text with the file. `send
+<fingerprint>` with nothing after it — and `send <fingerprint> --attach <path>...` with nothing
+after it — enters the message text over several lines instead: the text ends at a line that is
+exactly `.`, the lines before it are the text joined with newlines, the `.` line is not part of the
+text, and the text may be empty. End of input or a read error before that line sends nothing. The
+files are read from the sender's disk at delivery, not at send: keep them in place until the
+receiver takes the message. Because the client keeps the fields in memory only — forgetting them once
+the message reaches an outcome or the send is refused — a message still queued after a client
+restart can no longer be filled and is dropped with the `unfillable` outcome, which the client
+prints; the client prints every terminal outcome the library reports (`message
+refused` or `message dropped` with the peer, wire id, reference and reason). On delivery the client
+gets the message's typed fields and prints them: sender, wire id, count, composed moment, an
+escaped bounded preview of the text and its byte count — with the attachment paths rewritten to the
+receiving machine's attachments directory — the metadata's escaped bounded preview when present,
+each delivered attachment with its name, published name, size, SHA-256 digest and path, and the gap
+when the count did not move by one; a message without attachments or metadata adds no line. The
+attached files are in that directory. `grant` and `withdraw` accept any declared right name; the
+client exposes no folder, executor or stream handler, so only `write` has a supply and `grant`
+answers `NotSupplied` for the other declared names. A name the client did not declare is refused as
+an unknown right. `peers` also prints the rights the peer granted to this machine, as it last
+reported them. Every word a far side can write — message text, metadata and attachment names, a
+refusal's wording, a right's name — is escaped before it is printed, so nothing a peer wrote can
+forge a line or move the cursor. Message text and metadata can be several MiB (up to 4 MiB
+together), so the client prints a bounded escaped preview of the first 256 bytes and the byte count
+rather than dumping them to the terminal; only the typed attachment list is shown in full.
 
 ## Building and testing
 
@@ -1258,23 +1384,17 @@ machine with its own root, attachments directory, address, port and the same `--
 
 1. **Pair.** `wait` on B prints an invitation; enter it on A as `pair <invitation>`, compare the six
    symbols, answer `y` on both.
-2. **Message.** `send <fingerprint> hello` on A sends a JSON message document with a generated UUID, and B prints the delivered document. `send <fingerprint>` on A, followed by several lines and a line with only `.`, sends text containing newlines.
+2. **Message.** `send <fingerprint> hello` on A queues a message whose fields stay in the client's memory only, with a library-minted wire UUID, and B prints the delivered message's typed fields. `send <fingerprint>` on A, followed by several lines and a line with only `.`, sends text containing newlines.
 3. **Message with attachments.** Keep `/tmp/a-send` files in place until B takes the message: the
    sender reads them at delivery, not at send. On A run `send <B's fingerprint> --attach
    /tmp/a-send/note.txt --attach "/tmp/a-send/two words.txt" -- hello with files`; B prints the
-   delivered document (its attachment paths rewritten to `/tmp/b-attach`) and its full attachment
-   list, and `/tmp/b-attach` contains `note.txt` and `two words.txt` (a repeated name gets a
-   suffix). `send <B's fingerprint> --attach /tmp/a-send/note.txt --` sends empty text with one
+   delivered message (its text attachment paths rewritten to `/tmp/b-attach`) and its full
+   attachment list, and `/tmp/b-attach` contains `note.txt` and `two words.txt` (a repeated name gets
+   a suffix). `send <B's fingerprint> --attach /tmp/a-send/note.txt --` sends empty text with one
    file; without the trailing `--` the same command enters the text over several lines.
 4. **The route.** A peer's block reads `route direct` on one network and `route via the beacon` when the
    two cannot meet.
 5. **Stop the beacon.** The carried pair ends and both recover when it returns; a direct pair is
-   untouched. **Not run.**
-6. **Withdraw.** `withdraw <fingerprint> write` on B (the right B granted to A as its own default);
-   A's messages are refused and B's status names it.
-7. **What the check cannot show.** Read the route from `PeerState.route` as the client prints it: a
-   per-socket listing proves nothing, because both kinds of traffic share one socket.
-nds and both recover when it returns; a direct pair is
    untouched. **Not run.**
 6. **Withdraw.** `withdraw <fingerprint> write` on B (the right B granted to A as its own default);
    A's messages are refused and B's status names it.

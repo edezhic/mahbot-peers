@@ -674,12 +674,12 @@ pub(crate) fn message_failure_id(error: &crate::peer::messages::MessageError) ->
         MessageError::Refused(refusal) => refusal_failure_id(refusal),
         MessageError::Full { peer, .. } => FailureId::Peer(*peer, "queue-full"),
         MessageError::Delivery { peer } => FailureId::Peer(*peer, "delivery-panicked"),
-        MessageError::Body { .. } => FailureId::Source("message-body-refused"),
+        MessageError::Provider { peer } => FailureId::Peer(*peer, "provider-panicked"),
+        MessageError::Outcomes { peer } => FailureId::Peer(*peer, "outcomes-panicked"),
+        MessageError::NoProvider { peer } => FailureId::Peer(*peer, "no-provider"),
+        MessageError::WireId { peer } => FailureId::Peer(*peer, "wire-id"),
+        MessageError::Reference { .. } => FailureId::Source("message-reference-refused"),
         MessageError::Frame { .. } => FailureId::Source("message-frame-refused"),
-        MessageError::Id { .. } => FailureId::Source("message-id-refused"),
-        MessageError::DuplicateId { .. } => FailureId::Source("message-duplicate-id"),
-        MessageError::Extra { .. } => FailureId::Source("message-extra-refused"),
-        MessageError::Attachment { .. } => FailureId::Source("message-attachment-refused"),
         MessageError::Document { .. } => FailureId::Source("message-document-refused"),
     }
 }

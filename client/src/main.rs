@@ -17,7 +17,7 @@ compile_error!("the client is a manual-test tool for macOS and Linux; Windows is
 mod console;
 mod document;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -28,9 +28,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{
     BeaconConfig, Binding, Confirmation, FileStorage, INVITATION_LIFETIME, Invitation, Label,
-    Machine, MachineConfig, MachineState, MessageDraft, Moment, NoFloor, Opening, Operation,
-    Outcome, Pair, PairError, PairedPeer, Peer, PeerState, Person, PersonName, Recovery, Refusal,
-    RightName, RightsConfig, Timestamp,
+    Machine, MachineConfig, MachineState, MessageFields, MessageOutcome, MessageProvider, Moment,
+    NoFloor, Opening, Operation, Outcome, Outcomes, Pair, PairError, PairedPeer, Peer, PeerState,
+    Person, PersonName, Recovery, Refusal, RightName, RightsConfig, Timestamp,
 };
 use quinn::{Runtime, TokioRuntime};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -125,25 +125,6 @@ fn main() -> ExitCode {
 fn fail(error: impl std::fmt::Display) -> ExitCode {
     eprintln!("{}", console::escaped(error));
     ExitCode::FAILURE
-}
-
-/// A fresh UUID version 4 in its standard lowercase hyphenated text form.
-fn uuid_v4() -> Option<String> {
-    use aws_lc_rs::rand::{SecureRandom, SystemRandom};
-    use std::fmt::Write as _;
-
-    let mut bytes = [0_u8; 16];
-    SystemRandom::new().fill(&mut bytes).ok()?;
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let mut id = String::with_capacity(36);
-    for (index, byte) in bytes.iter().enumerate() {
-        if matches!(index, 4 | 6 | 8 | 10) {
-            id.push('-');
-        }
-        let _ = write!(id, "{byte:02x}");
-    }
-    Some(id)
 }
 
 fn say(error: &impl std::fmt::Display) {
@@ -478,6 +459,88 @@ impl Moment for Clock {
     }
 }
 
+/// The console's message fields, kept in memory under the reference the client mints for each
+/// queued message. The library reads them whenever it offers the message, so they stay until the
+/// message reaches an outcome or the send fails; a message still queued after a restart has no
+/// fields and is dropped with an outcome.
+#[derive(Default)]
+struct FieldsTable {
+    next: u64,
+    rows: BTreeMap<String, MessageFields>,
+}
+
+/// The [`MessageProvider`] over the console's in-memory fields table.
+struct Provider {
+    /// Distinguishes this run's references from an earlier run's, so a message left queued by a
+    /// restart is never filled with a new message's fields.
+    token: u128,
+    table: Mutex<FieldsTable>,
+}
+
+impl Provider {
+    fn new() -> Self {
+        let token = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        Self {
+            token,
+            table: Mutex::new(FieldsTable::default()),
+        }
+    }
+
+    /// A fresh row reference for one message, without storing its fields yet.
+    fn next_reference(&self) -> String {
+        let mut table = self
+            .table
+            .lock()
+            .expect("the message fields are not poisoned");
+        table.next += 1;
+        format!("row-{}-{}-{}", std::process::id(), self.token, table.next)
+    }
+
+    /// Store one message's fields under its reserved reference.
+    fn keep(&self, reference: String, fields: MessageFields) {
+        self.table
+            .lock()
+            .expect("the message fields are not poisoned")
+            .rows
+            .insert(reference, fields);
+    }
+
+    /// Forget a terminal message's fields.
+    fn forget(&self, reference: &str) {
+        self.table
+            .lock()
+            .expect("the message fields are not poisoned")
+            .rows
+            .remove(reference);
+    }
+}
+
+impl MessageProvider for Provider {
+    fn fields(&self, reference: &str) -> Option<MessageFields> {
+        self.table
+            .lock()
+            .expect("the message fields are not poisoned")
+            .rows
+            .get(reference)
+            .cloned()
+    }
+}
+
+/// Prints each queued message's terminal outcome as the library reports it and forgets its
+/// in-memory fields.
+struct ConsoleOutcomes {
+    provider: Arc<Provider>,
+}
+
+impl Outcomes for ConsoleOutcomes {
+    fn outcome(&self, outcome: MessageOutcome) {
+        println!("{}", console::message_outcome(&outcome));
+        self.provider.forget(&outcome.reference);
+    }
+}
+
 /// The pairing prompt and the command loop share one receiver, so the two never race over input.
 struct Operator {
     /// A line that is not valid text is not the operator quitting, and must not be read as one.
@@ -548,6 +611,8 @@ async fn run(
     let binding = Binding::new(invocation.label.clone());
     let storage = FileStorage::open(invocation.root.clone())
         .map_err(|error| format!("the storage root could not be opened: {error}"))?;
+    let provider = Arc::new(Provider::new());
+    let message_provider: Arc<dyn MessageProvider> = provider.clone();
     let mut config = MachineConfig::new(
         Arc::new(storage),
         socket,
@@ -557,6 +622,10 @@ async fn run(
     )
     .beacon(beacon)
     .deliveries(Arc::new(console::Printer))
+    .outcomes(Arc::new(ConsoleOutcomes {
+        provider: Arc::clone(&provider),
+    }))
+    .provider(message_provider)
     .rights(client_rights()?)
     .binding(binding)
     .declared(vec![invocation.listen]);
@@ -594,6 +663,7 @@ async fn run(
     let outcome = {
         let mut client = Client {
             machine: &machine,
+            provider: provider.as_ref(),
             operator: &mut operator,
             person,
         };
@@ -652,6 +722,7 @@ impl Shown {
 
 struct Client<'a> {
     machine: &'a Machine,
+    provider: &'a Provider,
     operator: &'a mut Operator,
     person: PersonName,
 }
@@ -777,18 +848,26 @@ impl Client<'_> {
     }
 
     fn send(&self, peer: Fingerprint, text: &str, attachments: &[PathBuf]) {
-        let Some(id) = uuid_v4() else {
-            say(&"the system's randomness is unavailable");
-            return;
-        };
-        let draft = MessageDraft::new(id, text).attachments(attachments.iter().cloned());
-        match self.machine.send(&peer, draft) {
+        let reference = self.provider.next_reference();
+        self.provider.keep(
+            reference.clone(),
+            MessageFields {
+                text: text.to_owned(),
+                attachments: attachments.to_vec(),
+                metadata: None,
+            },
+        );
+        match self.machine.send(&peer, reference.clone()) {
             Ok(envelope) => println!(
-                "queued {}, message {} for {peer}",
-                envelope.id(),
-                envelope.count()
+                "queued {}, message {}, composed at {} for {peer}",
+                envelope.wire_id(),
+                envelope.count(),
+                envelope.composed_at(),
             ),
-            Err(error) => say(&error),
+            Err(error) => {
+                self.provider.forget(&reference);
+                say(&error);
+            }
         }
     }
 

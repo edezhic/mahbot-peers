@@ -12,15 +12,15 @@ use std::time::Duration;
 use mahbot_peers::peer::Transport;
 use mahbot_peers::peer::{
     BeaconConfig, Binding, Deliveries, Executor, Floor, Folder, FolderName, FolderSink, Limits,
-    Listings, Machine as Seam, MachineConfig, MachineState, Moment, NoFloor, Peer, PeerState,
-    Refusal, RightsConfig, Runtime, Storage, StreamHandler,
+    Listings, Machine as Seam, MachineConfig, MachineState, MessageProvider, Moment, NoFloor,
+    Outcomes, Peer, PeerState, Refusal, RightsConfig, Runtime, Storage, StreamHandler,
 };
 use quinn::AsyncUdpSocket;
 
 use crate::beacon::TestBeacon;
 use crate::clock::MockClock;
 use crate::machine::Machine;
-use crate::messages::{Collected, NOW, SimMoment};
+use crate::messages::{Collected, NOW, Providers, SimMoment};
 use crate::sim::Sim;
 
 pub struct Runner {
@@ -156,6 +156,8 @@ impl Runner {
         let Supplies {
             floor,
             deliveries,
+            provider,
+            outcomes,
             folders,
             fetch_sinks,
             streams,
@@ -181,6 +183,12 @@ impl Runner {
         }
         if let Some(deliveries) = deliveries {
             config = config.deliveries(deliveries);
+        }
+        if let Some(provider) = provider {
+            config = config.provider(provider);
+        }
+        if let Some(outcomes) = outcomes {
+            config = config.outcomes(outcomes);
         }
         for (name, folder) in folders {
             config = config.folder(name, folder);
@@ -372,6 +380,10 @@ impl Drop for Runner {
 pub struct Supplies {
     pub floor: Arc<dyn Floor>,
     pub deliveries: Option<Arc<dyn Deliveries>>,
+    /// The product's message-fields provider; a machine that sends supplies one.
+    pub provider: Option<Arc<dyn MessageProvider>>,
+    /// Where terminal message outcomes go; `None` leaves them to the tracing events.
+    pub outcomes: Option<Arc<dyn Outcomes>>,
     pub folders: Vec<(FolderName, Arc<dyn Folder>)>,
     pub fetch_sinks: Vec<(FolderName, Arc<dyn FolderSink>)>,
     pub streams: Option<Arc<dyn StreamHandler>>,
@@ -386,6 +398,8 @@ impl Default for Supplies {
         Self {
             floor: Arc::new(mahbot_peers::peer::NoFloor),
             deliveries: Some(Collected::new()),
+            provider: Some(Providers::echo() as Arc<dyn MessageProvider>),
+            outcomes: None,
             folders: Vec::new(),
             fetch_sinks: Vec::new(),
             streams: None,
