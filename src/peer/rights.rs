@@ -282,7 +282,10 @@ pub(crate) enum Recheck {
 }
 
 /// The product supplies it; it can only refuse what a right already gives, and a refusal is
-/// not a withdrawal. It is asked with the pair and the right's name.
+/// not a withdrawal. It is asked with the pair and the right's name, inline on whatever thread is
+/// deciding the request and with no library lock held; it may be called concurrently from several
+/// threads and must synchronize its own state, and must not block the runtime driving the machine
+/// (blocking on the host's own worker thread is fine).
 pub trait Floor: Send + Sync {
     fn refuses(&self, pair: &Pair, right: &RightName) -> Option<String>;
 }
@@ -839,7 +842,7 @@ impl Rights {
                 ));
             }
         }
-        // The floor is asked with no act lock held: a floor that blocks delays only its own
+        // The floor is asked with no library lock held: a floor that blocks delays only its own
         // caller rather than every peer's decision.
         drop(acts);
         let answer = panic::catch_unwind(AssertUnwindSafe(|| floor.refuses(pair, &name)));

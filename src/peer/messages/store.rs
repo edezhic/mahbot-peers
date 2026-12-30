@@ -31,7 +31,7 @@
 //! buckets before any attachment moves and trims them when it records the identifier, so damage
 //! blocks taking before anything is delivered or changed. A mutating operation waits for another
 //! operation on the same peer and holds the storage's exclusive section; a delivery callback runs
-//! with no lock held.
+//! with no library lock held.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -438,8 +438,8 @@ impl MessageStore {
 
     /// Take one offered message: hand it to `deliver`, then remember it if the caller kept it. A
     /// product refusal is reported as [`Recorded::Refused`]; the caller emits its refusal event and
-    /// then calls [`MessageStore::raise_count`] before answering. The delivery runs with no lock
-    /// held, so a slow caller delays that peer's later messages only. The caller keeps `claim`
+    /// then calls [`MessageStore::raise_count`] before answering. The delivery runs with no library
+    /// lock held, so a slow caller delays that peer's later messages only. The caller keeps `claim`
     /// alive through the refusal record and the answer, so a concurrent offer of the same
     /// identifier cannot claim it in between.
     pub(crate) fn accept(

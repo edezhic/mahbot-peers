@@ -23,6 +23,7 @@ use tempfile::TempDir;
 
 use crate::machine::RootId;
 use crate::memory::{Faults, MemoryStorage, faulted};
+use crate::threaded::ThreadedStorage;
 
 /// The handle is shareable, so a case can keep the root while the machine keeps using it.
 #[derive(Clone)]
@@ -32,6 +33,7 @@ pub(crate) struct Root {
     storage: Arc<dyn Storage>,
     faults: Arc<Faults>,
     memory: Option<Arc<MemoryStorage>>,
+    threaded: Option<Arc<ThreadedStorage>>,
 }
 
 const RECORDS_ELSEWHERE: &str = "peers-elsewhere";
@@ -55,6 +57,7 @@ impl Root {
             storage,
             faults,
             memory: None,
+            threaded: None,
         })
     }
 
@@ -72,6 +75,26 @@ impl Root {
             storage,
             faults,
             memory: Some(memory),
+            threaded: None,
+        })
+    }
+
+    pub(crate) fn create_threaded_memory(id: RootId, parent: &Path) -> io::Result<Self> {
+        let dir = tempfile::Builder::new()
+            .prefix("root-")
+            .tempdir_in(parent)?;
+        let memory = Arc::new(MemoryStorage::new());
+        let faults = Arc::new(Faults::default());
+        let inner: Arc<dyn Storage> = faulted(memory.clone(), Arc::clone(&faults));
+        let threaded = Arc::new(ThreadedStorage::new(inner));
+        let storage: Arc<dyn Storage> = threaded.clone();
+        Ok(Self {
+            id,
+            dir: Arc::new(dir),
+            storage,
+            faults,
+            memory: Some(memory),
+            threaded: Some(threaded),
         })
     }
 
@@ -85,6 +108,10 @@ impl Root {
 
     pub(crate) fn memory_storage(&self) -> Option<Arc<MemoryStorage>> {
         self.memory.as_ref().map(Arc::clone)
+    }
+
+    pub(crate) fn threaded_storage(&self) -> Option<Arc<ThreadedStorage>> {
+        self.threaded.as_ref().map(Arc::clone)
     }
 
     pub(crate) fn faults(&self) -> Arc<Faults> {

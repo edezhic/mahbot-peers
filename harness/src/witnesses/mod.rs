@@ -230,6 +230,19 @@ const WITNESSES: &[Witness] = &[
         storage::a_machine_runs_end_to_end_over_memory_storage
     ),
     witness!(
+        "a_machine_runs_over_a_dedicated_storage_thread",
+        ["library.peer.storage.dedicated_thread"],
+        storage::a_machine_runs_over_a_dedicated_storage_thread
+    ),
+    witness!(
+        "a_host_store_classifies_its_failures_and_keeps_their_identity",
+        [
+            "library.peer.storage.host_classification",
+            "library.peer.storage.host_identity"
+        ],
+        storage::a_host_store_classifies_its_failures_and_keeps_their_identity
+    ),
+    witness!(
         "a_file_store_refuses_an_old_layout_root_and_names_it",
         [
             "library.peer.storage.old_layout",
@@ -1545,6 +1558,11 @@ const WITNESSES: &[Witness] = &[
         "the_pair_has_one_stream_acceptor",
         ["library.peer.inbox.one_reader"],
         checks::the_pair_has_one_stream_acceptor
+    ),
+    witness!(
+        "the_storage_worker_waits_without_a_clock",
+        ["harness.invariants.storage_worker_wait"],
+        checks::the_storage_worker_waits_without_a_clock
     ),
     witness!(
         "a_malformed_action_is_answered_unreadable",

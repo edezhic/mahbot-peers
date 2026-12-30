@@ -159,6 +159,8 @@ const LIST: u8 = 8;
 #[derive(Default)]
 pub(crate) struct Faults {
     rules: Mutex<Vec<(u8, String)>>,
+    shaped: Mutex<Vec<(u8, String, StorageError)>>,
+    findings: Mutex<Vec<StorageFinding>>,
 }
 
 impl Faults {
@@ -189,11 +191,54 @@ impl Faults {
         self.add(READ | WRITE | DELETE, pattern);
     }
 
+    /// Make every matching read fail with this host-prepared error, classification and identity.
+    pub(crate) fn inject_reads(&self, pattern: impl Into<String>, error: StorageError) {
+        self.shaped
+            .lock()
+            .expect("the shaped fault rules are not poisoned")
+            .push((READ, pattern.into(), error));
+    }
+
+    /// Make every matching list fail with this host-prepared error, classification and identity.
+    pub(crate) fn inject_lists(&self, pattern: impl Into<String>, error: StorageError) {
+        self.shaped
+            .lock()
+            .expect("the shaped fault rules are not poisoned")
+            .push((LIST, pattern.into(), error));
+    }
+
+    /// Report a host-prepared finding alongside the inner storage's own findings.
+    pub(crate) fn report_finding(&self, finding: StorageFinding) {
+        self.findings
+            .lock()
+            .expect("the reported findings are not poisoned")
+            .push(finding);
+    }
+
+    pub(crate) fn clear_findings(&self) {
+        self.findings
+            .lock()
+            .expect("the reported findings are not poisoned")
+            .clear();
+    }
+
+    fn reported_findings(&self) -> Vec<StorageFinding> {
+        self.findings
+            .lock()
+            .expect("the reported findings are not poisoned")
+            .clone()
+    }
+
     pub(crate) fn allow_all(&self) {
         self.rules
             .lock()
             .expect("the fault rules are not poisoned")
             .clear();
+        self.shaped
+            .lock()
+            .expect("the shaped fault rules are not poisoned")
+            .clear();
+        self.clear_findings();
     }
 
     fn allow(&self, operation: u8) {
@@ -201,6 +246,10 @@ impl Faults {
             .lock()
             .expect("the fault rules are not poisoned")
             .retain(|(ops, _)| ops & operation == 0);
+        self.shaped
+            .lock()
+            .expect("the shaped fault rules are not poisoned")
+            .retain(|(ops, _, _)| ops & operation == 0);
     }
 
     pub(crate) fn allow_reads(&self) {
@@ -220,6 +269,16 @@ impl Faults {
     }
 
     fn failure(&self, operation: u8, what: &str, key: &str) -> Option<StorageError> {
+        let shaped = self
+            .shaped
+            .lock()
+            .expect("the shaped fault rules are not poisoned")
+            .iter()
+            .find(|(ops, pattern, _)| ops & operation != 0 && key.contains(pattern.as_str()))
+            .map(|(_, _, error)| error.clone());
+        if shaped.is_some() {
+            return shaped;
+        }
         let failed = self
             .rules
             .lock()
@@ -265,7 +324,9 @@ impl Storage for Faulted {
     }
 
     fn findings(&self) -> Vec<StorageFinding> {
-        self.inner.findings()
+        let mut found = self.inner.findings();
+        found.extend(self.faults.reported_findings());
+        found
     }
 
     fn exclusive(&self) -> Result<StorageGuard, StorageError> {

@@ -1057,12 +1057,6 @@ pub(crate) fn a_full_queue_is_refused() -> Result<(), String> {
     block_on(async {
         let (_sim, main, laptop, messaging) = messaging_pair()?;
         let peer = main.fingerprint();
-        if MAX_RECORD_VALUE_BYTES < MAX_DOCUMENT_BYTES {
-            return Err(format!(
-                "the record bound {MAX_RECORD_VALUE_BYTES} is under the largest document \
-                 {MAX_DOCUMENT_BYTES}"
-            ));
-        }
         for index in 0..MAX_QUEUE {
             let id = numbered_id(index as u64);
             plant_queued_reference(&laptop, &peer, &id, index as u64 + 1, NOW, "x")?;

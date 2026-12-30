@@ -469,7 +469,10 @@ pub enum FolderDone {
 /// one, and no control or bidi character.
 ///
 /// Every call is untrusted product code and can panic; the layer catches every panic and treats
-/// it as a refusal or a store failure.
+/// it as a refusal or a store failure. Every callback runs inline on whatever thread is serving
+/// the request, with no library lock held, may be called concurrently from several threads and
+/// must synchronize its own state, and must not block the runtime driving the machine (blocking
+/// on the host's own worker thread is fine).
 pub trait Folder: Send + Sync {
     /// The product's decision on one request from `peer`, asked after the right and the floor and
     /// before the operation runs. `false` accepts; a panic is caught and refuses.
@@ -521,12 +524,18 @@ pub trait Folder: Send + Sync {
 }
 
 /// The bytes a sender reads from its own side; every call is caught and a panic is [`Read::Failed`].
+/// It runs inline on whatever thread is reading the file, with no library lock held, may be called
+/// concurrently from several threads and must synchronize its own state, and must not block the
+/// runtime driving the machine (blocking on the host's own worker thread is fine).
 pub trait FolderSource: Send + Sync {
     fn read(&self, name: &FolderPath, offset: u64, into: &mut [u8]) -> Read;
 }
 
 /// Where fetched bytes land on the requester; every call is untrusted product code and a panic is a
-/// store failure.
+/// store failure. Every callback runs inline on whatever thread is receiving the file, with no
+/// library lock held, may be called concurrently from several threads and must synchronize its own
+/// state, and must not block the runtime driving the machine (blocking on the host's own worker
+/// thread is fine).
 pub trait FolderSink: Send + Sync {
     fn held(&self, peer: &Fingerprint, name: &FolderPath, length: u64) -> Held;
 

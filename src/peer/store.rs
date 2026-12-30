@@ -26,8 +26,9 @@ pub(crate) struct PeerScope<'a> {
 }
 
 /// How many striped locks an in-process layer uses. A stripe keeps a mutating operation on one
-/// peer waiting for another operation on the same stripe, never for a product callback: every
-/// holder drops it before handing anything to the product.
+/// peer waiting for another operation on the same stripe. It is held across the storage calls of
+/// that operation (including the product's [`Storage`] callbacks), never across the other product
+/// callbacks, which run with no library lock held.
 const LOCK_STRIPES: usize = 64;
 
 pub(crate) struct PeerLocks {

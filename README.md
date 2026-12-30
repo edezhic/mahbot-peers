@@ -43,36 +43,110 @@ old-layout refusal inside it, while a product-backed `Storage` keeps the records
 database and owns its own backup, repair and durability.
 
 The `Storage` trait is synchronous and shared (`Send + Sync`): `read(key) -> Result<Option<Vec<u8>>, StorageError>`,
-`write(key, value)`, `delete(key)` (durable and idempotent), `list(prefix)` (keys only, in no
-guaranteed order), a default `exclusive()` returning a `StorageGuard` that holds the storage's own
-section across one library operation that reads, decides and writes (a no-op `StorageGuard::none()`
-for a product store, the root lock for `FileStorage`, so a self-update overlap cannot interleave an
-operation; a host storage with its own section returns `StorageGuard::held(...)`), and a
-default `findings()` for non-fatal findings (a `FileStorage` root reports leftover temporaries and
-files that are not records). The library performs reads, writes, deletes and lists while the guard
-is alive, so a host storage's section must let those calls through — a thread-reentrant lock or a
-separate lock — and the guard is `'static` (`StorageGuard::held` takes `Box<dyn Send + Sync>`).
-Values never exceed `MAX_RECORD_VALUE_BYTES`, still defined as the largest message document
-(`MAX_DOCUMENT_BYTES`, about 25 MiB); a host store must accept values up to that bound and may
-refuse a larger one as a store failure. The durable records this build now writes are far smaller
-— a queued message record holds only the product's reference, at most `MAX_REFERENCE_BYTES` (1024)
-bytes, and the largest record is a peer record capped at 10 MiB. A write is atomic for its record
-and returns only once the value is durable; the library never trusts an unconfirmed write, and no
-cross-record transaction is promised. One storage belongs to one running machine at a time; the
-library takes no lifetime lock over a host-supplied storage or over a file-backed root, while
-`FileStorage` keeps its root-directory ownership and permission checks, its root lock and its
-temporary sweep internally. A self-update overlap keeps
-every write whole and keeps one operation's read-decide-write sequence from interleaving, so a
-pairing is not dropped, an action does not run twice and no message is lost; one machine per root
-stays the documented rule. Host implementations should keep each call short, because the library
-calls synchronously from asynchronous contexts. A record value can hold the machine's identity
-secrets and the product's message references, and the library does not encrypt it.
-`StorageError` is one store failure: a host store's failure is unclassified, answered as retryable
-(`Retry::Now`) and not a person's repair, while `FileStorage` classifies its records-directory and
-record-file conditions from the condition it met, so the same condition carries the same retry and
-person-can-help answer on every surface; a record whose bytes the library cannot parse is not a
-store error — the library's
-reader calls it damaged.
+`write(key, value)`, `delete(key)` (durable and idempotent), `list(prefix)`, a default
+`exclusive()` returning a `StorageGuard`, and a default `findings()` for non-fatal findings. A write
+is atomic for its record and returns only once the value is durable; the library never trusts an
+unconfirmed write, and no cross-record transaction is promised. The storage handed to the library
+holds only the library's records: a product keeps its other data in its own tables and never
+exposes it through this trait.
+
+`list(prefix)` returns the complete set of keys present in the store under that prefix, with no
+ordering and no paging. Normally those are only the keys the library wrote, but keys it did not
+write — leftovers, damaged records, unknown keys — may be present in the store; they are returned
+too and reported as unknown-key trouble. A machine state read lists the whole store (empty prefix)
+and each record family on every call, and a per-peer state read lists that peer's families; record
+validation is separate and reads bounded round-robin slices of the records on each round, not every
+record on each state read. The record families are the identity record (once), one peer record per
+pair, one message metadata record per pair, up to 1024 queued message references per pair, and 64
+buckets each per pair for taken identifiers, executed actions and unknown actions — about 1218
+records per pair. The number of pairs is not capped by the library, and unrecognised keys in the
+store are unbounded, which is what the unknown-key trouble reports.
+
+`exclusive()` opens the storage's exclusive section, a mutual-exclusion claim around one
+store-level read-decide-write sequence (a high-level verb may run several such sequences; state
+listings run outside any section). Dropping the guard ends the section; the guard is `'static`
+(`StorageGuard::held` takes `Box<dyn Send + Sync>`) and may be dropped on a different thread from
+the one that took it. The section excludes other acquirers of the same storage — another process on
+the same root, another caller — not the library's own calls: the library performs reads, writes,
+deletes and lists while the guard is alive, and those calls arrive inside the section and must not
+be blocked by it. A store that hands every call to one worker thread treats them as re-entrant
+calls inside the section rather than blocking that worker; calls from other library threads during
+the section are the host's to serialize or reject as it sees fit, but must not deadlock. The
+section is not a transaction: it carries no commit or rollback outcome, and a host must not defer
+or buffer writes until the guard is dropped — each write is durable when it returns. The default
+is a no-op guard (`StorageGuard::none()`), for a store that needs no cross-process exclusion; a
+host storage with its own section returns `StorageGuard::held(...)`, and `FileStorage` holds its
+root lock so a self-update overlap cannot interleave an operation. When a host storage supplies a
+real section, a self-update overlap keeps every write whole and keeps one operation's
+read-decide-write sequence from interleaving, so a pairing is not dropped, an action does not run
+twice and no message is lost; one machine per root stays the documented rule. One storage belongs
+to one running machine at a time; the library takes no lifetime lock over a host-supplied storage
+or over a file-backed root, while it holds its own per-peer locks and the storage's exclusive
+section around storage calls, and `FileStorage` keeps its root-directory ownership and permission
+checks, its root lock and its temporary sweep internally.
+
+### Threading and callbacks
+
+The library starts no thread of its own: every task and the endpoint driver run on the `Runtime`
+the host supplies. Every synchronous product callback — the clock, the storage, the message-field
+provider, the delivery handler, the outcome callback, the floor, folder listings, folder, source
+and sink operations, and the stream handler — runs inline on whatever thread happens to be doing
+the library's work at that moment: the thread that called a public verb, a task the host's runtime
+spawned, or the runtime's polling thread. Those traits are shared across threads, so a callback may
+be called concurrently from several threads and must synchronize its own state. A callback must
+not block the runtime that drives the machine; blocking on a worker thread of the host's own is
+the documented pattern.
+
+The `Executor::execute` and `Person::ask` callbacks return futures that the library polls on the
+supplied runtime under its own deadlines (`EXECUTION_BUDGET` for an action, the attempt's remaining
+time for a pairing); they must not block that runtime.
+
+The storage and the clock are shared across threads, may be called concurrently, and are the only
+product callbacks that may arrive while the library holds its own locks; `Moment::now` and storage
+calls can also arrive from a path where the library is dropping its own state (a dropped pairing
+flight records its outcome). A host worker serving the storage and the clock must serialize the
+calls, outlive the library's teardown and never re-enter the machine. A host whose database is
+async and single-threaded gives that database its own thread (or its own runtime) and lets the
+callback block until that thread answers; a callback must never wait on the same single-threaded
+runtime that drives the machine, because that runtime cannot make progress while the callback runs.
+The other product callbacks — provider, outcomes, deliveries, floor, listings, folders, stream
+handler, executor and pairing person — arrive without library locks held; the storage's exclusive
+section still lets the library's own reads, writes, deletes and listings through.
+
+Values never exceed `MAX_RECORD_VALUE_BYTES`, the 10 MiB ceiling a peer record already has
+(`MAX_RECORD_BYTES`, 10 * 1024 * 1024 bytes) — the largest bound any durable record can reach. The
+library's records stay smaller in practice: the identity record is about 5 KiB, a queued message
+record holds only the product's reference, at most `MAX_REFERENCE_BYTES` (1024) bytes plus its
+header, and the fullest taken, executed or unknown bucket is about 1.5 MiB; the wire message
+document ceiling `MAX_DOCUMENT_BYTES` (about 25 MiB) is not a record bound. A write above the bound
+is refused before it is written, and the library's readers treat a stored value above it as damage,
+as an oversized peer record already is; a host store must accept values up to the bound and refuse
+a larger one before writing it. A record value can hold the machine's identity secrets and the
+product's message references, and the library does not encrypt it.
+
+`StorageError` and `StorageFinding` carry the store's classification and a stable identity of its
+own. A host builds a classified failure with `StorageError::classified(detail, retry,
+person_can_help)` or one whose repeated sightings merge by a chosen identity with
+`StorageError::identified(identity, detail, retry, person_can_help)` — the vocabulary is the
+library's `Retry::{Now, After(wait), Later, Never}` plus `person_can_help`. A busy or locked backend
+is retryable (`Retry::Now`, `Retry::After(wait)` or `Retry::Later`) and not a person's repair; a
+full disk or a forbidden path is a person's repair with no automatic retry (`Retry::Never`); a
+damaged host backend is a store failure the host owns, classified by the host with whatever retry
+it knows and `person_can_help(false)`, because repairing the backend is not a person's repair of
+durable state. `StorageFinding` has the same `classified` and `identified` builders, so a store's
+non-fatal findings get the same classification and stable identity as its failures. The
+unclassified constructors keep today's meaning: `StorageError::new` is retryable now and not a
+person's repair, `StorageFinding::new` is never retryable and a person repairs it. A stable
+identity is the host's own choice of a value that stays the same for the same backend condition
+across paths and, if the host wants it to, across restarts; repeated sightings sharing an identity
+merge by the library's existing rule for merged failures (the most conservative retry and the
+existing person-can-help rule), and merging never crosses from a peer's trouble to machine trouble.
+The classification reaches the same trouble and refusal surfaces where the library shows its own
+file store's failures; `FileStorage` classifies its records-directory and record-file conditions
+from the condition it met, so the same condition carries the same retry and person-can-help answer
+on every surface. A record whose bytes the library cannot parse is not a store error — the
+library's reader calls it damage, and a person repairs it by deleting that record, as distinct from
+a damaged host backend, which is a store failure the host owns.
 
 `Machine::run(self: &Arc<Self>)` is the accept loop and the 30-second cadence;
 `Machine::peer(&Fingerprint) -> Result<Arc<Peer>, Refusal>` hands out one runner per paired peer, and
@@ -233,7 +307,9 @@ the product's row holds them now, or `None` when the product can no longer fill 
 absolute `attachments: Vec<PathBuf>` in the order the receiver gets them, and an optional
 `metadata: Option<String>` — one JSON object (any keys and nesting; surrounding whitespace is
 allowed), carried byte-for-byte and never interpreted or changed by the library, including on
-delivery. The provider runs with no lock held and should not block; it is called again on every
+delivery. The provider runs inline with no library lock held and must not block the runtime driving
+the machine (blocking on the host's own worker thread is fine); it may be called concurrently from
+several threads and must synchronize its own state, and it is called again on every
 attempt, so the fields it returns may change between attempts. A structural fault of the fields is
 a permanent drop with reason `invalid`: `text` and `metadata` together over `MAX_BODY_BYTES` (4
 MiB) before JSON encoding, `metadata` not one JSON object, an attachment path that is not absolute
@@ -420,9 +496,11 @@ and reason), then reported — through `Outcomes::outcome(MessageOutcome { peer,
 reason })` (its `id` is the envelope's `EnvelopeId`, and `id.uuid_text()` is its wire spelling)
 when the product supplied a callback, and always through the matching tracing event
 (`message_refused` for a refusal, `message_dropped` for a drop) — and then the record is removed.
-The outcome callback runs with no lock held, synchronously, and should not block; a panic in it
-stops the service leaving the record decided, while a panic in the provider or the delivery
-handler stops it leaving the message queued. A crash after the decision is recorded and before the
+The outcome callback runs inline with no library lock held and must not block the runtime driving
+the machine (blocking on the host's own worker thread is fine); it may be called concurrently from
+several threads and must synchronize its own state. A panic in it stops the service leaving the
+record decided, while a panic in the provider or the delivery handler stops it leaving the message
+queued. A crash after the decision is recorded and before the
 record is removed reports the same outcome again after restart and never offers or retries the
 message. `MessageOutcomeReason` is the shared vocabulary: `kind()` (`MessageOutcomeKind`) is `Refused` for
 `Product`, `Rights`, `NotSupplied`, `Floor` and `Unreadable` and `Dropped` for `TrustWithdrawn`,
@@ -460,7 +538,8 @@ resolves the storage root when judging it; each reads the working directory for 
 What is resolved is the pathname: retargeting a symbolic link or renaming the resolved directory
 needs a restart. A product-supplied `Storage` has no root path in the library; its own backup, repair
 and durability are its database's operations. It writes no process-wide value, opens no socket,
-builds no runtime, reads no clock and no environment. It emits tracing events, which a process-global
+starts no thread, builds no runtime, reads no clock and no environment. It emits tracing events,
+which a process-global
 subscriber may collect; the library itself writes nothing. Time is the machine's: it is stamped from
 the `Moment` handed to `MachineConfig::new`, and a state you are handed says how long until the next
 attempt rather than when it falls due. `Machine::open` is called inside that runtime too, because
@@ -548,9 +627,9 @@ through `machine.messages()`; withdrawing trust drops the peer's queue and recor
 delivery: `peer::MAX_TAKEN` identifiers are remembered, oldest forgotten first, and
 `peer::TAKEN_RETENTION` ages them out; past it the same message can be delivered again. Wire and
 format bounds (4 MiB text and metadata together, a 1024-byte `MAX_REFERENCE_BYTES` message
-reference, 1 MiB attachment metadata, a `MAX_DOCUMENT_BYTES` message document of about 25 MiB — the
-ceiling `MAX_RECORD_VALUE_BYTES` still names for a host store's values, though no durable record now
-approaches it — 4 MiB action body and result, 1 GiB file, folder path limits, a 256 KiB folder
+reference, 1 MiB attachment metadata, a `MAX_DOCUMENT_BYTES` wire message document of about 25 MiB —
+not a record bound, since `MAX_RECORD_VALUE_BYTES` is the 10 MiB peer-record ceiling — 4 MiB action
+body and result, 1 GiB file, folder path limits, a 256 KiB folder
 read, a 16,384-entry / 8 MiB folder listing — the entry and byte ceilings are independent, so a
 folder with long paths can hit the byte ceiling first — retention times), liveness bounds (stall,
 silence, the file wait), pre-authentication flood bounds and the beacon's own limits stay
@@ -654,13 +733,15 @@ to clean. One record per peer holds a peer record, one record per queued message
 product's reference and its state and reason bytes in a key carrying the envelope's count, moments
 and identifier, and a per-peer metadata record holds the next and last counts; each peer's taken
 identifiers are batched in 64 id buckets, and its action memory is batched in 64 buckets per
-family. A peer record is capped at 10 MiB (the internal
-`MAX_RECORD_BYTES`): a write that would take it past that ceiling is refused as too large and leaves
-the record as it was. Values never exceed `MAX_RECORD_VALUE_BYTES`, still defined as the largest
-message document (`MAX_DOCUMENT_BYTES`, about 25 MiB); a host store must accept values up to that
-bound and may refuse a larger one as a store failure. The durable records this build now writes are
-far smaller: a queued message record holds only the product's reference, at most
-`MAX_REFERENCE_BYTES` (1024 bytes), and the largest record is a peer record capped at 10 MiB. The
+family. A peer record is capped at 10 MiB (the internal `MAX_RECORD_BYTES`): a write that would take
+it past that ceiling is refused as too large and leaves the record as it was. Values never exceed
+`MAX_RECORD_VALUE_BYTES`, the 10 MiB ceiling a peer record already has — the largest bound any
+durable record can reach; the library's records stay smaller in practice (the identity is about
+5 KiB, a queued message record holds only the product's reference, at most `MAX_REFERENCE_BYTES`
+(1024 bytes) plus its header, and the fullest taken, executed or unknown bucket is about 1.5 MiB).
+A write above the bound is refused before it is written, and the library's readers treat a stored
+value above it as damage, as an oversized peer record already is; a host store must accept values
+up to the bound and refuse a larger one before writing it. The
 numbers retired with removed meanings stay retired and are never reused: the old closed capability
 encoding (including its retired byte 4), the record's default-marker tag 0x08, the screen answer's
 statuses 3 and 7, the action answer's statuses 7, 11, 12 and 14 and its request field tags 0x02 and
@@ -848,8 +929,11 @@ when it knows one (`Retry::possible()` and `Retry::wait()` read the two halves).
 independent: a full queue a person can clear and a busy record lock answer both yes, while a right
 withdrawn until a person restores it answers no to a retry and yes to a person's act. For the
 file-backed store, a permission refusal, a read-only filesystem or a full disk is a person's repair
-with no automatic retry; a busy or temporarily unavailable file is retryable. A host-supplied
-store's failure is unclassified: retryable now and not a person's repair of durable state.
+with no automatic retry; a busy or temporarily unavailable file is retryable. A host-supplied store
+classifies each failure and finding with `StorageError::classified`/`identified` and
+`StorageFinding::classified`/`identified`; an unclassified failure is retryable now and not a
+person's repair of durable state, and an unclassified finding is never retryable and a person
+repairs it.
 `Refusal::Nowhere` answers that a person can help, because a person configures the beacon or pairs
 again; pairing against a peer the beacon holds no registration for is retryable rather than an
 unfixable fault; and a beacon that rate-limits an introduction answers a slow-down with its wait,
@@ -981,7 +1065,9 @@ each event's own fields beyond those.
 A refusal is a typed fact returned to the caller and visible in the state projection; only the
 durable record of it is the product's business. A queued message's terminal outcome travels the
 same vocabulary through the optional `Outcomes::outcome(MessageOutcome { peer, id, reference,
-reason })` callback, which runs with no lock held and should not block, and through the matching
+reason })` callback, which runs inline with no library lock held and must not block the runtime
+driving the machine (blocking on the host's own worker thread is fine; it may be called concurrently
+and must synchronize its own state), and through the matching
 tracing event, which is always emitted: `message_refused` carries a receiver's refusal (`product`,
 `rights`, `not-supplied`, `floor` or `unreadable`) and `message_dropped` a drop (`trust_withdrawn`,
 `unfillable`, `invalid` or `attachment`), once per message. There is no outcome for a message the

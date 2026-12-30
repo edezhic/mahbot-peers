@@ -361,8 +361,11 @@ pub enum Executed {
 
 pub type ExecutionFuture<'a> = Pin<Box<dyn Future<Output = Executed> + Send + 'a>>;
 
-/// Where an action goes to be executed; the crate never runs anything itself. The future is polled
-/// under `EXECUTION_BUDGET` and dropped past it, answered `Unknown` because it may have run.
+/// Where an action goes to be executed; the crate never runs anything itself. `execute` is called
+/// inline on whatever thread is serving the action, with no library lock held, may be called
+/// concurrently from several threads and must synchronize its own state; the returned future is
+/// polled on the host's runtime under `EXECUTION_BUDGET` and dropped past it, answered `Unknown`
+/// because it may have run. It must not block the runtime that drives the machine.
 pub trait Executor: Send + Sync {
     fn execute(&self, action: Execution) -> ExecutionFuture<'_>;
 }

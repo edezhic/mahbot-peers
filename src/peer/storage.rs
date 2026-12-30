@@ -5,19 +5,23 @@
 //! read, write, delete and prefix list, plus a default `exclusive` guard for an operation that
 //! reads, decides and writes and a default `findings` for non-fatal startup reports. A write is
 //! atomic for its record and returns only once the value is durable; a failed write never leaves a
-//! value the library may trust as its own. Delete is durable and idempotent. Listing returns keys
-//! only and in no guaranteed order; the library encodes its own ordering in the keys and values. A
-//! value never exceeds [`MAX_RECORD_VALUE_BYTES`]; a host store must accept values up to that bound
-//! and may refuse a larger one as a store failure.
+//! value the library may trust as its own. Delete is durable and idempotent. Listing returns the
+//! complete set of keys present under the prefix, in no guaranteed order; the library encodes its
+//! own ordering in the keys and values. A value never exceeds [`MAX_RECORD_VALUE_BYTES`], the
+//! 10 MiB peer-record ceiling; a host store must accept values up to that bound and refuse a
+//! larger write before it is written, and the library's readers treat a stored value above it as
+//! damage.
 //!
 //! A host supplies its own implementation to keep the same records in its own database.
 //! [`FileStorage`] is the library's file-backed implementation: it owns the root directory's
 //! ownership and permission checks, its temporary files and their sweep at open, its root lock
 //! (for writes, removals and an operation's exclusive section), and the refusal of a root left by
-//! the old journal layout. One storage belongs to one running machine at a time; that is the
-//! host's guarantee, and the library takes no lifetime lock over a host-supplied storage or over a
-//! file-backed root. A record value can hold the machine's identity secrets and message content,
-//! and the library does not encrypt it.
+//! the old journal layout. One storage belongs to one running machine at a time; the library
+//! takes no lifetime lock over a host-supplied storage or over a file-backed root, while it holds
+//! its own per-peer locks and the storage's exclusive section around storage calls. A record value
+//! can hold the machine's identity secrets and the product's message references, and the library
+//! does not encrypt it. [`StorageError`] and [`StorageFinding`] carry the store's classification
+//! and a stable identity by which repeated sightings merge.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -36,13 +40,19 @@ use crate::identity::access::{
     self, Cause, DirectoryKind, Insecurity, ResolvedDirectory, RootRefusal,
 };
 use crate::peer::keys;
-use crate::peer::messages::MAX_DOCUMENT_BYTES;
+use crate::peer::record::MAX_RECORD_BYTES;
 use crate::private::{self, PrivateFileError, Staging, SweepFailure};
 use crate::retry::{Retry, io_retry};
 
-/// The largest value a record may carry: exactly the largest message document the library
-/// accepts, about 25 MiB.
-pub const MAX_RECORD_VALUE_BYTES: usize = MAX_DOCUMENT_BYTES;
+/// The largest bound any durable record may reach: the 10 MiB peer-record ceiling
+/// (`MAX_RECORD_BYTES`). The library's own records stay smaller in practice — the identity is
+/// about 5 KiB, a queued message reference at most 1 KiB plus its header, and the fullest id
+/// bucket about 1.5 MiB.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the 10 MiB record ceiling fits a 32-bit usize"
+)]
+pub const MAX_RECORD_VALUE_BYTES: usize = MAX_RECORD_BYTES as usize;
 
 /// The longest key [`FileStorage`] maps to a file name; every key the library builds fits.
 const MAX_KEY_BYTES: usize = 120;
@@ -52,39 +62,56 @@ const _: () = assert!(
     "every library record key fits the file-backed store's key bound"
 );
 
-/// The one failure a host storage reports: the store could not complete the operation. A
-/// host-supplied store's failure is unclassified: the library answers it as a store failure that
-/// a retry may pass and that no person's act mends. The file-backed store classifies its own
+/// The one failure a host storage reports: the store could not complete the operation. A host
+/// classifies its own failures with [`StorageError::classified`] or [`StorageError::identified`]:
+/// whether trying again may pass it ([`Retry::Now`], [`Retry::After`], [`Retry::Later`] or
+/// [`Retry::Never`]) and whether a person's act can mend it. A busy or locked backend picks a
+/// retry that may pass (`Retry::Now`, `Retry::After(wait)` or `Retry::Later`) with
+/// `person_can_help(false)`; a full disk or a forbidden path picks `Retry::Never` with
+/// `person_can_help(true)`; a damaged host backend is a store failure the host owns, with whatever
+/// retry the host knows and `person_can_help(false)`, because repairing it is not a person's
+/// repair of durable state (a library record whose bytes do not parse is damage a person repairs
+/// by deleting that record). An unclassified failure from [`StorageError::new`] keeps today's
+/// default — retryable now, not a person's repair. The file-backed store classifies its own
 /// directory and record-file conditions from the condition it met, so the same condition reports
 /// the same retry and person-can-help answer on every surface.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StorageError {
     detail: String,
     /// The failure's source identity for deduplication; a host store's own error text is the only
-    /// identity it can give, while the file-backed store names the directory condition it hit.
-    /// `None` means the detail itself is the identity.
+    /// identity it can give, while the file-backed store names the directory condition it hit and
+    /// a host store may name its own. `None` means the detail itself is the identity.
     identity: Option<String>,
     retry: Retry,
     person_can_help: bool,
 }
 
 impl StorageError {
+    /// An unclassified failure: retryable now, and not a person's act mends it.
     #[must_use]
     pub fn new(detail: impl Into<String>) -> Self {
-        Self::classified(detail.into(), Retry::Now, false)
+        Self::classified(detail, Retry::Now, false)
     }
 
-    /// A failure whose detail is its own source identity, with the classification it carries.
-    pub(crate) fn classified(detail: String, retry: Retry, person_can_help: bool) -> Self {
+    /// A failure whose detail is its own source identity, with the classification the store knows:
+    /// `retry` says whether trying again may pass it, and `person_can_help` whether a person's act
+    /// can mend it.
+    #[must_use]
+    pub fn classified(detail: impl Into<String>, retry: Retry, person_can_help: bool) -> Self {
         Self {
-            detail,
+            detail: detail.into(),
             identity: None,
             retry,
             person_can_help,
         }
     }
 
-    pub(crate) fn identified(
+    /// A classified failure whose repeated sightings merge by `identity` rather than by its detail
+    /// wording. The identity is the host's own choice and stays the same for the same backend
+    /// condition across paths and, when the host wants it to, restarts; merging never crosses from
+    /// a peer's trouble to machine trouble.
+    #[must_use]
+    pub fn identified(
         identity: impl Into<String>,
         detail: impl Into<String>,
         retry: Retry,
@@ -105,7 +132,10 @@ impl StorageError {
         &self.detail
     }
 
-    pub(crate) fn identity(&self) -> &str {
+    /// The failure's source identity: the stable identity it was given, or its detail when it has
+    /// none. Repeated sightings sharing an identity merge on a trouble surface.
+    #[must_use]
+    pub fn identity(&self) -> &str {
         self.identity.as_deref().unwrap_or(&self.detail)
     }
 
@@ -132,12 +162,16 @@ impl fmt::Display for StorageError {
 
 impl std::error::Error for StorageError {}
 
-/// An exclusive storage section held for one library operation that reads, decides and writes.
-/// Dropping the guard ends the section. The default storage has no section; a file-backed storage
-/// holds its root lock so a self-update overlap cannot interleave two operations. The library
-/// performs reads, writes, deletes and lists while the guard is alive, so a host section must let
-/// those calls through — thread-reentrantly or through a separate lock — and the guard must be
-/// `'static` (`Box<dyn Send + Sync>`). A host storage with its own section builds one with
+/// An exclusive storage section held around one store-level read-decide-write sequence (a
+/// high-level verb may run several such sequences; state listings run outside any section).
+/// Dropping the guard ends the section, and the guard may be dropped on a different thread from
+/// the one that took it. The section excludes other acquirers of the same storage — another
+/// process on the same root, another caller — not the library's own calls: the library performs
+/// reads, writes, deletes and lists while the guard is alive, and those calls must not be blocked
+/// by it. The section is not a transaction: it carries no commit or rollback outcome, and each
+/// write is durable when it returns rather than when the guard is dropped. The default storage
+/// has no section; a file-backed storage holds its root lock so a self-update overlap cannot
+/// interleave two operations. A host storage with its own section builds one with
 /// [`StorageGuard::held`]; a storage with none uses [`StorageGuard::none`].
 #[must_use]
 pub struct StorageGuard {
@@ -151,7 +185,8 @@ impl StorageGuard {
     }
 
     /// A guard holding `guard`'s section until it is dropped; a host storage returns one from
-    /// [`Storage::exclusive`] when its reads, decisions and writes need to stand alone.
+    /// [`Storage::exclusive`] when its reads, decisions and writes need to stand alone. The guard
+    /// is `'static` and may be dropped on a different thread from the one that took it.
     pub fn held(guard: Box<dyn Send + Sync>) -> Self {
         Self { guard: Some(guard) }
     }
@@ -167,6 +202,9 @@ impl fmt::Debug for StorageGuard {
 
 /// A non-fatal finding from opening a storage — a temporary a file-backed store could not sweep, a
 /// file where it keeps records that is not one — reported through the machine's trouble surface.
+/// Like [`StorageError`], a finding carries the store's classification and a stable identity:
+/// [`StorageFinding::new`] keeps the unclassified default (never retry, a person can help), while
+/// [`StorageFinding::classified`] and [`StorageFinding::identified`] state what the store knows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StorageFinding {
     detail: String,
@@ -176,28 +214,38 @@ pub struct StorageFinding {
 }
 
 impl StorageFinding {
-    /// A finding a person repairs on the machine they run, with no retry to wait out.
+    /// An unclassified finding: no retry to wait out, and a person repairs it on the machine they
+    /// run.
     #[must_use]
     pub fn new(detail: impl Into<String>) -> Self {
-        Self::classified(detail.into(), Retry::Never, true)
+        Self::classified(detail, Retry::Never, true)
     }
 
-    /// A finding whose detail is its own source identity, with the classification it carries.
-    pub(crate) fn classified(detail: String, retry: Retry, person_can_help: bool) -> Self {
+    /// A finding whose detail is its own source identity, with the classification the store
+    /// knows: `retry` says whether trying again may pass it, and `person_can_help` whether a
+    /// person's act can mend it.
+    #[must_use]
+    pub fn classified(detail: impl Into<String>, retry: Retry, person_can_help: bool) -> Self {
         Self {
-            detail,
+            detail: detail.into(),
             identity: None,
             retry,
             person_can_help,
         }
     }
 
-    pub(crate) fn identified(
-        identity: String,
-        detail: String,
+    /// A classified finding whose repeated sightings merge by `identity` rather than by its detail
+    /// wording. The identity is the host's own choice and stays the same for the same backend
+    /// condition across paths and, when the host wants it to, restarts.
+    #[must_use]
+    pub fn identified(
+        identity: impl Into<String>,
+        detail: impl Into<String>,
         retry: Retry,
         person_can_help: bool,
     ) -> Self {
+        let detail = detail.into();
+        let identity = identity.into();
         Self {
             identity: (identity != detail).then_some(identity),
             detail,
@@ -206,7 +254,10 @@ impl StorageFinding {
         }
     }
 
-    pub(crate) fn identity(&self) -> &str {
+    /// The finding's source identity: the stable identity it was given, or its detail when it has
+    /// none.
+    #[must_use]
+    pub fn identity(&self) -> &str {
         self.identity.as_deref().unwrap_or(&self.detail)
     }
 
@@ -232,13 +283,31 @@ impl fmt::Display for StorageFinding {
     }
 }
 
-/// The durable records of one machine. Implementations are shared and called synchronously from
-/// the library's asynchronous contexts, so a host implementation should keep each call short.
+/// The durable records of one machine. Implementations are shared and synchronous (`Send + Sync`).
+///
+/// Every call runs inline on whatever thread is doing the library's work at that moment — the
+/// thread that called a public verb, a task the host's runtime spawned, or its polling thread —
+/// may be called concurrently from several threads, and may arrive while the library holds its own
+/// locks, including from a path where the library is dropping its state. A host worker serving
+/// the storage (and the clock) must serialize the calls, outlive the library's teardown and never
+/// re-enter the machine; a host whose database is async and single-threaded gives it its own
+/// thread or runtime and blocks the callback until that worker answers, because a callback must
+/// never wait on the same single-threaded runtime that drives the machine. The callback must not
+/// block the runtime that drives the machine; blocking on the host's own worker thread is the
+/// documented pattern.
+///
+/// The storage handed to the library holds only the library's records: a product keeps its other
+/// data in its own tables and never exposes it through this trait. Normally a listing returns
+/// only the keys the library wrote, but keys it did not write (leftovers, damaged or unknown
+/// keys) may be present in the store and are returned too, and the library reports them as
+/// unknown-key trouble.
 ///
 /// The value of a record is opaque to the host: its format belongs to the library. Keys are short
 /// printable ASCII the library builds; the host may namespace or table them as it chooses. A value
-/// never exceeds [`MAX_RECORD_VALUE_BYTES`]. No cross-record transaction is promised: each write is
-/// atomic for its own record only.
+/// never exceeds [`MAX_RECORD_VALUE_BYTES`]. A host store must accept values up to that bound and
+/// refuse a larger write before it is written, and the library's readers treat a stored value
+/// above it as damage. No cross-record transaction is promised: each write is atomic for its own
+/// record only.
 pub trait Storage: Send + Sync {
     /// The last written value for `key`, or `None` when no record is there.
     fn read(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError>;
@@ -250,23 +319,37 @@ pub trait Storage: Send + Sync {
     /// Delete `key` durably; deleting an absent key succeeds.
     fn delete(&self, key: &str) -> Result<(), StorageError>;
 
-    /// The keys that start with `prefix`, in no guaranteed order.
+    /// Every key present in the store whose name starts with `prefix`, in no guaranteed order and
+    /// with no paging. Keys the library did not write are returned too and reported as unknown-key
+    /// trouble. A machine state read lists the whole store (empty prefix) and each record family
+    /// on every call; a per-peer state read lists that peer's families; record validation reads
+    /// bounded round-robin slices of the records rather than reading every record on each state
+    /// read.
     fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError>;
 
-    /// Holds the storage's own exclusive section across one library operation that reads, decides
-    /// and writes; dropping the guard ends it. The library calls `read`, `write`, `delete` and
-    /// `list` while the guard is alive, so the section must not block those calls (a lock the same
-    /// thread re-enters or a separate lock), and the returned guard is `'static`. The default is a
-    /// no-op guard, because one storage belongs to one running machine at a time; the file-backed
-    /// store holds its root lock so two processes overlapping on one root cannot interleave their
-    /// operations.
+    /// Opens the storage's exclusive section, a mutual-exclusion claim around one store-level
+    /// read-decide-write sequence (a high-level verb may run several; state listings run outside
+    /// any section). Dropping the guard ends it; the guard is `'static` and may be dropped on a
+    /// different thread from the one that took it. The section excludes other acquirers of the
+    /// same storage — another process on the same root, another caller — and not the library's
+    /// own calls: the library calls `read`, `write`, `delete` and `list` while the guard is alive,
+    /// and those calls must not be blocked by the section. A store that hands every call to one
+    /// worker thread treats them as re-entrant calls inside the section rather than blocking the
+    /// worker; calls from other library threads during the section are the host's to serialize or
+    /// reject as it sees fit, but must not deadlock. The section is not a transaction: it carries
+    /// no commit or rollback outcome, and the host must not defer or buffer writes until the
+    /// guard is dropped — each write is durable when it returns. The default is a no-op guard,
+    /// because one storage belongs to one running machine at a time and needs no cross-process
+    /// exclusion; the file-backed store holds its root lock so two processes overlapping on one
+    /// root cannot interleave their operations.
     fn exclusive(&self) -> Result<StorageGuard, StorageError> {
         Ok(StorageGuard::none())
     }
 
     /// Non-fatal findings from the storage as it stands, such as a file-backed store's leftovers it
-    /// could not sweep or files that are not records. A product-backed store leaves this empty.
-    /// The library asks when the machine projects its state.
+    /// could not sweep or files that are not records; each carries the store's classification and
+    /// stable identity like a [`StorageError`]. A product-backed store leaves this empty. The
+    /// library asks when the machine projects its state.
     fn findings(&self) -> Vec<StorageFinding> {
         Vec::new()
     }

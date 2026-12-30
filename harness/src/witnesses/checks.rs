@@ -72,3 +72,54 @@ pub(crate) fn the_pair_has_one_stream_acceptor() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// The harness storage worker's untimed wait is allowed only in its exact file, and every
+/// forbidden timed wait, clock and channel receive is still flagged there and Condvar elsewhere.
+pub(crate) fn the_storage_worker_waits_without_a_clock() -> Result<(), String> {
+    use crate::invariants::{HARNESS_WORKER_FILE, ROOT_LOCK_FILE, find};
+    let invariant = find("workspace.single_source_of_time")
+        .ok_or_else(|| "workspace.single_source_of_time is not in the table".to_owned())?;
+    if !invariant.covers(HARNESS_WORKER_FILE) {
+        return Err(format!(
+            "the time claim no longer covers {HARNESS_WORKER_FILE}"
+        ));
+    }
+    let allowed = concat!(
+        "let ready = Cond",
+        "var::new();\nlet state = ready.wait(state);\n"
+    );
+    if !(invariant.check)(&source(HARNESS_WORKER_FILE, allowed)).is_empty() {
+        return Err(format!(
+            "the time claim flags the worker's untimed wait in {HARNESS_WORKER_FILE}"
+        ));
+    }
+    if !(invariant.check)(&source(ROOT_LOCK_FILE, allowed)).is_empty() {
+        return Err("the time claim flags the file-backed root lock's untimed wait".to_owned());
+    }
+    if (invariant.check)(&source("harness/src/memory.rs", allowed)).is_empty() {
+        return Err(
+            "the time claim allows a condition variable outside the two untimed-wait files"
+                .to_owned(),
+        );
+    }
+    for forbidden in [
+        concat!("let _ = ready.wait_", "timeout(state, bound);"),
+        concat!("let _ = ready.wait_", "until(state, deadline);"),
+        concat!("std::thread::par", "k_timeout(bound);"),
+        concat!("std::thread::par", "k();"),
+        concat!("std::thread::sle", "ep(bound);"),
+        concat!("let now = Instant::n", "ow();"),
+        concat!("let now = SystemTime::n", "ow();"),
+        concat!("let _ = tokio::", "time::sleep(bound);"),
+        concat!("let answer = channel.rec", "v_timeout(bound);"),
+        concat!("let answer = channel.rec", "v();"),
+        concat!("let answer = Receiver::rec", "v();"),
+    ] {
+        if (invariant.check)(&source(HARNESS_WORKER_FILE, forbidden)).is_empty() {
+            return Err(format!(
+                "the time claim no longer flags `{forbidden}` in {HARNESS_WORKER_FILE}"
+            ));
+        }
+    }
+    Ok(())
+}

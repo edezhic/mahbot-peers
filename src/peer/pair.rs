@@ -918,7 +918,10 @@ pub enum Opening {
     Respond(Invitation),
 }
 
-/// The ceremony awaits the answer, so a person who takes minutes does not block the reactor.
+/// The ceremony awaits the answer, so a person who takes minutes does not block the reactor. `ask`
+/// is called inline on whatever thread is running the ceremony, and its returned future is polled
+/// on the host's runtime under the attempt's remaining time, with no library lock held; it must
+/// not block the runtime that drives the machine.
 pub trait Person: Send {
     fn ask(&mut self, confirmation: Confirmation) -> impl Future<Output = bool> + Send;
 }

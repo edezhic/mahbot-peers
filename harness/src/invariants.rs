@@ -277,6 +277,10 @@ pub const KEY_FILE_SOURCE: &str = "src/identity/keyfile.rs";
 
 pub const ROOT_LOCK_FILE: &str = "src/peer/storage.rs";
 
+/// The harness's dedicated storage worker: the sole harness file that may wait on an untimed
+/// condition variable for its one thread's reply.
+pub const HARNESS_WORKER_FILE: &str = "harness/src/threaded.rs";
+
 pub const IDENTITY_SCOPE: &[&str] = &["src/identity.rs", "src/identity/"];
 
 /// The crates the scan covers, as directory scopes. Every scanned source must be inside this list
@@ -323,7 +327,7 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "workspace.single_source_of_time",
-        claim: "time comes from the injected clock: no wall-clock instant, no sleep, no runtime timer, no real-time wait, apart from the two exempt process entry points, `beacon-server/src/main.rs` and `client/src/main.rs`; only the file-backed store's root lock (`src/peer/storage.rs`) may wait on an untimed condition variable for another writer's lock, and a timed wait is forbidden everywhere",
+        claim: "time comes from the injected clock: no wall-clock instant, no sleep, no runtime timer, no real-time wait, apart from the two exempt process entry points, `beacon-server/src/main.rs` and `client/src/main.rs`; only the file-backed store's root lock (`src/peer/storage.rs`), for another writer's lock, and the harness's dedicated storage worker (`harness/src/threaded.rs`), for its one thread's reply, may wait on an untimed condition variable, and a timed wait is forbidden everywhere",
         scope: &[],
         control: "let started = std::time::Instant::now();",
         check: single_source_of_time,
@@ -621,9 +625,10 @@ fn single_source_of_time(source: &Source) -> Vec<Finding> {
         "::recv()",
         "thread::park",
     ];
-    if source.path == ROOT_LOCK_FILE {
+    if source.path == ROOT_LOCK_FILE || source.path == HARNESS_WORKER_FILE {
         // The file-backed store's root lock waits for another writer on its condition variable,
-        // never on a clock: a timed wait would be a retry policy by the back door.
+        // and the harness's storage worker waits for its one thread to reply; neither waits on a
+        // clock: a timed wait would be a retry policy by the back door.
         forms.extend_from_slice(&["wait_timeout", "wait_until", "park_timeout"]);
         return forbidden(source, &forms);
     }

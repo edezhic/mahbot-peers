@@ -74,8 +74,11 @@ pub(crate) const STREAM_STOP_CODE: u32 = 1;
 
 /// The product's handler for a stream a peer opened on this machine. `refuses` is asked per peer
 /// and right after the right and the floor and before the stream is allowed; `opened` is
-/// called once, after the allowed answer is written, and owns the handle. A panic in either is
-/// caught: in `refuses` it refuses the stream, and in `opened` it stops it.
+/// called once, after the allowed answer is written, and owns the handle. Every callback runs
+/// inline on whatever thread is serving the stream, with no library lock held, may be called
+/// concurrently from several threads and must synchronize its own state, and must not block the
+/// runtime driving the machine (blocking on the host's own worker thread is fine). A panic in
+/// either is caught: in `refuses` it refuses the stream, and in `opened` it stops it.
 pub trait StreamHandler: Send + Sync {
     fn refuses(&self, _peer: &Fingerprint, _right: &RightName) -> bool {
         false

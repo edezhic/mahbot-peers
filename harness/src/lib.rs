@@ -20,4 +20,5 @@ mod root;
 pub mod runner;
 pub mod sim;
 pub mod streams;
+pub(crate) mod threaded;
 pub mod witnesses;

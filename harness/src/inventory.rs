@@ -1673,6 +1673,9 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.storage.identity_state_without_key"),
     Capability::witnessed("library.peer.storage.identity_never_replaced"),
     Capability::witnessed("library.peer.storage.record_bound"),
+    Capability::witnessed("library.peer.storage.dedicated_thread"),
+    Capability::witnessed("library.peer.storage.host_classification"),
+    Capability::witnessed("library.peer.storage.host_identity"),
     Capability::witnessed("library.peer.pairing.same_string"),
     Capability::witnessed("library.peer.pairing.both_confirm"),
     Capability::witnessed("library.peer.pairing.one_sided"),
@@ -1928,6 +1931,7 @@ const CAPABILITIES: &[Capability] = &[
         "in a scratch root on Windows, open the storage once on an empty root — it creates `records/`, and `icacls \"%records%\"` shows the owner, SYSTEM and Administrators with no `(I)` entries — then run `icacls` to grant a second account read access to one `records\\*.record` file and reopen the storage: the refusal names the file's record key and the account; repeat on the `records/` directory itself, which the storage checks on every open and which `FileStorage::records_dir(root)` names; `icacls \"%record%\" /inheritance:r /grant:r \"%USERNAME%\":F` restores it and the same storage opens",
     ),
     Capability::witnessed("harness.machine.restart"),
+    Capability::witnessed("harness.invariants.storage_worker_wait"),
     Capability::unproducible(
         "harness.clock.no_wall_clock_wait",
         "no single case can prove an absence across the suite, and measuring elapsed wall time inside one would need the clock this harness forbids, and would be flaky besides; the absence is enforced structurally instead — in a default build the harness's tokio has no `time` feature, so a timer sleep does not compile, the runtime it builds has no timer driver, so a sleep that did compile would panic, and the single-source-of-time invariant forbids a thread sleep or a real-time wait outside `clock.rs`. The one real-time wait in the rig is the runner's bound on a case (`clock::bounded`), which no case waits on to make time pass: it is what abandons a case that waits on nothing wakable",

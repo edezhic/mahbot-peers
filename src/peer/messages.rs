@@ -270,16 +270,21 @@ impl fmt::Debug for MessageFields {
 
 /// The product's message-fields provider: given a queued message's reference, it answers the
 /// message's fields as the product's own row holds them now, or `None` when the product can no
-/// longer fill that reference. It is called when the message is about to be offered and again on
-/// every attempt, with no lock held; it should not block.
+/// longer fill that reference. It is called inline when the message is about to be offered and
+/// again on every attempt, with no library lock held, on whatever thread is running that work; it
+/// may be called concurrently from several threads and must synchronize its own state, and must
+/// not block the runtime that drives the machine (blocking on the host's own worker thread is
+/// fine).
 pub trait MessageProvider: Send + Sync {
     fn fields(&self, reference: &str) -> Option<MessageFields>;
 }
 
 /// The product's outcomes callback: each terminal outcome of a queued message that was not taken
 /// is reported once with the message's reference and cause, before the queue record is removed.
-/// It runs with no lock held and should not block; a crash between the report and the removal
-/// reports the same outcome again after restart.
+/// It runs inline on whatever thread is deciding the outcome, with no library lock held, may be
+/// called concurrently from several threads and must synchronize its own state, and must not block
+/// the runtime driving the machine (blocking on the host's own worker thread is fine); a crash
+/// between the report and the removal reports the same outcome again after restart.
 pub trait Outcomes: Send + Sync {
     fn outcome(&self, outcome: MessageOutcome);
 }
@@ -740,7 +745,10 @@ pub enum Acceptance {
     Refused,
 }
 
-/// Where a taken message goes. It runs with no lock held, so it may be slow.
+/// Where a taken message goes. It runs inline with no library lock held, on whatever thread is
+/// receiving the message; it may be called concurrently from several threads and must synchronize
+/// its own state, and must not block the runtime driving the machine (blocking on the host's own
+/// worker thread is fine).
 pub trait Deliveries: Send + Sync {
     fn deliver(&self, delivery: Delivery) -> Acceptance;
 }

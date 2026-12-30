@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::internals::keyfile::{self, KeyFileError};
 use mahbot_peers::internals::peer::keys;
 use mahbot_peers::internals::peer::{MAX_RECORD_BYTES, staging_scope};
@@ -16,7 +17,7 @@ use mahbot_peers::peer::{
     ActionAnswer, ActionError, ActionId, Binding, Confirmation, Deliveries, FileStorage,
     FileStorageError, Limits, MAX_ACTION_BODY_BYTES, MAX_BODY_BYTES, MAX_DOCUMENT_BYTES,
     MAX_RECORD_VALUE_BYTES, Machine as Seam, MachineError, MessageError, Opening, Outcome, Pair,
-    PersonName, Refusal, Registration, Retry, Storage, Transport,
+    PersonName, Refusal, Registration, Retry, Storage, StorageError, StorageFinding, Transport,
 };
 
 use crate::actions::Executions;
@@ -28,6 +29,7 @@ use crate::messages::{Collected, NOW, reference};
 use crate::pairing::{self, LEFT_LABEL, RIGHT_LABEL, Scaffold, binding};
 use crate::runner::{Runner, SEAM_BUDGET, Supplies};
 use crate::sim::{Sim, poll_until, within};
+use crate::threaded::ThreadedStorage;
 use crate::witnesses::support::{StrErr, io_error, record_pair_both, temp_root, world};
 
 /// The harness machine template carrying the socket and transport is not the identity's source:
@@ -86,6 +88,27 @@ fn memory_of(machine: &Machine) -> Result<Arc<MemoryStorage>, String> {
         .root
         .memory_storage()
         .ok_or_else(|| "the machine was not built over memory storage".to_owned())
+}
+
+fn threaded_of(machine: &Machine) -> Result<Arc<ThreadedStorage>, String> {
+    machine
+        .root
+        .threaded_storage()
+        .ok_or_else(|| "the machine was not built over threaded memory storage".to_owned())
+}
+
+/// Record the pair and open the left machine over a faulted view of its memory; the caller keeps
+/// both templates alive for the case.
+fn faulted_seam(
+    sim: &Sim,
+    left: &Machine,
+    right: &Machine,
+    faults: &Arc<Faults>,
+) -> Result<(Arc<Seam>, Fingerprint), String> {
+    record_pair_both(left, right)?;
+    let memory = memory_of(left)?;
+    let seam = open_plain(sim, left, faulted(memory, Arc::clone(faults)))?;
+    Ok((seam, right.fingerprint()))
 }
 
 fn tree_snapshot(root: &Path) -> Result<BTreeSet<String>, String> {
@@ -451,6 +474,283 @@ pub(crate) fn a_machine_runs_end_to_end_over_memory_storage() -> Result<(), Stri
                 return Err(format!(
                     "the {side} machine left {} storage sections held",
                     memory.active_guards()
+                ));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// The same end-to-end seam over memory whose every storage call is served by one dedicated OS
+/// thread, with the worker's counters, inner exclusive sections and deterministic stop proven.
+pub(crate) fn a_machine_runs_over_a_dedicated_storage_thread() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let left = sim.threaded_memory_machine().map_err(io_error)?;
+        let right = sim.threaded_memory_machine().map_err(io_error)?;
+        let left_memory = memory_of(&left)?;
+        let right_memory = memory_of(&right)?;
+        let left_threaded = threaded_of(&left)?;
+        let right_threaded = threaded_of(&right)?;
+        let case_thread = std::thread::current().id();
+        for (side, threaded) in [("sending", &left_threaded), ("receiving", &right_threaded)] {
+            if threaded.worker_thread_id() == case_thread {
+                return Err(format!(
+                    "the {side} storage worker is the case's own thread"
+                ));
+            }
+            if threaded.started() == 0 {
+                return Err(format!(
+                    "the {side} storage worker served no call while the machine opened"
+                ));
+            }
+        }
+        if left_threaded.worker_thread_id() == right_threaded.worker_thread_id() {
+            return Err("two threaded storages shared one worker thread".to_owned());
+        }
+
+        let executions = Executions::new(sim.clock().runtime());
+        let deliveries = Collected::new();
+        let scaffold = Scaffold {
+            sim,
+            beacon,
+            left,
+            right,
+            executions,
+        };
+        let right_supplies = Supplies {
+            deliveries: Some(Arc::clone(&deliveries) as Arc<dyn Deliveries>),
+            ..Supplies::default()
+        };
+        let (left_runner, right_runner) = pairing::runners(
+            &scaffold,
+            Supplies::default(),
+            right_supplies,
+            Some(binding(LEFT_LABEL)?),
+            Some(binding(RIGHT_LABEL)?),
+        )?;
+        left_runner.run();
+        right_runner.run();
+        pairing::registered(&scaffold.sim, &left_runner, &right_runner).await?;
+        pairing::joined(&scaffold, &left_runner, &right_runner).await?;
+
+        let left_pair = Pair::new(scaffold.right.fingerprint(), &label(LEFT_LABEL)?);
+        let right_pair = Pair::new(scaffold.left.fingerprint(), &label(RIGHT_LABEL)?);
+        left_runner
+            .machine
+            .rights()
+            .grant(&left_pair, crate::rights::write(), person("egor")?, None)
+            .map(drop)
+            .str_err()?;
+        right_runner
+            .machine
+            .rights()
+            .grant(&right_pair, crate::rights::write(), person("egor")?, None)
+            .map(drop)
+            .str_err()?;
+
+        let body = "the dedicated worker thread carries this";
+        let envelope = left_runner
+            .machine
+            .send(&scaffold.right.fingerprint(), reference(body))
+            .str_err()?;
+        poll_until(&scaffold.sim, SEAM_BUDGET, || {
+            let held = deliveries.deliveries();
+            if held.is_empty() {
+                return Ok(None);
+            }
+            if held.len() != 1 {
+                return Err(format!(
+                    "the receiving sink holds {} messages, not one",
+                    held.len()
+                ));
+            }
+            if held[0].sender != scaffold.left.fingerprint() {
+                return Err("the delivered message names another author".to_owned());
+            }
+            if held[0].text.clone() != body {
+                return Err("the delivered body is not the one composed".to_owned());
+            }
+            Ok(Some(()))
+        })
+        .await?;
+        poll_until(&scaffold.sim, SEAM_BUDGET, || {
+            let pending = left_runner
+                .machine
+                .messages()
+                .pending(&scaffold.right.fingerprint())
+                .str_err()?;
+            Ok(pending.is_empty().then_some(()))
+        })
+        .await?;
+
+        let right_id = scaffold.right.fingerprint();
+        let left_before = (left_threaded.started(), left_threaded.completed());
+        let right_before = (right_threaded.started(), right_threaded.completed());
+        let left_state = left_runner.machine.state();
+        let right_state = right_runner.machine.state();
+        let left_peer = left_runner.machine.peer(&right_id).str_err()?;
+        let peer_state = left_peer
+            .state()
+            .ok_or("the left machine's peer state vanished")?;
+        let left_after = (left_threaded.started(), left_threaded.completed());
+        let right_after = (right_threaded.started(), right_threaded.completed());
+        if left_after.0 <= left_before.0 || right_after.0 <= right_before.0 {
+            return Err(
+                "reading the state projections did not reach the dedicated storage workers"
+                    .to_owned(),
+            );
+        }
+        if !left_state.peers.iter().any(|entry| entry.peer == right_id) {
+            return Err("MachineState did not list the paired peer through the worker".to_owned());
+        }
+        if !right_state
+            .peers
+            .iter()
+            .any(|entry| entry.peer == scaffold.left.fingerprint())
+        {
+            return Err(
+                "the receiving MachineState did not list the paired peer through the worker"
+                    .to_owned(),
+            );
+        }
+        if peer_state.peer != right_id {
+            return Err("PeerState names another peer".to_owned());
+        }
+        if peer_state.trouble.is_some() {
+            return Err(format!(
+                "a clean peer reported trouble: {:?}",
+                peer_state.trouble
+            ));
+        }
+
+        let id = envelope.id();
+        let taken_key =
+            keys::message_taken(&scaffold.left.fingerprint(), keys::bucket(id.as_bytes()));
+        let left_keys = left_memory.keys();
+        let right_keys = right_memory.keys();
+        for expected in [
+            keys::IDENTITY.to_owned(),
+            keys::peer(&scaffold.right.fingerprint()),
+            keys::message_meta(&scaffold.right.fingerprint()),
+        ] {
+            if !left_keys.contains(&expected) {
+                return Err(format!(
+                    "the sending machine's threaded memory storage holds no `{expected}` record; \
+                     it has {left_keys:?}"
+                ));
+            }
+        }
+        for expected in [
+            keys::IDENTITY.to_owned(),
+            keys::peer(&scaffold.left.fingerprint()),
+            keys::message_meta(&scaffold.left.fingerprint()),
+            taken_key.clone(),
+        ] {
+            if !right_keys.contains(&expected) {
+                return Err(format!(
+                    "the receiving machine's threaded memory storage holds no `{expected}` \
+                     record; it has {right_keys:?}"
+                ));
+            }
+        }
+        for key in left_keys.iter().chain(right_keys.iter()) {
+            if !keys::recognised(key) {
+                return Err(format!(
+                    "the threaded memory storage holds an unknown record `{key}`"
+                ));
+            }
+        }
+
+        let identity_bytes = left_memory
+            .get(keys::IDENTITY)
+            .ok_or("the threaded memory storage holds no identity record")?;
+        let decoded = keyfile::decode(&identity_bytes).str_err()?;
+        if decoded.fingerprint() != scaffold.left.fingerprint() {
+            return Err("the stored identity record names another machine".to_owned());
+        }
+        let reopened = scaffold.left.reopen_records()?;
+        let record = reopened
+            .reread(&scaffold.right.fingerprint())
+            .str_err()?
+            .ok_or("the reopened store lost the peer record")?;
+        if !record.is_paired() || record.rights().is_empty() {
+            return Err(
+                "the reopened peer record is not a pair with its grant in threaded memory storage"
+                    .to_owned(),
+            );
+        }
+        let reopened_right = scaffold.right.reopen_records()?;
+        let right_record = reopened_right
+            .reread(&scaffold.left.fingerprint())
+            .str_err()?
+            .ok_or("the other reopened store lost its peer record")?;
+        if !right_record.is_paired() || right_record.rights().is_empty() {
+            return Err(
+                "the receiver's reopened peer record is not a pair with its grant in threaded \
+                 memory storage"
+                    .to_owned(),
+            );
+        }
+        for root in [&scaffold.left, &scaffold.right] {
+            let mut entries = fs::read_dir(root.root.path()).str_err()?;
+            if entries.next().is_some() {
+                return Err(format!(
+                    "a threaded-memory machine's root {:?} carries files",
+                    root.root.path()
+                ));
+            }
+        }
+
+        for (side, memory, threaded) in [
+            ("sending", &left_memory, &left_threaded),
+            ("receiving", &right_memory, &right_threaded),
+        ] {
+            if threaded.started() == 0 || threaded.started() != threaded.completed() {
+                return Err(format!(
+                    "the {side} worker's calls do not balance ({} started, {} completed)",
+                    threaded.started(),
+                    threaded.completed()
+                ));
+            }
+            if memory.exclusive_calls() == 0 || memory.guarded_ops() == 0 {
+                return Err(format!(
+                    "the {side} machine never took its storage's exclusive section ({} calls, {} \
+                     operations inside)",
+                    memory.exclusive_calls(),
+                    memory.guarded_ops()
+                ));
+            }
+            if memory.active_guards() != 0 {
+                return Err(format!(
+                    "the {side} machine left {} storage sections held",
+                    memory.active_guards()
+                ));
+            }
+        }
+
+        for (side, threaded) in [("sending", &left_threaded), ("receiving", &right_threaded)] {
+            threaded
+                .stop()
+                .map_err(|error| format!("stopping the {side} storage worker: {error}"))?;
+            if !threaded.is_stopped() {
+                return Err(format!(
+                    "stopping the {side} storage worker left it running"
+                ));
+            }
+            let before = threaded.started();
+            match threaded.read(keys::IDENTITY) {
+                Err(error) if error.retry() == Retry::Now && !error.person_can_help() => {}
+                other => {
+                    return Err(format!(
+                        "a call to the stopped {side} storage worker answered {other:?}"
+                    ));
+                }
+            }
+            if threaded.started() != before {
+                return Err(format!(
+                    "a call after stopping the {side} storage worker was counted as started"
                 ));
             }
         }
@@ -2611,16 +2911,26 @@ pub(crate) fn the_identity_record_is_never_minted_over_state_or_replaced() -> Re
     Ok(())
 }
 
-/// The record bound is the message document bound, an exact-bound value is stored, and one byte
-/// over is refused by both the file and memory stores as a retryable store fault.
+/// The record bound is the 10 MiB peer-record ceiling, the largest bound any durable record can
+/// reach; the wire message document ceiling is separate and larger. An exact-bound value is stored,
+/// and one byte over is refused by both the file and memory stores as a retryable store fault.
 pub(crate) fn a_record_value_never_exceeds_the_record_bound() -> Result<(), String> {
-    // The record families: peer records have their own 10 MiB ceiling inside the record store;
-    // action bodies are capped at 4 MiB and each action-memory bucket is one record; a message
-    // document is the largest value and is exactly the store's value bound.
-    if MAX_RECORD_VALUE_BYTES != MAX_DOCUMENT_BYTES {
+    // The record families: the largest any durable record can reach is the 10 MiB peer record
+    // (`MAX_RECORD_BYTES`), which is the store's value bound; action bodies are capped at 4 MiB
+    // and each action-memory bucket is one record. The wire document ceiling (`MAX_DOCUMENT_BYTES`)
+    // is larger and separate: a queued message record holds only the product's reference.
+    if MAX_RECORD_VALUE_BYTES != MAX_RECORD_BYTES as usize
+        || MAX_RECORD_VALUE_BYTES != 10 * 1024 * 1024
+    {
         return Err(format!(
-            "the record bound {MAX_RECORD_VALUE_BYTES} is not the document bound \
-             {MAX_DOCUMENT_BYTES}"
+            "the record bound {MAX_RECORD_VALUE_BYTES} is not the 10 MiB peer-record ceiling \
+             {MAX_RECORD_BYTES}"
+        ));
+    }
+    if MAX_DOCUMENT_BYTES <= MAX_RECORD_VALUE_BYTES {
+        return Err(format!(
+            "the wire document ceiling {MAX_DOCUMENT_BYTES} is not larger than, and separate from, \
+             the record bound {MAX_RECORD_VALUE_BYTES}"
         ));
     }
     if MAX_BODY_BYTES >= MAX_DOCUMENT_BYTES
@@ -2683,6 +2993,408 @@ pub(crate) fn a_record_value_never_exceeds_the_record_bound() -> Result<(), Stri
     }
     if storage.list("").str_err()?.iter().any(|key| key == "over") {
         return Err("the file store kept an over-bound record".to_owned());
+    }
+    Ok(())
+}
+
+/// Host-supplied classification and stable identity round-trip through both store failure types,
+/// reach the trouble and refusal surfaces with exact retry/person answers, merge conservatively by
+/// identity within a surface and never cross between a peer's trouble and the machine's.
+pub(crate) fn a_host_store_classifies_its_failures_and_keeps_their_identity() -> Result<(), String>
+{
+    block_on(async { host_store_classification_checks() })
+}
+
+fn host_store_classification_checks() -> Result<(), String> {
+    // Constructors: defaults keep the old answers, classified keeps the given retry/person, and
+    // identified keeps identity separate from detail while Display shows only the detail.
+    let default_error = StorageError::new("an unclassified store failure");
+    if default_error.retry() != Retry::Now
+        || default_error.person_can_help()
+        || default_error.detail() != "an unclassified store failure"
+        || default_error.identity() != "an unclassified store failure"
+        || default_error.to_string() != "an unclassified store failure"
+    {
+        return Err(format!(
+            "StorageError::new changed its defaults: {:?}",
+            default_error
+        ));
+    }
+    let default_finding = StorageFinding::new("an unclassified finding");
+    if default_finding.retry() != Retry::Never
+        || !default_finding.person_can_help()
+        || default_finding.detail() != "an unclassified finding"
+        || default_finding.identity() != "an unclassified finding"
+        || default_finding.to_string() != "an unclassified finding"
+    {
+        return Err(format!(
+            "StorageFinding::new changed its defaults: {:?}",
+            default_finding
+        ));
+    }
+
+    let wait = Duration::from_secs(5);
+    for (retry, person) in [
+        (Retry::Now, false),
+        (Retry::After(wait), true),
+        (Retry::Later, false),
+        (Retry::Never, true),
+    ] {
+        let detail = format!("classified detail for {retry:?}/{person}");
+        let error = StorageError::classified(detail.clone(), retry, person);
+        if error.detail() != detail
+            || error.identity() != detail
+            || error.retry() != retry
+            || error.person_can_help() != person
+            || error.to_string() != detail
+        {
+            return Err(format!(
+                "StorageError::classified lost its classification: {error:?}"
+            ));
+        }
+        let finding = StorageFinding::classified(detail.clone(), retry, person);
+        if finding.detail() != detail
+            || finding.identity() != detail
+            || finding.retry() != retry
+            || finding.person_can_help() != person
+            || finding.to_string() != detail
+        {
+            return Err(format!(
+                "StorageFinding::classified lost its classification: {finding:?}"
+            ));
+        }
+        let identity = format!("host-source-{retry:?}-{person}");
+        let other_detail = format!("another detail for {retry:?}/{person}");
+        let error = StorageError::identified(identity.clone(), other_detail.clone(), retry, person);
+        if error.detail() != other_detail
+            || error.identity() != identity
+            || error.retry() != retry
+            || error.person_can_help() != person
+            || error.to_string() != other_detail
+            || error.to_string().contains(&identity)
+        {
+            return Err(format!(
+                "StorageError::identified lost its identity or leaked it into Display: {error:?}"
+            ));
+        }
+        let finding =
+            StorageFinding::identified(identity.clone(), other_detail.clone(), retry, person);
+        if finding.detail() != other_detail
+            || finding.identity() != identity
+            || finding.retry() != retry
+            || finding.person_can_help() != person
+            || finding.to_string() != other_detail
+            || finding.to_string().contains(&identity)
+        {
+            return Err(format!(
+                "StorageFinding::identified lost its identity or leaked it into Display: \
+                 {finding:?}"
+            ));
+        }
+    }
+
+    let sim = Sim::new().map_err(io_error)?;
+
+    // A busy/locked backend (After(wait), not a person's repair) reaches a verb refusal surface
+    // and peer() with the same classification and detail.
+    let faults = Arc::new(Faults::default());
+    let left = sim.memory_machine().map_err(io_error)?;
+    let right = sim.memory_machine().map_err(io_error)?;
+    let (seam, right_id) = faulted_seam(&sim, &left, &right, &faults)?;
+    let busy_wait = Duration::from_secs(7);
+    let busy_detail = "the host database is locked by another writer";
+    faults.inject_reads(
+        keys::peer_prefix(),
+        StorageError::identified("host-lock", busy_detail, Retry::After(busy_wait), false),
+    );
+    let refusal = match seam.send(&right_id, reference("refused by a busy host")) {
+        Err(error) => error,
+        Ok(_) => return Err("a send succeeded while the host store was busy".to_owned()),
+    };
+    if refusal.retry() != Retry::After(busy_wait)
+        || refusal.person_can_help()
+        || !refusal.to_string().contains(busy_detail)
+    {
+        return Err(format!(
+            "a busy host store reached send as retry {:?}, person_can_help {}, text `{refusal}`",
+            refusal.retry(),
+            refusal.person_can_help()
+        ));
+    }
+    match seam.peer(&right_id) {
+        Err(refusal) => {
+            if refusal.retry() != Retry::After(busy_wait)
+                || refusal.person_can_help()
+                || !refusal.to_string().contains(busy_detail)
+            {
+                return Err(format!(
+                    "a busy host store reached peer() as retry {:?}, person_can_help {}, text \
+                     `{refusal}`",
+                    refusal.retry(),
+                    refusal.person_can_help()
+                ));
+            }
+        }
+        Ok(_) => return Err("peer() answered while the host store was busy".to_owned()),
+    }
+    faults.allow_all();
+
+    // A full-disk/forbidden-path style failure (Never, a person can help) reaches PeerState.trouble
+    // from a peer-owned family listing, and a classified finding reaches MachineState.trouble.
+    let faults = Arc::new(Faults::default());
+    let left = sim.memory_machine().map_err(io_error)?;
+    let right = sim.memory_machine().map_err(io_error)?;
+    let (seam, right_id) = faulted_seam(&sim, &left, &right, &faults)?;
+    let disk_detail = "the host store's volume is full for this peer's queue";
+    let finding_detail = "the host store root reported its volume is full";
+    faults.report_finding(StorageFinding::identified(
+        "host-volume-full",
+        finding_detail,
+        Retry::Never,
+        true,
+    ));
+    faults.inject_lists(
+        keys::message_queue_prefix(&right_id),
+        StorageError::identified("host-peer-full", disk_detail, Retry::Never, true),
+    );
+    let peer = seam.peer(&right_id).str_err()?;
+    let peer_state = peer.state().ok_or("the paired peer's state vanished")?;
+    let peer_trouble = peer_state
+        .trouble
+        .ok_or("a never-retryable peer queue failure left PeerState.trouble empty")?;
+    if peer_trouble.retry() != Retry::Never
+        || !peer_trouble.person_can_help()
+        || !peer_trouble.to_string().contains(disk_detail)
+    {
+        return Err(format!(
+            "a full-volume peer failure reached PeerState.trouble as retry {:?}, person_can_help \
+             {}, text `{peer_trouble}`",
+            peer_trouble.retry(),
+            peer_trouble.person_can_help()
+        ));
+    }
+    let machine_state = seam.state();
+    let machine_trouble = machine_state
+        .trouble
+        .ok_or("a classified finding left MachineState.trouble empty")?;
+    if machine_trouble.retry() != Retry::Never
+        || !machine_trouble.person_can_help()
+        || !machine_trouble.to_string().contains(finding_detail)
+    {
+        return Err(format!(
+            "a classified finding reached MachineState.trouble as retry {:?}, person_can_help {}, \
+             text `{machine_trouble}`",
+            machine_trouble.retry(),
+            machine_trouble.person_can_help()
+        ));
+    }
+    faults.allow_all();
+
+    // Two sightings with one host identity but different details merge to one trouble entry with
+    // the most conservative retry and person_can_help OR, while differing details alone do not.
+    struct MergeCase {
+        first: (Retry, bool),
+        second: (Retry, bool),
+        expected_retry: Retry,
+        expected_person: bool,
+    }
+    let merge_cases = [
+        MergeCase {
+            first: (Retry::After(Duration::from_secs(2)), false),
+            second: (Retry::After(Duration::from_secs(8)), true),
+            expected_retry: Retry::After(Duration::from_secs(8)),
+            expected_person: true,
+        },
+        MergeCase {
+            first: (Retry::Later, false),
+            second: (Retry::After(Duration::from_secs(1)), true),
+            expected_retry: Retry::Later,
+            expected_person: true,
+        },
+        MergeCase {
+            first: (Retry::Never, false),
+            second: (Retry::Later, true),
+            expected_retry: Retry::Never,
+            expected_person: true,
+        },
+        MergeCase {
+            first: (Retry::Now, false),
+            second: (Retry::After(Duration::from_secs(3)), false),
+            expected_retry: Retry::After(Duration::from_secs(3)),
+            expected_person: false,
+        },
+    ];
+    for (
+        index,
+        MergeCase {
+            first,
+            second,
+            expected_retry,
+            expected_person,
+        },
+    ) in merge_cases.into_iter().enumerate()
+    {
+        faults.clear_findings();
+        let identity = format!("host-merge-{index}");
+        let detail_a = format!("merge sighting {index} alpha");
+        let detail_b = format!("merge sighting {index} beta");
+        faults.report_finding(StorageFinding::identified(
+            identity.clone(),
+            detail_a.clone(),
+            first.0,
+            first.1,
+        ));
+        faults.report_finding(StorageFinding::identified(
+            identity,
+            detail_b.clone(),
+            second.0,
+            second.1,
+        ));
+        let trouble = seam
+            .state()
+            .trouble
+            .ok_or("merged findings left MachineState.trouble empty")?;
+        let text = trouble.to_string();
+        let seen = text.matches(&detail_a).count() + text.matches(&detail_b).count();
+        if seen != 1 {
+            return Err(format!(
+                "two sightings of host identity `host-merge-{index}` became {seen} entries, not \
+                 one: `{text}`"
+            ));
+        }
+        if trouble.retry() != expected_retry || trouble.person_can_help() != expected_person {
+            return Err(format!(
+                "host identity `host-merge-{index}` merged to retry {:?}, person_can_help {}, not \
+                 retry {expected_retry:?}, person_can_help {expected_person}",
+                trouble.retry(),
+                trouble.person_can_help()
+            ));
+        }
+    }
+    faults.clear_findings();
+    let distinct_a = "distinct fallback identity alpha";
+    let distinct_b = "distinct fallback identity beta";
+    faults.report_finding(StorageFinding::classified(
+        distinct_a,
+        Retry::After(Duration::from_secs(2)),
+        false,
+    ));
+    faults.report_finding(StorageFinding::classified(
+        distinct_b,
+        Retry::After(Duration::from_secs(9)),
+        false,
+    ));
+    let trouble = seam
+        .state()
+        .trouble
+        .ok_or("distinct findings left MachineState.trouble empty")?;
+    let text = trouble.to_string();
+    if text.matches(distinct_a).count() != 1 || text.matches(distinct_b).count() != 1 {
+        return Err(format!(
+            "findings without a shared identity did not stay separate entries: `{text}`"
+        ));
+    }
+    faults.allow_all();
+
+    // The same host identity reported through two peer-owned paths — the message queue and the
+    // action memory — merges to one PeerState.trouble entry with the conservative classification.
+    faults.allow_all();
+    let queue_detail = "the host backend refused this peer's message queue";
+    let action_detail = "the host backend refused this peer's action memory";
+    faults.inject_lists(
+        keys::message_queue_prefix(&right_id),
+        StorageError::identified(
+            "host-peer-paths",
+            queue_detail,
+            Retry::After(Duration::from_secs(2)),
+            false,
+        ),
+    );
+    faults.inject_lists(
+        keys::action_peer_prefix(&right_id),
+        StorageError::identified("host-peer-paths", action_detail, Retry::Never, true),
+    );
+    let peer_trouble = seam
+        .peer(&right_id)
+        .str_err()?
+        .state()
+        .ok_or("the paired peer's state vanished for the two-path merge check")?
+        .trouble
+        .ok_or("two peer-owned path failures left PeerState.trouble empty")?;
+    let peer_text = peer_trouble.to_string();
+    let seen = peer_text.matches(queue_detail).count() + peer_text.matches(action_detail).count();
+    if seen != 1 {
+        return Err(format!(
+            "one host backend failure on two peer paths became {seen} entries, not one: \
+             `{peer_text}`"
+        ));
+    }
+    if peer_trouble.retry() != Retry::Never || !peer_trouble.person_can_help() {
+        return Err(format!(
+            "the two peer paths merged to retry {:?}, person_can_help {}, not Never and a person's \
+             repair",
+            peer_trouble.retry(),
+            peer_trouble.person_can_help()
+        ));
+    }
+    faults.allow_all();
+
+    // The same host identity on a peer-owned queue failure and a machine-level finding stays on
+    // its own surface: each appears once, with its own classification, and neither swallows the
+    // other.
+    let shared_identity = "host-shared-backend";
+    let root_detail = "the machine side says the host backend is locked";
+    let peer_detail = "the peer side says the host backend is locked";
+    let lock_wait = Duration::from_secs(6);
+    faults.report_finding(StorageFinding::identified(
+        shared_identity,
+        root_detail,
+        Retry::After(lock_wait),
+        false,
+    ));
+    faults.inject_lists(
+        keys::message_queue_prefix(&right_id),
+        StorageError::identified(shared_identity, peer_detail, Retry::Never, true),
+    );
+    let peer_state = seam
+        .peer(&right_id)
+        .str_err()?
+        .state()
+        .ok_or("the paired peer's state vanished for the cross-surface check")?;
+    let peer_trouble = peer_state
+        .trouble
+        .ok_or("the peer-owned failure left PeerState.trouble empty")?;
+    let machine_state = seam.state();
+    let machine_trouble = machine_state
+        .trouble
+        .ok_or("the machine-level finding left MachineState.trouble empty")?;
+    let peer_text = peer_trouble.to_string();
+    let machine_text = machine_trouble.to_string();
+    if peer_text.matches(peer_detail).count() != 1 || peer_text.contains(root_detail) {
+        return Err(format!(
+            "the peer's surface did not hold exactly its own sighting: `{peer_text}`"
+        ));
+    }
+    if peer_trouble.retry() != Retry::Never || !peer_trouble.person_can_help() {
+        return Err(format!(
+            "the peer's sighting lost its classification to the machine's: retry {:?}, \
+             person_can_help {}",
+            peer_trouble.retry(),
+            peer_trouble.person_can_help()
+        ));
+    }
+    if machine_text.matches(root_detail).count() != 1 || machine_text.contains(peer_detail) {
+        return Err(format!(
+            "MachineState.trouble did not hold exactly its own sighting: `{machine_text}`"
+        ));
+    }
+    if machine_trouble.retry() != Retry::After(lock_wait) || machine_trouble.person_can_help() {
+        return Err(format!(
+            "the machine's sighting lost its classification to the peer's: retry {:?}, \
+             person_can_help {}",
+            machine_trouble.retry(),
+            machine_trouble.person_can_help()
+        ));
     }
     Ok(())
 }

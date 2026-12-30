@@ -98,9 +98,10 @@ pub struct MachineConfig {
 impl MachineConfig {
     /// The storage supplies every durable record the machine keeps: the identity, one record per
     /// peer, the message queue and its taken identifiers, and the action memories. One storage
-    /// belongs to one running machine at a time; the library locks nothing on a product-supplied
-    /// storage. A configured attachments directory is validated at open, before the identity is
-    /// minted.
+    /// belongs to one running machine at a time. The library holds no lifetime lock over it, but
+    /// it does hold its own per-peer locks and the storage's exclusive section around storage
+    /// calls, and calls [`Storage`] synchronously on whatever thread runs the library's work; a
+    /// configured attachments directory is validated at open, before the identity is minted.
     #[must_use]
     pub fn new(
         storage: Arc<dyn Storage>,
