@@ -1447,15 +1447,22 @@ nothing on the host serialises them.
 The acceptance procedure for a pair on a real network: two machines, a beacon you can stop, and the
 client on each, written for two people because the pairing compares symbols by voice. A step marked
 **not run** is the design as the modules state it; the procedure itself is
-`library.peer.connect.real_network`. The beacon root and each machine's root are the three
-directories to create first; to exercise attachments, also create one attachments directory per
-machine and give each client `--attachments` with its own directory. Note each machine's address,
-because `--listen` needs a literal one.
+`library.peer.connect.real_network`. Host A runs the beacon and one client; host B runs the second
+client.
+
+Every directory a client opens must already exist, belong to the account that runs the client and
+not be writable by group or others; create them with the owner-only command shown below: the
+beacon's root on the beacon host, each machine's own storage root, one attachments directory per
+machine when exercising attachments (give each client `--attachments` with its own directory), and a
+send directory on the host that sends files. Note each machine's address, because `--listen` needs a
+literal one; the blocks use A's address `192.168.1.20` and B's `192.168.1.21`.
+
+On host A, the beacon host:
 
 ```sh
 cargo build --release -p mahbot-peers-client
 cargo build --release -p mahbot-beacon-server
-install -d -m 700 /tmp/beacon-root /tmp/a-attach /tmp/b-attach /tmp/a-send
+install -d -m 700 /tmp/beacon-root /tmp/a-root /tmp/a-attach /tmp/a-send
 printf 'one\n' > /tmp/a-send/note.txt
 printf 'two\n' > "/tmp/a-send/two words.txt"
 ./target/release/mahbot-beacon-server --listen 0.0.0.0:4433 --root /tmp/beacon-root
@@ -1464,12 +1471,24 @@ printf 'two\n' > "/tmp/a-send/two words.txt"
     --label work --listen 192.168.1.20:4434 --beacon 192.168.1.20:4433 --pin <identity>
 ```
 
-The beacon's `identity` line is the fingerprint both clients pin. Start the client on the second
-machine with its own root, attachments directory, address, port and the same `--label work` (omit
-`--attachments` on one machine to prove it refuses messages carrying attachments instead).
+On host B:
 
-1. **Pair.** `wait` on B prints an invitation; enter it on A as `pair <invitation>`, compare the six
-   symbols, answer `y` on both.
+```sh
+cargo build --release -p mahbot-peers-client
+install -d -m 700 /tmp/b-root /tmp/b-attach
+./target/release/mahbot-peers-client --root /tmp/b-root --attachments /tmp/b-attach \
+    --label work --listen 192.168.1.21:4434 --beacon 192.168.1.20:4433 --pin <identity>
+```
+
+The beacon's `identity` line is the fingerprint both clients pin, and both machines use the same
+`--label work` (omit `--attachments` on one machine to prove it refuses messages carrying
+attachments instead).
+
+1. **Pair.** On B run `wait` with no arguments: it prints a five-minute one-time invitation and waits.
+   On A run `pair <invitation>` with that text. Both clients show the six symbols and the other
+   machine's fingerprint; both operators compare them by voice and answer `y` to confirm. Three
+   mismatches close the pair on that machine until a person runs `clear <fingerprint>`; a restart
+   does not reopen it.
 2. **Message.** `send <fingerprint> hello` on A queues a message whose fields stay in the client's memory only, with a library-minted wire UUID, and B prints the delivered message's typed fields. `send <fingerprint>` on A, followed by several lines and a line with only `.`, sends text containing newlines.
 3. **Message with attachments.** Keep `/tmp/a-send` files in place until B takes the message: the
    sender reads them at delivery, not at send. On A run `send <B's fingerprint> --attach
@@ -1478,11 +1497,18 @@ machine with its own root, attachments directory, address, port and the same `--
    attachment list, and `/tmp/b-attach` contains `note.txt` and `two words.txt` (a repeated name gets
    a suffix). `send <B's fingerprint> --attach /tmp/a-send/note.txt --` sends empty text with one
    file; without the trailing `--` the same command enters the text over several lines.
-4. **The route.** A peer's block reads `route direct` on one network and `route via the beacon` when the
-   two cannot meet.
-5. **Stop the beacon.** The carried pair ends and both recover when it returns; a direct pair is
-   untouched. **Not run.**
+4. **The route.** The `peers` command output on either client shows the pair's route: `route direct`
+   when the two meet directly and `route via the beacon` when they cannot. To force the beacon route,
+   block, on each host, everything the client sends from its peer port except to the beacon's port —
+   by port, not by host — and type `reconnect` on either client until the `peers` line reads `route
+   via the beacon`; messages still cross. Lift the block and type `reconnect` again to let a direct
+   dial punch through: a carried connection is not converted to a direct one while it lives, so where
+   the punch works the line returns to `route direct`, and where it cannot the pair comes back
+   carried, which is not a failure.
+5. **Stop the beacon.** Stop it with SIGTERM: the carried pair ends at once, and a direct pair is
+   untouched. Start the beacon again with the same command and root: each client's registration
+   returns and the carried pair recovers with no person and no restart. **Not run.**
 6. **Withdraw.** `withdraw <fingerprint> write` on B (the right B granted to A as its own default);
    A's messages are refused and B's status names it.
-7. **What the check cannot show.** Read the route from `PeerState.route` as the client prints it: a
+7. **What the check cannot show.** The route the `peers` command prints is `PeerState.route`: a
    per-socket listing proves nothing, because both kinds of traffic share one socket.
