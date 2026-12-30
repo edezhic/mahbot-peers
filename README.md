@@ -1131,27 +1131,35 @@ one line, so `send <fingerprint> --attach <path> --` sends empty text with the f
 <fingerprint>` with nothing after it — and `send <fingerprint> --attach <path>...` with nothing
 after it — enters the message text over several lines instead: the text ends at a line that is
 exactly `.`, the lines before it are the text joined with newlines, the `.` line is not part of the
-text, and the text may be empty. End of input or a read error before that line sends nothing. The
-files are read from the sender's disk at delivery, not at send: keep them in place until the
-receiver takes the message. Because the client keeps the fields in memory only — forgetting them once
-the message reaches an outcome or the send is refused — a message still queued after a client
-restart can no longer be filled and is dropped with the `unfillable` outcome, which the client
-prints; the client prints every terminal outcome the library reports (`message
-refused` or `message dropped` with the peer, wire id, reference and reason). On delivery the client
-gets the message's typed fields and prints them: sender, wire id, count, composed moment, an
-escaped bounded preview of the text and its byte count — with the attachment paths rewritten to the
-receiving machine's attachments directory — the metadata's escaped bounded preview when present,
-each delivered attachment with its name, published name, size, SHA-256 digest and path, and the gap
-when the count did not move by one; a message without attachments or metadata adds no line. The
-attached files are in that directory. `grant` and `withdraw` accept any declared right name; the
-client exposes no folder, executor or stream handler, so only `write` has a supply and `grant`
-answers `NotSupplied` for the other declared names. A name the client did not declare is refused as
-an unknown right. `peers` also prints the rights the peer granted to this machine, as it last
-reported them. Every word a far side can write — message text, metadata and attachment names, a
-refusal's wording, a right's name — is escaped before it is printed, so nothing a peer wrote can
-forge a line or move the cursor. Message text and metadata can be several MiB (up to 4 MiB
-together), so the client prints a bounded escaped preview of the first 256 bytes and the byte count
-rather than dumping them to the terminal; only the typed attachment list is shown in full.
+text, and the text may be empty. End of input or a read error before that line sends nothing. An
+interactively typed single line is bounded by the terminal's line discipline, as a whole line:
+`send <fingerprint> ` (about 70 bytes) and the text count against the same buffer, and the `-- <text>`
+form shares that limit. It is about 4 KiB on Linux — a 5120-byte single line arrived truncated to
+4025 — and about 1 KiB on macOS, where a longer single line stalled the input. The client imposes no
+line cap of its own. The multiline form lifts only the limit on the total, because each of its lines
+is still one terminal line: for longer text, type short lines or feed the input through a pipe,
+which the terminal does not cap. Piped input is a valid way to feed the client, though not an
+interactively tested mode. The library's bound on the whole message remains: text and metadata
+together are at most 4 MiB (`MAX_BODY_BYTES`). The files are read from the sender's disk at
+delivery, not at send: keep them in place until the receiver takes the message. Because the client
+keeps the fields in memory only — forgetting them once the message reaches an outcome or the send is
+refused — a message still queued after a client restart can no longer be filled and is dropped with
+the `unfillable` outcome, which the client prints; the client prints every terminal outcome the
+library reports (`message refused` or `message dropped` with the peer, wire id, reference and
+reason). On delivery the client gets the message's typed fields and prints them: sender, wire id,
+count, composed moment, an escaped bounded preview of the text and its byte count — with the
+attachment paths rewritten to the receiving machine's attachments directory — the metadata's escaped
+bounded preview when present, each delivered attachment with its name, published name, size, SHA-256
+digest and path, and the gap when the count did not move by one; a message without attachments or
+metadata adds no line. The attached files are in that directory. `grant` and `withdraw` accept any
+declared right name; the client exposes no folder, executor or stream handler, so only `write` has a
+supply and `grant` answers `NotSupplied` for the other declared names. A name the client did not
+declare is refused as an unknown right. `peers` also prints the rights the peer granted to this
+machine, as it last reported them. Every word a far side can write — message text, metadata and
+attachment names, a refusal's wording, a right's name — is escaped before it is printed, so nothing a
+peer wrote can forge a line or move the cursor. Message text and metadata can be several MiB (up to
+4 MiB together), so the client prints a bounded escaped preview of the first 256 bytes and the byte
+count rather than dumping them to the terminal; only the typed attachment list is shown in full.
 
 ## Building and testing
 
@@ -1446,9 +1454,13 @@ nothing on the host serialises them.
 
 The acceptance procedure for a pair on a real network: two machines, a beacon you can stop, and the
 client on each, written for two people because the pairing compares symbols by voice. A step marked
-**not run** is the design as the modules state it; the procedure itself is
-`library.peer.connect.real_network`. Host A runs the beacon and one client; host B runs the second
-client.
+**not exercised** has no observation from a real run and is the design as the modules state it; the
+procedure itself is `library.peer.connect.real_network`. Host A runs the beacon and one client; host
+B runs the second client.
+
+A run on 30.12.2026 at commit `a1fe459` exercised steps 1–5; this README was edited after that run.
+The run used two hosts — a temporary second droplet and the operator's machine — and the deployed
+public beacon rather than a local beacon on host A, stopped and started with its service manager.
 
 Every directory a client opens must already exist, belong to the account that runs the client and
 not be writable by group or others; create them with the owner-only command shown below: the
@@ -1489,7 +1501,15 @@ attachments instead).
    machine's fingerprint; both operators compare them by voice and answer `y` to confirm. Three
    mismatches close the pair on that machine until a person runs `clear <fingerprint>`; a restart
    does not reopen it.
+
+   **Run 30.12.2026, `a1fe459`.** `wait` on one host printed the invitation and `pair` on the other;
+   both sides showed the same six symbols and the other machine's fingerprint, both confirmed, and
+   the client reported the pair, the default right and a connected direct route.
 2. **Message.** `send <fingerprint> hello` on A queues a message whose fields stay in the client's memory only, with a library-minted wire UUID, and B prints the delivered message's typed fields. `send <fingerprint>` on A, followed by several lines and a line with only `.`, sends text containing newlines.
+
+   **Run 30.12.2026, `a1fe459`.** A short text, a text of about 4 KB, and a multiline text with
+   Cyrillic and emoji crossed in both directions. Each interactively typed line is still one terminal
+   line (see the client section); longer text goes in short lines over the multiline form.
 3. **Message with attachments.** Keep `/tmp/a-send` files in place until B takes the message: the
    sender reads them at delivery, not at send. On A run `send <B's fingerprint> --attach
    /tmp/a-send/note.txt --attach "/tmp/a-send/two words.txt" -- hello with files`; B prints the
@@ -1497,6 +1517,10 @@ attachments instead).
    attachment list, and `/tmp/b-attach` contains `note.txt` and `two words.txt` (a repeated name gets
    a suffix). `send <B's fingerprint> --attach /tmp/a-send/note.txt --` sends empty text with one
    file; without the trailing `--` the same command enters the text over several lines.
+
+   **Run 30.12.2026, `a1fe459`.** A text with two attached files crossed in both directions, and an
+   attachment with empty text was published under a collision-suffixed name; digests and sizes
+   matched.
 4. **The route.** The `peers` command output on either client shows the pair's route: `route direct`
    when the two meet directly and `route via the beacon` when they cannot. To force the beacon route,
    block, on each host, everything the client sends from its peer port except to the beacon's port —
@@ -1505,10 +1529,32 @@ attachments instead).
    dial punch through: a carried connection is not converted to a direct one while it lives, so where
    the punch works the line returns to `route direct`, and where it cannot the pair comes back
    carried, which is not a failure.
+
+   **Run 30.12.2026, `a1fe459`.** The route showed as direct in the `peers` output. With the
+   droplet's peer port blocked except the beacon's UDP port — on the droplet's side only — and
+   `reconnect`, the route became via the beacon; messages and an attachment were delivered. Removing
+   the rule and running `reconnect` returned it to direct.
 5. **Stop the beacon.** Stop it with SIGTERM: the carried pair ends at once, and a direct pair is
    untouched. Start the beacon again with the same command and root: each client's registration
-   returns and the carried pair recovers with no person and no restart. **Not run.**
+   returns and the carried pair recovers with no person and no restart.
+
+   **Run 30.12.2026, `a1fe459`.** The deployed public beacon was stopped and started twice with its
+   service manager, for outages of 50 s and 38 s. An established direct connection stayed connected
+   while the beacon was down, and `reconnect` at that time re-dialled directly: the beacon being down
+   did not disturb a direct pair. A carried pair dropped at once when the beacon stopped and its
+   messages queued; `reconnect` while the beacon was down left the pair unable to connect because
+   the beacon was unreachable. After the beacon was started again with the same command and root,
+   both clients registered with it again on their own, the connection returned via the beacon and
+   the queued message was delivered.
 6. **Withdraw.** `withdraw <fingerprint> write` on B (the right B granted to A as its own default);
-   A's messages are refused and B's status names it.
+   A's messages are refused and B's status names it. **Not exercised** on 30.12.2026.
 7. **What the check cannot show.** The route the `peers` command prints is `PeerState.route`: a
    per-socket listing proves nothing, because both kinds of traffic share one socket.
+
+Additional observations from the 30.12.2026 run at `a1fe459`:
+
+- **Receiver restart.** The receiver quit; the sender sent one message carrying a text and an
+  attachment (one queued). The receiver was started again on the same storage root without pairing
+  again, and the queued message was delivered.
+- **Sender restart — not exercised.** The reference client keeps a message's provider fields in its
+  own memory, so restarting the sending side was not exercised.
