@@ -576,3 +576,41 @@ pub(crate) fn encode_id_bucket(
     }
     bytes
 }
+
+/// The recognised keys under `prefix` that belong to `peer`, in key order.
+pub(crate) fn peer_keys<E>(
+    storage: &dyn Storage,
+    prefix: &str,
+    owner: fn(&str) -> Option<PeerId>,
+    peer: &PeerId,
+    mut failed: impl FnMut(&str, StorageError) -> E,
+) -> Result<Vec<String>, E> {
+    let mut listed = storage
+        .list(prefix)
+        .map_err(|source| failed(prefix, source))?;
+    listed.retain(|key| owner(key) == Some(*peer));
+    listed.sort();
+    Ok(listed)
+}
+
+/// Delete the recognised keys under `prefix` that belong to `peer` in key order, answering
+/// whether any existed. A delete failure stops the sweep and names its key; `failed` maps it, and
+/// `invalidated` drops any cached verdict for a key once deleted.
+pub(crate) fn erase_peer_keys<E>(
+    storage: &dyn Storage,
+    prefix: &str,
+    owner: fn(&str) -> Option<PeerId>,
+    peer: &PeerId,
+    mut failed: impl FnMut(&str, StorageError) -> E,
+    mut invalidated: impl FnMut(&str),
+) -> Result<bool, E> {
+    let listed = peer_keys(storage, prefix, owner, peer, &mut failed)?;
+    let any = !listed.is_empty();
+    for key in listed {
+        storage
+            .delete(&key)
+            .map_err(|source| failed(&key, source))?;
+        invalidated(&key);
+    }
+    Ok(any)
+}

@@ -44,6 +44,7 @@ use crate::peer::file::{
     Digest, FILE_CHUNK, FILE_POLL, FILE_STALL, FILE_WAIT, FileOutcome, Held, MAX_FILE_BYTES, Read,
     Settled, Stored,
 };
+use crate::peer::forget::{Epoch, Stale};
 use crate::peer::listings::{Listings, refuses};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp};
@@ -818,6 +819,13 @@ impl fmt::Debug for Folders {
     }
 }
 
+/// One inbound folder request's context: the caller, the decision moment and the epoch that
+/// tells whether a forget overtook the operation.
+struct Inbound {
+    now: Timestamp,
+    epoch: Epoch,
+}
+
 impl Folders {
     /// Build the layer over the records; each supplied folder is exposed under its
     /// name and each fetch sink is a named destination, and without any folder every folder
@@ -852,6 +860,11 @@ impl Folders {
         }
     }
 
+    /// Drop `peer`'s folder-operation window; answers whether one existed.
+    pub(crate) fn forget(&self, peer: &PeerId) -> bool {
+        self.windows.forget(peer)
+    }
+
     /// Write one answer back, finishing the stream only when the write succeeds; answers whether
     /// the reply was sent whole.
     async fn answer_sent(&self, send: SendStream, answer: &wire::Answer) -> bool {
@@ -870,9 +883,61 @@ impl Folders {
         Ok(())
     }
 
-    /// Answer a request the shared in-flight budget cannot admit.
-    async fn budget_limit(&self, send: SendStream) -> Result<(), FolderError> {
-        self.answer(
+    /// Answer `answer` unless a forget overtook `epoch`; a stale operation silently resets the
+    /// stream so the far machine sees only it ending.
+    async fn reply(
+        &self,
+        epoch: &Epoch,
+        mut send: SendStream,
+        answer: &wire::Answer,
+    ) -> Result<(), FolderError> {
+        if epoch.stale() {
+            let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+            Ok(())
+        } else {
+            self.answer(send, answer).await
+        }
+    }
+
+    /// As [`Self::reply`], answering whether the reply was sent whole.
+    async fn answer_current(
+        &self,
+        epoch: &Epoch,
+        mut send: SendStream,
+        answer: &wire::Answer,
+    ) -> bool {
+        if epoch.stale() {
+            let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+            false
+        } else {
+            self.answer_sent(send, answer).await
+        }
+    }
+
+    /// Charge one inbound operation's frame buffer to the peer's shared budget. `Ok(None)` when
+    /// the budget answered the stream or a forget overtook the operation, so the caller returns
+    /// without writing.
+    async fn inbound_charge(
+        &self,
+        epoch: &Epoch,
+        bytes: usize,
+        send: SendStream,
+    ) -> Result<Option<(Charge, SendStream)>, FolderError> {
+        match self.budget.charge(Direction::Inbound, bytes, epoch) {
+            Ok(Some(charge)) => Ok(Some((charge, send))),
+            Ok(None) => {
+                self.budget_limit(epoch, send).await?;
+                Ok(None)
+            }
+            Err(Stale) => Ok(None),
+        }
+    }
+
+    /// Answer a request the shared in-flight budget cannot admit, resetting silently when a forget
+    /// overtook `epoch`.
+    async fn budget_limit(&self, epoch: &Epoch, send: SendStream) -> Result<(), FolderError> {
+        self.reply(
+            epoch,
             send,
             &wire::Answer::SlowDown {
                 retry_after: BUDGET_RETRY,
@@ -885,12 +950,12 @@ impl Folders {
         &self,
         connections: &Connections,
         endpoint: &Endpoint,
-        peer: &Fingerprint,
         exchange: Duration,
+        epoch: &Epoch,
     ) -> Result<(Traffic, Instant), FolderError> {
         let now = self.runtime.now();
         connections
-            .reach_vouched(endpoint, peer, now)
+            .reach_vouched(endpoint, now, epoch)
             .await
             .map_err(|fault| match fault {
                 ReachFault::Unusable(error) => error.into(),
@@ -926,17 +991,15 @@ impl Folders {
     async fn ask(
         &self,
         traffic: &Traffic,
-        peer: &Fingerprint,
         request: &wire::Request,
         answer_cap: usize,
         deadline: Instant,
+        epoch: &Epoch,
     ) -> Result<(wire::Reply, Charge), FolderError> {
         // The request leaves before its answer exists; the answer frame is charged by its declared
         // size before its body is read, so a local budget refusal means the peer may already have
         // acted.
-        let Some(mut charge) = self.budget.charge(peer, Direction::Outbound, 0) else {
-            return Err(budget_wait());
-        };
+        let mut charge = outbound_charge(self.budget.charge(Direction::Outbound, 0, epoch))?;
         let runtime = &*self.runtime;
         let (mut send, mut recv) = self.send_request(traffic, request, deadline).await?;
         let _ = send.finish();
@@ -996,19 +1059,20 @@ impl Folders {
         peer: &Fingerprint,
         folder: &FolderName,
     ) -> Result<Vec<FolderEntry>, FolderError> {
+        let epoch = self.rights.epoch(peer);
         let (traffic, deadline) = self
-            .reach(connections, endpoint, peer, FOLDER_EXCHANGE_BUDGET)
+            .reach(connections, endpoint, FOLDER_EXCHANGE_BUDGET, &epoch)
             .await?;
         let _round = traffic.round();
         let (answer, _charge) = self
             .ask(
                 &traffic,
-                peer,
                 &wire::Request::List {
                     folder: folder.clone(),
                 },
                 wire::LISTING_ANSWER_CAP,
                 deadline,
+                &epoch,
             )
             .await?;
         match answer {
@@ -1035,17 +1099,18 @@ impl Folders {
         endpoint: &Endpoint,
         peer: &Fingerprint,
     ) -> Result<Vec<FolderName>, FolderError> {
+        let epoch = self.rights.epoch(peer);
         let (traffic, deadline) = self
-            .reach(connections, endpoint, peer, FOLDER_SMALL_EXCHANGE_BUDGET)
+            .reach(connections, endpoint, FOLDER_SMALL_EXCHANGE_BUDGET, &epoch)
             .await?;
         let _round = traffic.round();
         let (answer, _charge) = self
             .ask(
                 &traffic,
-                peer,
                 &wire::Request::ListFolders,
                 wire::FOLDERS_ANSWER_CAP,
                 deadline,
+                &epoch,
             )
             .await?;
         match answer {
@@ -1074,6 +1139,7 @@ impl Folders {
         offset: u64,
         length: usize,
     ) -> Result<FileRead, FolderError> {
+        let epoch = self.rights.epoch(peer);
         if length == 0 {
             return Err(FolderError::EmptyRead);
         }
@@ -1085,13 +1151,12 @@ impl Folders {
         }
         let want = u32::try_from(length).expect("a read length is bounded by MAX_FILE_READ_BYTES");
         let (traffic, deadline) = self
-            .reach(connections, endpoint, peer, FOLDER_SMALL_EXCHANGE_BUDGET)
+            .reach(connections, endpoint, FOLDER_SMALL_EXCHANGE_BUDGET, &epoch)
             .await?;
         let _round = traffic.round();
         let (reply, _charge) = self
             .ask(
                 &traffic,
-                peer,
                 &wire::Request::Read {
                     folder: folder.clone(),
                     name: name.clone(),
@@ -1100,6 +1165,7 @@ impl Folders {
                 },
                 wire::READ_ANSWER_CAP,
                 deadline,
+                &epoch,
             )
             .await?;
         let answer = answer_of(reply).ok_or(FolderError::Malformed)?;
@@ -1138,6 +1204,7 @@ impl Folders {
         digest: Digest,
         replace: bool,
     ) -> Result<(), FolderError> {
+        let epoch = self.rights.epoch(peer);
         if length > MAX_FILE_BYTES {
             return Err(FolderError::TooLarge {
                 bytes: Some(length),
@@ -1145,7 +1212,7 @@ impl Folders {
             });
         }
         let (traffic, deadline) = self
-            .reach(connections, endpoint, peer, FOLDER_SMALL_EXCHANGE_BUDGET)
+            .reach(connections, endpoint, FOLDER_SMALL_EXCHANGE_BUDGET, &epoch)
             .await?;
         let _round = traffic.round();
         let runtime = &*self.runtime;
@@ -1156,9 +1223,7 @@ impl Folders {
             digest,
             replace,
         };
-        let Some(mut charge) = self.budget.charge(peer, Direction::Outbound, 0) else {
-            return Err(budget_wait());
-        };
+        let mut charge = outbound_charge(self.budget.charge(Direction::Outbound, 0, &epoch))?;
         let (mut send, mut recv) = self.send_request(&traffic, &request, deadline).await?;
         let answer = match read_answer(runtime, &mut recv, deadline).await {
             Ok(answer) => answer,
@@ -1191,7 +1256,7 @@ impl Folders {
             return Err(budget_wait());
         }
         match self
-            .send_bytes(&mut send, &*source, &name, have, length, buffer_len)
+            .send_bytes(&mut send, &*source, &name, have, length, buffer_len, &epoch)
             .await
         {
             WriteEnd::Done => {}
@@ -1200,7 +1265,7 @@ impl Folders {
             }
             WriteEnd::Failed(error) => {
                 stream::abandon(send, recv, FOLDER_STOP_CODE);
-                if matches!(error, FolderError::RefusedByProduct) {
+                if matches!(error, FolderError::RefusedByProduct) && !epoch.stale() {
                     let operation = write_operation(replace);
                     self.rights
                         .note_local_refusal(peer, operation, Some(folder))
@@ -1213,6 +1278,11 @@ impl Folders {
         read_write_verdict(runtime, &mut recv, runtime.now() + FILE_WAIT).await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the send half, the source, the name, the range, the buffer and the epoch are \
+                  each the caller's own"
+    )]
     async fn send_bytes(
         &self,
         send: &mut SendStream,
@@ -1221,16 +1291,28 @@ impl Folders {
         from: u64,
         length: u64,
         buffer_len: usize,
+        epoch: &Epoch,
     ) -> WriteEnd {
         let runtime = &*self.runtime;
         let mut offset = from;
         let mut buffer = vec![0u8; buffer_len];
         let mut last = runtime.now();
         while offset < length {
+            if epoch.stale() {
+                return WriteEnd::Failed(FolderError::Refused(Refusal::NotPaired));
+            }
             let room = usize::try_from(length - offset)
                 .unwrap_or(FILE_CHUNK)
                 .min(FILE_CHUNK);
-            match stream::read_of(|| source.read(name, offset, &mut buffer[..room])) {
+            let Some(read) =
+                epoch.call(|| stream::read_of(|| source.read(name, offset, &mut buffer[..room])))
+            else {
+                return WriteEnd::Failed(FolderError::Refused(Refusal::NotPaired));
+            };
+            if epoch.stale() {
+                return WriteEnd::Failed(FolderError::Refused(Refusal::NotPaired));
+            }
+            match read {
                 Read::Bytes(count) if count > 0 && count <= room => {
                     match write_stream(runtime, send, &buffer[..count], &mut last).await {
                         WriteEnd::Done => {}
@@ -1260,15 +1342,15 @@ impl Folders {
         &self,
         connections: &Arc<Connections>,
         endpoint: &Endpoint,
-        peer: &Fingerprint,
         request: &wire::Request,
+        epoch: &Epoch,
     ) -> Result<(), FolderError> {
         let (traffic, deadline) = self
-            .reach(connections, endpoint, peer, FOLDER_SMALL_EXCHANGE_BUDGET)
+            .reach(connections, endpoint, FOLDER_SMALL_EXCHANGE_BUDGET, epoch)
             .await?;
         let _round = traffic.round();
         let (reply, _charge) = self
-            .ask(&traffic, peer, request, wire::ANSWER_CAP, deadline)
+            .ask(&traffic, request, wire::ANSWER_CAP, deadline, epoch)
             .await?;
         let answer = answer_of(reply).ok_or(FolderError::Malformed)?;
         match answer {
@@ -1291,11 +1373,13 @@ impl Folders {
         folder: &FolderName,
         name: &FolderPath,
     ) -> Result<(), FolderError> {
+        let epoch = self.rights.epoch(peer);
         let request = wire::Request::Delete {
             folder: folder.clone(),
             name: name.clone(),
         };
-        self.completed(connections, endpoint, peer, &request).await
+        self.completed(connections, endpoint, &request, &epoch)
+            .await
     }
 
     /// Ask `peer` to rename `from` to `to` in its named folder; it never overwrites.
@@ -1308,12 +1392,14 @@ impl Folders {
         from: &FolderPath,
         to: &FolderPath,
     ) -> Result<(), FolderError> {
+        let epoch = self.rights.epoch(peer);
         let request = wire::Request::Rename {
             folder: folder.clone(),
             from: from.clone(),
             to: to.clone(),
         };
-        self.completed(connections, endpoint, peer, &request).await
+        self.completed(connections, endpoint, &request, &epoch)
+            .await
     }
 
     /// Fetch `name` from `peer`'s folder into this machine's fetch sink.
@@ -1337,6 +1423,7 @@ impl Folders {
         destination: &FolderName,
         on_stale: OnStale,
     ) -> Result<Fetched, FolderError> {
+        let epoch = self.rights.epoch(peer);
         if self.fetch_sinks.is_empty() {
             return Err(FolderError::NoFetchSink);
         }
@@ -1344,7 +1431,7 @@ impl Folders {
             return Err(FolderError::UnknownDestination);
         };
         let (traffic, deadline) = self
-            .reach(connections, endpoint, peer, FOLDER_SMALL_EXCHANGE_BUDGET)
+            .reach(connections, endpoint, FOLDER_SMALL_EXCHANGE_BUDGET, &epoch)
             .await?;
         let _round = traffic.round();
         let runtime = &*self.runtime;
@@ -1352,9 +1439,7 @@ impl Folders {
             folder: folder.clone(),
             name: name.clone(),
         };
-        let Some(mut charge) = self.budget.charge(peer, Direction::Outbound, 0) else {
-            return Err(budget_wait());
-        };
+        let mut charge = outbound_charge(self.budget.charge(Direction::Outbound, 0, &epoch))?;
         let (mut send, mut recv) = self.send_request(&traffic, &request, deadline).await?;
         let answer = match read_answer(runtime, &mut recv, deadline).await {
             Ok(answer) => answer,
@@ -1391,9 +1476,26 @@ impl Folders {
                 },
             );
         }
-        let Some(held) = stream::caught_option(|| sink.held(peer, name, length)) else {
+        let Some(held) = epoch.call(|| stream::caught_option(|| sink.held(peer, name, length)))
+        else {
+            return stream::abandoned(
+                send,
+                recv,
+                FOLDER_STOP_CODE,
+                FolderError::Refused(Refusal::NotPaired),
+            );
+        };
+        let Some(held) = held else {
             return stream::abandoned(send, recv, FOLDER_STOP_CODE, FolderError::StoreFailed);
         };
+        if epoch.stale() {
+            return stream::abandoned(
+                send,
+                recv,
+                FOLDER_STOP_CODE,
+                FolderError::Refused(Refusal::NotPaired),
+            );
+        }
         if held.taken {
             return stream::abandoned(send, recv, FOLDER_STOP_CODE, FolderError::SinkTaken);
         }
@@ -1407,7 +1509,7 @@ impl Folders {
                     return stream::abandoned(send, recv, FOLDER_STOP_CODE, FolderError::Stale);
                 }
                 OnStale::Restart => {
-                    let _ = settle_sink(sink, peer, name, FileOutcome::Unfinished);
+                    let _ = settle_sink(&epoch, sink, name, FileOutcome::Unfinished);
                     0
                 }
             }
@@ -1431,11 +1533,15 @@ impl Folders {
         let mut wrote = false;
         let settle_unfinished = |wrote: bool| {
             if wrote {
-                let _ = settle_sink(sink, peer, name, FileOutcome::Unfinished);
+                let _ = settle_sink(&epoch, sink, name, FileOutcome::Unfinished);
             }
         };
         // An empty file enters the loop once to store its zero-byte body.
         while (length == 0 && !wrote) || pos < length {
+            if epoch.stale() {
+                let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+                return Err(FolderError::Refused(Refusal::NotPaired));
+            }
             let count = if length == 0 {
                 0
             } else {
@@ -1472,15 +1578,24 @@ impl Folders {
                 }
             };
             loop {
-                match stream::stored_of(|| sink.write(peer, name, &digest, pos, &buffer[..count])) {
+                let Some(stored) = epoch.call(|| {
+                    stream::stored_of(|| sink.write(peer, name, &digest, pos, &buffer[..count]))
+                }) else {
+                    let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+                    return Err(FolderError::Refused(Refusal::NotPaired));
+                };
+                match stored {
                     Stored::Accepted => break,
                     Stored::Refused => {
                         settle_unfinished(wrote);
+                        let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+                        if epoch.stale() {
+                            return Err(FolderError::Refused(Refusal::NotPaired));
+                        }
                         let refusal = self
                             .rights
                             .note_local_refusal(peer, Operation::FetchFile, Some(folder))
                             .map_err(FolderError::Rights);
-                        let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
                         refusal?;
                         return Err(FolderError::RefusedByProduct);
                     }
@@ -1503,9 +1618,13 @@ impl Folders {
             pos += u64::try_from(count).expect("a chunk is far below a u64");
             last = runtime.now();
         }
-        match stream::assembled_of(|| sink.assembled(peer, name)) {
+        let Some(assembled) = epoch.call(|| stream::assembled_of(|| sink.assembled(peer, name)))
+        else {
+            return Err(FolderError::Refused(Refusal::NotPaired));
+        };
+        match assembled {
             Some(found) if found == digest => {
-                if settle_sink(sink, peer, name, FileOutcome::Matched) == Settled::Failed {
+                if settle_sink(&epoch, sink, name, FileOutcome::Matched) == Some(Settled::Failed) {
                     return Err(FolderError::StoreFailed);
                 }
                 Ok(Fetched {
@@ -1514,11 +1633,11 @@ impl Folders {
                 })
             }
             Some(_) => {
-                let _ = settle_sink(sink, peer, name, FileOutcome::Mismatched);
+                let _ = settle_sink(&epoch, sink, name, FileOutcome::Mismatched);
                 Err(FolderError::DigestMismatch)
             }
             None => {
-                let _ = settle_sink(sink, peer, name, FileOutcome::Unfinished);
+                let _ = settle_sink(&epoch, sink, name, FileOutcome::Unfinished);
                 Err(FolderError::StoreFailed)
             }
         }
@@ -1527,39 +1646,56 @@ impl Folders {
     /// Serve one folder request from the inbox: rate-limit, read the frame, decide and answer.
     pub(crate) async fn receive(
         self: &Arc<Self>,
-        peer: PeerId,
+        epoch: Epoch,
         send: SendStream,
         mut recv: RecvStream,
         prefix: Vec<u8>,
     ) -> Result<(), FolderError> {
         let now = self.moment.now();
-        if let Some(retry_after) =
-            self.windows
-                .admit(&peer, now, FOLDER_START_WINDOW, MAX_FOLDER_STARTS)
-        {
+        let Ok(admitted) = self
+            .windows
+            .admit(now, FOLDER_START_WINDOW, MAX_FOLDER_STARTS, &epoch)
+        else {
+            stream::abandon(send, recv, FOLDER_STOP_CODE);
+            return Ok(());
+        };
+        if let Some(retry_after) = admitted {
             return self
-                .answer(send, &wire::Answer::SlowDown { retry_after })
+                .reply(&epoch, send, &wire::Answer::SlowDown { retry_after })
                 .await;
         }
         let deadline = self.runtime.now() + stream::REQUEST_BUDGET;
         let request = match read_request(&*self.runtime, &mut recv, prefix, deadline).await {
             Ok(request) => request,
             Err(FolderError::Malformed) => {
-                return self.answer(send, &wire::Answer::Malformed).await;
+                if epoch.stale() {
+                    stream::abandon(send, recv, FOLDER_STOP_CODE);
+                } else {
+                    return self.reply(&epoch, send, &wire::Answer::Malformed).await;
+                }
+                return Ok(());
             }
             Err(_) => return Ok(()),
         };
+        if epoch.stale() {
+            stream::abandon(send, recv, FOLDER_STOP_CODE);
+            return Ok(());
+        }
         let now = self.moment.now();
+        let inbound = Inbound {
+            now,
+            epoch: epoch.clone(),
+        };
         match request {
-            wire::Request::List { folder } => self.list_op(peer, now, folder, send).await,
-            wire::Request::ListFolders => self.list_names_op(peer, now, send).await,
+            wire::Request::List { folder } => self.list_op(&inbound, folder, send).await,
+            wire::Request::ListFolders => self.list_names_op(&inbound, send).await,
             wire::Request::Read {
                 folder,
                 name,
                 offset,
                 want,
             } => {
-                self.read_op(peer, now, folder, name, offset, want, send)
+                self.read_op(&inbound, folder, name, offset, want, send)
                     .await
             }
             wire::Request::Write {
@@ -1569,72 +1705,85 @@ impl Folders {
                 digest,
                 replace,
             } => {
-                self.write_op(peer, now, folder, name, length, digest, replace, send, recv)
+                self.write_op(&inbound, folder, name, length, digest, replace, send, recv)
                     .await
             }
             wire::Request::Delete { folder, name } => {
-                self.delete_op(peer, now, folder, name, send).await
+                self.delete_op(&inbound, folder, name, send).await
             }
             wire::Request::Rename { folder, from, to } => {
-                self.rename_op(peer, now, folder, from, to, send).await
+                self.rename_op(&inbound, folder, from, to, send).await
             }
             wire::Request::Fetch { folder, name } => {
-                self.fetch_op(peer, now, folder, name, send, recv).await
+                self.fetch_op(&inbound, folder, name, send, recv).await
             }
-            wire::Request::FetchStart { .. } => self.answer(send, &wire::Answer::Malformed).await,
+            wire::Request::FetchStart { .. } => {
+                self.reply(&epoch, send, &wire::Answer::Malformed).await
+            }
         }
     }
 
     async fn list_op(
         &self,
-        peer: PeerId,
-        now: Timestamp,
+        inbound: &Inbound,
         folder: FolderName,
         send: SendStream,
     ) -> Result<(), FolderError> {
+        let Inbound { epoch, .. } = inbound;
         let Some((pair, right, backing, send)) = self
             .admit_named_folder(
-                &peer,
+                inbound,
                 Operation::ListFolder,
                 &folder,
                 FolderRequest::Listing,
-                now,
                 send,
             )
             .await?
         else {
             return Ok(());
         };
-        let Some(mut charge) = self.budget.charge(&peer, Direction::Inbound, 0) else {
-            return self.budget_limit(send).await;
+        let Some((mut charge, mut send)) = self.inbound_charge(epoch, 0, send).await? else {
+            return Ok(());
         };
-        let mut entries = match folder_listing(backing) {
+        let Some(listing) = epoch.call(|| folder_listing(backing)) else {
+            let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+            return Ok(());
+        };
+        if epoch.stale() {
+            let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+            return Ok(());
+        }
+        let mut entries = match listing {
             Ok(entries) => entries,
             Err(answer) => {
-                return self.answer(send, &answer).await;
+                return self.reply(epoch, send, &answer).await;
             }
         };
         let held = listing_held(&entries, entries.capacity());
         if !charge.resize(held) {
             drop(entries);
-            return self.budget_limit(send).await;
+            return self.budget_limit(epoch, send).await;
         }
         let Ok(size) = wire::listing_answer_size(&entries) else {
-            return self.answer(send, &wire::Answer::TooLarge).await;
+            return self.reply(epoch, send, &wire::Answer::TooLarge).await;
         };
         // Encoding holds the entries and the answer together.
         let peak = held.saturating_add(size);
         if !charge.resize(peak) {
             drop(entries);
-            return self.budget_limit(send).await;
+            return self.budget_limit(epoch, send).await;
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         let Ok(answer) = wire::encode_listing_answer(&entries, size) else {
-            return self.answer(send, &wire::Answer::TooLarge).await;
+            return self.reply(epoch, send, &wire::Answer::TooLarge).await;
         };
         let count = u64::try_from(entries.len()).unwrap_or(u64::MAX);
         drop(entries);
         charge.resize(answer.len());
+        if epoch.stale() {
+            let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+            return Ok(());
+        }
         let replied =
             stream::write_reply_sent(&*self.runtime, send, &answer, FOLDER_LISTING_BUDGET).await;
         if replied {
@@ -1646,16 +1795,27 @@ impl Folders {
     /// Answer one admission decision, returning the pair and right only when allowed.
     async fn admit_request(
         &self,
+        inbound: &Inbound,
         admission: Result<Admission, RightsError>,
-        send: SendStream,
+        mut send: SendStream,
     ) -> Result<Option<(Pair, Right, SendStream)>, FolderError> {
+        if inbound.epoch.stale() {
+            let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+            return Ok(None);
+        }
+        let epoch = &inbound.epoch;
         let (step, retry) = match admission {
             Ok(Admission::Allowed { pair, right, .. }) => return Ok(Some((pair, right, send))),
+            Ok(Admission::Stale) => {
+                let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+                return Ok(None);
+            }
             Ok(Admission::Unbound) => (Step::Authenticate, Retry::Later),
             Ok(Admission::Refused(refusal)) => (refusal.wire_step(), refusal.retry()),
             Err(error) => {
                 let _ = self
-                    .answer(
+                    .reply(
+                        epoch,
                         send,
                         &wire::Answer::Unauthorised {
                             retry: error.retry(),
@@ -1666,7 +1826,7 @@ impl Folders {
             }
         };
         let _ = self
-            .answer(send, &wire::Answer::Refused { step, retry })
+            .reply(epoch, send, &wire::Answer::Refused { step, retry })
             .await;
         Ok(None)
     }
@@ -1674,22 +1834,31 @@ impl Folders {
     /// Admit and resolve one named folder, answering an unknown name or a product refusal.
     async fn admit_folder<'a>(
         &'a self,
+        inbound: &Inbound,
         admission: Result<Admission, RightsError>,
         operation: Operation,
         folder: &FolderName,
         request: FolderRequest,
         send: SendStream,
     ) -> Result<Option<(Pair, Right, &'a dyn Folder, SendStream)>, FolderError> {
-        let Some((pair, right, send)) = self.admit_request(admission, send).await? else {
+        let Some((pair, right, mut send)) = self.admit_request(inbound, admission, send).await?
+        else {
             return Ok(None);
         };
+        let epoch = &inbound.epoch;
         let Some(implementation) = self.folders.get(folder) else {
-            self.refuse_unknown_folder(&pair, &right, operation, folder, send)
+            self.refuse_unknown_folder(epoch, &pair, &right, operation, folder, send)
                 .await?;
             return Ok(None);
         };
-        if Self::folder_refuses(implementation.as_ref(), pair.peer(), folder, request) {
-            self.refuse_product(&pair, &right, operation, Some(folder), send)
+        let Some(refuses) = epoch
+            .call(|| Self::folder_refuses(implementation.as_ref(), pair.peer(), folder, request))
+        else {
+            let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+            return Ok(None);
+        };
+        if refuses {
+            self.refuse_product(epoch, &pair, &right, operation, Some(folder), send)
                 .await?;
             return Ok(None);
         }
@@ -1699,17 +1868,20 @@ impl Folders {
     /// Admit one folder operation and resolve the named folder.
     async fn admit_named_folder<'a>(
         &'a self,
-        peer: &Fingerprint,
+        inbound: &Inbound,
         operation: Operation,
         folder: &FolderName,
         request: FolderRequest,
-        now: Timestamp,
         send: SendStream,
     ) -> Result<Option<(Pair, Right, &'a dyn Folder, SendStream)>, FolderError> {
-        let admission = self
-            .rights
-            .may_folder(peer, operation, &*self.floor, now, Some(folder));
-        self.admit_folder(admission, operation, folder, request, send)
+        let admission = self.rights.may_folder(
+            &inbound.epoch,
+            operation,
+            &*self.floor,
+            inbound.now,
+            Some(folder),
+        );
+        self.admit_folder(inbound, admission, operation, folder, request, send)
             .await
     }
 
@@ -1725,6 +1897,7 @@ impl Folders {
     /// Emit a product refusal and answer it with the closed product-refused status.
     async fn refuse_product(
         &self,
+        epoch: &Epoch,
         pair: &Pair,
         right: &Right,
         operation: Operation,
@@ -1738,12 +1911,14 @@ impl Folders {
             &Refusal::Product,
             folder,
         );
-        self.answer(send, &wire::Answer::RefusedByProduct).await
+        self.reply(epoch, send, &wire::Answer::RefusedByProduct)
+            .await
     }
 
     /// Emit and answer a refusal for a folder this machine does not expose.
     async fn refuse_unknown_folder(
         &self,
+        epoch: &Epoch,
         pair: &Pair,
         right: &Right,
         operation: Operation,
@@ -1757,74 +1932,74 @@ impl Folders {
             &Refusal::UnknownFolder,
             Some(folder),
         );
-        self.answer(send, &wire::Answer::UnknownFolder).await
+        self.reply(epoch, send, &wire::Answer::UnknownFolder).await
     }
 
     /// Serve a request for this machine's folder names: names only, no folder.
-    async fn list_names_op(
-        &self,
-        peer: PeerId,
-        now: Timestamp,
-        send: SendStream,
-    ) -> Result<(), FolderError> {
+    async fn list_names_op(&self, inbound: &Inbound, send: SendStream) -> Result<(), FolderError> {
+        let now = inbound.now;
+        let epoch = &inbound.epoch;
         let operation = Operation::ListFolderNames;
-        let Some((pair, right, send)) = self
+        let Some((pair, right, mut send)) = self
             .admit_request(
+                inbound,
                 self.rights
-                    .may_folder(&peer, operation, &*self.floor, now, None),
+                    .may_folder(epoch, operation, &*self.floor, now, None),
                 send,
             )
             .await?
         else {
             return Ok(());
         };
-        if refuses(self.listings.as_ref(), &peer) {
+        let Some(refuses) = epoch.call(|| refuses(self.listings.as_ref(), epoch.peer())) else {
+            let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+            return Ok(());
+        };
+        if refuses {
             return self
-                .refuse_product(&pair, &right, operation, None, send)
+                .refuse_product(epoch, &pair, &right, operation, None, send)
                 .await;
         }
-        let Some(mut charge) = self.budget.charge(&peer, Direction::Inbound, 0) else {
-            return self.budget_limit(send).await;
+        let Some((mut charge, mut send)) = self.inbound_charge(epoch, 0, send).await? else {
+            return Ok(());
         };
         let names: Vec<FolderName> = self.folders.keys().cloned().collect();
         let answer_size = wire::folders_answer_size(&names);
         let held = names_held(&names, names.capacity()).saturating_add(answer_size);
         if !charge.resize(held) {
             drop(names);
-            return self.budget_limit(send).await;
+            return self.budget_limit(epoch, send).await;
         }
         let answer = wire::encode_folders_answer(&names, answer_size);
         let count = u64::try_from(names.len()).unwrap_or(u64::MAX);
         drop(names);
         charge.resize(answer.len());
+        if epoch.stale() {
+            let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+            return Ok(());
+        }
         if stream::write_reply_sent(&*self.runtime, send, &answer, FOLDER_ANSWER_BUDGET).await {
             event::folder_listed(&pair, &right, None, count);
         }
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the peer, the moment, the folder, the name, the two bounds and the stream are \
-                  each the caller's own"
-    )]
     async fn read_op(
         &self,
-        peer: PeerId,
-        now: Timestamp,
+        inbound: &Inbound,
         folder_name: FolderName,
         name: FolderPath,
         offset: u64,
         want: u32,
         send: SendStream,
     ) -> Result<(), FolderError> {
+        let epoch = &inbound.epoch;
         let Some((pair, right, folder, send)) = self
             .admit_named_folder(
-                &peer,
+                inbound,
                 Operation::ReadFile,
                 &folder_name,
                 FolderRequest::Read,
-                now,
                 send,
             )
             .await?
@@ -1833,13 +2008,13 @@ impl Folders {
         };
         let want_usize = usize::try_from(want).unwrap_or(0);
         if want_usize == 0 {
-            return self.answer(send, &wire::Answer::Malformed).await;
+            return self.reply(epoch, send, &wire::Answer::Malformed).await;
         }
         if want_usize > MAX_FILE_READ_BYTES {
-            return self.answer(send, &wire::Answer::TooLarge).await;
+            return self.reply(epoch, send, &wire::Answer::TooLarge).await;
         }
-        let Some(_charge) = self.budget.charge(&peer, Direction::Inbound, want_usize) else {
-            return self.budget_limit(send).await;
+        let Some((_charge, mut send)) = self.inbound_charge(epoch, want_usize, send).await? else {
+            return Ok(());
         };
         let mut bytes = vec![0u8; want_usize];
         let mut filled = 0usize;
@@ -1847,9 +2022,19 @@ impl Folders {
         let mut missing = false;
         let mut last = self.runtime.now();
         while filled < want_usize {
+            if epoch.stale() {
+                let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+                return Ok(());
+            }
             let room = (want_usize - filled).min(FILE_CHUNK);
             let at = offset.saturating_add(u64::try_from(filled).unwrap_or(0));
-            match stream::read_of(|| folder.read(&name, at, &mut bytes[filled..filled + room])) {
+            let Some(read) = epoch.call(|| {
+                stream::read_of(|| folder.read(&name, at, &mut bytes[filled..filled + room]))
+            }) else {
+                let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+                return Ok(());
+            };
+            match read {
                 Read::Bytes(count) if count > 0 && count <= room => {
                     filled += count;
                     last = self.runtime.now();
@@ -1864,13 +2049,14 @@ impl Folders {
                 }
                 Read::NotNow => {
                     if self.runtime.now().saturating_duration_since(last) >= FILE_STALL {
-                        return self.answer(send, &wire::Answer::StoreFailed).await;
+                        return self.reply(epoch, send, &wire::Answer::StoreFailed).await;
                     }
                     sleep(&*self.runtime, FILE_POLL).await;
                 }
                 Read::Refused => {
                     return self
                         .refuse_product(
+                            epoch,
                             &pair,
                             &right,
                             Operation::ReadFile,
@@ -1880,7 +2066,7 @@ impl Folders {
                         .await;
                 }
                 Read::Bytes(_) | Read::Failed => {
-                    return self.answer(send, &wire::Answer::StoreFailed).await;
+                    return self.reply(epoch, send, &wire::Answer::StoreFailed).await;
                 }
             }
         }
@@ -1891,10 +2077,10 @@ impl Folders {
             } else {
                 wire::Answer::StoreFailed
             };
-            return self.answer(send, &answer).await;
+            return self.reply(epoch, send, &answer).await;
         }
         let replied = self
-            .answer_sent(send, &wire::Answer::Read { bytes, eof })
+            .answer_current(epoch, send, &wire::Answer::Read { bytes, eof })
             .await;
         if replied {
             event::file_read(&pair, &right, &folder_name, &name, offset, u64::from(want));
@@ -1909,13 +2095,12 @@ impl Folders {
     )]
     #[expect(
         clippy::too_many_arguments,
-        reason = "the peer, the moment, the name, the file's three facts and the two stream halves \
-                  are each the caller's own, and no two share a type"
+        reason = "the name, the file's three facts and the two stream halves are each the caller's \
+                  own, and no two share a type"
     )]
     async fn write_op(
         &self,
-        peer: PeerId,
-        now: Timestamp,
+        inbound: &Inbound,
         folder_name: FolderName,
         name: FolderPath,
         length: u64,
@@ -1924,6 +2109,7 @@ impl Folders {
         send: SendStream,
         mut recv: RecvStream,
     ) -> Result<(), FolderError> {
+        let epoch = &inbound.epoch;
         let request = if replace {
             FolderRequest::Replace
         } else {
@@ -1931,33 +2117,43 @@ impl Folders {
         };
         let operation = write_operation(replace);
         let Some((pair, right, folder, mut send)) = self
-            .admit_named_folder(&peer, operation, &folder_name, request, now, send)
+            .admit_named_folder(inbound, operation, &folder_name, request, send)
             .await?
         else {
             return Ok(());
         };
         if length > MAX_FILE_BYTES {
-            return self.answer(send, &wire::Answer::TooLarge).await;
+            return self.reply(epoch, send, &wire::Answer::TooLarge).await;
         }
-        let Some(held) = stream::caught_option(|| folder.held(&name, length, replace)) else {
-            return self.answer(send, &wire::Answer::StoreFailed).await;
+        let Some(held) =
+            epoch.call(|| stream::caught_option(|| folder.held(&name, length, replace)))
+        else {
+            let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+            return Ok(());
+        };
+        let Some(held) = held else {
+            return self.reply(epoch, send, &wire::Answer::StoreFailed).await;
         };
         if held.taken || held.conflicts_with(&digest) {
-            return self.answer(send, &wire::Answer::Conflict).await;
+            return self.reply(epoch, send, &wire::Answer::Conflict).await;
         }
         if held.full {
             return self
-                .answer(send, &wire::Answer::Limit { retry_after: None })
+                .reply(epoch, send, &wire::Answer::Limit { retry_after: None })
                 .await;
         }
         if held.bytes > length {
-            return self.answer(send, &wire::Answer::Malformed).await;
+            return self.reply(epoch, send, &wire::Answer::Malformed).await;
         }
         let have = held.bytes;
         let buffer_len = chunk_buffer_bytes(length - have);
-        let Some(_charge) = self.budget.charge(&peer, Direction::Inbound, buffer_len) else {
-            return self.budget_limit(send).await;
+        let Some((_charge, mut send)) = self.inbound_charge(epoch, buffer_len, send).await? else {
+            return Ok(());
         };
+        if epoch.stale() {
+            let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+            return Ok(());
+        }
         let resume = wire::encode_answer(&wire::Answer::Resume { have });
         if !stream::write_whole(&*self.runtime, &mut send, &resume, FOLDER_ANSWER_BUDGET).await {
             return Ok(());
@@ -1968,6 +2164,10 @@ impl Folders {
         let mut written = false;
         // An empty file enters the loop once to store its zero-byte body.
         while (length == 0 && !written) || offset < length {
+            if epoch.stale() {
+                let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+                return Ok(());
+            }
             let count = if length == 0 {
                 0
             } else {
@@ -1979,32 +2179,45 @@ impl Folders {
                 match read {
                     Some(Ok(Some(count))) if count > 0 => count,
                     Some(Ok(None | Some(_)) | Err(_)) | None => {
-                        let _ = settle_folder(folder, &name, FileOutcome::Unfinished);
+                        let _ = settle_folder(epoch, folder, &name, FileOutcome::Unfinished);
                         return Ok(());
                     }
                 }
             };
             loop {
-                match stream::stored_of(|| {
-                    folder.write(&name, &digest, replace, offset, &buffer[..count])
-                }) {
+                let Some(stored) = epoch.call(|| {
+                    stream::stored_of(|| {
+                        folder.write(&name, &digest, replace, offset, &buffer[..count])
+                    })
+                }) else {
+                    let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+                    return Ok(());
+                };
+                match stored {
                     Stored::Accepted => break,
                     Stored::NotNow => {
                         if self.runtime.now().saturating_duration_since(last) >= FILE_STALL {
-                            let _ = settle_folder(folder, &name, FileOutcome::Unfinished);
-                            return self.answer(send, &wire::Answer::StoreFailed).await;
+                            let _ = settle_folder(epoch, folder, &name, FileOutcome::Unfinished);
+                            return self.reply(epoch, send, &wire::Answer::StoreFailed).await;
                         }
                         sleep(&*self.runtime, FILE_POLL).await;
                     }
                     Stored::Refused => {
-                        let _ = settle_folder(folder, &name, FileOutcome::Unfinished);
+                        let _ = settle_folder(epoch, folder, &name, FileOutcome::Unfinished);
                         return self
-                            .refuse_product(&pair, &right, operation, Some(&folder_name), send)
+                            .refuse_product(
+                                epoch,
+                                &pair,
+                                &right,
+                                operation,
+                                Some(&folder_name),
+                                send,
+                            )
                             .await;
                     }
                     Stored::Failed => {
-                        let _ = settle_folder(folder, &name, FileOutcome::Unfinished);
-                        return self.answer(send, &wire::Answer::StoreFailed).await;
+                        let _ = settle_folder(epoch, folder, &name, FileOutcome::Unfinished);
+                        return self.reply(epoch, send, &wire::Answer::StoreFailed).await;
                     }
                 }
             }
@@ -2012,7 +2225,13 @@ impl Folders {
             last = self.runtime.now();
             written = true;
         }
-        let verdict = match stream::assembled_of(|| folder.assembled(&name, replace)) {
+        let Some(assembled) =
+            epoch.call(|| stream::assembled_of(|| folder.assembled(&name, replace)))
+        else {
+            let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+            return Ok(());
+        };
+        let verdict = match assembled {
             Some(found) if found == digest => wire::Answer::Complete,
             Some(_) => wire::Answer::DigestMismatch,
             None => wire::Answer::StoreFailed,
@@ -2022,13 +2241,14 @@ impl Folders {
             wire::Answer::DigestMismatch => FileOutcome::Mismatched,
             _ => FileOutcome::Unfinished,
         };
-        let settled = settle_folder(folder, &name, outcome);
-        let verdict = if matches!(&verdict, wire::Answer::Complete) && settled == Settled::Failed {
-            wire::Answer::StoreFailed
-        } else {
-            verdict
-        };
-        let replied = self.answer_sent(send, &verdict).await;
+        let settled = settle_folder(epoch, folder, &name, outcome);
+        let verdict =
+            if matches!(&verdict, wire::Answer::Complete) && settled == Some(Settled::Failed) {
+                wire::Answer::StoreFailed
+            } else {
+                verdict
+            };
+        let replied = self.answer_current(epoch, send, &verdict).await;
         if replied && matches!(&verdict, wire::Answer::Complete) {
             if replace {
                 event::file_replaced(&pair, &right, &folder_name, &name, length, digest);
@@ -2041,38 +2261,46 @@ impl Folders {
 
     async fn delete_op(
         &self,
-        peer: PeerId,
-        now: Timestamp,
+        inbound: &Inbound,
         folder_name: FolderName,
         name: FolderPath,
         send: SendStream,
     ) -> Result<(), FolderError> {
+        let epoch = &inbound.epoch;
         let Some((pair, right, folder, send)) = self
             .admit_named_folder(
-                &peer,
+                inbound,
                 Operation::DeleteFile,
                 &folder_name,
                 FolderRequest::Delete,
-                now,
                 send,
             )
             .await?
         else {
             return Ok(());
         };
-        let Some(_charge) = self.budget.charge(&peer, Direction::Inbound, 0) else {
-            return self.budget_limit(send).await;
+        let Some((_charge, mut send)) = self.inbound_charge(epoch, 0, send).await? else {
+            return Ok(());
         };
-        if let Some(answer) = holds_answer(folder, &name, Presence::Held) {
-            return self.answer(send, &answer).await;
+        let Some(answer) = epoch.call(|| holds_answer(folder, &name, Presence::Held)) else {
+            let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+            return Ok(());
+        };
+        if let Some(answer) = answer {
+            return self.reply(epoch, send, &answer).await;
         }
-        let Some(done) = stream::caught_option(|| folder.remove(&name)) else {
-            return self.answer(send, &wire::Answer::StoreFailed).await;
+        let Some(done) = epoch.call(|| stream::caught_option(|| folder.remove(&name))) else {
+            let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+            return Ok(());
+        };
+        let Some(done) = done else {
+            return self.reply(epoch, send, &wire::Answer::StoreFailed).await;
         };
         let answer = match done {
             FolderDone::Refused => {
                 return self
                     .refuse_product(
+                        epoch,
                         &pair,
                         &right,
                         Operation::DeleteFile,
@@ -2086,7 +2314,7 @@ impl Folders {
             FolderDone::Conflict => wire::Answer::Conflict,
             FolderDone::Failed => wire::Answer::StoreFailed,
         };
-        let replied = self.answer_sent(send, &answer).await;
+        let replied = self.answer_current(epoch, send, &answer).await;
         if replied && matches!(&answer, wire::Answer::Complete) {
             event::file_deleted(&pair, &right, &folder_name, &name);
         }
@@ -2095,44 +2323,56 @@ impl Folders {
 
     async fn rename_op(
         &self,
-        peer: PeerId,
-        now: Timestamp,
+        inbound: &Inbound,
         folder_name: FolderName,
         from: FolderPath,
         to: FolderPath,
         send: SendStream,
     ) -> Result<(), FolderError> {
+        let epoch = &inbound.epoch;
         let Some((pair, right, folder, send)) = self
             .admit_named_folder(
-                &peer,
+                inbound,
                 Operation::RenameFile,
                 &folder_name,
                 FolderRequest::Rename,
-                now,
                 send,
             )
             .await?
         else {
             return Ok(());
         };
-        let Some(_charge) = self.budget.charge(&peer, Direction::Inbound, 0) else {
-            return self.budget_limit(send).await;
+        let Some((_charge, mut send)) = self.inbound_charge(epoch, 0, send).await? else {
+            return Ok(());
         };
-        if let Some(answer) = holds_answer(folder, &from, Presence::Held) {
-            return self.answer(send, &answer).await;
+        let Some(answer) = epoch.call(|| holds_answer(folder, &from, Presence::Held)) else {
+            let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+            return Ok(());
+        };
+        if let Some(answer) = answer {
+            return self.reply(epoch, send, &answer).await;
         }
-        if from != to
-            && let Some(answer) = holds_answer(folder, &to, Presence::Absent)
-        {
-            return self.answer(send, &answer).await;
+        if from != to {
+            let Some(answer) = epoch.call(|| holds_answer(folder, &to, Presence::Absent)) else {
+                let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+                return Ok(());
+            };
+            if let Some(answer) = answer {
+                return self.reply(epoch, send, &answer).await;
+            }
         }
-        let Some(done) = stream::caught_option(|| folder.rename(&from, &to)) else {
-            return self.answer(send, &wire::Answer::StoreFailed).await;
+        let Some(done) = epoch.call(|| stream::caught_option(|| folder.rename(&from, &to))) else {
+            let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+            return Ok(());
+        };
+        let Some(done) = done else {
+            return self.reply(epoch, send, &wire::Answer::StoreFailed).await;
         };
         let answer = match done {
             FolderDone::Refused => {
                 return self
                     .refuse_product(
+                        epoch,
                         &pair,
                         &right,
                         Operation::RenameFile,
@@ -2146,7 +2386,7 @@ impl Folders {
             FolderDone::Conflict => wire::Answer::Conflict,
             FolderDone::Failed => wire::Answer::StoreFailed,
         };
-        let replied = self.answer_sent(send, &answer).await;
+        let replied = self.answer_current(epoch, send, &answer).await;
         if replied && matches!(&answer, wire::Answer::Complete) {
             event::file_renamed(&pair, &right, &folder_name, &from, &to);
         }
@@ -2160,50 +2400,62 @@ impl Folders {
     )]
     async fn fetch_op(
         &self,
-        peer: PeerId,
-        now: Timestamp,
+        inbound: &Inbound,
         folder_name: FolderName,
         name: FolderPath,
         send: SendStream,
         mut recv: RecvStream,
     ) -> Result<(), FolderError> {
-        let Some((pair, right, folder, mut send)) = self
+        let epoch = &inbound.epoch;
+        let Some((pair, right, folder, send)) = self
             .admit_named_folder(
-                &peer,
+                inbound,
                 Operation::FetchFile,
                 &folder_name,
                 FolderRequest::Read,
-                now,
                 send,
             )
             .await?
         else {
             return Ok(());
         };
-        let Some(mut listing_charge) = self.budget.charge(&peer, Direction::Inbound, 0) else {
-            return self.budget_limit(send).await;
+        let Some((mut listing_charge, mut send)) = self.inbound_charge(epoch, 0, send).await?
+        else {
+            return Ok(());
         };
-        let entries = match folder_listing(folder) {
+        let Some(listing) = epoch.call(|| folder_listing(folder)) else {
+            let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+            return Ok(());
+        };
+        if epoch.stale() {
+            let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+            return Ok(());
+        }
+        let entries = match listing {
             Ok(entries) => entries,
             Err(answer) => {
-                return self.answer(send, &answer).await;
+                return self.reply(epoch, send, &answer).await;
             }
         };
         if !listing_charge.resize(listing_held(&entries, entries.capacity())) {
             drop(entries);
-            return self.budget_limit(send).await;
+            return self.budget_limit(epoch, send).await;
         }
         let Some(entry) = entries.into_iter().find(|entry| entry.name == name) else {
-            return self.answer(send, &wire::Answer::Missing).await;
+            return self.reply(epoch, send, &wire::Answer::Missing).await;
         };
         listing_charge.resize(entry_held(&entry));
         if entry.size > MAX_FILE_BYTES {
-            return self.answer(send, &wire::Answer::TooLarge).await;
+            return self.reply(epoch, send, &wire::Answer::TooLarge).await;
         }
         let file = wire::encode_answer(&wire::Answer::File {
             length: entry.size,
             digest: entry.digest,
         });
+        if epoch.stale() {
+            let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+            return Ok(());
+        }
         if !stream::write_whole(&*self.runtime, &mut send, &file, FOLDER_ANSWER_BUDGET).await {
             return Ok(());
         }
@@ -2217,29 +2469,47 @@ impl Folders {
         {
             Ok(request) => request,
             Err(FolderError::Malformed) => {
-                return self.answer(send, &wire::Answer::Malformed).await;
+                return self.reply(epoch, send, &wire::Answer::Malformed).await;
             }
             Err(_) => return Ok(()),
         };
         let wire::Request::FetchStart { offset } = request else {
-            return self.answer(send, &wire::Answer::Malformed).await;
+            return self.reply(epoch, send, &wire::Answer::Malformed).await;
         };
         if offset > entry.size {
-            return self.answer(send, &wire::Answer::Malformed).await;
+            return self.reply(epoch, send, &wire::Answer::Malformed).await;
         }
         let buffer_len = chunk_buffer_bytes(entry.size - offset);
-        let Some(_chunk_charge) = self.budget.charge(&peer, Direction::Inbound, buffer_len) else {
-            let _ = send.reset(VarInt::from_u32(FOLDER_BUDGET_CODE));
-            return Ok(());
+        let _chunk_charge = match self.budget.charge(Direction::Inbound, buffer_len, epoch) {
+            Ok(Some(charge)) => charge,
+            Ok(None) => {
+                let _ = send.reset(VarInt::from_u32(FOLDER_BUDGET_CODE));
+                return Ok(());
+            }
+            Err(Stale) => return Ok(()),
         };
         let mut pos = offset;
         let mut buffer = vec![0u8; buffer_len];
         let mut last = self.runtime.now();
         while pos < entry.size {
+            if epoch.stale() {
+                let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+                return Ok(());
+            }
             let room = usize::try_from(entry.size - pos)
                 .unwrap_or(FILE_CHUNK)
                 .min(FILE_CHUNK);
-            match stream::read_of(|| folder.read(&name, pos, &mut buffer[..room])) {
+            let Some(read) =
+                epoch.call(|| stream::read_of(|| folder.read(&name, pos, &mut buffer[..room])))
+            else {
+                let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+                return Ok(());
+            };
+            if epoch.stale() {
+                let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+                return Ok(());
+            }
+            match read {
                 Read::Bytes(count) if count > 0 && count <= room => {
                     match write_stream(&*self.runtime, &mut send, &buffer[..count], &mut last).await
                     {
@@ -2298,6 +2568,15 @@ fn frame_error(fault: stream::FrameFault) -> FolderError {
 fn budget_wait() -> FolderError {
     FolderError::Limit {
         retry_after: Some(BUDGET_RETRY),
+    }
+}
+
+/// Map an outbound budget admission: a full budget waits, a stale epoch is the forgotten pair.
+fn outbound_charge(result: Result<Option<Charge>, Stale>) -> Result<Charge, FolderError> {
+    match result {
+        Ok(Some(charge)) => Ok(charge),
+        Ok(None) => Err(budget_wait()),
+        Err(Stale) => Err(FolderError::Refused(Refusal::NotPaired)),
     }
 }
 
@@ -2396,19 +2675,26 @@ async fn write_stream(
     WriteEnd::Done
 }
 
-/// Settle a fetch sink's outcome under `stream::settled_of`'s panic-catching contract.
+/// Settle a fetch sink's outcome under `stream::settled_of`'s panic-catching contract; `None`
+/// when a forget overtook the operation, so the callback does not start after it returns.
 fn settle_sink(
+    epoch: &Epoch,
     sink: &dyn FolderSink,
-    peer: &Fingerprint,
     name: &FolderPath,
     outcome: FileOutcome,
-) -> Settled {
-    stream::settled_of(|| sink.ended(peer, name, outcome))
+) -> Option<Settled> {
+    epoch.call(|| stream::settled_of(|| sink.ended(epoch.peer(), name, outcome)))
 }
 
-/// Settle a folder's outcome under `stream::settled_of`'s panic-catching contract.
-fn settle_folder(folder: &dyn Folder, name: &FolderPath, outcome: FileOutcome) -> Settled {
-    stream::settled_of(|| folder.ended(name, outcome))
+/// Settle a folder's outcome under `stream::settled_of`'s panic-catching contract; `None` when a
+/// forget overtook the operation.
+fn settle_folder(
+    epoch: &Epoch,
+    folder: &dyn Folder,
+    name: &FolderPath,
+    outcome: FileOutcome,
+) -> Option<Settled> {
+    epoch.call(|| stream::settled_of(|| folder.ended(name, outcome)))
 }
 
 /// What a delete or rename requires of a name's presence before it acts.

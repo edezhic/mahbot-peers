@@ -23,6 +23,7 @@ use crate::beacon::{
 use crate::identity::{Fingerprint, Identity};
 use crate::net::{SERVER_NAME, Transport};
 use crate::peer::connect::DEFAULT_CONNECT_BUDGET;
+use crate::peer::forget::Epoch;
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp};
 use crate::peer::refusal::TunnelReason;
@@ -92,9 +93,21 @@ pub struct Tunnelled {
     pub(crate) closing: Closing,
 }
 
+/// The supplies one tunnel stage needs, grouped so the scoped entry names the epoch separately.
+pub(crate) struct TunnelRequest<'a> {
+    pub peer: &'a Fingerprint,
+    pub me: &'a Identity,
+    pub store: &'a RecordStore,
+    pub runtime: &'a Arc<dyn Runtime>,
+    pub policy: Arc<dyn PeerPolicy>,
+    pub transport: &'a Transport,
+    pub moment: &'a dyn Moment,
+}
+
 /// The caller adopts the connection as it adopts any other, and hands the endpoint to the watcher
 /// that ends with it. `Unavailable` names which way the stage failed. Dropping the future before
 /// adoption closes the beacon session, as a failed attempt does.
+#[cfg_attr(not(feature = "internals"), allow(dead_code))]
 #[expect(
     clippy::too_many_arguments,
     reason = "the beacon, peer, identity, store, runtime, policy, transport and moment are each the caller's own"
@@ -109,37 +122,70 @@ pub async fn open(
     transport: &Transport,
     moment: &dyn Moment,
 ) -> Result<Tunnelled, Unavailable> {
+    let epoch = store.epoch(peer);
+    let request = TunnelRequest {
+        peer,
+        me,
+        store,
+        runtime,
+        policy,
+        transport,
+        moment,
+    };
+    match open_scoped(beacon, request, &epoch).await? {
+        Some(tunnelled) => Ok(tunnelled),
+        None => Err(Unavailable::Record(RecordError::Unpaired {
+            peer: *peer,
+            fact: "the tunnel",
+        })),
+    }
+}
+
+/// Open a tunnel stage under the caller's operation epoch: a forget before any beacon ask refuses
+/// to start it, and a forget during one ends the stage; `Ok(None)` is that refusal to continue.
+pub(crate) async fn open_scoped(
+    beacon: &Beacon,
+    request: TunnelRequest<'_>,
+    epoch: &Epoch,
+) -> Result<Option<Tunnelled>, Unavailable> {
+    if epoch.stale() {
+        return Ok(None);
+    }
+    let runtime = request.runtime;
     let session = match timeout(runtime.as_ref(), DEFAULT_CONNECT_BUDGET, beacon.connect()).await {
         Some(Ok(session)) => session,
         Some(Err(error @ BeaconError::Full)) => return Err(Unavailable::Full(error.to_string())),
         Some(Err(error)) => return Err(Unavailable::Beacon(error.to_string())),
         None => return Err(Unavailable::Beacon("the beacon did not answer".to_owned())),
     };
-    tunnelled(
-        &session, peer, me, store, runtime, policy, transport, moment,
-    )
-    .await
+    if epoch.stale() {
+        return Ok(None);
+    }
+    tunnelled(&session, request, epoch).await
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the session, peer, identity, store, runtime, policy, transport and moment are each the caller's own"
-)]
 async fn tunnelled(
     session: &Session,
-    peer: &Fingerprint,
-    me: &Identity,
-    store: &RecordStore,
-    runtime: &Arc<dyn Runtime>,
-    policy: Arc<dyn PeerPolicy>,
-    transport: &Transport,
-    moment: &dyn Moment,
-) -> Result<Tunnelled, Unavailable> {
+    request: TunnelRequest<'_>,
+    epoch: &Epoch,
+) -> Result<Option<Tunnelled>, Unavailable> {
+    let TunnelRequest {
+        peer,
+        me,
+        store,
+        runtime,
+        policy,
+        transport,
+        moment,
+    } = request;
     let closing = session.closing(b"no tunnel was made");
     let peer_id = *peer;
     let deadline = runtime.now() + PAIR_BUDGET;
     let mut refused = None;
     let tunnel = loop {
+        if epoch.stale() {
+            return Ok(None);
+        }
         let left = deadline.saturating_duration_since(runtime.now());
         if left.is_zero() {
             return Err(Unavailable::Refused(
@@ -157,7 +203,7 @@ async fn tunnelled(
         };
         let from = rendezvous.own_tunnel;
         let to = rendezvous.peer_tunnel;
-        match ask_epochs(session, from, to, left).await {
+        match ask_epochs(session, from, to, left, epoch).await {
             Ok(Some(tunnel)) => break tunnel,
             // The stage's own bound cut this ask off: the last refusal stands, and with no answer
             // at all the beacon is what failed.
@@ -209,6 +255,22 @@ async fn tunnelled(
     } else {
         None
     };
+    let connection = tunnel_handshake(&endpoint, runtime, peer, connecting).await?;
+    Ok(Some(Tunnelled {
+        endpoint,
+        connection,
+        link,
+        closing,
+    }))
+}
+
+/// Complete the tunnel's QUIC handshake and check that it proved the pair's key.
+async fn tunnel_handshake(
+    endpoint: &Endpoint,
+    runtime: &Arc<dyn Runtime>,
+    peer: &Fingerprint,
+    connecting: Option<quinn::Connecting>,
+) -> Result<Connection, Unavailable> {
     // One bound covers the dial or accept and the handshake, or the stage outlives the bound it
     // states.
     let handshake = async {
@@ -234,12 +296,7 @@ async fn tunnelled(
     if crate::peer::connect::proved(&connection, peer).is_err() {
         return Err(Unavailable::Refused(TunnelReason::WrongPeer));
     }
-    Ok(Tunnelled {
-        endpoint,
-        connection,
-        link,
-        closing,
-    })
+    Ok(connection)
 }
 
 /// The three epoch asks raced: the first that pairs wins and the others are dropped. When none
@@ -249,11 +306,12 @@ async fn ask_epochs(
     from: [Handle; 3],
     to: [Handle; 3],
     left: Duration,
+    epoch: &Epoch,
 ) -> Result<Option<Tunnel>, BeaconError> {
     let mut asks = [
-        Box::pin(session.tunnel_within(from[0], to[0], left)),
-        Box::pin(session.tunnel_within(from[1], to[1], left)),
-        Box::pin(session.tunnel_within(from[2], to[2], left)),
+        Box::pin(session.tunnel_within(from[0], to[0], left, epoch)),
+        Box::pin(session.tunnel_within(from[1], to[1], left, epoch)),
+        Box::pin(session.tunnel_within(from[2], to[2], left, epoch)),
     ];
     let mut answers: [Option<Result<Option<Tunnel>, BeaconError>>; 3] = [None, None, None];
     std::future::poll_fn(|context| {

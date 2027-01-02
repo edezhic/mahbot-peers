@@ -24,7 +24,7 @@ pub(crate) fn an_action_body_cannot_reach_a_capability_by_source() -> Result<(),
         }
     }
     if !(invariant.check)(&at(
-        "let right = rights.may_run_action(&peer, &*floor, now)?;",
+        "let right = rights.may_run_action(&epoch, &*floor, now)?;",
     ))
     .is_empty()
     {
@@ -98,8 +98,7 @@ pub(crate) fn the_storage_worker_waits_without_a_clock() -> Result<(), String> {
     }
     if (invariant.check)(&source("harness/src/memory.rs", allowed)).is_empty() {
         return Err(
-            "the time claim allows a condition variable outside the two untimed-wait files"
-                .to_owned(),
+            "the time claim allows a condition variable outside the untimed-wait files".to_owned(),
         );
     }
     for forbidden in [

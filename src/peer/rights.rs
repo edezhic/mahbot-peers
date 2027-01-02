@@ -12,15 +12,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use crate::identity::{Fingerprint, PublicKey};
 use crate::peer::access::{Binding, MAX_RIGHTS, Pair, PersonName, Right, RightName, Standing};
+use crate::peer::actions::ActionError;
 use crate::peer::connect::{Connections, ConnectionsLink, RecordFault};
 use crate::peer::event;
 use crate::peer::folder::FolderName;
+use crate::peer::forget::{Epoch, Forgetting, Stale};
 use crate::peer::held::Projection;
+use crate::peer::messages::MessageError;
 use crate::peer::moment::Moment;
 use crate::peer::record::{
     Cleared, MAX_DURATION, PeerRecord, RecordError, RecordStore, Timestamp, Untrusted,
@@ -268,6 +271,8 @@ pub(crate) enum Admission {
     },
     Unbound,
     Refused(Refusal),
+    /// A forget overtook the decision: answer nothing.
+    Stale,
 }
 
 /// A closed set: every cause has its own class except `Gone`, which gathers the ones a reader
@@ -387,6 +392,9 @@ pub struct Rights {
     /// The machine's connections, once a machine is built over this handle: every record read is
     /// paced by the pair's recovery policy. A handle built without a machine reads directly.
     connections: ConnectionsLink,
+    /// The machine this handle belongs to, once a machine is built over it, so a person's forget
+    /// reaches every layer.
+    machine: Arc<Mutex<Option<Weak<dyn Forgetting>>>>,
 }
 
 impl Rights {
@@ -406,6 +414,7 @@ impl Rights {
             acts: Arc::new(Mutex::new(())),
             changes,
             connections: ConnectionsLink::default(),
+            machine: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -427,24 +436,82 @@ impl Rights {
         self.connections.attach(connections);
     }
 
+    /// Point this handle at its machine, so a person's forget clears every layer as well as the
+    /// record.
+    pub(crate) fn attach_machine(&self, inner: Weak<dyn Forgetting>) {
+        *self
+            .machine
+            .lock()
+            .expect("the machine link is not poisoned") = Some(inner);
+    }
+
+    /// A person's act: erase every durable record this machine keeps for `peer` and clear every
+    /// in-memory trace of it, without a wire message and without marking a rights change. The
+    /// forgetting token is held until this call returns, so no operation captures the new epoch
+    /// before the act lands; a handle with no machine has nothing to clear and refuses as not
+    /// paired.
+    ///
+    /// The act does not wait for callbacks already entered: a step that had already passed its
+    /// check before the generation advanced may finish, including its callback or outgoing frame,
+    /// but writes nothing durable for the pair and does not disturb a pair paired again afterwards.
+    /// A fingerprint the machine holds nothing for still advances its generation, so work already
+    /// in flight for it is refused, and answers not paired.
+    pub fn forget(&self, peer: &Fingerprint) -> Result<(), RightsError> {
+        let Some(inner) = self
+            .machine
+            .lock()
+            .expect("the machine link is not poisoned")
+            .as_ref()
+            .and_then(Weak::upgrade)
+        else {
+            return Err(RightsError::Refused(Refusal::NotPaired));
+        };
+        let _token = self.records.begin_forget(peer);
+        let result = inner.forget_pair(peer);
+        if result.is_ok() {
+            event::forgotten(peer);
+        }
+        result
+    }
+
     /// The peer runner wakes on this when a right of `peer` changed and the projection must be
     /// pushed.
     pub(crate) fn changes(&self) -> Arc<crate::peer::held::Changes> {
         Arc::clone(&self.changes)
     }
 
+    /// Capture `peer`'s current epoch for work that may race a forget.
+    #[must_use]
+    pub(crate) fn epoch(&self, peer: &Fingerprint) -> Epoch {
+        self.records.epoch(peer)
+    }
+
+    /// Refuse stale work once a forget overtook `epoch`.
+    fn current(epoch: &Epoch) -> Result<(), RightsError> {
+        epoch
+            .apply(|| ())
+            .map_err(|Stale| RightsError::Refused(Refusal::NotPaired))
+    }
+
+    /// Whether the store holds any record for `peer`, readable or damaged.
+    #[must_use]
+    pub(crate) fn present(&self, peer: &Fingerprint) -> bool {
+        self.records.present(peer)
+    }
+
     /// Record that this peer's granted set changed, so a live connection pushes the new
-    /// projection. A change made through any layer's `Rights` wakes the same signal.
-    pub(crate) fn mark_changed(&self, peer: &Fingerprint) {
-        self.changes.mark(peer);
+    /// projection. A change made through any layer's `Rights` wakes the same signal; a forget
+    /// overtaking `epoch` writes nothing.
+    pub(crate) fn mark_changed(&self, epoch: &Epoch) {
+        self.changes.mark(epoch);
     }
 
     /// Wake the peer runner only when the pair's granted set changed between the two snapshots.
     fn mark_if_changed(
         &self,
-        peer: &Fingerprint,
         before: Option<Projection>,
         after: Option<Projection>,
+        epoch: &Epoch,
     ) {
         let changed = match (before, after) {
             (None, None) => false,
@@ -452,7 +519,7 @@ impl Rights {
             _ => true,
         };
         if changed {
-            self.mark_changed(peer);
+            self.mark_changed(epoch);
         }
     }
 
@@ -533,12 +600,12 @@ impl Rights {
     /// operation that refused.
     pub(crate) fn may_take_message(
         &self,
-        peer: &Fingerprint,
+        epoch: &Epoch,
         floor: &dyn Floor,
         now: Timestamp,
     ) -> Result<Admission, RightsError> {
         self.admission(
-            peer,
+            epoch,
             Operation::ReceiveMessage,
             Wanted::Mapped,
             floor,
@@ -550,12 +617,12 @@ impl Rights {
     /// The attachments operation a message with attachments needs beside `ReceiveMessage`.
     pub(crate) fn may_take_attachments(
         &self,
-        peer: &Fingerprint,
+        epoch: &Epoch,
         floor: &dyn Floor,
         now: Timestamp,
     ) -> Result<Admission, RightsError> {
         self.admission(
-            peer,
+            epoch,
             Operation::ReceiveAttachments,
             Wanted::Mapped,
             floor,
@@ -567,11 +634,18 @@ impl Rights {
     /// The operation is fixed here and never comes from the action's body.
     pub(crate) fn may_run_action(
         &self,
-        peer: &Fingerprint,
+        epoch: &Epoch,
         floor: &dyn Floor,
         now: Timestamp,
     ) -> Result<Admission, RightsError> {
-        self.admission(peer, Operation::RunAction, Wanted::Mapped, floor, now, None)
+        self.admission(
+            epoch,
+            Operation::RunAction,
+            Wanted::Mapped,
+            floor,
+            now,
+            None,
+        )
     }
 
     /// Listing the folder names, listing, reading or fetching a peer's folder, and writing,
@@ -579,26 +653,26 @@ impl Rights {
     /// named so a refusal event carries it; a folder-name listing names none.
     pub(crate) fn may_folder(
         &self,
-        peer: &Fingerprint,
+        epoch: &Epoch,
         operation: Operation,
         floor: &dyn Floor,
         now: Timestamp,
         folder: Option<&FolderName>,
     ) -> Result<Admission, RightsError> {
-        self.admission(peer, operation, Wanted::Mapped, floor, now, folder)
+        self.admission(epoch, operation, Wanted::Mapped, floor, now, folder)
     }
 
     /// A byte stream's request carries the right name its opener needs; the receiver checks the
     /// name is one it declared and the pair holds it.
     pub(crate) fn may_open_stream(
         &self,
-        peer: &Fingerprint,
+        epoch: &Epoch,
         right: &RightName,
         floor: &dyn Floor,
         now: Timestamp,
     ) -> Result<Admission, RightsError> {
         self.admission(
-            peer,
+            epoch,
             Operation::OpenStream,
             Wanted::Named(right),
             floor,
@@ -641,29 +715,40 @@ impl Rights {
     /// Only a pair nothing has named is `Admission::Unbound`.
     fn admission(
         &self,
-        peer: &Fingerprint,
+        epoch: &Epoch,
         operation: Operation,
         wanted: Wanted<'_>,
         floor: &dyn Floor,
         now: Timestamp,
         folder: Option<&FolderName>,
     ) -> Result<Admission, RightsError> {
+        let peer = epoch.peer();
         let Some(record) = self.reread(peer)? else {
+            if epoch.stale() {
+                return Ok(Admission::Stale);
+            }
             return Ok(Admission::Refused(self.records.absent(peer).into()));
         };
+        if epoch.stale() {
+            return Ok(Admission::Stale);
+        }
         let pair = record.pair();
         let since = record.last_withdrawn_at();
         let Some(pair) = pair else {
             return Ok(Admission::Unbound);
         };
-        let (decision, ended, right) = self.decide_core(
-            Speaker::Authenticated(*peer),
-            &pair,
+        let (decision, ended, right) = self.decide_core(Core {
+            speaker: Speaker::Authenticated(*peer),
+            pair: &pair,
             operation,
             wanted,
             floor,
             now,
-        )?;
+            epoch,
+        })?;
+        if epoch.stale() {
+            return Ok(Admission::Stale);
+        }
         Self::record_decision(&pair, operation, right.as_ref(), ended, &decision, folder);
         match decision {
             Decision::Allowed { right } => Ok(Admission::Allowed { pair, right, since }),
@@ -680,14 +765,21 @@ impl Rights {
         now: Timestamp,
         folder: Option<&FolderName>,
     ) -> Result<Decision, RightsError> {
-        let (decision, ended, right) = self.decide_core(
-            question.speaker,
-            &question.pair,
-            question.operation,
-            Wanted::Mapped,
+        let epoch = self.records.epoch(question.pair.peer());
+        let (decision, ended, right) = self.decide_core(Core {
+            speaker: question.speaker,
+            pair: &question.pair,
+            operation: question.operation,
+            wanted: Wanted::Mapped,
             floor,
             now,
-        )?;
+            epoch: &epoch,
+        })?;
+        if epoch.stale() {
+            return Ok(Decision::Refused {
+                refusal: Refusal::NotPaired,
+            });
+        }
         Self::record_decision(
             &question.pair,
             question.operation,
@@ -721,13 +813,17 @@ impl Rights {
     )]
     fn decide_core(
         &self,
-        speaker: Speaker,
-        pair: &Pair,
-        operation: Operation,
-        wanted: Wanted<'_>,
-        floor: &dyn Floor,
-        now: Timestamp,
+        core: Core<'_>,
     ) -> Result<(Decision, bool, Option<RightName>), RightsError> {
+        let Core {
+            speaker,
+            pair,
+            operation,
+            wanted,
+            floor,
+            now,
+            epoch,
+        } = core;
         let acts = self.acts();
         let refuse = |refusal: Refusal| (Decision::Refused { refusal }, false, None);
         let authenticated = match speaker {
@@ -832,7 +928,8 @@ impl Rights {
                 ));
             }
             Standing::Ended(at) => {
-                let ended = right.ended_at().is_none() && self.note_ending(pair, &name, now)?;
+                let ended =
+                    right.ended_at().is_none() && self.note_ending(pair, &name, now, epoch)?;
                 return Ok((
                     Decision::Refused {
                         refusal: Refusal::RightEnded { at },
@@ -843,10 +940,21 @@ impl Rights {
             }
         }
         // The floor is asked with no library lock held: a floor that blocks delays only its own
-        // caller rather than every peer's decision.
+        // caller rather than every peer's decision. A forget that overtook the epoch refuses
+        // before asking the floor.
         drop(acts);
-        let answer = panic::catch_unwind(AssertUnwindSafe(|| floor.refuses(pair, &name)));
+        let answer =
+            epoch.call(|| panic::catch_unwind(AssertUnwindSafe(|| floor.refuses(pair, &name))));
         let _acts = self.acts();
+        let Some(answer) = answer else {
+            return Ok((
+                Decision::Refused {
+                    refusal: Refusal::NotPaired,
+                },
+                false,
+                Some(name),
+            ));
+        };
         // A change that landed while the floor was being asked wins over the floor's answer.
         let ended = match self.recheck(pair.peer(), pair, &name, now)? {
             Recheck::Holds => false,
@@ -860,7 +968,7 @@ impl Rights {
                 ));
             }
             Recheck::Ended { at } => {
-                let ended = self.note_ending(pair, &name, now)?;
+                let ended = self.note_ending(pair, &name, now, epoch)?;
                 return Ok((
                     Decision::Refused {
                         refusal: Refusal::RightEnded { at },
@@ -912,7 +1020,8 @@ impl Rights {
         if !self.config.supplied(self.supplies, &right) {
             return Err(RightsError::NotSupplied { right });
         }
-        let granted = self.write(pair, right, by, term, now)?;
+        let epoch = self.records.epoch(pair.peer());
+        let granted = self.write(pair, right, by, term, now, &epoch)?;
         drop(acts);
         event::granted(pair, &granted.right, granted.kind.as_str());
         Ok(granted.right)
@@ -925,6 +1034,7 @@ impl Rights {
         issuer: PersonName,
         term: Option<Duration>,
         now: Timestamp,
+        epoch: &Epoch,
     ) -> Result<Granted, RightsError> {
         if let Some(term) = term
             && term > MAX_DURATION
@@ -950,6 +1060,7 @@ impl Rights {
         // The records' lock, then the act: an act that cannot have the lock is refused before
         // anything is written.
         let mut locked = self.records.locked(pair.peer(), Locking::Bounded)?;
+        Self::current(epoch)?;
         let before = Some(Projection::of_record(
             &locked
                 .current()?
@@ -960,7 +1071,7 @@ impl Rights {
         ));
         locked.put_right(right.clone())?;
         drop(locked);
-        self.mark_if_changed(pair.peer(), before, self.projection(pair.peer()));
+        self.mark_if_changed(before, self.projection(pair.peer()), epoch);
         Ok(Granted { right, kind })
     }
 
@@ -968,15 +1079,17 @@ impl Rights {
     pub fn bind(&self, peer: &Fingerprint, binding: Binding) -> Result<(), RightsError> {
         let now = self.moment.now();
         let acts = self.acts();
+        let epoch = self.records.epoch(peer);
         let binding = binding.stamped(now);
         let _ = self.paired(peer)?;
         let mut locked = self.records.locked(peer, Locking::Bounded)?;
+        Self::current(&epoch)?;
         let before = locked
             .current()?
             .map(|record| Projection::of_record(&record, now, &self.config, self.supplies));
         locked.set_binding(binding)?;
         drop(locked);
-        self.mark_if_changed(peer, before, self.projection(peer));
+        self.mark_if_changed(before, self.projection(peer), &epoch);
         drop(acts);
         Ok(())
     }
@@ -989,13 +1102,14 @@ impl Rights {
         at: Timestamp,
         secret: &[u8; crate::peer::rendezvous::SECRET_LEN],
         binding: &Binding,
+        epoch: &Epoch,
     ) -> Result<(), RightsError> {
         let acts = self.acts();
         let peer = key.fingerprint();
         let binding = binding.clone().stamped(at);
         let mut before = None;
         self.records
-            .record_pairing_with(key, at, secret, |record, at| {
+            .record_pairing_with(key, at, secret, epoch, |record, at| {
                 before = Some(Projection::of_record(
                     record,
                     at,
@@ -1011,7 +1125,7 @@ impl Rights {
                 record.set_binding(binding);
                 Ok(())
             })?;
-        self.mark_if_changed(&peer, before, self.projection(&peer));
+        self.mark_if_changed(before, self.projection(&peer), epoch);
         drop(acts);
         Ok(())
     }
@@ -1026,6 +1140,7 @@ impl Rights {
     ) -> Result<Right, RightsError> {
         let now = self.moment.now();
         let acts = self.acts();
+        let epoch = self.records.epoch(pair.peer());
         if !self.config.declares(&right) {
             return Err(RightsError::UnknownRight { right });
         }
@@ -1045,6 +1160,7 @@ impl Rights {
         }
         let right = existing.withdrawn(now);
         let mut locked = self.records.locked(pair.peer(), Locking::Bounded)?;
+        Self::current(&epoch)?;
         let before = Some(Projection::of_record(
             &locked
                 .current()?
@@ -1055,7 +1171,7 @@ impl Rights {
         ));
         locked.put_right(right.clone())?;
         drop(locked);
-        self.mark_if_changed(pair.peer(), before, self.projection(pair.peer()));
+        self.mark_if_changed(before, self.projection(pair.peer()), &epoch);
         drop(acts);
         event::withdrawn(pair, right.name(), by);
         Ok(right)
@@ -1069,20 +1185,24 @@ impl Rights {
     pub fn withdraw_trust(&self, peer: &Fingerprint, by: PersonName) -> Result<usize, RightsError> {
         let now = self.moment.now();
         let acts = self.acts();
+        let epoch = self.records.epoch(peer);
         let record = self.existing(peer)?;
         if !record.is_paired() {
             return Err(RightsError::Refused(Refusal::NotPaired));
         }
         if record.is_withdrawn() {
-            self.records
-                .locked(peer, Locking::Bounded)?
-                .withdraw_trust(now)?;
+            let mut locked = self.records.locked(peer, Locking::Bounded)?;
+            if epoch.stale() {
+                return Err(RightsError::Refused(Refusal::NotPaired));
+            }
+            locked.withdraw_trust(now)?;
             return Ok(0);
         }
         let rights = record.rights().len();
         // The lock, then the withdrawal: an act that cannot have the lock is refused before
         // anything is written.
         let mut locked = self.records.locked(peer, Locking::Bounded)?;
+        Self::current(&epoch)?;
         let before = Some(Projection::of_record(
             &locked
                 .current()?
@@ -1093,7 +1213,7 @@ impl Rights {
         ));
         locked.withdraw_trust(now)?;
         drop(locked);
-        self.mark_if_changed(peer, before, self.projection(peer));
+        self.mark_if_changed(before, self.projection(peer), &epoch);
         drop(acts);
         event::trust_withdrawn(peer, by, rights);
         Ok(rights)
@@ -1104,12 +1224,14 @@ impl Rights {
     pub fn restore_trust(&self, pair: &Pair, by: PersonName) -> Result<(), RightsError> {
         let now = self.moment.now();
         let acts = self.acts();
+        let epoch = self.records.epoch(pair.peer());
         let record = self.existing(pair.peer())?;
         if !record.is_paired() {
             return Err(RightsError::Refused(Refusal::NotPaired));
         }
         let pair = decided_pair(&record, pair);
         let mut locked = self.records.locked(pair.peer(), Locking::Bounded)?;
+        Self::current(&epoch)?;
         let Some(current) = locked.current()? else {
             return Err(RightsError::Refused(Refusal::NotPaired));
         };
@@ -1127,7 +1249,7 @@ impl Rights {
         ));
         locked.restore_trust()?;
         drop(locked);
-        self.mark_if_changed(pair.peer(), before, self.projection(pair.peer()));
+        self.mark_if_changed(before, self.projection(pair.peer()), &epoch);
         drop(acts);
         event::trust_restored(pair.peer(), by);
         Ok(())
@@ -1140,12 +1262,16 @@ impl Rights {
         by: PersonName,
     ) -> Result<(), RightsError> {
         let acts = self.acts();
+        let epoch = self.records.epoch(peer);
         let mut record = self.records.reread(peer)?;
         if record.is_none() {
             let cleared = {
                 // The record lock excludes a pairing write for this key while the pending state
                 // is checked and the pending entry removed.
                 let _locked = self.records.locked(peer, Locking::Bounded)?;
+                if epoch.stale() {
+                    return Err(RightsError::Refused(Refusal::NotPaired));
+                }
                 self.records.clear_pending(peer)
             };
             if cleared {
@@ -1164,6 +1290,7 @@ impl Rights {
             return Ok(());
         }
         let mut locked = self.records.locked(peer, Locking::Bounded)?;
+        Self::current(&epoch)?;
         let cleared = match locked.clear()? {
             Cleared::Nothing => false,
             Cleared::Wrote(attempt) => {
@@ -1193,6 +1320,7 @@ impl Rights {
             Err(error) => return Err(RightsError::Record(error)),
         };
         for peer in peers {
+            let epoch = self.records.epoch(&peer);
             let record = match self.reread(&peer) {
                 Ok(Some(record)) => record,
                 Ok(None) => continue,
@@ -1212,7 +1340,7 @@ impl Rights {
                     continue;
                 }
                 let pair = Pair::from_parts(peer, right.label().clone());
-                match self.note_ending(&pair, right.name(), now) {
+                match self.note_ending(&pair, right.name(), now, &epoch) {
                     Ok(true) => {
                         ended += 1;
                         endings.push((pair, right.name().clone()));
@@ -1290,9 +1418,13 @@ impl Rights {
         operation: Operation,
         folder: Option<&FolderName>,
     ) -> Result<(), RightsError> {
+        let epoch = self.records.epoch(peer);
         let Some(record) = self.reread(peer)? else {
             return Ok(());
         };
+        if epoch.stale() {
+            return Ok(());
+        }
         let Some(pair) = record.pair() else {
             return Ok(());
         };
@@ -1322,12 +1454,16 @@ impl Rights {
         pair: &Pair,
         right: &RightName,
         now: Timestamp,
+        epoch: &Epoch,
     ) -> Result<bool, RightsError> {
         let mut locked = match self.records.locked(pair.peer(), Locking::Try) {
             Ok(locked) => locked,
             Err(RecordError::Busy { .. }) => return Ok(false),
             Err(error) => return Err(error.into()),
         };
+        if epoch.stale() {
+            return Ok(false);
+        }
         // The record under this lock is the one the act decides on, so an ending is recorded
         // once.
         let Some(record) = locked.current()? else {
@@ -1388,6 +1524,18 @@ impl GrantKind {
 struct Granted {
     right: Right,
     kind: GrantKind,
+}
+
+/// One rights decision's inputs, grouped so the epoch travels beside the rest.
+#[derive(Clone, Copy)]
+struct Core<'a> {
+    speaker: Speaker,
+    pair: &'a Pair,
+    operation: Operation,
+    wanted: Wanted<'a>,
+    floor: &'a dyn Floor,
+    now: Timestamp,
+    epoch: &'a Epoch,
 }
 
 /// The operation a decision resolves its right name from.
@@ -1524,6 +1672,28 @@ impl std::error::Error for RightsError {
 impl From<RecordError> for RightsError {
     fn from(error: RecordError) -> Self {
         Self::Record(error)
+    }
+}
+
+impl From<MessageError> for RightsError {
+    fn from(error: MessageError) -> Self {
+        match error {
+            MessageError::Record(error) => Self::Record(error),
+            MessageError::Rights(error) => error,
+            MessageError::Store { key, source } => Self::Record(RecordError::Store { key, source }),
+            other => Self::Refused(Refusal::from(other)),
+        }
+    }
+}
+
+impl From<ActionError> for RightsError {
+    fn from(error: ActionError) -> Self {
+        match error {
+            ActionError::Record(error) => Self::Record(error),
+            ActionError::Rights(error) => error,
+            ActionError::Store { key, source } => Self::Record(RecordError::Store { key, source }),
+            other => Self::Refused(Refusal::from(other)),
+        }
     }
 }
 

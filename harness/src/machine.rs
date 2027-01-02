@@ -124,6 +124,15 @@ impl Machine {
         self.records.clone()
     }
 
+    pub fn record_claim(
+        &self,
+        peer: &mahbot_peers::identity::Fingerprint,
+        fact: &[u8],
+    ) -> Result<(), RecordError> {
+        let epoch = self.records.epoch(peer);
+        self.records.record_claim(fact, &epoch)
+    }
+
     /// A store opened afresh holds no facts of its own, so what it answers is what the files carry.
     pub fn reopen_records(&self) -> Result<RecordStore, String> {
         self.root.records()

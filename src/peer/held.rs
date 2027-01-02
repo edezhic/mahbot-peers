@@ -206,15 +206,41 @@ pub(crate) struct Changes {
 }
 
 impl Changes {
-    pub(crate) fn mark(&self, peer: &PeerId) {
-        self.signal(peer).raise();
+    /// Wake the peer's push loop when the change happened before any forget overtook `epoch`. The
+    /// epoch check and the entry share the map lock, so a racing forget either sees the entry (and
+    /// removes it) or the change sees the raised epoch (and writes nothing).
+    pub(crate) fn mark(&self, epoch: &crate::peer::forget::Epoch) {
+        let signal = {
+            let mut peers = self
+                .peers
+                .lock()
+                .expect("the change signals are not poisoned");
+            let Ok(signal) = epoch.apply(|| Arc::clone(peers.entry(*epoch.peer()).or_default()))
+            else {
+                return;
+            };
+            signal
+        };
+        signal.raise();
     }
 
-    pub(crate) fn signal(&self, peer: &PeerId) -> Arc<Signal> {
+    pub(crate) fn forget(&self, peer: &PeerId) -> bool {
+        self.peers
+            .lock()
+            .expect("the change signals are not poisoned")
+            .remove(peer)
+            .is_some()
+    }
+
+    /// The peer's signal, or `None` when a forget overtook `epoch`; the epoch check and the entry
+    /// share the map lock.
+    pub(crate) fn signal(&self, epoch: &crate::peer::forget::Epoch) -> Option<Arc<Signal>> {
         let mut peers = self
             .peers
             .lock()
             .expect("the change signals are not poisoned");
-        Arc::clone(peers.entry(*peer).or_default())
+        epoch
+            .apply(|| Arc::clone(peers.entry(*epoch.peer()).or_default()))
+            .ok()
     }
 }

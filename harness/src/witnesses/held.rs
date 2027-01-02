@@ -591,11 +591,15 @@ async fn dialling_exchange_change_is_pushed() -> Result<(), String> {
         .is_some_and(|record| !record.addresses().is_empty())
     {
         records
-            .forget_address(&dial.right.fingerprint(), dial.right.addr(), now)
+            .forget_address(
+                dial.right.addr(),
+                now,
+                &records.epoch(&dial.right.fingerprint()),
+            )
             .str_err()?;
     }
     records
-        .record_address(&dial.right.fingerprint(), raw_addr, now)
+        .record_address(raw_addr, now, &records.epoch(&dial.right.fingerprint()))
         .str_err()?;
     dial.left_runner.run_peer(&dial.right)?;
     let left_runner = Arc::clone(&dial.left_runner);

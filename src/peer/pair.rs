@@ -19,6 +19,7 @@ use crate::beacon::{BeaconError, Introduction, sleep, timeout};
 use crate::identity::{FINGERPRINT_LEN, Fingerprint, Identity, PublicKey};
 use crate::peer::PROTOCOL_VERSION;
 use crate::peer::access::Binding;
+use crate::peer::forget::Epoch;
 use crate::peer::moment::Moment;
 use crate::peer::presence::{Flights, JoinGuard, Presence, TakenOpening, WaitGuard};
 use crate::peer::record::{AttemptClaim, RecordError, Timestamp};
@@ -951,6 +952,7 @@ struct Opened {
     channel: Channel,
     wait_guard: Option<WaitGuard>,
     join_guard: Option<JoinGuard>,
+    epoch: Epoch,
 }
 
 /// Resolves the opening into the ceremony, its first turn and the peer's flight slot; a responder
@@ -966,7 +968,9 @@ async fn open(
         Opening::Initiate(invitation) => {
             open_initiate(presence, me, invitation, store, moment).await
         }
-        Opening::Respond(invitation) => open_respond(presence, me, invitation, store, moment).await,
+        Opening::Respond(invitation) => {
+            Box::pin(open_respond(presence, me, invitation, store, moment)).await
+        }
     }
 }
 
@@ -994,15 +998,22 @@ async fn open_initiate(
         return Err(PairError::InvitationSpent);
     }
     let already = store.is_paired(&peer);
+    let epoch = store.epoch(&peer);
     let join_guard = presence.join_invitation(&invitation);
     presence
         .wait_registered(|now| invitation_reply_handles(invitation.secret(), &me_id, now))
         .await?;
+    if epoch.stale() {
+        return Err(stale_pairing(peer));
+    }
     if invitation.is_expired(moment.now()) {
         return Err(PairError::InvitationExpired);
     }
     let now = moment.now().unix_seconds();
-    let Some(found) = presence.lookup_invitation(&invitation, now).await? else {
+    let Some(found) = presence.lookup_invitation(&invitation, now, &epoch).await? else {
+        if epoch.stale() {
+            return Err(stale_pairing(peer));
+        }
         if invitation.is_expired(moment.now()) {
             return Err(PairError::InvitationExpired);
         }
@@ -1010,9 +1021,15 @@ async fn open_initiate(
             BeaconError::NoRegistration(peer),
         )));
     };
+    if epoch.stale() {
+        return Err(stale_pairing(peer));
+    }
     // The address is a hint the peer may dial, not identity: a beacon that cannot answer it does
     // not stop the ceremony.
     let address = presence.observed_address().await.ok();
+    if epoch.stale() {
+        return Err(stale_pairing(peer));
+    }
     let flights = presence.flights(peer);
     let (mut ceremony, first) =
         Ceremony::initiate(me.public_key(), peer, address, already, moment.now())?;
@@ -1032,6 +1049,15 @@ async fn open_initiate(
         },
         wait_guard: None,
         join_guard: Some(join_guard),
+        epoch,
+    })
+}
+
+/// The refusal a pairing answers when its pair was forgotten mid-flight.
+fn stale_pairing(peer: Fingerprint) -> PairError {
+    PairError::Record(RecordError::Unpaired {
+        peer,
+        fact: "pairing",
     })
 }
 
@@ -1056,9 +1082,12 @@ async fn open_respond(
     let opened = timeout(runtime, bound, async move {
         let openings = presence.openings();
         loop {
-            let mut taken = openings.next_opening().await;
+            let Some(mut taken) = openings.next_opening().await else {
+                return Err(PairError::OpeningTimeout { after: bound });
+            };
             let peer_id = taken.introduction().from();
-            if peer_id == me_id || store.is_closed(&peer_id) {
+            let epoch = taken.epoch();
+            if peer_id == me_id || store.is_closed(&peer_id) || epoch.stale() {
                 taken.disarm();
                 continue;
             }
@@ -1069,13 +1098,21 @@ async fn open_respond(
             // propagated instead of answered.
             let now_unix = moment.now().unix_seconds();
             let registered = presence
-                .invitation_reply_registered(&invitation, &peer_id, now_unix)
+                .invitation_reply_registered(&invitation, now_unix, &epoch)
                 .await?;
+            if epoch.stale() {
+                taken.disarm();
+                continue;
+            }
             if !registered {
                 taken.disarm();
                 continue;
             }
             let address = presence.observed_address().await.ok();
+            if epoch.stale() {
+                taken.disarm();
+                continue;
+            }
             let (ceremony, turn) = match Ceremony::respond(
                 me.public_key(),
                 taken.introduction(),
@@ -1108,6 +1145,7 @@ async fn open_respond(
                 },
                 wait_guard: Some(wait_guard),
                 join_guard: None,
+                epoch,
             });
         }
     })
@@ -1162,33 +1200,51 @@ where
         channel,
         wait_guard,
         join_guard,
-    } = open(presence, me, opening, store, moment).await?;
+        epoch,
+    } = Box::pin(open(presence, me, opening, store, moment)).await?;
+    if epoch.stale() {
+        if let Some(taken) = &mut taken {
+            taken.disarm();
+        }
+        return Err(stale_pairing(peer));
+    }
     let commit = commit.as_ref().map(|(rights, binding)| (*rights, binding));
     if let Some(outcome) = first.outcome {
         if let Some(bytes) = first.send {
             send(
                 presence,
-                peer,
                 ceremony.peer_key.as_ref(),
                 &bytes,
                 moment.now().unix_seconds(),
                 &channel,
+                &epoch,
             )
             .await?;
         }
         if let Some(taken) = &mut taken {
             taken.disarm();
         }
-        return finish(presence, store, moment, &ceremony, outcome, None, commit).await;
+        return finish(Finish {
+            presence,
+            store,
+            moment,
+            ceremony: &ceremony,
+            outcome,
+            attempt: None,
+            commit,
+            epoch: &epoch,
+        })
+        .await;
     }
     let claim = store
-        .begin_attempt(&peer, moment.now())
+        .begin_attempt(moment.now(), &epoch)
         .map_err(PairError::Record)?;
     let mut flight = Flight {
         presence,
         store,
         moment,
         peer,
+        epoch,
         attempt: Some(claim),
         decided: None,
         expires_at: claim.expires_at(),
@@ -1199,8 +1255,15 @@ where
     };
     // Boxed: `drive` is a large future, kept out of line to keep this state machine small.
     let outcome = Box::pin(async {
-        if let Some(bytes) = first.send {
-            flight.send(&ceremony, &bytes).await?;
+        if let Some(bytes) = first.send
+            && let Err(error) = flight.send(&ceremony, &bytes).await
+        {
+            if flight.epoch.stale()
+                && let Some(taken) = &mut taken
+            {
+                taken.disarm();
+            }
+            return Err(error);
         }
         // The answer flight went out: a later drop must not answer the same opening again.
         if let Some(taken) = &mut taken {
@@ -1229,17 +1292,24 @@ where
 /// registration for and a connection that could not take the frame.
 async fn send(
     presence: &Presence,
-    peer: Fingerprint,
     key: Option<&PublicKey>,
     bytes: &[u8],
     now: u64,
     channel: &Channel,
+    epoch: &Epoch,
 ) -> Result<(), PairError> {
     let key = key.ok_or(PairError::Malformed(
         "an invitation flight has no recipient key",
     ))?;
     presence
-        .introduce_invitation(&channel.invitation, peer, key, bytes, channel.waiter, now)
+        .introduce_invitation(crate::peer::presence::InvitationFlight {
+            invitation: &channel.invitation,
+            recipient: key,
+            payload: bytes,
+            waiter: channel.waiter,
+            now,
+            epoch,
+        })
         .await
         .map_err(|error| PairError::Beacon(error.into()))?;
     if !channel.waiter {
@@ -1253,6 +1323,7 @@ struct Flight<'a> {
     store: &'a crate::peer::record::RecordStore,
     moment: &'a dyn Moment,
     peer: Fingerprint,
+    epoch: Epoch,
     attempt: Option<AttemptClaim>,
     decided: Option<Decided>,
     expires_at: Timestamp,
@@ -1272,14 +1343,23 @@ struct Decided {
 }
 
 impl Flight<'_> {
+    /// Refused when the peer was forgotten after this ceremony captured its epoch.
+    fn stale(&self) -> Result<(), PairError> {
+        if self.epoch.stale() {
+            return Err(stale_pairing(self.peer));
+        }
+        Ok(())
+    }
+
     async fn send(&self, ceremony: &Ceremony, bytes: &[u8]) -> Result<(), PairError> {
+        self.stale()?;
         send(
             self.presence,
-            self.peer,
             ceremony.peer_key.as_ref(),
             bytes,
             self.moment.now().unix_seconds(),
             &self.channel,
+            &self.epoch,
         )
         .await
     }
@@ -1290,15 +1370,16 @@ impl Flight<'_> {
         outcome: Outcome,
     ) -> Result<Outcome, PairError> {
         self.decide(outcome.clone(), ceremony);
-        let result = finish(
-            self.presence,
-            self.store,
-            self.moment,
+        let result = finish(Finish {
+            presence: self.presence,
+            store: self.store,
+            moment: self.moment,
             ceremony,
             outcome,
-            self.attempt,
-            self.commit,
-        )
+            attempt: self.attempt,
+            commit: self.commit,
+            epoch: &self.epoch,
+        })
         .await;
         if result.is_ok() {
             self.disarm();
@@ -1342,6 +1423,7 @@ impl Drop for Flight<'_> {
                     anchor: decided.anchor,
                     attempt: self.attempt,
                     commit: self.commit,
+                    epoch: &self.epoch,
                 },
             );
             if paired {
@@ -1381,6 +1463,7 @@ where
 {
     let moment = flight.moment;
     loop {
+        flight.stale()?;
         // A machine flight waits at most PAIR_FLIGHT_TIMEOUT. A confirmation waits for what is left
         // of the attempt: the peer's own person is comparing the same string.
         let remaining = flight.expires_at.remaining(moment.now());
@@ -1392,7 +1475,7 @@ where
         } else {
             PAIR_FLIGHT_TIMEOUT.min(remaining)
         };
-        let Some(mut taken) =
+        let Some(opened) =
             timeout(&**flight.presence.runtime(), bound, flights.next_opening()).await
         else {
             if moment.now() >= flight.expires_at {
@@ -1403,6 +1486,14 @@ where
                 after: bound,
             });
         };
+        let Some(mut taken) = opened else {
+            flight.stale()?;
+            continue;
+        };
+        if let Err(error) = flight.stale() {
+            taken.disarm();
+            return Err(error);
+        }
         let parsed = retired(Message::parse(taken.introduction().payload()));
         let message = match parsed {
             Ok(Some(message)) => message,
@@ -1443,7 +1534,7 @@ where
                 };
                 let restarted = flight
                     .store
-                    .restart_attempt(&flight.peer, moment.now())
+                    .restart_attempt(moment.now(), &flight.epoch)
                     .map_err(PairError::Record)?;
                 flight.attempt = Some(restarted);
                 flight.expires_at = restarted.expires_at();
@@ -1487,15 +1578,13 @@ where
             return Err(PairError::AttemptExpired { peer: flight.peer });
         }
         let confirmation = Confirmation::new(comparison, flight.peer, ceremony.role);
-        let Some(accepted) = timeout(
-            &**flight.presence.runtime(),
-            remaining,
-            person.ask(confirmation),
-        )
-        .await
-        else {
+        let Some(asking) = flight.epoch.call(|| person.ask(confirmation)) else {
+            return Err(stale_pairing(flight.peer));
+        };
+        let Some(accepted) = timeout(&**flight.presence.runtime(), remaining, asking).await else {
             return Err(PairError::AttemptExpired { peer: flight.peer });
         };
+        flight.stale()?;
         let answer = ceremony.confirm(accepted)?;
         // The person has answered: a drop during the confirmation send still records the outcome.
         if let Some(outcome) = answer.outcome.clone() {
@@ -1520,15 +1609,31 @@ where
     }
 }
 
-async fn finish(
-    presence: &Presence,
-    store: &crate::peer::record::RecordStore,
-    moment: &dyn Moment,
-    ceremony: &Ceremony,
+struct Finish<'a> {
+    presence: &'a Presence,
+    store: &'a crate::peer::record::RecordStore,
+    moment: &'a dyn Moment,
+    ceremony: &'a Ceremony,
     outcome: Outcome,
     attempt: Option<AttemptClaim>,
-    commit: Option<(&Rights, &Binding)>,
-) -> Result<Outcome, PairError> {
+    commit: Option<(&'a Rights, &'a Binding)>,
+    epoch: &'a Epoch,
+}
+
+async fn finish(parts: Finish<'_>) -> Result<Outcome, PairError> {
+    let Finish {
+        presence,
+        store,
+        moment,
+        ceremony,
+        outcome,
+        attempt,
+        commit,
+        epoch,
+    } = parts;
+    if epoch.stale() {
+        return Err(stale_pairing(ceremony.peer));
+    }
     let runtime = &**presence.runtime();
     let secret = match &outcome {
         Outcome::Paired { .. } => Some(ceremony.pair_secret()?),
@@ -1541,6 +1646,7 @@ async fn finish(
         anchor: ceremony.opened_at(),
         attempt,
         commit,
+        epoch,
     };
     retry_record(
         runtime,
@@ -1570,6 +1676,7 @@ struct Recording<'a> {
     anchor: Timestamp,
     attempt: Option<AttemptClaim>,
     commit: Option<(&'a Rights, &'a Binding)>,
+    epoch: &'a Epoch,
 }
 
 fn record_outcome(
@@ -1589,23 +1696,31 @@ fn record_outcome(
             match recording.commit {
                 Some((rights, binding)) => {
                     rights
-                        .commit_pairing(key, recording.anchor, secret, binding)
+                        .commit_pairing(key, recording.anchor, secret, binding, recording.epoch)
                         .map_err(PairError::Rights)?;
                 }
                 None => {
                     store
-                        .record_pairing(key, recording.anchor, secret)
+                        .record_pairing_with(
+                            key,
+                            recording.anchor,
+                            secret,
+                            recording.epoch,
+                            |_, _| Ok(()),
+                        )
                         .map_err(PairError::Record)?;
                 }
             }
             // The far side's address is a hint the ceremony learned; keeping it is best effort
             // and never fails a pairing that succeeded.
             if let Some(address) = address {
-                let _ = store.record_address(&key.fingerprint(), *address, now);
+                let _ = store.record_address(*address, now, recording.epoch);
             }
             Ok(())
         }
-        Outcome::Rejected { peer } => store.record_failure(peer).map_err(PairError::Record),
+        Outcome::Rejected { .. } => store
+            .record_failure(recording.epoch)
+            .map_err(PairError::Record),
         Outcome::AlreadyPaired { peer } | Outcome::PeerRejected { peer } => match recording.attempt
         {
             Some(claim) => store.end_attempt(peer, claim).map_err(PairError::Record),

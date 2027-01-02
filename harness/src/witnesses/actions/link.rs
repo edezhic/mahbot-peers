@@ -623,7 +623,11 @@ pub(crate) fn one_request_has_one_total_budget() -> Result<(), String> {
         ready
             .laptop
             .records()
-            .record_address(&ready.main.fingerprint(), socket(9999), NOW)
+            .record_address(
+                socket(9999),
+                NOW,
+                &ready.laptop.records().epoch(&ready.main.fingerprint()),
+            )
             .str_err()?;
         ready
             .laptop_managed

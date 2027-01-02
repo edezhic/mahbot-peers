@@ -157,6 +157,12 @@ impl<K: Ord + Copy, T: Time> Bounded<K, T> {
             Err(entry.0.wait())
         }
     }
+
+    /// Drop `key`'s bucket, answering whether one existed.
+    #[must_use]
+    pub(crate) fn remove(&mut self, key: K) -> bool {
+        self.buckets.remove(&key).is_some()
+    }
 }
 
 /// A global bucket paired with a bounded per-key table: one coarse limit with a per-key share.
@@ -186,6 +192,12 @@ impl<K: Ord + Copy, T: Time> Rate<K, T> {
     pub(crate) fn ready(&mut self, key: K, now: T) -> bool {
         self.global.refill(now);
         self.global.ready() && self.keys.ready(key, now)
+    }
+
+    /// Drop `key`'s per-key bucket, answering whether one existed.
+    #[must_use]
+    pub(crate) fn remove(&mut self, key: K) -> bool {
+        self.keys.remove(key)
     }
 
     pub fn admit(&mut self, key: K, now: T) -> bool {

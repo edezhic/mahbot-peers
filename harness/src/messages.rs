@@ -547,12 +547,13 @@ impl Messaging {
     /// The handle is kept: dropping the layer stops the service, and [`Self::endings`] reports it.
     pub fn serve(&self, connections: &Arc<Connections>, peer: &Machine) {
         let peer_id = peer.fingerprint();
+        let epoch = peer.records().epoch(&peer_id);
         let inbox = Arc::clone(&self.inbox);
         let connections = Arc::clone(connections);
         let endpoint = self.endpoint.clone();
         let handle = tokio::spawn(async move {
             inbox
-                .serve(connections, endpoint, peer_id)
+                .serve(connections, endpoint, epoch)
                 .await
                 .map(|never| match never {})
         });

@@ -141,6 +141,7 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
         MessageOutcomeReason::Unfillable,
         MessageOutcomeReason::Invalid,
         MessageOutcomeReason::Attachment,
+        MessageOutcomeReason::Forgotten,
     ] {
         if reason.retry() != Retry::Never {
             return Err(format!(

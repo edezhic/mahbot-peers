@@ -12,9 +12,9 @@ use quinn::{Connection, Endpoint, RecvStream, Runtime, SendStream};
 
 use crate::beacon::{Handle, SECRET_LEN};
 use crate::identity::{Fingerprint, Identity, PeerId, seal};
+use crate::peer::forget::Epoch;
 
 use super::time::timeout;
-use super::wire::write_open;
 use super::{
     BEACON_REQUEST_TIMEOUT, BeaconError, FULL_CODE, Found, Frame, Introduction, Push, Request,
     Response, SERVER_NAME, client_config,
@@ -116,6 +116,20 @@ pub struct Session {
     me: Identity,
 }
 
+/// Whether a session request belongs to a pair's epoch: a peer request stops being sent once a
+/// forget overtook the epoch, while an open request for a machine-level handle is always sent.
+#[derive(Clone, Copy)]
+enum Gate<'a> {
+    Open,
+    Peer(&'a Epoch),
+}
+
+impl Gate<'_> {
+    fn stale(self) -> bool {
+        matches!(self, Self::Peer(epoch) if epoch.stale())
+    }
+}
+
 impl Session {
     pub(crate) fn runtime(&self) -> &Arc<dyn Runtime> {
         &self.runtime
@@ -160,10 +174,29 @@ impl Session {
         &self,
         handle: Handle,
         key: &[u8; SECRET_LEN],
+        epoch: &Epoch,
+    ) -> Result<Duration, BeaconError> {
+        self.registered(handle, key, Gate::Peer(epoch)).await
+    }
+
+    /// Register without a peer's epoch, for a handle that belongs to the machine itself.
+    pub async fn register_open(
+        &self,
+        handle: Handle,
+        key: &[u8; SECRET_LEN],
+    ) -> Result<Duration, BeaconError> {
+        self.registered(handle, key, Gate::Open).await
+    }
+
+    async fn registered(
+        &self,
+        handle: Handle,
+        key: &[u8; SECRET_LEN],
+        gate: Gate<'_>,
     ) -> Result<Duration, BeaconError> {
         let blob = seal::seal_public(key, self.me.public_key()).ok_or(BeaconError::SealFailed)?;
         match self
-            .request(Request::Register { handle, key: blob })
+            .request(Request::Register { handle, key: blob }, gate)
             .await?
         {
             Response::Registered { lifetime } => Ok(lifetime),
@@ -171,8 +204,24 @@ impl Session {
         }
     }
 
-    pub async fn lookup(&self, handle: Handle) -> Result<Option<Found>, BeaconError> {
-        match self.request(Request::Lookup(handle)).await? {
+    pub async fn lookup(
+        &self,
+        handle: Handle,
+        epoch: &Epoch,
+    ) -> Result<Option<Found>, BeaconError> {
+        self.looking_up(handle, Gate::Peer(epoch)).await
+    }
+
+    pub async fn lookup_open(&self, handle: Handle) -> Result<Option<Found>, BeaconError> {
+        self.looking_up(handle, Gate::Open).await
+    }
+
+    async fn looking_up(
+        &self,
+        handle: Handle,
+        gate: Gate<'_>,
+    ) -> Result<Option<Found>, BeaconError> {
+        match self.request(Request::Lookup(handle), gate).await? {
             Response::Address(found) => Ok(found),
             other => Err(unexpected(&other)),
         }
@@ -181,7 +230,7 @@ impl Session {
     /// The answer is only as good as the path it was asked over: on a socket the peers never see it
     /// reports that socket, and punching would aim at the wrong place.
     pub async fn observed_address(&self) -> Result<SocketAddr, BeaconError> {
-        match self.request(Request::ObservedAddress).await? {
+        match self.request(Request::ObservedAddress, Gate::Open).await? {
             Response::Observed(address) => Ok(address),
             other => Err(unexpected(&other)),
         }
@@ -196,30 +245,82 @@ impl Session {
         recipient: &crate::identity::PublicKey,
         payload: &[u8],
         handles: &[Handle; 3],
+        epoch: &Epoch,
+    ) -> Result<(), BeaconError> {
+        self.sealed_introduction(to, recipient, payload, handles, Gate::Peer(epoch))
+            .await
+    }
+
+    pub async fn introduce_sealed_to_open(
+        &self,
+        to: PeerId,
+        recipient: &crate::identity::PublicKey,
+        payload: &[u8],
+        handles: &[Handle; 3],
+    ) -> Result<(), BeaconError> {
+        self.sealed_introduction(to, recipient, payload, handles, Gate::Open)
+            .await
+    }
+
+    async fn sealed_introduction(
+        &self,
+        to: PeerId,
+        recipient: &crate::identity::PublicKey,
+        payload: &[u8],
+        handles: &[Handle; 3],
+        gate: Gate<'_>,
     ) -> Result<(), BeaconError> {
         let blob = Introduction::sealed(&self.me, to, recipient, payload.to_vec())?;
         for handle in handles {
-            match self.introduce(*handle, &blob).await {
-                Ok(()) => return Ok(()),
-                Err(BeaconError::UnknownPeer(_)) => {}
-                Err(error) => return Err(error),
+            match self.introduce_at(*handle, &blob, gate).await? {
+                Introduced::Delivered => return Ok(()),
+                Introduced::UnknownPeer => {}
             }
         }
         Err(BeaconError::NotDelivered(to))
     }
 
-    pub async fn introduce(&self, to: Handle, blob: &[u8]) -> Result<(), BeaconError> {
-        match self
-            .request(Request::Introduce {
-                to,
-                blob: blob.to_vec(),
-            })
-            .await?
-        {
-            Response::Delivered => Ok(()),
-            Response::UnknownPeer(handle) => Err(BeaconError::UnknownPeer(handle)),
-            other => Err(unexpected(&other)),
+    pub async fn introduce(
+        &self,
+        to: Handle,
+        blob: &[u8],
+        epoch: &Epoch,
+    ) -> Result<(), BeaconError> {
+        self.introducing(to, blob, Gate::Peer(epoch)).await
+    }
+
+    pub async fn introduce_open(&self, to: Handle, blob: &[u8]) -> Result<(), BeaconError> {
+        self.introducing(to, blob, Gate::Open).await
+    }
+
+    async fn introducing(
+        &self,
+        to: Handle,
+        blob: &[u8],
+        gate: Gate<'_>,
+    ) -> Result<(), BeaconError> {
+        match self.introduce_at(to, blob, gate).await? {
+            Introduced::Delivered => Ok(()),
+            Introduced::UnknownPeer => Err(BeaconError::UnknownPeer(to)),
         }
+    }
+
+    async fn introduce_at(
+        &self,
+        to: Handle,
+        blob: &[u8],
+        gate: Gate<'_>,
+    ) -> Result<Introduced, BeaconError> {
+        let response = self
+            .request(
+                Request::Introduce {
+                    to,
+                    blob: blob.to_vec(),
+                },
+                gate,
+            )
+            .await?;
+        introduced(response)
     }
 
     /// The beacon pairs the two machines only while both are asking, and answers `TunnelNotAsked`
@@ -230,15 +331,42 @@ impl Session {
         from: Handle,
         to: Handle,
         after: Duration,
+        epoch: &Epoch,
+    ) -> Result<Option<Tunnel>, BeaconError> {
+        self.tunnelling(from, to, after, Gate::Peer(epoch)).await
+    }
+
+    pub async fn tunnel_within_open(
+        &self,
+        from: Handle,
+        to: Handle,
+        after: Duration,
+    ) -> Result<Option<Tunnel>, BeaconError> {
+        self.tunnelling(from, to, after, Gate::Open).await
+    }
+
+    async fn tunnelling(
+        &self,
+        from: Handle,
+        to: Handle,
+        after: Duration,
+        gate: Gate<'_>,
     ) -> Result<Option<Tunnel>, BeaconError> {
         if let Some(error) = self.unusable() {
             return Err(error);
         }
-        let Some((frame, send, recv)) = self
-            .tunnel_on(from, to, after)
+        let opened = self
+            .tunnel_on(from, to, after, gate)
             .await
-            .map_err(|error| self.unusable().unwrap_or(error))?
-        else {
+            .map_err(|error| self.unusable().unwrap_or(error))?;
+        self.tunnelled(opened)
+    }
+
+    fn tunnelled(
+        &self,
+        opened: Option<(Frame, SendStream, RecvStream)>,
+    ) -> Result<Option<Tunnel>, BeaconError> {
+        let Some((frame, send, recv)) = opened else {
             return Ok(None);
         };
         match Response::decode(&frame)? {
@@ -257,27 +385,27 @@ impl Session {
         from: Handle,
         to: Handle,
         after: Duration,
+        gate: Gate<'_>,
     ) -> Result<Option<(Frame, SendStream, RecvStream)>, BeaconError> {
         let deadline = self.runtime.now() + after;
         let left = || deadline.saturating_duration_since(self.runtime.now());
-        // Opening the stream is inside the bound too: a connection at its stream limit waits for
-        // credit.
+        if gate.stale() {
+            return Err(BeaconError::Unavailable);
+        }
         let (mut send, mut recv) =
             match timeout(&*self.runtime, left(), self.connection.open_bi()).await {
                 Some(Ok(streams)) => streams,
                 Some(Err(_)) => return Err(BeaconError::Unavailable),
                 None => return Ok(None),
             };
-        let request = Request::Tunnel { from, to };
-        // The stream stays open after the request: the answer is a frame, and the pair's bytes
-        // follow.
-        match timeout(
+        let encoded = Request::Tunnel { from, to }.encode();
+        let wrote = timeout(
             &*self.runtime,
             left(),
-            write_open(&mut send, &request.encode()),
+            write_frame(&mut send, &encoded, gate, false),
         )
-        .await
-        {
+        .await;
+        match wrote {
             Some(Ok(())) => {}
             Some(Err(error)) => return Err(error),
             None => return Ok(None),
@@ -319,11 +447,11 @@ impl Session {
         Introduction::open(&self.me, &blob)
     }
 
-    async fn request(&self, request: Request) -> Result<Response, BeaconError> {
+    async fn request(&self, request: Request, gate: Gate<'_>) -> Result<Response, BeaconError> {
         match timeout(
             &*self.runtime,
             BEACON_REQUEST_TIMEOUT,
-            self.exchange(request),
+            self.exchange(request, gate),
         )
         .await
         {
@@ -337,32 +465,76 @@ impl Session {
             .then(|| close_refusal(&self.connection).unwrap_or(BeaconError::Unavailable))
     }
 
-    async fn exchange(&self, request: Request) -> Result<Response, BeaconError> {
+    fn response(&self, result: Result<Frame, BeaconError>) -> Result<Response, BeaconError> {
         // A connection the beacon closed because it had no room answers `Full`, and one the
         // transport has already declared dead answers nothing.
-        if let Some(error) = self.unusable() {
-            return Err(error);
-        }
-        let frame = self
-            .exchange_on(&request)
-            .await
-            .map_err(|error| self.unusable().unwrap_or(error))?;
+        let frame = result.map_err(|error| self.unusable().unwrap_or(error))?;
         match Response::decode(&frame)? {
             Response::Refused(refusal) => Err(BeaconError::Refused(refusal)),
             response => Ok(response),
         }
     }
 
-    /// The one stream and its one frame. Only the transport half is read as unusable.
-    async fn exchange_on(&self, request: &Request) -> Result<Frame, BeaconError> {
+    async fn exchange(&self, request: Request, gate: Gate<'_>) -> Result<Response, BeaconError> {
+        if let Some(error) = self.unusable() {
+            return Err(error);
+        }
+        let frame = self.exchange_frame(&request, gate).await;
+        self.response(frame)
+    }
+
+    /// The one stream and its one frame: a gated request is held back before the stream opens and
+    /// again before its frame is written, so a forget overtaking the opening sends nothing.
+    async fn exchange_frame(
+        &self,
+        request: &Request,
+        gate: Gate<'_>,
+    ) -> Result<Frame, BeaconError> {
+        if gate.stale() {
+            return Err(BeaconError::Unavailable);
+        }
         let (mut send, mut recv) = self
             .connection
             .open_bi()
             .await
             .map_err(|_| BeaconError::Unavailable)?;
-        super::wire::write(&mut send, &request.encode()).await?;
+        let encoded = request.encode();
+        write_frame(&mut send, &encoded, gate, true).await?;
         Frame::read(&mut recv).await
     }
+}
+
+/// One introduction try's answer.
+pub(crate) enum Introduced {
+    Delivered,
+    UnknownPeer,
+}
+
+fn introduced(response: Response) -> Result<Introduced, BeaconError> {
+    match response {
+        Response::Delivered => Ok(Introduced::Delivered),
+        Response::UnknownPeer(_) => Ok(Introduced::UnknownPeer),
+        other => Err(unexpected(&other)),
+    }
+}
+
+/// Write one beacon frame unless a forget overtook the gate; a stale frame is not sent.
+async fn write_frame(
+    send: &mut SendStream,
+    bytes: &[u8],
+    gate: Gate<'_>,
+    finish: bool,
+) -> Result<(), BeaconError> {
+    if gate.stale() {
+        return Err(BeaconError::Unavailable);
+    }
+    send.write_all(bytes)
+        .await
+        .map_err(|_| BeaconError::Unavailable)?;
+    if finish {
+        send.finish().map_err(|_| BeaconError::Unavailable)?;
+    }
+    Ok(())
 }
 
 impl fmt::Debug for Session {

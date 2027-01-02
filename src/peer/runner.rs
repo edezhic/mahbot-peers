@@ -18,12 +18,15 @@ use crate::net::Transport;
 use crate::peer::access::{Binding, Claim, Label, Right};
 use crate::peer::actions::{ActionAnswer, ActionError, ActionId, Actions, Executor};
 use crate::peer::budget::Budget;
-use crate::peer::connect::{Connections, MACHINE_GONE_CAUSE, OwnedConnection, RecordFault};
+use crate::peer::connect::{
+    Connections, MACHINE_GONE_CAUSE, OwnedConnection, RecordFault, Traffic,
+};
 use crate::peer::file::Digest;
 use crate::peer::folder::{
     Fetched, FileRead, Folder, FolderConfigError, FolderEntry, FolderError, FolderName, FolderPath,
     FolderSink, FolderSource, Folders, MAX_FETCH_DESTINATIONS, MAX_FOLDERS, OnStale,
 };
+use crate::peer::forget::{Epoch, Forgetting};
 use crate::peer::held::HeldRight;
 use crate::peer::inbox::Inbox;
 use crate::peer::keys;
@@ -418,7 +421,7 @@ pub struct PeerState {
     pub trouble: Option<Refusal>,
 }
 
-struct Inner {
+pub(crate) struct Inner {
     identity: Identity,
     endpoint: Endpoint,
     storage: Arc<dyn Storage>,
@@ -443,6 +446,65 @@ struct Inner {
     stopped: AtomicBool,
     // One accept loop and one cadence per endpoint: a second concurrent run answers at once.
     running: AtomicBool,
+}
+
+impl Inner {
+    /// Forget one pair across every layer this machine owns; the caller holds the peer's forget
+    /// gate, so work that started before it is stale and work that starts after it is fresh.
+    fn forget_layers(&self, peer: &Fingerprint) -> Result<(), RightsError> {
+        let mut found = false;
+        let mut first_error = None;
+        for outcome in [
+            self.store.erase_peer(peer).map_err(RightsError::Record),
+            self.actions.forget(peer).map_err(RightsError::from),
+            self.messages.forget(peer).map_err(RightsError::from),
+        ] {
+            match outcome {
+                Ok(any) => found |= any,
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
+        }
+        found |= self.connections.forget(peer);
+        if let Some(presence) = &self.presence {
+            found |= presence.forget(peer);
+        }
+        found |= self.folders.forget(peer);
+        found |= self.streams.forget(peer);
+        found |= self.budget.forget(peer);
+        {
+            let mut trouble = self
+                .trouble
+                .lock()
+                .expect("the cached trouble is not poisoned");
+            found |= trouble.forget_peer(peer);
+        }
+        found |= self
+            .peers
+            .lock()
+            .expect("the peer map is not poisoned")
+            .remove(peer)
+            .is_some_and(|held| held.strong_count() > 0);
+        if !found {
+            if let Some(error) = first_error {
+                return Err(error);
+            }
+            return Err(RightsError::Refused(Refusal::NotPaired));
+        }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+impl Forgetting for Inner {
+    fn forget_pair(&self, peer: &Fingerprint) -> Result<(), RightsError> {
+        self.forget_layers(peer)
+    }
 }
 
 impl fmt::Debug for Inner {
@@ -474,7 +536,7 @@ impl Drop for Machine {
 /// the conservative classification merged; a peer-owned failure is shown on that peer, never
 /// repeated at the machine level.
 #[derive(Clone, Default)]
-struct CachedTrouble {
+pub(crate) struct CachedTrouble {
     machine: Trouble,
     peers: BTreeMap<Fingerprint, Trouble>,
 }
@@ -485,6 +547,11 @@ impl CachedTrouble {
             Some(peer) => self.peers.entry(peer).or_default().add(failure),
             None => self.machine.add(failure),
         }
+    }
+
+    /// Drop the cached trouble under `peer`, answering whether one existed.
+    pub(crate) fn forget_peer(&mut self, peer: &Fingerprint) -> bool {
+        self.peers.remove(peer).is_some()
     }
 }
 
@@ -810,6 +877,18 @@ fn identity_state(storage: &dyn Storage) -> Result<Vec<String>, KeyFileError> {
 }
 
 impl Machine {
+    /// The pair's live connection handle, for a rig observing the far side's close cause.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn traffic(&self, peer: &crate::identity::PeerId) -> Option<Traffic> {
+        self.inner.connections.traffic(peer)
+    }
+
+    /// The record store this machine uses, for a rig driving its generation directly.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn records(&self) -> RecordStore {
+        self.inner.store.clone()
+    }
+
     /// Builds the machine runner over `config` and answers the handle the product keeps: the only
     /// way into a machine. Every check that reads nothing but the configuration — limits,
     /// transport, folders and the attachments directory — comes first, so a machine refused for
@@ -923,8 +1002,10 @@ impl Machine {
         ] {
             layer.attach_connections(&connections);
         }
-        Ok(Arc::new(Self {
-            inner: Arc::new(Inner {
+        let inner = Arc::new_cyclic(|weak| {
+            let machine: Weak<dyn Forgetting> = weak.clone();
+            rights.attach_machine(machine);
+            Inner {
                 identity,
                 endpoint,
                 storage,
@@ -945,8 +1026,9 @@ impl Machine {
                 trouble,
                 stopped: AtomicBool::new(false),
                 running: AtomicBool::new(false),
-            }),
-        }))
+            }
+        });
+        Ok(Arc::new(Self { inner }))
     }
 
     /// How many connections are in the binding exchange now.
@@ -1064,6 +1146,12 @@ impl Machine {
             .peers
             .lock()
             .expect("the peer map is not poisoned");
+        // Capture the generation under the same lock as the insert: a forget that has begun or
+        // finished leaves a stale capture here, so no runner is inserted after the erase.
+        let epoch = self.inner.store.epoch(&id);
+        if epoch.stale() {
+            return Err(Refusal::NotPaired);
+        }
         if let Some(untrusted) = self.inner.connections.untrusted(&id)? {
             return Err(untrusted.into());
         }
@@ -1073,6 +1161,7 @@ impl Machine {
         let runner = Arc::new(Peer {
             machine: Arc::downgrade(&self.inner),
             id,
+            epoch,
             claimed: AtomicBool::new(false),
             released: Gate::default(),
         });
@@ -1451,6 +1540,9 @@ impl Machine {
 pub struct Peer {
     machine: Weak<Inner>,
     id: Fingerprint,
+    /// The pair epoch this runner was handed out under: a forget after it makes the runner stale,
+    /// so a later run starts nothing and closes no connection of a re-paired pair.
+    epoch: Epoch,
     // One connection carries one keeper, one reader and one pusher. A second call waits for the
     // claimed runner to finish and then runs instead of starting a second of each.
     claimed: AtomicBool,
@@ -1652,69 +1744,79 @@ impl Peer {
                 owned: Arc::clone(&owned),
                 close_live: false,
             };
-            let peer = self.id;
-            let decision = match self.machine.upgrade() {
-                Some(machine) => {
-                    let keeper_machine = Arc::clone(&machine);
-                    let keeper = async move {
-                        let stop = keeper_machine
-                            .connections
-                            .keep_connected_watched(&keeper_machine.endpoint, &peer, &owned)
+            let decision = if self.epoch.stale() {
+                Some(Refusal::NotPaired)
+            } else {
+                match self.machine.upgrade() {
+                    Some(machine) => {
+                        let keeper_machine = Arc::clone(&machine);
+                        let keeper_epoch = self.epoch.clone();
+                        let keeper = async move {
+                            let stop = keeper_machine
+                                .connections
+                                .keep_connected_watched(
+                                    &keeper_machine.endpoint,
+                                    &owned,
+                                    &keeper_epoch,
+                                )
+                                .await;
+                            Some(crate::peer::refusal::from_stop(stop))
+                        };
+                        let reader_machine = Arc::clone(&machine);
+                        let reader_epoch = self.epoch.clone();
+                        let reader = async move {
+                            let served = Box::pin(reader_machine.inbox.clone().serve(
+                                Arc::clone(&reader_machine.connections),
+                                reader_machine.endpoint.clone(),
+                                reader_epoch,
+                            ))
                             .await;
-                        Some(crate::peer::refusal::from_stop(stop))
-                    };
-                    let reader_machine = Arc::clone(&machine);
-                    let reader = async move {
-                        let served = Box::pin(reader_machine.inbox.clone().serve(
-                            Arc::clone(&reader_machine.connections),
-                            reader_machine.endpoint.clone(),
-                            peer,
-                        ))
-                        .await;
-                        Some(match served {
-                            Err(error) => crate::peer::refusal::from_inbox(error),
-                            Ok(never) => match never {},
-                        })
-                    };
-                    let push_machine = Arc::clone(&machine);
-                    let pusher = async move {
-                        push_loop(
-                            Arc::clone(&push_machine.runtime),
-                            Arc::clone(&push_machine.connections),
-                            Arc::clone(&push_machine.rights),
-                            peer,
-                        )
-                        .await;
-                        None
-                    };
-                    // Boxed and joined rather than spawned: each half is a whole service loop, and
-                    // the joined future is too large to keep on the runner's stack unboxed.
-                    let service = async move {
-                        crate::peer::stream::either(
-                            Box::pin(keeper),
-                            Box::pin(crate::peer::stream::either(
-                                Box::pin(reader),
-                                Box::pin(pusher),
-                            )),
-                        )
-                        .await
-                    };
-                    let stopped_machine = Arc::clone(&machine);
-                    let stopped = async move {
-                        loop {
-                            if stopped_machine.stopped.load(Ordering::SeqCst) {
-                                return None;
-                            }
-                            crate::beacon::sleep(
-                                &*stopped_machine.runtime,
-                                crate::peer::connect::TRUST_POLL,
+                            Some(match served {
+                                Err(error) => crate::peer::refusal::from_inbox(error),
+                                Ok(never) => match never {},
+                            })
+                        };
+                        let push_machine = Arc::clone(&machine);
+                        let push_epoch = self.epoch.clone();
+                        let pusher = async move {
+                            push_loop(
+                                Arc::clone(&push_machine.runtime),
+                                Arc::clone(&push_machine.connections),
+                                Arc::clone(&push_machine.rights),
+                                push_epoch,
                             )
                             .await;
-                        }
-                    };
-                    crate::peer::stream::either(Box::pin(service), Box::pin(stopped)).await
+                            None
+                        };
+                        // Boxed and joined rather than spawned: each half is a whole service loop, and
+                        // the joined future is too large to keep on the runner's stack unboxed.
+                        let service = async move {
+                            crate::peer::stream::either(
+                                Box::pin(keeper),
+                                Box::pin(crate::peer::stream::either(
+                                    Box::pin(reader),
+                                    Box::pin(pusher),
+                                )),
+                            )
+                            .await
+                        };
+                        let stopped_machine = Arc::clone(&machine);
+                        let stopped = async move {
+                            loop {
+                                if stopped_machine.stopped.load(Ordering::SeqCst) {
+                                    return None;
+                                }
+                                crate::beacon::sleep(
+                                    &*stopped_machine.runtime,
+                                    crate::peer::connect::TRUST_POLL,
+                                )
+                                .await;
+                            }
+                        };
+                        crate::peer::stream::either(Box::pin(service), Box::pin(stopped)).await
+                    }
+                    None => None,
                 }
-                None => None,
             };
             // A decision that landed in the same poll as the stop is not one to report: the machine
             // is gone, and nothing it decided is still about the peer.
@@ -1762,10 +1864,19 @@ async fn push_loop(
     runtime: Arc<dyn Runtime>,
     connections: Arc<Connections>,
     rights: Arc<Rights>,
-    peer: Fingerprint,
+    epoch: Epoch,
 ) {
-    let signal = rights.changes().signal(&peer);
+    let peer = *epoch.peer();
+    if epoch.stale() || !rights.present(&peer) {
+        return;
+    }
+    let Some(signal) = rights.changes().signal(&epoch) else {
+        return;
+    };
     loop {
+        if epoch.stale() {
+            return;
+        }
         let projection = rights.projection(&peer);
         let mut wait = projection
             .as_ref()
@@ -1798,22 +1909,25 @@ impl Drop for Running {
         if let Some(machine) = peer.machine.upgrade()
             && !machine.stopped.load(Ordering::SeqCst)
         {
-            let close_live = self.close_live
-                || match machine.connections.record(&peer.id) {
-                    Ok(record) => machine.store.verdict(&peer.id, record).is_some(),
-                    // A fault of the moment leaves a connection a request adopted alone; a
-                    // record this machine cannot read is a decision and closes it.
-                    Err(RecordFault::Deferred(..)) => false,
-                    Err(RecordFault::Unusable(_)) => true,
-                };
+            let stale = peer.epoch.stale();
+            let untrusted_now = match machine.connections.record(&peer.id) {
+                Ok(record) => machine.store.verdict(&peer.id, record).is_some(),
+                // A fault of the moment leaves a connection a request adopted alone; a
+                // record this machine cannot read is a decision and closes it.
+                Err(RecordFault::Deferred(..)) => false,
+                Err(RecordFault::Unusable(_)) => true,
+            };
+            let close_live = untrusted_now || (self.close_live && !stale);
+            let owned = self
+                .owned
+                .lock()
+                .expect("the runner's connection cell is not poisoned")
+                .clone();
             if close_live {
-                machine.connections.disconnect(&peer.id);
+                machine
+                    .connections
+                    .disconnect_scoped(&peer.id, owned.as_ref(), &peer.epoch);
             } else {
-                let owned = self
-                    .owned
-                    .lock()
-                    .expect("the runner's connection cell is not poisoned")
-                    .clone();
                 machine
                     .connections
                     .disconnect_owned(&peer.id, owned.as_ref());

@@ -248,7 +248,7 @@ pub(crate) fn reconnect_uses_remembered_address_first() -> Result<(), String> {
         let (left, right, left_store, right_store) = paired_machines(&sim)?;
         let wrong = sim.link().alloc_addr();
         right_store
-            .record_address(&left.fingerprint(), wrong, NOW)
+            .record_address(wrong, NOW, &right_store.epoch(&left.fingerprint()))
             .str_err()?;
         // Another paired machine answering at a remembered address of the peer proves the wrong
         // key: the dial still reaches the peer, and `reach` answers the live pair rather than the
@@ -257,7 +257,7 @@ pub(crate) fn reconnect_uses_remembered_address_first() -> Result<(), String> {
         let other_store = other.records();
         record_pair_both(&left, &other)?;
         left_store
-            .record_address(&right.fingerprint(), other.addr(), NOW)
+            .record_address(other.addr(), NOW, &left_store.epoch(&right.fingerprint()))
             .str_err()?;
         let _managed_other = Managed::start(&sim, &beacon, &other, &other_store)?;
         let _managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
@@ -380,7 +380,7 @@ pub(crate) fn reconnect_stops_after_both_fail() -> Result<(), String> {
         let silent_addr = silent.addr();
         record_pair(&left_store, &peer)?;
         left_store
-            .record_address(&peer.fingerprint(), silent_addr, NOW)
+            .record_address(silent_addr, NOW, &left_store.epoch(&peer.fingerprint()))
             .str_err()?;
         let managed = Managed::start(&sim, &beacon, &left, &left_store)?;
         let failure = within(
@@ -624,7 +624,7 @@ pub(crate) fn tie_break_drop_records_no_address() -> Result<(), String> {
             .await?;
         let sentinel = SocketAddr::from(([10, 9, 9, 9], 1));
         large_store
-            .record_address(&small.fingerprint(), sentinel, NOW)
+            .record_address(sentinel, NOW, &large_store.epoch(&small.fingerprint()))
             .str_err()?;
         large_managed
             .dial(&sim, &small.fingerprint(), Duration::from_secs(60))
@@ -660,7 +660,7 @@ pub(crate) fn machine_restarts_over_the_same_root() -> Result<(), String> {
         let store = machine.records();
         record_pair(&store, &peer)?;
         store
-            .record_address(&peer.fingerprint(), peer.addr(), NOW)
+            .record_address(peer.addr(), NOW, &store.epoch(&peer.fingerprint()))
             .str_err()?;
         let second = machine.restart().await?;
         if machine.root_id() != root {
@@ -2538,7 +2538,11 @@ pub(crate) fn nowhere_to_dial_stops_the_keeper() -> Result<(), String> {
             ));
         }
         left.records()
-            .record_address(&right.fingerprint(), right.addr(), NOW)
+            .record_address(
+                right.addr(),
+                NOW,
+                &left.records().epoch(&right.fingerprint()),
+            )
             .str_err()?;
         let open = peer.state().ok_or("the peer runner has no state")?;
         if !matches!(open.recovery, mahbot_peers::peer::Recovery::Idle) {
@@ -2630,7 +2634,7 @@ pub(crate) fn a_learned_address_reopens_a_stop() -> Result<(), String> {
         // the completed handshake — the only thing that writes one — and a stop whose cause has gone
         // is not a stop: the pair is open to dial again.
         right_store
-            .record_address(&left.fingerprint(), left.addr(), NOW)
+            .record_address(left.addr(), NOW, &right_store.epoch(&left.fingerprint()))
             .str_err()?;
         crate::connect::dial(
             sim.clock(),
@@ -2694,7 +2698,11 @@ pub(crate) fn a_learned_address_reopens_a_stop() -> Result<(), String> {
             );
         }
         left.reopen_records()?
-            .record_address(&right.fingerprint(), right.addr(), NOW)
+            .record_address(
+                right.addr(),
+                NOW,
+                &left.reopen_records()?.epoch(&right.fingerprint()),
+            )
             .str_err()?;
         left_manager.network_changed(&left_endpoint);
         match left_manager.recovery(&right.fingerprint()) {
@@ -3211,7 +3219,9 @@ pub(crate) fn pair_recovers_after_the_beacon_returns() -> Result<(), String> {
             machine.storage().remove_record(&peer).map_err(io_error)?;
             let store = machine.reopen_records()?;
             record_pair_side(&store, machine, other)?;
-            store.record_address(&peer, stale, NOW).str_err()?;
+            store
+                .record_address(stale, NOW, &store.epoch(&peer))
+                .str_err()?;
         }
         beacon.close();
         managed_left.connections.disconnect(&right.fingerprint());
@@ -3404,7 +3414,7 @@ pub(crate) fn a_stop_is_learned_at_once_and_rearms_after_the_return() -> Result<
         let answered = within(
             &sim,
             Duration::from_secs(1),
-            session.lookup(test_peer_handle(&machine.fingerprint(), moment_now(&sim))),
+            session.lookup_open(test_peer_handle(&machine.fingerprint(), moment_now(&sim))),
         )
         .await?;
         match answered {
@@ -3982,7 +3992,7 @@ pub(crate) fn a_filtered_address_is_never_dialled() -> Result<(), String> {
         record_pair(&second_store, &peer)?;
         let stored = SocketAddr::from(([127, 0, 0, 1], 4444));
         second_store
-            .record_address(&peer.fingerprint(), stored, NOW)
+            .record_address(stored, NOW, &second_store.epoch(&peer.fingerprint()))
             .str_err()?;
         let managed = Managed::start_without_beacon(&sim, &second, &second_store)?;
         let answer = within(

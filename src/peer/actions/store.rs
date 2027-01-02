@@ -25,8 +25,10 @@ use crate::peer::actions::{
     ACTION_MEMORY_RETENTION, ActionError, ActionId, ActionMalformed, ActionMark, MAX_EXECUTED,
     MAX_UNKNOWN, Remembered,
 };
+use crate::peer::forget::Epoch;
 use crate::peer::keys;
 use crate::peer::record::Timestamp;
+use crate::peer::refusal::Refusal;
 use crate::peer::storage::{MAX_RECORD_VALUE_BYTES, Storage};
 use crate::peer::store::{self, Change, Damage, Fault, PeerLocks, PeerScope, ScanCache};
 use crate::retry::Retry;
@@ -214,14 +216,19 @@ impl ActionStore {
     }
 
     /// Remember one identifier as executed; expired entries and those before `since` go first.
+    /// Refused when a forget overtook `epoch`.
     pub(crate) fn remember(
         &self,
-        peer: &PeerId,
         id: ActionId,
         now: Timestamp,
         since: Option<Timestamp>,
+        epoch: &Epoch,
     ) -> Result<Remembered, ActionError> {
+        let peer = epoch.peer();
         let _held = self.lock(peer)?;
+        if epoch.stale() {
+            return Err(ActionError::Refused(Refusal::NotPaired));
+        }
         // The cap and the retention window span all executed buckets, so a new identifier reads
         // the executed family; the unknown family is untouched.
         let mut state = self.load_family(peer, Family::Executed)?;
@@ -247,15 +254,19 @@ impl ActionStore {
     /// Forget one executed identifier: the whole executed family is validated first, so a damaged or
     /// over-cap family refuses as for a remember, and only the bucket holding the identifier is
     /// rewritten; an absent identifier changes nothing else, but entries trimmed by retention or
-    /// `since` in that bucket are persisted.
+    /// `since` in that bucket are persisted. A no-op when a forget overtook `epoch`.
     pub(crate) fn forget(
         &self,
-        peer: &PeerId,
         id: ActionId,
         now: Timestamp,
         since: Option<Timestamp>,
+        epoch: &Epoch,
     ) -> Result<(), ActionError> {
+        let peer = epoch.peer();
         let _held = self.lock(peer)?;
+        if epoch.stale() {
+            return Ok(());
+        }
         let bucket = keys::bucket(id.as_bytes());
         let state = self.load_family(peer, Family::Executed)?;
         let Some(original) = &state.buckets[usize::from(bucket)] else {
@@ -276,15 +287,20 @@ impl ActionStore {
         self.save(vec![Change { key, value }], None)
     }
 
-    /// Mark one identifier unknown; an existing mark keeps its first moment.
+    /// Mark one identifier unknown; an existing mark keeps its first moment. No-op when a forget
+    /// overtook `epoch`.
     pub(crate) fn mark_unknown(
         &self,
-        peer: &PeerId,
         id: ActionId,
         now: Timestamp,
         since: Option<Timestamp>,
+        epoch: &Epoch,
     ) -> Result<(), ActionError> {
+        let peer = epoch.peer();
         let _held = self.lock(peer)?;
+        if epoch.stale() {
+            return Ok(());
+        }
         let mut state = self.load_family(peer, Family::Unknown)?;
         state.entries.drop_view(now, since);
         let inserted = !state.entries.contains(&id);
@@ -328,17 +344,40 @@ impl ActionStore {
             .collect())
     }
 
+    /// Erase every recognised action-memory record of `peer`: its executed and unknown buckets.
+    /// Answers whether any recognised key existed; a failed delete leaves the remaining keys for a
+    /// retry.
+    pub(crate) fn erase_peer(&self, peer: &PeerId) -> Result<bool, ActionError> {
+        let _held = self.lock(peer)?;
+        crate::peer::store::erase_peer_keys(
+            self.storage.as_ref(),
+            &keys::action_peer_prefix(peer),
+            keys::action_peer,
+            peer,
+            |key, source| ActionError::Store {
+                key: key.to_owned(),
+                source,
+            },
+            |key| self.damage.invalidate(key),
+        )
+    }
+
     /// Drop entries before `since` and expired entries, persisting every changed bucket. The two
     /// families are independent: a damaged executed record still lets the unknown memory trim,
     /// and a damaged unknown record still lets the executed memory trim. A failure that is not a
     /// peer's own damaged record is returned in preference to one.
+    /// As `sweep`, no-op when a forget overtook `epoch`.
     pub(crate) fn sweep(
         &self,
-        peer: &PeerId,
         now: Timestamp,
         since: Timestamp,
+        epoch: &Epoch,
     ) -> Result<(), ActionError> {
+        let peer = epoch.peer();
         let _held = self.lock(peer)?;
+        if epoch.stale() {
+            return Ok(());
+        }
         let mut changes = Vec::new();
         let mut executed_failure = None;
         match self.load_family(peer, Family::Executed) {

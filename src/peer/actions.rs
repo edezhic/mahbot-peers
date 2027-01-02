@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use quinn::{Endpoint, RecvStream, Runtime, SendStream};
+use quinn::{Endpoint, RecvStream, Runtime, SendStream, VarInt};
 
 use crate::beacon::timeout;
 use crate::hex;
@@ -35,6 +35,7 @@ use crate::peer::access::{Pair, Right};
 use crate::peer::budget::{BUDGET_RETRY, Budget, Charge, Direction};
 use crate::peer::connect::{Connections, DIAL_BUDGET, REQUEST_RECORD_READ, Traffic, Unvouched};
 use crate::peer::event;
+use crate::peer::forget::{Epoch, Stale};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp};
 use crate::peer::refusal::Refusal;
@@ -441,6 +442,13 @@ impl Actions {
         self.store.damage_for(peer)
     }
 
+    /// Erase this peer's action memory and rate window; answers whether anything was held.
+    pub(crate) fn forget(&self, peer: &Fingerprint) -> Result<bool, ActionError> {
+        let window = self.windows.forget(peer);
+        let erased = self.store.erase_peer(peer)?;
+        Ok(window || erased)
+    }
+
     /// Ask `peer` to run one action: the record is read first, so a forgotten, untrusted or closed
     /// pair is refused before anything is sent; a marked-unknown identifier is not offered again.
     pub(crate) async fn request(
@@ -463,6 +471,7 @@ impl Actions {
         action: Action,
     ) -> Result<ActionAnswer, ActionError> {
         let id = action.id();
+        let epoch = self.rights.epoch(peer);
         // One budget for the whole request: the deadline is taken once and every wait shares it.
         let started = self.runtime.now();
         let deadline = started + ACTION_BUDGET;
@@ -481,7 +490,7 @@ impl Actions {
         // The dial gets the record read's window plus one dial; the rest of the budget stays for
         // the request, the execution and the answer.
         let reaching = started + REQUEST_RECORD_READ + DIAL_BUDGET;
-        let traffic = Self::reachable(connections, endpoint, peer, reaching).await?;
+        let traffic = Self::reachable(connections, endpoint, reaching, &epoch).await?;
         let offered = {
             let _round = traffic.round();
             offer(
@@ -490,7 +499,7 @@ impl Actions {
                 &action,
                 deadline,
                 &self.budget,
-                peer,
+                &epoch,
             )
             .await
         };
@@ -500,6 +509,7 @@ impl Actions {
             Offered::NoAnswer => (ActionAnswer::Unknown, None),
             // The request may not have left this machine: this layer keeps no mark for it.
             Offered::NotSent => return Err(ActionError::NotSent { peer: *peer }),
+            Offered::Forgotten => return Err(ActionError::Refused(Refusal::NotPaired)),
             Offered::Throttled => (
                 ActionAnswer::SlowDown {
                     retry_after: BUDGET_RETRY,
@@ -510,7 +520,7 @@ impl Actions {
         };
         // An `Unknown` answer takes the same durable trace as a lost one: it may have run.
         if matches!(answer, ActionAnswer::Unknown) {
-            self.trace(*peer, id, now, since)?;
+            self.trace(id, now, since, &epoch)?;
         }
         // Only an answer meaning the receiver accepted the operation is the pair's traffic.
         if matches!(
@@ -533,10 +543,16 @@ impl Actions {
     /// record is returned in preference to one; the state's damage scan reports damaged records on
     /// their peer.
     pub fn sweep(&self, peer: &Fingerprint) -> Result<(), ActionError> {
-        let Some(since) = self.last_withdrawal(peer)? else {
+        let epoch = self.rights.epoch(peer);
+        self.sweep_at(&epoch)
+    }
+
+    /// Sweep `peer`'s withdrawn memory under the caller's epoch; a stale runner changes nothing.
+    pub(crate) fn sweep_at(&self, epoch: &Epoch) -> Result<(), ActionError> {
+        let Some(since) = self.last_withdrawal(epoch.peer())? else {
             return Ok(());
         };
-        self.store.sweep(peer, self.moment.now(), since)
+        self.store.sweep(self.moment.now(), since, epoch)
     }
 
     /// `peer`'s last trust withdrawal, read from its record as it stands now.
@@ -553,40 +569,15 @@ impl Actions {
 
     pub(crate) async fn receive(
         &self,
-        peer: Fingerprint,
+        epoch: Epoch,
         send: SendStream,
-        mut recv: RecvStream,
+        recv: RecvStream,
         prefix: Vec<u8>,
     ) -> Result<(), ActionError> {
-        let now = self.moment.now();
-        // The rate window is spent where the action starts, before any of its body is read.
-        if let Some(retry_after) = self.admit_action(&peer, now) {
-            return reply(
-                &*self.runtime,
-                send,
-                &ActionAnswer::SlowDown { retry_after },
-            )
-            .await;
-        }
-        // The right is decided before the body is read: a peer without the right the product mapped
-        // to an action cannot make this machine hold a four-mebibyte body.
-        let allowed = match self.rights.may_run_action(&peer, &*self.floor, now)? {
-            Admission::Allowed { pair, right, since } => (pair, right, since),
-            Admission::Unbound => {
-                return reply(&*self.runtime, send, &ActionAnswer::NotReady).await;
-            }
-            Admission::Refused(refusal) => {
-                return reply(
-                    &*self.runtime,
-                    send,
-                    &ActionAnswer::Refused {
-                        step: refusal.wire_step(),
-                        retry: refusal.retry(),
-                    },
-                )
-                .await;
-            }
+        let Some((allowed, now, send, recv)) = self.admit_request(&epoch, send, recv).await? else {
+            return Ok(());
         };
+        let mut recv = recv;
         let deadline = self.runtime.now() + ACTION_FRAME_BUDGET;
         let head = match stream::read_frame_head(
             &*self.runtime,
@@ -600,19 +591,33 @@ impl Actions {
         {
             Ok(head) => head,
             Err(stream::FrameFault::Malformed) => {
-                return reply(&*self.runtime, send, &ActionAnswer::Unreadable).await;
+                return self.unreadable(&epoch, send, recv).await;
             }
-            Err(stream::FrameFault::Lost | stream::FrameFault::NotReached) => return Ok(()),
+            Err(stream::FrameFault::Lost | stream::FrameFault::NotReached) => {
+                stream::abandon(send, recv, ACTION_STOP_CODE);
+                return Ok(());
+            }
         };
-        let Some(charge) = self.budget.charge(&peer, Direction::Inbound, head.total) else {
-            return reply(
-                &*self.runtime,
-                send,
-                &ActionAnswer::SlowDown {
-                    retry_after: BUDGET_RETRY,
-                },
-            )
-            .await;
+        let charge = match self.budget.charge(Direction::Inbound, head.total, &epoch) {
+            Ok(Some(charge)) => charge,
+            Ok(None) => {
+                if epoch.stale() {
+                    stream::abandon(send, recv, ACTION_STOP_CODE);
+                    return Ok(());
+                }
+                return reply(
+                    &*self.runtime,
+                    send,
+                    &ActionAnswer::SlowDown {
+                        retry_after: BUDGET_RETRY,
+                    },
+                )
+                .await;
+            }
+            Err(Stale) => {
+                stream::abandon(send, recv, ACTION_STOP_CODE);
+                return Ok(());
+            }
         };
         let bytes = match stream::read_frame_body(
             &*self.runtime,
@@ -625,44 +630,165 @@ impl Actions {
         {
             Ok(bytes) => bytes,
             Err(stream::FrameFault::Malformed) => {
-                return reply(&*self.runtime, send, &ActionAnswer::Unreadable).await;
+                return self.unreadable(&epoch, send, recv).await;
             }
-            Err(stream::FrameFault::Lost | stream::FrameFault::NotReached) => return Ok(()),
+            Err(stream::FrameFault::Lost | stream::FrameFault::NotReached) => {
+                stream::abandon(send, recv, ACTION_STOP_CODE);
+                return Ok(());
+            }
         };
         let Ok(action) = Action::decode(&bytes) else {
-            return reply(&*self.runtime, send, &ActionAnswer::Unreadable).await;
+            return self.unreadable(&epoch, send, recv).await;
         };
         drop(bytes);
-        self.decide_and_run(peer, action, allowed, now, send, charge)
-            .await
+        self.decide_and_run(Received {
+            action,
+            allowed,
+            now,
+            send,
+            charge,
+            epoch,
+        })
+        .await
+    }
+
+    /// Answer a frame this build cannot read, or stop silently when a forget overtook it.
+    async fn unreadable(
+        &self,
+        epoch: &Epoch,
+        send: SendStream,
+        recv: RecvStream,
+    ) -> Result<(), ActionError> {
+        if epoch.stale() {
+            stream::abandon(send, recv, ACTION_STOP_CODE);
+            Ok(())
+        } else {
+            reply(&*self.runtime, send, &ActionAnswer::Unreadable).await
+        }
+    }
+
+    /// Answer `answer` on `send` unless a forget overtook `epoch`, in which case stop silently.
+    async fn answer(
+        &self,
+        epoch: &Epoch,
+        send: SendStream,
+        answer: &ActionAnswer,
+    ) -> Result<(), ActionError> {
+        if epoch.stale() {
+            silent(send);
+            Ok(())
+        } else {
+            reply(&*self.runtime, send, answer).await
+        }
+    }
+
+    /// Admit one action request's rate window and right, answering a slow-down, unbound or refusal
+    /// on the stream; `None` means the stream was answered or a forget overtook it.
+    async fn admit_request(
+        &self,
+        epoch: &Epoch,
+        send: SendStream,
+        recv: RecvStream,
+    ) -> Result<
+        Option<(
+            (Pair, Right, Option<Timestamp>),
+            Timestamp,
+            SendStream,
+            RecvStream,
+        )>,
+        ActionError,
+    > {
+        let now = self.moment.now();
+        // The rate window is spent where the action starts, before any of its body is read.
+        let Ok(admitted) = self
+            .windows
+            .admit(now, ACTION_WINDOW, MAX_ACTIONS_PER_WINDOW, epoch)
+        else {
+            stream::abandon(send, recv, ACTION_STOP_CODE);
+            return Ok(None);
+        };
+        if let Some(retry_after) = admitted {
+            if epoch.stale() {
+                stream::abandon(send, recv, ACTION_STOP_CODE);
+                return Ok(None);
+            }
+            self.answer(epoch, send, &ActionAnswer::SlowDown { retry_after })
+                .await?;
+            return Ok(None);
+        }
+        // The right is decided before the body is read: a peer without the right the product mapped
+        // to an action cannot make this machine hold a four-mebibyte body.
+        let allowed = match self.rights.may_run_action(epoch, &*self.floor, now)? {
+            Admission::Allowed { pair, right, since } => (pair, right, since),
+            Admission::Stale => {
+                stream::abandon(send, recv, ACTION_STOP_CODE);
+                return Ok(None);
+            }
+            Admission::Unbound => {
+                if epoch.stale() {
+                    stream::abandon(send, recv, ACTION_STOP_CODE);
+                    return Ok(None);
+                }
+                self.answer(epoch, send, &ActionAnswer::NotReady).await?;
+                return Ok(None);
+            }
+            Admission::Refused(refusal) => {
+                if epoch.stale() {
+                    stream::abandon(send, recv, ACTION_STOP_CODE);
+                    return Ok(None);
+                }
+                let answer = ActionAnswer::Refused {
+                    step: refusal.wire_step(),
+                    retry: refusal.retry(),
+                };
+                self.answer(epoch, send, &answer).await?;
+                return Ok(None);
+            }
+        };
+        Ok(Some((allowed, now, send, recv)))
     }
 
     /// Decide one decoded action and run it if it may be run, answering the sender. The right and
     /// the floor were settled before the body was read.
-    async fn decide_and_run(
-        &self,
-        peer: Fingerprint,
-        action: Action,
-        (pair, right, since): (Pair, Right, Option<Timestamp>),
-        now: Timestamp,
-        send: SendStream,
-        charge: Charge,
-    ) -> Result<(), ActionError> {
+    async fn decide_and_run(&self, received: Received) -> Result<(), ActionError> {
+        let Received {
+            action,
+            allowed: (pair, right, since),
+            now,
+            send,
+            charge,
+            epoch,
+        } = received;
+        let epoch = &epoch;
+        let peer = *epoch.peer();
         // The right and the floor settled before the body was read, so a peer without the action
         // right was refused there.
         let id = action.id();
-        match self.remember(&peer, id, now, since) {
+        if epoch.stale() {
+            silent(send);
+            return Ok(());
+        }
+        match self.store.remember(id, now, since, epoch) {
             Ok(Remembered::Inserted) => {}
             Ok(Remembered::Already) => {
-                return reply(&*self.runtime, send, &ActionAnswer::AlreadyExecuted).await;
+                return self
+                    .answer(epoch, send, &ActionAnswer::AlreadyExecuted)
+                    .await;
             }
             Ok(Remembered::Full) => {
-                return reply(&*self.runtime, send, &ActionAnswer::MemoryFull).await;
+                return self.answer(epoch, send, &ActionAnswer::MemoryFull).await;
             }
             // A damaged action-memory record blocks this action only: nothing runs, and the
             // sender is told `Unknown` because the memory could not record the attempt.
             Err(ActionError::Malformed { .. }) => {
-                return reply(&*self.runtime, send, &ActionAnswer::Unknown).await;
+                return self.answer(epoch, send, &ActionAnswer::Unknown).await;
+            }
+            Err(ActionError::Refused(refusal)) => {
+                let answer = ActionAnswer::Refused {
+                    step: refusal.wire_step(),
+                    retry: refusal.retry(),
+                };
+                return self.answer(epoch, send, &answer).await;
             }
             Err(error) => return Err(error),
         }
@@ -674,7 +800,8 @@ impl Actions {
             id,
             body: action.into_body(),
         };
-        self.run(execution, &right, since, send, charge).await
+        self.run(execution, &right, since, send, charge, epoch)
+            .await
     }
 
     /// Run one recorded action and answer exactly once on `send`; the execution's charge is held
@@ -687,24 +814,45 @@ impl Actions {
         since: Option<Timestamp>,
         send: SendStream,
         mut charge: Charge,
+        epoch: &Epoch,
     ) -> Result<(), ActionError> {
         let peer = execution.peer;
         let pair = execution.pair.clone();
         let id = execution.id;
+        if epoch.stale() {
+            silent(send);
+            return Ok(());
+        }
         let executor = self
             .executor
             .as_ref()
             .expect("the decision refuses an action when this machine has no executor");
-        let ran = timeout(&*self.runtime, EXECUTION_BUDGET, async {
-            // A panic in `execute` or its future is caught here, so neither kills the task.
-            let Some(future) = stream::caught_option(|| executor.execute(execution)) else {
-                return Err(());
-            };
-            CatchUnwind(future).await
-        })
-        .await;
+        // The execute call runs only while this epoch is fresh; the returned future's first poll
+        // is wrapped so a panic there is caught, and its run is already outside the check.
+        let started = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            epoch.call(|| executor.execute(execution))
+        })) {
+            Ok(Some(started)) => started,
+            Ok(None) => {
+                silent(send);
+                return Ok(());
+            }
+            Err(_) => {
+                if epoch.stale() {
+                    silent(send);
+                    return Ok(());
+                }
+                let _ = reply(&*self.runtime, send, &ActionAnswer::Unknown).await;
+                return Err(ActionError::Execution { peer });
+            }
+        };
+        let ran = timeout(&*self.runtime, EXECUTION_BUDGET, CatchUnwind(started)).await;
         match ran {
             Some(Ok(Executed::Ran { result })) => {
+                if epoch.stale() {
+                    silent(send);
+                    return Ok(());
+                }
                 event::action_executed(&pair, right, id);
                 let answer = if result.len() > MAX_RESULT_BYTES || !charge.resize(result.len()) {
                     drop(result);
@@ -713,32 +861,40 @@ impl Actions {
                 } else {
                     ActionAnswer::Ran { result }
                 };
-                reply(&*self.runtime, send, &answer).await
+                self.answer(epoch, send, &answer).await
             }
             Some(Ok(Executed::Declined)) => {
                 // A decline executed nothing, so the identifier is released before the reply,
                 // unless another writer holds the memory.
-                self.release_then_answer(peer, id, since, ActionAnswer::NotRun, send)
+                self.release_then_answer(id, since, ActionAnswer::NotRun, send, epoch)
                     .await
             }
             // A panic is a bug: the identifier stays remembered, the sender is told unknown.
             Some(Err(())) => {
+                if epoch.stale() {
+                    silent(send);
+                    return Ok(());
+                }
                 let _ = reply(&*self.runtime, send, &ActionAnswer::Unknown).await;
                 Err(ActionError::Execution { peer })
             }
             // Past the bound the identifier stays remembered, because the action may well have run.
-            None => reply(&*self.runtime, send, &ActionAnswer::Unknown).await,
+            None => self.answer(epoch, send, &ActionAnswer::Unknown).await,
         }
     }
 
     /// Count one action against `peer`'s window at `now`, answering the delay once it is over
     /// the limit.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
     pub(crate) fn admit_action(&self, peer: &Fingerprint, now: Timestamp) -> Option<Duration> {
+        let epoch = self.rights.epoch(peer);
         self.windows
-            .admit(peer, now, ACTION_WINDOW, MAX_ACTIONS_PER_WINDOW)
+            .admit(now, ACTION_WINDOW, MAX_ACTIONS_PER_WINDOW, &epoch)
+            .unwrap_or(None)
     }
 
     /// Remember one identifier as the receiver's decision does.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
     pub(crate) fn remember(
         &self,
         peer: &Fingerprint,
@@ -746,10 +902,12 @@ impl Actions {
         now: Timestamp,
         since: Option<Timestamp>,
     ) -> Result<Remembered, ActionError> {
-        self.store.remember(peer, id, now, since)
+        let epoch = self.rights.epoch(peer);
+        self.store.remember(id, now, since, &epoch)
     }
 
     /// Mark one identifier unknown as the sender's trace does.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
     pub(crate) fn mark_unknown(
         &self,
         peer: &Fingerprint,
@@ -757,7 +915,8 @@ impl Actions {
         at: Timestamp,
         since: Option<Timestamp>,
     ) -> Result<(), ActionError> {
-        self.store.mark_unknown(peer, id, at, since)
+        let epoch = self.rights.epoch(peer);
+        self.store.mark_unknown(id, at, since, &epoch)
     }
 
     /// Keep the unknown trace, naming the outcome and the storage fault when it cannot be kept.
@@ -765,15 +924,15 @@ impl Actions {
     /// its retention does not depend on how long the run took.
     fn trace(
         &self,
-        peer: Fingerprint,
         id: ActionId,
         at: Timestamp,
         since: Option<Timestamp>,
+        epoch: &Epoch,
     ) -> Result<(), ActionError> {
-        match self.mark_unknown(&peer, id, at, since) {
+        match self.store.mark_unknown(id, at, since, epoch) {
             Ok(()) => Ok(()),
             Err(source) => Err(ActionError::Untraced {
-                peer,
+                peer: *epoch.peer(),
                 source: Box::new(source),
             }),
         }
@@ -782,15 +941,19 @@ impl Actions {
     /// Release `id`, then answer, and hand back a hard fault so it ends the service afterwards.
     async fn release_then_answer(
         &self,
-        peer: Fingerprint,
         id: ActionId,
         since: Option<Timestamp>,
         answer: ActionAnswer,
-        send: SendStream,
+        mut send: SendStream,
+        epoch: &Epoch,
     ) -> Result<(), ActionError> {
         let now = self.moment.now();
-        let released = self.store.forget(&peer, id, now, since);
-        let _ = reply(&*self.runtime, send, &answer).await;
+        let released = self.store.forget(id, now, since, epoch);
+        if epoch.stale() {
+            let _ = send.reset(VarInt::from_u32(ACTION_STOP_CODE));
+        } else {
+            let _ = reply(&*self.runtime, send, &answer).await;
+        }
         released
     }
 
@@ -798,15 +961,17 @@ impl Actions {
     async fn reachable(
         connections: &Connections,
         endpoint: &Endpoint,
-        peer: &Fingerprint,
         deadline: Instant,
+        epoch: &Epoch,
     ) -> Result<Traffic, ActionError> {
         connections
-            .reach(endpoint, peer, deadline)
+            .reach(endpoint, deadline, epoch)
             .await
             .map_err(|unreached| match unreached.refusal() {
                 Some(refusal) => ActionError::Refused(refusal),
-                None => ActionError::Unprepared { peer: *peer },
+                None => ActionError::Unprepared {
+                    peer: *epoch.peer(),
+                },
             })
     }
 }
@@ -817,6 +982,8 @@ enum Offered {
     Throttled,
     /// The request may not have left whole: no stream opened, or the write did not finish.
     NotSent,
+    /// The pair was forgotten while the offer was being made.
+    Forgotten,
     /// The whole frame went out and no answer came back, or the answer is not one this build reads.
     NoAnswer,
     Answer(ActionAnswer, Charge),
@@ -830,10 +997,12 @@ async fn offer(
     action: &Action,
     deadline: Instant,
     budget: &Arc<Budget>,
-    peer: &Fingerprint,
+    epoch: &Epoch,
 ) -> Offered {
-    let Some(mut charge) = budget.charge(peer, Direction::Outbound, 0) else {
-        return Offered::Throttled;
+    let mut charge = match budget.charge(Direction::Outbound, 0, epoch) {
+        Ok(Some(charge)) => charge,
+        Ok(None) => return Offered::Throttled,
+        Err(Stale) => return Offered::Forgotten,
     };
     let exchanged = stream::exchange(
         runtime,
@@ -864,6 +1033,21 @@ async fn offer(
     Offered::Answer(answer, charge)
 }
 
+/// One decoded action whose right and floor were settled before its body was read.
+struct Received {
+    action: Action,
+    allowed: (Pair, Right, Option<Timestamp>),
+    now: Timestamp,
+    send: SendStream,
+    charge: Charge,
+    epoch: Epoch,
+}
+
+/// A forget overtook the action: answer nothing, resetting the stream.
+fn silent(mut send: SendStream) {
+    let _ = send.reset(VarInt::from_u32(ACTION_STOP_CODE));
+}
+
 /// Write one answer back under the frame's allowance, so a four-mebibyte result is not cut off
 /// on a slow path. Always answers `Ok(())`, so a caller can tail-return the call.
 async fn reply(
@@ -874,6 +1058,10 @@ async fn reply(
     stream::write_reply(runtime, send, &answer.encode(), ACTION_FRAME_BUDGET).await;
     Ok(())
 }
+
+/// The stream reset code for a request this machine would not answer because the pair was
+/// forgotten.
+const ACTION_STOP_CODE: u32 = 1;
 
 /// Catch a panic raised while the machine's own code is running, as an answer rather than an abort.
 struct CatchUnwind<F>(F);

@@ -138,6 +138,21 @@ pub mod tls {
 }
 
 pub mod peer {
+    /// The pair's live connection handle, for a rig observing the far machine's close cause.
+    #[must_use]
+    pub fn traffic(
+        machine: &crate::peer::Machine,
+        peer: &crate::identity::PeerId,
+    ) -> Option<Traffic> {
+        machine.traffic(peer)
+    }
+
+    /// The machine's own record store, for a rig capturing its generation before an act.
+    #[must_use]
+    pub fn machine_records(machine: &crate::peer::Machine) -> RecordStore {
+        machine.records()
+    }
+
     /// The token a configured temporary directory uses to tell one root's staged temporaries from
     /// another's; `root` must be the resolved storage root.
     #[must_use]
@@ -159,8 +174,8 @@ pub mod peer {
     pub use crate::peer::binding::{MAX_EXCHANGE_BYTES, PROTOCOL_VERSION};
     pub use crate::peer::connect::{
         ACCEPT_IN_FLIGHT, Connections, HANDSHAKE_BURST, HANDSHAKE_SOURCE_BURST, KEEPER_SETTLE,
-        REACH_BUDGET, RECOVERY_FORGET, REQUEST_RECORD_READ, Started, TRUST_POLL, VANISH_BOUND,
-        handshake_rate,
+        REACH_BUDGET, RECOVERY_FORGET, REQUEST_RECORD_READ, Started, TRUST_POLL, Traffic,
+        VANISH_BOUND, handshake_rate,
     };
     pub use crate::peer::inbox::{Inbox, InboxError};
     pub use crate::peer::messages::store::Queued;
@@ -170,6 +185,7 @@ pub mod peer {
         STRANGER_PUSH_BURST,
     };
     pub use crate::peer::record::{MAX_DURATION, MAX_RECORD_BYTES, RecordStore};
+
     pub use crate::peer::storage::{
         FileStorage, FileStorageError, MAX_RECORD_VALUE_BYTES, Storage, StorageError,
         StorageFinding,
@@ -288,7 +304,8 @@ pub mod peer {
             Option<(std::net::SocketAddr, crate::identity::PublicKey)>,
             crate::beacon::BeaconError,
         > {
-            crate::peer::presence::lookup_on(session, store, me, id, now)
+            let epoch = store.epoch(id);
+            crate::peer::presence::lookup_on(session, store, me, id, now, &epoch)
                 .await
                 .map(|looked| looked.map(|found| (found.address, found.public_key)))
         }
@@ -316,6 +333,16 @@ pub mod peer {
     #[must_use]
     pub fn exchanging(machine: &crate::peer::Machine) -> usize {
         machine.exchanging()
+    }
+
+    /// Record one unpaired key's pending pairing attempt in this machine's store, for the rig.
+    pub fn begin_attempt(
+        machine: &crate::peer::Machine,
+        peer: &crate::identity::Fingerprint,
+        now: crate::peer::Timestamp,
+    ) -> Result<(), crate::peer::RecordError> {
+        let store = machine_records(machine);
+        store.begin_attempt(now, &store.epoch(peer)).map(drop)
     }
 
     /// How many projection pushes this machine has prepared.
@@ -501,8 +528,9 @@ pub mod peer {
             peer: &crate::identity::PeerId,
             deadline: std::time::Instant,
         ) -> Result<Traffic, Option<crate::peer::Refusal>> {
+            let epoch = connections.epoch(peer);
             connections
-                .reach(endpoint, peer, deadline)
+                .reach(endpoint, deadline, &epoch)
                 .await
                 .map_err(crate::peer::connect::Unreached::refusal)
         }

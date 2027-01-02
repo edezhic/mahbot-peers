@@ -29,6 +29,7 @@ use crate::peer::access::{Pair, Right, RightName};
 use crate::peer::budget::Direction;
 use crate::peer::connect::{Connections, REACH_BUDGET, ReachFault, TRUST_POLL, Traffic};
 use crate::peer::event;
+use crate::peer::forget::{Epoch, Stale};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp};
 use crate::peer::refusal::{Refusal, Step};
@@ -325,7 +326,9 @@ fn repeated(error: &StreamError) -> StreamError {
 struct LiveTable {
     next: u64,
     live: BTreeMap<u64, (PeerId, Direction)>,
-    pending: BTreeMap<(PeerId, Direction), usize>,
+    /// Each pending place by its own id: a stale reservation releases only the place it took, so
+    /// it cannot decrement a fresh pair's place after a forget.
+    pending: BTreeMap<u64, (PeerId, Direction)>,
 }
 
 impl LiveTable {
@@ -335,26 +338,26 @@ impl LiveTable {
             .values()
             .filter(|(held, way)| *held == peer && *way == direction)
             .count();
-        let pending = self.pending.get(&(peer, direction)).copied().unwrap_or(0);
+        let pending = self
+            .pending
+            .values()
+            .filter(|(held, way)| *held == peer && *way == direction)
+            .count();
         live + pending >= MAX_LIVE_STREAMS
     }
 
-    fn reserve(&mut self, peer: PeerId, direction: Direction) -> bool {
+    fn reserve(&mut self, peer: PeerId, direction: Direction) -> Option<u64> {
         if self.at_ceiling(peer, direction) {
-            return false;
+            return None;
         }
-        *self.pending.entry((peer, direction)).or_insert(0) += 1;
-        true
+        let id = self.next;
+        self.next = self.next.wrapping_add(1);
+        self.pending.insert(id, (peer, direction));
+        Some(id)
     }
 
-    fn release_pending(&mut self, key: (PeerId, Direction)) {
-        let Some(count) = self.pending.get_mut(&key) else {
-            return;
-        };
-        *count -= 1;
-        if *count == 0 {
-            self.pending.remove(&key);
-        }
+    fn release_pending(&mut self, id: u64) {
+        self.pending.remove(&id);
     }
 
     fn insert(&mut self, key: (PeerId, Direction)) -> u64 {
@@ -364,8 +367,8 @@ impl LiveTable {
         id
     }
 
-    fn commit(&mut self, key: (PeerId, Direction)) -> u64 {
-        self.release_pending(key);
+    fn commit(&mut self, reservation: u64, key: (PeerId, Direction)) -> u64 {
+        self.release_pending(reservation);
         self.insert(key)
     }
 
@@ -390,23 +393,28 @@ impl LiveTable {
 /// A reserved place for one live stream, given back unless committed.
 struct Reservation {
     live: Arc<Mutex<LiveTable>>,
+    id: u64,
     key: (PeerId, Direction),
     armed: bool,
+    epoch: Epoch,
 }
 
 impl Reservation {
-    fn commit(mut self) -> LiveSlot {
-        let id = self
-            .live
-            .lock()
-            .expect("the live streams are not poisoned")
-            .commit(self.key);
+    /// Turn the place into a live slot; `None` when a forget overtook the reservation, so no slot
+    /// is re-inserted after the forget cleared the table.
+    fn commit(mut self) -> Option<LiveSlot> {
+        let mut table = self.live.lock().expect("the live streams are not poisoned");
         self.armed = false;
-        LiveSlot {
+        if self.epoch.stale() {
+            table.release_pending(self.id);
+            return None;
+        }
+        let id = table.commit(self.id, self.key);
+        Some(LiveSlot {
             live: Arc::clone(&self.live),
             id,
             released: AtomicBool::new(false),
-        }
+        })
     }
 }
 
@@ -416,7 +424,7 @@ impl Drop for Reservation {
             self.live
                 .lock()
                 .expect("the live streams are not poisoned")
-                .release_pending(self.key);
+                .release_pending(self.id);
         }
     }
 }
@@ -488,16 +496,40 @@ impl Streams {
         }
     }
 
-    fn reserve(&self, peer: PeerId, direction: Direction) -> Option<Reservation> {
+    /// Drop this peer's live streams, pending reservations and open window; answers whether any
+    /// existed. A live stream itself ends when its connection closes.
+    pub(crate) fn forget(&self, peer: &PeerId) -> bool {
+        let mut found = self.windows.forget(peer);
         let mut table = self.live.lock().expect("the live streams are not poisoned");
-        if !table.reserve(peer, direction) {
-            return None;
+        let live = table.live.len();
+        table.live.retain(|_, (held, _)| held != peer);
+        if table.live.len() != live {
+            found = true;
         }
-        Some(Reservation {
+        let pending = table.pending.len();
+        table.pending.retain(|_, (held, _)| held != peer);
+        if table.pending.len() != pending {
+            found = true;
+        }
+        found
+    }
+
+    fn reserve(&self, direction: Direction, epoch: &Epoch) -> Result<Option<Reservation>, Stale> {
+        let mut table = self.live.lock().expect("the live streams are not poisoned");
+        if epoch.stale() {
+            return Err(Stale);
+        }
+        let peer = *epoch.peer();
+        let Some(id) = table.reserve(peer, direction) else {
+            return Ok(None);
+        };
+        Ok(Some(Reservation {
             live: Arc::clone(&self.live),
+            id,
             key: (peer, direction),
             armed: true,
-        })
+            epoch: epoch.clone(),
+        }))
     }
 
     fn seed(&self, peer: PeerId, direction: Direction) -> bool {
@@ -539,25 +571,33 @@ impl Streams {
         endpoint: &Endpoint,
         peer: &Fingerprint,
     ) -> Result<Stream, StreamError> {
+        let epoch = self.rights.epoch(peer);
         let Some(right) = self.rights.right_for(Operation::OpenStream).cloned() else {
             return Err(StreamError::Refused(Refusal::Unmapped {
                 operation: Operation::OpenStream,
             }));
         };
-        let Some(reservation) = self.reserve(*peer, Direction::Outbound) else {
-            return Err(StreamError::TooManyStreams {
-                limit: MAX_LIVE_STREAMS,
-            });
+        let reservation = match self.reserve(Direction::Outbound, &epoch) {
+            Ok(Some(reservation)) => reservation,
+            Ok(None) => {
+                return Err(StreamError::TooManyStreams {
+                    limit: MAX_LIVE_STREAMS,
+                });
+            }
+            Err(Stale) => return Err(StreamError::Refused(Refusal::NotPaired)),
         };
         let now = self.runtime.now();
         let (traffic, _) = connections
-            .reach_vouched(endpoint, peer, now)
+            .reach_vouched(endpoint, now, &epoch)
             .await
             .map_err(|fault| match fault {
                 ReachFault::Unusable(error) => error.into(),
                 ReachFault::Refused(refusal) => StreamError::Refused(refusal),
                 ReachFault::NotReached => StreamError::NotReached,
             })?;
+        if epoch.stale() {
+            return Err(StreamError::Refused(Refusal::NotPaired));
+        }
         let _round = traffic.round();
         let connection = traffic.connection().clone();
         let runtime = Arc::clone(&self.runtime);
@@ -587,32 +627,40 @@ impl Streams {
         } else {
             Err(StreamError::NotReached)
         };
-        let error = match answer {
-            Ok(Answer::Allowed) => {
-                traffic.took();
-                let inner = Arc::new(StreamInner::new(
-                    *peer,
-                    right,
-                    Arc::clone(&self.runtime),
-                    Arc::clone(&self.moment),
-                    None,
-                    reservation.commit(),
-                    connection.clone(),
-                    send,
-                    recv,
-                ));
-                self.watch(&inner);
-                return Ok(Stream { inner });
+        let error = if epoch.stale() {
+            StreamError::Refused(Refusal::NotPaired)
+        } else {
+            match answer {
+                Ok(Answer::Allowed) => {
+                    let Some(slot) = reservation.commit() else {
+                        stream::abandon(send, recv, STREAM_STOP_CODE);
+                        return Err(StreamError::Refused(Refusal::NotPaired));
+                    };
+                    traffic.took();
+                    let inner = Arc::new(StreamInner::new(
+                        *peer,
+                        right,
+                        Arc::clone(&self.runtime),
+                        Arc::clone(&self.moment),
+                        None,
+                        slot,
+                        connection.clone(),
+                        send,
+                        recv,
+                    ));
+                    self.watch(&inner);
+                    return Ok(Stream { inner });
+                }
+                Ok(Answer::TooManyStreams) => StreamError::TooManyStreams {
+                    limit: MAX_LIVE_STREAMS,
+                },
+                Ok(Answer::Refused { step, retry }) => StreamError::RefusedByPeer { step, retry },
+                Ok(Answer::RefusedByProduct) => StreamError::RefusedByProduct,
+                Ok(Answer::SlowDown { retry_after }) => StreamError::TooManyStarts { retry_after },
+                Ok(Answer::Malformed) => StreamError::Malformed,
+                Ok(Answer::Unauthorised { retry }) => StreamError::Unauthorised { retry },
+                Err(error) => error,
             }
-            Ok(Answer::TooManyStreams) => StreamError::TooManyStreams {
-                limit: MAX_LIVE_STREAMS,
-            },
-            Ok(Answer::Refused { step, retry }) => StreamError::RefusedByPeer { step, retry },
-            Ok(Answer::RefusedByProduct) => StreamError::RefusedByProduct,
-            Ok(Answer::SlowDown { retry_after }) => StreamError::TooManyStarts { retry_after },
-            Ok(Answer::Malformed) => StreamError::Malformed,
-            Ok(Answer::Unauthorised { retry }) => StreamError::Unauthorised { retry },
-            Err(error) => error,
         };
         stream::abandoned(send, recv, STREAM_STOP_CODE, error)
     }
@@ -620,19 +668,61 @@ impl Streams {
     /// Serve one request a peer opened on this machine; the handler owns the stream that follows.
     pub(crate) async fn receive(
         &self,
-        peer: PeerId,
+        epoch: Epoch,
         traffic: Traffic,
         mut send: SendStream,
         mut recv: RecvStream,
         prefix: Vec<u8>,
     ) -> Result<(), StreamError> {
         let deadline = self.runtime.now() + STREAM_START_BUDGET;
-        let left = || deadline.saturating_duration_since(self.runtime.now());
+        let Some(frame) = self
+            .admit_frame(&epoch, deadline, prefix, &mut send, &mut recv)
+            .await?
+        else {
+            return Ok(());
+        };
+        let Some((pair, right, requested, slot)) = self
+            .answer_open(&epoch, deadline, frame, &mut send, &mut recv)
+            .await?
+        else {
+            return Ok(());
+        };
+        self.take_stream(Serving {
+            traffic,
+            pair,
+            right,
+            requested,
+            slot,
+            send,
+            recv,
+            epoch: &epoch,
+        });
+        Ok(())
+    }
+
+    /// Read one open's frame, or answer and end the stream. `None` means the stream is done.
+    async fn admit_frame(
+        &self,
+        epoch: &Epoch,
+        deadline: Instant,
+        prefix: Vec<u8>,
+        send: &mut SendStream,
+        recv: &mut RecvStream,
+    ) -> Result<Option<Vec<u8>>, StreamError> {
         let now = self.moment.now();
-        if let Some(retry_after) =
-            self.windows
-                .admit(&peer, now, STREAM_START_WINDOW, MAX_STREAM_STARTS)
-        {
+        let left = || deadline.saturating_duration_since(self.runtime.now());
+        let Ok(admitted) = self
+            .windows
+            .admit(now, STREAM_START_WINDOW, MAX_STREAM_STARTS, epoch)
+        else {
+            stop_open(send, recv);
+            return Ok(None);
+        };
+        if let Some(retry_after) = admitted {
+            if epoch.stale() {
+                stop_open(send, recv);
+                return Ok(None);
+            }
             refuse(
                 &*self.runtime,
                 send,
@@ -641,11 +731,11 @@ impl Streams {
                 left(),
             )
             .await;
-            return Ok(());
+            return Ok(None);
         }
         let frame = match stream::read_frame(
             &*self.runtime,
-            &mut recv,
+            recv,
             wire::REQUEST_MAGIC,
             wire::REQUEST_CAP,
             prefix,
@@ -655,23 +745,53 @@ impl Streams {
         {
             Ok(frame) => frame,
             Err(stream::FrameFault::Malformed) => {
-                refuse(&*self.runtime, send, recv, &Answer::Malformed, left()).await;
-                return Ok(());
+                if epoch.stale() {
+                    stop_open(send, recv);
+                } else {
+                    refuse(&*self.runtime, send, recv, &Answer::Malformed, left()).await;
+                }
+                return Ok(None);
             }
             Err(stream::FrameFault::Lost | stream::FrameFault::NotReached) => {
-                stream::abandon(send, recv, STREAM_STOP_CODE);
-                return Ok(());
+                stop_open(send, recv);
+                return Ok(None);
             }
         };
+        if epoch.stale() {
+            stop_open(send, recv);
+            return Ok(None);
+        }
+        Ok(Some(frame))
+    }
+
+    /// Decide one open, answer it and return everything the stream handler needs; `None` means the
+    /// stream was answered or a forget overtook it and nothing runs.
+    async fn answer_open(
+        &self,
+        epoch: &Epoch,
+        deadline: Instant,
+        frame: Vec<u8>,
+        send: &mut SendStream,
+        recv: &mut RecvStream,
+    ) -> Result<Option<(Pair, Right, RightName, LiveSlot)>, StreamError> {
+        let left = || deadline.saturating_duration_since(self.runtime.now());
         let Some(requested) = wire::decode_request(&frame) else {
             refuse(&*self.runtime, send, recv, &Answer::Malformed, left()).await;
-            return Ok(());
+            return Ok(None);
         };
-        let (pair, right, slot) = match self.decide(&peer, &requested) {
+        let (pair, right, slot) = match self.decide(&requested, epoch) {
             Opened::Allowed { pair, right, slot } => (pair, right, slot),
+            Opened::Forgotten => {
+                stop_open(send, recv);
+                return Ok(None);
+            }
+            Opened::Answer(_) | Opened::Failed(_) if epoch.stale() => {
+                stop_open(send, recv);
+                return Ok(None);
+            }
             Opened::Answer(answer) => {
                 refuse(&*self.runtime, send, recv, &answer, left()).await;
-                return Ok(());
+                return Ok(None);
             }
             Opened::Failed(error) => {
                 refuse(
@@ -687,11 +807,35 @@ impl Streams {
                 return Err(error);
             }
         };
-        let allowed = wire::encode_answer(&Answer::Allowed);
-        if !stream::write_whole(&*self.runtime, &mut send, &allowed, left()).await {
-            stream::abandon(send, recv, STREAM_STOP_CODE);
-            return Ok(());
+        if epoch.stale() {
+            stop_open(send, recv);
+            return Ok(None);
         }
+        let allowed = wire::encode_answer(&Answer::Allowed);
+        if !stream::write_whole(&*self.runtime, send, &allowed, left()).await {
+            stop_open(send, recv);
+            return Ok(None);
+        }
+        if epoch.stale() {
+            stop_open(send, recv);
+            return Ok(None);
+        }
+        Ok(Some((pair, right, requested, slot)))
+    }
+
+    /// Hand one allowed stream to the product handler and emit the opened event.
+    fn take_stream(&self, serving: Serving<'_>) {
+        let Serving {
+            traffic,
+            pair,
+            right,
+            requested,
+            slot,
+            send,
+            recv,
+            epoch,
+        } = serving;
+        let peer = *epoch.peer();
         traffic.took();
         let guard = StreamGuard {
             rights: self.rights.clone(),
@@ -717,43 +861,72 @@ impl Streams {
             .handler
             .as_ref()
             .expect("a stream handler gates admission");
+        // A forget that overtook this open refuses to call the product handler at all.
+        let Some(opened) = epoch.call(|| stream::caught_option(|| handler.opened(stream))) else {
+            guard_handle.stop();
+            return;
+        };
         // A handler that panics may not hold its stream, so it is stopped here; the event names
         // only a stream the handler actually took.
-        if stream::caught_option(|| handler.opened(stream)).is_none() {
+        if opened.is_none() || epoch.stale() {
             guard_handle.stop();
         } else {
             event::stream_opened(&pair, &right);
         }
-        Ok(())
     }
 
     /// Decide one open, carrying the allowed right to be emitted once the handler takes the
     /// stream.
-    fn decide(&self, peer: &Fingerprint, requested: &RightName) -> Opened {
+    fn decide(&self, requested: &RightName, epoch: &Epoch) -> Opened {
+        let peer = epoch.peer();
         let now = self.moment.now();
         let (pair, right) = match self
             .rights
-            .may_open_stream(peer, requested, &*self.floor, now)
+            .may_open_stream(epoch, requested, &*self.floor, now)
         {
             Ok(Admission::Allowed { pair, right, .. }) => (pair, right),
+            Ok(Admission::Stale) => return Opened::Forgotten,
             Ok(Admission::Unbound) => {
+                if epoch.stale() {
+                    return Opened::Forgotten;
+                }
                 return Opened::Answer(Answer::Refused {
                     step: Step::Authenticate,
                     retry: Retry::Later,
                 });
             }
             Ok(Admission::Refused(refusal)) => {
+                if epoch.stale() {
+                    return Opened::Forgotten;
+                }
                 return Opened::Answer(Answer::Refused {
                     step: refusal.wire_step(),
                     retry: refusal.retry(),
                 });
             }
+            Err(error) if epoch.stale() => {
+                drop(error);
+                return Opened::Forgotten;
+            }
             Err(error) => return Opened::Failed(StreamError::Rights(error)),
         };
-        let Some(reservation) = self.reserve(*peer, Direction::Inbound) else {
-            return Opened::Answer(Answer::TooManyStreams);
+        let reservation = match self.reserve(Direction::Inbound, epoch) {
+            Ok(Some(reservation)) => reservation,
+            Ok(None) => {
+                if epoch.stale() {
+                    return Opened::Forgotten;
+                }
+                return Opened::Answer(Answer::TooManyStreams);
+            }
+            Err(Stale) => return Opened::Forgotten,
         };
-        if self.refuses(peer, requested) {
+        let Some(refuses) = epoch.call(|| self.refuses(peer, requested)) else {
+            return Opened::Forgotten;
+        };
+        if epoch.stale() {
+            return Opened::Forgotten;
+        }
+        if refuses {
             event::refused(
                 &pair,
                 Some(requested),
@@ -763,11 +936,10 @@ impl Streams {
             );
             return Opened::Answer(Answer::RefusedByProduct);
         }
-        Opened::Allowed {
-            pair,
-            right,
-            slot: reservation.commit(),
-        }
+        let Some(slot) = reservation.commit() else {
+            return Opened::Forgotten;
+        };
+        Opened::Allowed { pair, right, slot }
     }
 
     /// Re-read the served stream's right and watch its connection every `STREAM_POLL` until the
@@ -793,6 +965,18 @@ impl Streams {
     }
 }
 
+/// One allowed open on its way to the product handler.
+struct Serving<'a> {
+    traffic: Traffic,
+    pair: Pair,
+    right: Right,
+    requested: RightName,
+    slot: LiveSlot,
+    send: SendStream,
+    recv: RecvStream,
+    epoch: &'a Epoch,
+}
+
 /// What deciding one open answered, before the answer leaves or the handler is called.
 enum Opened {
     Allowed {
@@ -800,6 +984,8 @@ enum Opened {
         right: Right,
         slot: LiveSlot,
     },
+    /// A forget overtook the open: answer nothing and abandon the stream.
+    Forgotten,
     Answer(Answer),
     Failed(StreamError),
 }
@@ -1235,11 +1421,18 @@ impl Drop for Claim<'_> {
 /// with this layer's code.
 async fn refuse(
     runtime: &dyn Runtime,
-    send: SendStream,
-    mut recv: RecvStream,
+    send: &mut SendStream,
+    recv: &mut RecvStream,
     answer: &Answer,
     budget: Duration,
 ) {
-    stream::write_reply(runtime, send, &wire::encode_answer(answer), budget).await;
+    let _ = stream::write_whole(runtime, send, &wire::encode_answer(answer), budget).await;
+    let _ = send.finish();
+    let _ = recv.stop(VarInt::from_u32(STREAM_STOP_CODE));
+}
+
+/// Reset both halves of a stream this machine stops answering.
+fn stop_open(send: &mut SendStream, recv: &mut RecvStream) {
+    let _ = send.reset(VarInt::from_u32(STREAM_STOP_CODE));
     let _ = recv.stop(VarInt::from_u32(STREAM_STOP_CODE));
 }

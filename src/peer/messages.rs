@@ -47,8 +47,11 @@ use crate::peer::budget::{BUDGET_RETRY, Budget, Direction};
 use crate::peer::connect::{Connections, TRUST_POLL, Traffic};
 use crate::peer::event;
 use crate::peer::file::{Digest, FILE_CHUNK, FILE_STALL, FILE_WAIT, MAX_FILE_BYTES};
+use crate::peer::forget::{Epoch, Stale};
 use crate::peer::messages::document::{Attachment, Document};
-use crate::peer::messages::store::{Begin, Claim, Enqueue, MessageStore, Queued, Recorded};
+use crate::peer::messages::store::{
+    Begin, Claim, Enqueue, MessageStore, Queued, Recorded, RecordedMark,
+};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp, Untrusted};
 use crate::peer::recovery::ConnectFailure;
@@ -310,9 +313,9 @@ pub enum MessageOutcomeKind {
     /// The receiver decided against the message: its product refused it, its rights, floor or a
     /// missing supply refused it, or the message was unreadable there.
     Refused,
-    /// The message could not go out: the peer's queue was dropped after trust was withdrawn, the
-    /// product could no longer fill its reference, its fields failed validation, or its attachment
-    /// retries ran out.
+    /// The message could not go out: the peer's queue was dropped after trust was withdrawn or the
+    /// pair was forgotten, the product could no longer fill its reference, its fields failed
+    /// validation, or its attachment retries ran out.
     Dropped,
 }
 
@@ -338,6 +341,9 @@ pub enum MessageOutcomeReason {
     Invalid,
     /// The message's attachment failures used up their bounded retries.
     Attachment,
+    /// The pair was forgotten, so a queued message with no recorded decision was dropped.
+    /// In-process only: it is never stored or carried on the wire.
+    Forgotten,
 }
 
 impl MessageOutcomeReason {
@@ -348,9 +354,11 @@ impl MessageOutcomeReason {
             Self::Product | Self::Rights | Self::NotSupplied | Self::Floor | Self::Unreadable => {
                 MessageOutcomeKind::Refused
             }
-            Self::TrustWithdrawn | Self::Unfillable | Self::Invalid | Self::Attachment => {
-                MessageOutcomeKind::Dropped
-            }
+            Self::TrustWithdrawn
+            | Self::Unfillable
+            | Self::Invalid
+            | Self::Attachment
+            | Self::Forgotten => MessageOutcomeKind::Dropped,
         }
     }
 
@@ -367,6 +375,7 @@ impl MessageOutcomeReason {
             Self::Unfillable => "unfillable",
             Self::Invalid => "invalid",
             Self::Attachment => "attachment",
+            Self::Forgotten => "forgotten",
         }
     }
 
@@ -383,9 +392,10 @@ impl MessageOutcomeReason {
         Retry::Never
     }
 
-    /// The byte a queued record carries for this reason; zero is no reason.
-    const fn code(self) -> u8 {
-        match self {
+    /// The byte a queued record carries for this reason; `None` for the in-process-only reason
+    /// that is never stored.
+    const fn code(self) -> Option<u8> {
+        Some(match self {
             Self::Product => 1,
             Self::Rights => 2,
             Self::NotSupplied => 3,
@@ -395,7 +405,8 @@ impl MessageOutcomeReason {
             Self::Unfillable => 7,
             Self::Invalid => 8,
             Self::Attachment => 9,
-        }
+            Self::Forgotten => return None,
+        })
     }
 
     pub(crate) const fn from_code(code: u8) -> Option<Self> {
@@ -911,6 +922,54 @@ impl Messages {
         self.store.damage_for(peer)
     }
 
+    /// Erase every message-family record and in-memory trace of `peer`, reporting each queued
+    /// message's outcome (or stored decision) before its key is deleted; a panicking outcome
+    /// callback returns an error and leaves the keys for a retry.
+    pub(crate) fn forget(&self, peer: &Fingerprint) -> Result<bool, MessageError> {
+        let (readings, had_keys) = self.store.forget_survey(peer)?;
+        let mut found = had_keys;
+        if self.throttled().remove(peer).is_some() {
+            found = true;
+        }
+        {
+            let mut notified = self
+                .notified
+                .lock()
+                .expect("the attachment notices are not poisoned");
+            let before = notified.len();
+            notified.retain(|(each, _, _)| each != peer);
+            if notified.len() != before {
+                found = true;
+            }
+        }
+        if self.attachment_retry().remove(peer).is_some() {
+            found = true;
+        }
+        if self.windows.forget(peer) {
+            found = true;
+        }
+        for reading in readings {
+            let reason = reading.decision.unwrap_or(MessageOutcomeReason::Forgotten);
+            match reading.reference {
+                Some(reference) => {
+                    self.report_outcome(peer, reading.envelope, &reference, reason)?;
+                }
+                None => {
+                    event::message_dropped(
+                        peer,
+                        reading.envelope.id(),
+                        reading.envelope.count(),
+                        reason.as_str(),
+                    );
+                }
+            }
+        }
+        if self.store.forget_erase(peer)? {
+            found = true;
+        }
+        Ok(found)
+    }
+
     /// Record one identifier as taken, for the rig to exercise the cap without a wire.
     #[cfg_attr(not(feature = "internals"), allow(dead_code))]
     pub(crate) fn record_taken(
@@ -920,7 +979,11 @@ impl Messages {
         count: u64,
         now: Timestamp,
     ) -> Result<bool, MessageError> {
-        self.store.record(sender, id, count, now)
+        let epoch = self.rights.epoch(sender);
+        match self.store.record(id, count, now, &epoch)? {
+            RecordedMark::Stored { already } => Ok(already),
+            RecordedMark::Forgotten => Err(MessageError::Refused(Refusal::NotPaired)),
+        }
     }
 
     /// Queue one message for `peer` by the product's reference and answer its envelope. The record
@@ -933,6 +996,7 @@ impl Messages {
         peer: &Fingerprint,
         reference: impl Into<String>,
     ) -> Result<Envelope, MessageError> {
+        let epoch = self.rights.epoch(peer);
         if let Some(why) = self.rights.untrusted(peer)? {
             return Err(why.into());
         }
@@ -951,7 +1015,7 @@ impl Messages {
             let Some(id) = document::mint_id() else {
                 return Err(MessageError::WireId { peer: *peer });
             };
-            match self.store.enqueue(peer, id, now, &reference)? {
+            match self.store.enqueue(id, now, &reference, &epoch)? {
                 Enqueue::Enqueued(envelope) => return Ok(envelope),
                 Enqueue::Duplicate => {}
             }
@@ -980,7 +1044,8 @@ impl Messages {
     /// already in flight may still be taken by the far side. An identifier that is not queued
     /// succeeds and does nothing. The product's own queue is not gated by trust.
     pub fn drop_message(&self, peer: &Fingerprint, id: &EnvelopeId) -> Result<(), MessageError> {
-        self.store.remove(peer, id)?;
+        let epoch = self.rights.epoch(peer);
+        self.store.remove(id, &epoch)?;
         self.forget_message(peer, *id);
         Ok(())
     }
@@ -990,7 +1055,8 @@ impl Messages {
     /// trust. Returns how many messages were dropped.
     pub fn prune(&self, peer: &Fingerprint, older_than: Duration) -> Result<usize, MessageError> {
         let now = self.moment.now();
-        let (removed, done) = self.store.prune(peer, now, older_than);
+        let epoch = self.rights.epoch(peer);
+        let (removed, done) = self.store.prune(now, older_than, &epoch);
         for id in &removed {
             self.forget_message(peer, *id);
         }
@@ -1051,7 +1117,8 @@ impl Messages {
         let mut damage = None;
         let mut other = None;
         for peer in self.store.peers()? {
-            match self.sweep_peer(&peer) {
+            let epoch = self.rights.epoch(&peer);
+            match self.sweep_peer(&epoch) {
                 Ok(sweep) => total.withdrawn += sweep.withdrawn,
                 Err(error) if error.is_peer_damage() => {
                     if damage.is_none() {
@@ -1082,13 +1149,17 @@ impl Messages {
         self: Arc<Self>,
         connections: Arc<Connections>,
         endpoint: &Endpoint,
-        peer: Fingerprint,
+        epoch: Epoch,
         kept: &mut Offering,
     ) -> Result<Infallible, MessageError> {
+        let peer = *epoch.peer();
         loop {
+            if epoch.stale() {
+                return Err(MessageError::Refused(Refusal::NotPaired));
+            }
             let now = self.moment.now();
             if kept.swept.due(now) {
-                match self.sweep_peer(&peer) {
+                match self.sweep_peer(&epoch) {
                     // A damaged peer-owned record blocks only what needs it; offering continues.
                     Ok(_) | Err(MessageError::Malformed { .. }) => {}
                     Err(error) => return Err(error),
@@ -1100,7 +1171,7 @@ impl Messages {
             {
                 // A decided record left behind by a crash reports the same outcome again and is
                 // never offered.
-                self.report_decided(&peer, queued)?;
+                self.report_decided(queued, &epoch)?;
                 continue;
             }
             let Some(traffic) = connections.traffic(&peer) else {
@@ -1108,10 +1179,10 @@ impl Messages {
                 let mut wait = MESSAGE_POLL;
                 if head.is_some() {
                     if !kept.asked {
-                        connections.hurry(&peer);
+                        connections.hurry(&epoch);
                         kept.asked = true;
                     }
-                    let (_, refused) = connections.ensure(endpoint, &peer).await;
+                    let (_, refused) = connections.ensure_at(endpoint, &epoch).await;
                     if matches!(refused, Some(ConnectFailure::NotTrusted { .. })) {
                         // A record that refuses trust is a decision, not a network state.
                         wait = TRUST_POLL;
@@ -1162,34 +1233,34 @@ impl Messages {
                 sleep(&*self.runtime, MESSAGE_POLL).await;
                 continue;
             }
-            let message = match self.fill(&peer, &queued)? {
+            let message = match self.fill(&queued, &epoch)? {
                 None => {
                     // The product can no longer fill the reference: the message is dropped.
                     self.conclude(
-                        &peer,
                         queued.envelope,
                         &queued.reference,
                         MessageOutcomeReason::Unfillable,
+                        &epoch,
                     )?;
                     continue;
                 }
                 Some(Ok(message)) => message,
                 Some(Err(FieldsFault::Invalid)) => {
                     self.conclude(
-                        &peer,
                         queued.envelope,
                         &queued.reference,
                         MessageOutcomeReason::Invalid,
+                        &epoch,
                     )?;
                     continue;
                 }
                 Some(Err(FieldsFault::Attachment { path })) => {
                     if !self.attachment_failed(
-                        &peer,
                         queued.envelope,
                         &queued.reference,
                         &path,
                         now,
+                        &epoch,
                     )? {
                         sleep(&*self.runtime, MESSAGE_POLL).await;
                     }
@@ -1198,9 +1269,9 @@ impl Messages {
             };
             let answer = {
                 let _round = traffic.round();
-                self.offer(&traffic, &message).await
+                self.offer(&traffic, &message, &epoch).await
             };
-            let left = self.settle(&peer, &traffic, &queued.reference, &message, answer)?;
+            let left = self.settle(&traffic, &queued.reference, &message, answer, &epoch)?;
             // A round that took nothing off the queue waits a round, so a resetting peer costs
             // a second, not a spin through this machine's queue records.
             if !left {
@@ -1212,7 +1283,11 @@ impl Messages {
     /// Sweep one peer's queue: a withdrawn peer's messages are decided dropped, reported and
     /// removed, and taken identifiers age out. A damaged record is reported with the dropped
     /// event and removed without an outcome, since its reference cannot be read.
-    fn sweep_peer(&self, peer: &Fingerprint) -> Result<Sweep, MessageError> {
+    fn sweep_peer(&self, epoch: &Epoch) -> Result<Sweep, MessageError> {
+        let peer = epoch.peer();
+        if epoch.stale() {
+            return Ok(Sweep::default());
+        }
         let now = self.moment.now();
         let withdrawn = self
             .rights
@@ -1224,10 +1299,10 @@ impl Messages {
             let mut dropped = 0usize;
             for reading in readings {
                 if self.finish(
-                    peer,
                     reading.envelope,
                     reading.reference.as_deref(),
                     MessageOutcomeReason::TrustWithdrawn,
+                    epoch,
                 )? {
                     dropped += 1;
                 }
@@ -1235,7 +1310,7 @@ impl Messages {
             done?;
             sweep.withdrawn = dropped;
         }
-        self.store.expire(peer, now)?;
+        self.store.expire(now, epoch)?;
         Ok(sweep)
     }
 
@@ -1245,12 +1320,16 @@ impl Messages {
     /// before removal reports it again and never retries the message.
     fn settle(
         &self,
-        peer: &Fingerprint,
         traffic: &Traffic,
         reference: &str,
         message: &Message,
         answer: Option<Answer>,
+        epoch: &Epoch,
     ) -> Result<bool, MessageError> {
+        let peer = epoch.peer();
+        if epoch.stale() {
+            return Ok(false);
+        }
         let now = self.moment.now();
         let envelope = *message.envelope();
         let id = envelope.id();
@@ -1259,7 +1338,7 @@ impl Messages {
             // The peer took it: the pair's use, and `AlreadyTaken` counts the same.
             Some(Answer::Taken | Answer::AlreadyTaken) => {
                 traffic.took();
-                if self.store.remove_offered(peer, &id, count)? {
+                if self.store.remove_offered(&id, count, epoch)? {
                     self.forget_message(peer, id);
                     Ok(true)
                 } else {
@@ -1273,20 +1352,20 @@ impl Messages {
                     && !wait.is_zero()
                 {
                     let until = now.plus(wait.clamp(MIN_THROTTLE_WAIT, MESSAGE_WINDOW));
-                    self.throttled().insert(*peer, until);
+                    self.throttle_until(until, epoch);
                 }
                 Ok(false)
             }
             Some(Answer::Refused { cause, .. }) => {
-                self.conclude(peer, envelope, reference, cause.into())
+                self.conclude(envelope, reference, cause.into(), epoch)
             }
             Some(Answer::RefusedByProduct) => {
-                self.conclude(peer, envelope, reference, MessageOutcomeReason::Product)
+                self.conclude(envelope, reference, MessageOutcomeReason::Product, epoch)
             }
             // `Ready` belongs to the attachment handshake and is consumed there; reaching here
             // means the answer is not one this build reads.
             Some(Answer::Unreadable | Answer::Ready) => {
-                self.conclude(peer, envelope, reference, MessageOutcomeReason::Unreadable)
+                self.conclude(envelope, reference, MessageOutcomeReason::Unreadable, epoch)
             }
             // An attachment failed: the product is told once which file failed, and the message
             // holds the head through its retry wait until its bounded retries run out. An answer
@@ -1294,18 +1373,18 @@ impl Messages {
             Some(Answer::AttachmentFailed { index }) => {
                 let Some(attachment) = message.attachments().get(index as usize) else {
                     return self.conclude(
-                        peer,
                         envelope,
                         reference,
                         MessageOutcomeReason::Unreadable,
+                        epoch,
                     );
                 };
-                self.attachment_failed(peer, envelope, reference, &attachment.path, now)
+                self.attachment_failed(envelope, reference, &attachment.path, now, epoch)
             }
             // Nothing left the queue: the peer asked this machine to wait, or no answer came.
             Some(Answer::Throttled { retry_after }) => {
                 let until = now.plus(retry_after);
-                self.throttled().insert(*peer, until);
+                self.throttle_until(until, epoch);
                 Ok(false)
             }
             None => Ok(false),
@@ -1317,18 +1396,30 @@ impl Messages {
     /// panicked.
     fn fill(
         &self,
-        peer: &Fingerprint,
         queued: &Queued,
+        epoch: &Epoch,
     ) -> Result<Option<Result<Message, FieldsFault>>, MessageError> {
+        let peer = epoch.peer();
+        if epoch.stale() {
+            return Ok(None);
+        }
         let Some(provider) = self.provider.as_ref() else {
             return Ok(None);
         };
-        let Some(fields) = stream::caught_option(|| provider.fields(&queued.reference)) else {
+        let Some(fields) =
+            epoch.call(|| stream::caught_option(|| provider.fields(&queued.reference)))
+        else {
+            return Ok(None);
+        };
+        let Some(fields) = fields else {
             return Err(MessageError::Provider { peer: *peer });
         };
         let Some(fields) = fields else {
             return Ok(None);
         };
+        if epoch.stale() {
+            return Ok(None);
+        }
         Ok(Some(fields_message(&queued.envelope, fields)))
     }
 
@@ -1337,12 +1428,12 @@ impl Messages {
     /// record that vanished meanwhile is forgotten without an outcome.
     fn conclude(
         &self,
-        peer: &Fingerprint,
         envelope: Envelope,
         reference: &str,
         reason: MessageOutcomeReason,
+        epoch: &Epoch,
     ) -> Result<bool, MessageError> {
-        self.finish(peer, envelope, Some(reference), reason)?;
+        self.finish(envelope, Some(reference), reason, epoch)?;
         Ok(true)
     }
 
@@ -1351,39 +1442,49 @@ impl Messages {
     /// record that was still there.
     fn finish(
         &self,
-        peer: &Fingerprint,
         envelope: Envelope,
         reference: Option<&str>,
         reason: MessageOutcomeReason,
+        epoch: &Epoch,
     ) -> Result<bool, MessageError> {
+        let peer = epoch.peer();
+        if epoch.stale() {
+            return Ok(false);
+        }
         let Some(reference) = reference else {
             event::message_dropped(peer, envelope.id(), envelope.count(), reason.as_str());
             self.store
-                .remove_offered(peer, &envelope.id(), envelope.count())?;
+                .remove_offered(&envelope.id(), envelope.count(), epoch)?;
             self.forget_message(peer, envelope.id());
             return Ok(true);
         };
         let Some(effective) =
             self.store
-                .record_outcome(peer, envelope.id(), envelope.count(), reason)?
+                .record_outcome(envelope.id(), envelope.count(), reason, epoch)?
         else {
             self.forget_message(peer, envelope.id());
             return Ok(false);
         };
-        self.report_outcome(peer, envelope, reference, effective)?;
+        let Some(reported) =
+            epoch.call(|| self.report_outcome(peer, envelope, reference, effective))
+        else {
+            self.forget_message(peer, envelope.id());
+            return Ok(false);
+        };
+        reported?;
         self.store
-            .remove_offered(peer, &envelope.id(), envelope.count())?;
+            .remove_offered(&envelope.id(), envelope.count(), epoch)?;
         self.forget_message(peer, envelope.id());
         Ok(true)
     }
 
     /// Report a message whose queue record already holds its decision, after a crash between the
     /// decision and its removal, and remove it.
-    fn report_decided(&self, peer: &Fingerprint, queued: &Queued) -> Result<(), MessageError> {
+    fn report_decided(&self, queued: &Queued, epoch: &Epoch) -> Result<(), MessageError> {
         let Some(reason) = queued.decision else {
             return Ok(());
         };
-        self.finish(peer, queued.envelope, Some(&queued.reference), reason)?;
+        self.finish(queued.envelope, Some(&queued.reference), reason, epoch)?;
         Ok(())
     }
 
@@ -1392,16 +1493,19 @@ impl Messages {
     /// retries run out. Answers whether the message left the queue.
     fn attachment_failed(
         &self,
-        peer: &Fingerprint,
         envelope: Envelope,
         reference: &str,
         path: &str,
         now: Timestamp,
+        epoch: &Epoch,
     ) -> Result<bool, MessageError> {
-        self.note_attachment(peer, envelope.id(), envelope.count(), path);
-        match self.count_attachment_failure(peer, envelope.id(), now) {
+        if epoch.stale() {
+            return Ok(false);
+        }
+        self.note_attachment(envelope.id(), envelope.count(), path, epoch);
+        match self.count_attachment_failure(envelope.id(), now, epoch) {
             Some(_) => Ok(false),
-            None => self.conclude(peer, envelope, reference, MessageOutcomeReason::Attachment),
+            None => self.conclude(envelope, reference, MessageOutcomeReason::Attachment, epoch),
         }
     }
 
@@ -1444,12 +1548,18 @@ impl Messages {
     }
 
     /// Emit one attachment refusal naming `path`, once for that message and file.
-    fn note_attachment(&self, peer: &Fingerprint, id: EnvelopeId, count: u64, path: &str) {
-        let fresh = self
-            .notified
-            .lock()
-            .expect("the attachment notices are not poisoned")
-            .insert((*peer, id, path.to_owned()));
+    fn note_attachment(&self, id: EnvelopeId, count: u64, path: &str, epoch: &Epoch) {
+        let peer = epoch.peer();
+        let fresh = {
+            let mut notified = self
+                .notified
+                .lock()
+                .expect("the attachment notices are not poisoned");
+            if epoch.stale() {
+                return;
+            }
+            notified.insert((*peer, id, path.to_owned()))
+        };
         if fresh {
             event::message_refused(peer, id, count, "attachment", Some(path));
         }
@@ -1460,11 +1570,15 @@ impl Messages {
     /// `None` so the message is dropped with the attachment reason.
     fn count_attachment_failure(
         &self,
-        peer: &Fingerprint,
         id: EnvelopeId,
         now: Timestamp,
+        epoch: &Epoch,
     ) -> Option<Timestamp> {
+        let peer = epoch.peer();
         let mut retry = self.attachment_retry();
+        if epoch.stale() {
+            return Some(now);
+        }
         let failures = match retry.get(peer) {
             Some(entry) if entry.id == id => entry.failures.saturating_add(1),
             _ => 1,
@@ -1531,24 +1645,30 @@ impl Messages {
     /// with the answer so a concurrent offer of the same identifier waits until it is written.
     fn handle(
         &self,
-        peer: &Fingerprint,
         message: &Message,
         parsed: Document,
         (pair, right): (Pair, Right),
         now: Timestamp,
+        epoch: &Epoch,
     ) -> Result<Handled, MessageError> {
         let envelope = *message.envelope();
-        let claim = match self.store.begin(peer, envelope.id())? {
+        let claim = match self.store.begin(envelope.id(), epoch)? {
             Begin::AlreadyTaken => {
+                if epoch.stale() {
+                    return Ok(Handled {
+                        answer: None,
+                        claim: None,
+                    });
+                }
                 // The taken set and the high-water count are separate records; a retry of a take
                 // whose earlier attempt wrote the set but not the count raises the count here.
-                self.store.raise_count(peer, envelope.count())?;
+                self.store.raise_count(envelope.count(), epoch)?;
                 return Ok(Handled {
                     answer: Some(Answer::AlreadyTaken),
                     claim: None,
                 });
             }
-            Begin::Busy => {
+            Begin::Forgotten | Begin::Busy => {
                 return Ok(Handled {
                     answer: None,
                     claim: None,
@@ -1561,12 +1681,18 @@ impl Messages {
             attachments: Vec::new(),
             metadata: parsed.metadata,
         };
-        let accepted = self.deliver_document(&claim, peer, envelope, delivered, now);
+        let accepted = self.deliver_document(envelope, delivered, now, epoch);
         let answer = match accepted {
-            Ok(Recorded::Accepted) => Some(Answer::Taken),
-            Ok(Recorded::AlreadyTaken) => Some(Answer::AlreadyTaken),
-            Ok(Recorded::Refused) => {
-                self.refuse_by_product(peer, &pair, &right, envelope.count())?
+            Ok((Recorded::Accepted, _)) => Some(Answer::Taken),
+            Ok((Recorded::AlreadyTaken, _)) => Some(Answer::AlreadyTaken),
+            Ok((Recorded::Forgotten, _)) => {
+                return Ok(Handled {
+                    answer: None,
+                    claim: None,
+                });
+            }
+            Ok((Recorded::Refused, _)) => {
+                self.refuse_by_product(&pair, &right, envelope.count(), epoch)?
             }
             // The take could not record itself: answer nothing and keep the sender's copy queued.
             Err(DeliveryFailure {
@@ -1581,7 +1707,7 @@ impl Messages {
             Err(DeliveryFailure { error, .. }) => return Err(error),
         };
         Ok(Handled {
-            answer,
+            answer: if epoch.stale() { None } else { answer },
             claim: Some(claim),
         })
     }
@@ -1590,11 +1716,14 @@ impl Messages {
     /// writer holds the queue, so the caller answers nothing and the sender offers again.
     fn refuse_by_product(
         &self,
-        peer: &Fingerprint,
         pair: &Pair,
         right: &Right,
         count: u64,
+        epoch: &Epoch,
     ) -> Result<Option<Answer>, MessageError> {
+        if epoch.stale() {
+            return Ok(None);
+        }
         event::refused(
             pair,
             Some(right.name()),
@@ -1602,7 +1731,7 @@ impl Messages {
             &Refusal::Product,
             None,
         );
-        match self.store.raise_count(peer, count) {
+        match self.store.raise_count(count, epoch) {
             Ok(()) => Ok(Some(Answer::RefusedByProduct)),
             Err(MessageError::Malformed { .. }) => Ok(None),
             Err(error) => Err(error),
@@ -1613,12 +1742,12 @@ impl Messages {
     /// outcome. A panicking handler is an error that ends the service.
     fn deliver_document(
         &self,
-        claim: &Claim,
-        peer: &Fingerprint,
         envelope: Envelope,
         delivered: Delivered,
         now: Timestamp,
-    ) -> Result<Recorded, DeliveryFailure> {
+        epoch: &Epoch,
+    ) -> Result<(Recorded, bool), DeliveryFailure> {
+        let peer = epoch.peer();
         let deliveries = self
             .deliveries
             .as_ref()
@@ -1627,7 +1756,7 @@ impl Messages {
         let took = Cell::new(false);
         let accepted = self
             .store
-            .accept(claim, peer, envelope, delivered, now, |delivery| {
+            .accept(envelope, delivered, now, epoch, |delivery| {
                 let answer =
                     stream::caught_option(|| deliveries.deliver(delivery)).unwrap_or_else(|| {
                         panicked.set(true);
@@ -1643,10 +1772,12 @@ impl Messages {
                 peer: *peer,
             }));
         }
-        accepted.map_err(|error| DeliveryFailure {
-            error,
-            took: took.get(),
-        })
+        accepted
+            .map(|recorded| (recorded, took.get()))
+            .map_err(|error| DeliveryFailure {
+                error,
+                took: took.get(),
+            })
     }
 
     fn throttled_until(&self, peer: &Fingerprint) -> Option<Timestamp> {
@@ -1657,6 +1788,13 @@ impl Messages {
         self.throttled
             .lock()
             .expect("the throttle map is not poisoned")
+    }
+
+    /// Set `peer`'s offer throttle unless a forget overtook `epoch`; the check and the insert share
+    /// the throttle lock.
+    fn throttle_until(&self, until: Timestamp, epoch: &Epoch) {
+        let mut throttled = self.throttled();
+        let _ = epoch.apply(|| throttled.insert(*epoch.peer(), until));
     }
 }
 
@@ -1670,17 +1808,26 @@ impl Messages {
     )]
     pub(crate) async fn receive(
         &self,
-        peer: Fingerprint,
+        epoch: Epoch,
         mut send: SendStream,
         mut recv: RecvStream,
         prefix: Vec<u8>,
     ) -> Result<(), MessageError> {
+        let peer = *epoch.peer();
         let now = self.moment.now();
         let deadline = self.runtime.now() + MESSAGE_BUDGET;
-        if let Some(retry_after) =
-            self.windows
-                .admit(&peer, now, MESSAGE_WINDOW, MAX_OFFERS_PER_WINDOW)
-        {
+        let Ok(admitted) = self
+            .windows
+            .admit(now, MESSAGE_WINDOW, MAX_OFFERS_PER_WINDOW, &epoch)
+        else {
+            stream::abandon(send, recv, MESSAGE_STOP_CODE);
+            return Ok(());
+        };
+        if let Some(retry_after) = admitted {
+            if epoch.stale() {
+                stream::abandon(send, recv, MESSAGE_STOP_CODE);
+                return Ok(());
+            }
             return reply(
                 &*self.runtime,
                 &mut send,
@@ -1703,34 +1850,57 @@ impl Messages {
             // A frame whose bytes this build does not read is answered `unreadable`; a stream
             // that was lost or stalled is left unanswered, so the sender keeps its copy.
             Err(stream::FrameFault::Malformed) => {
-                return reply(&*self.runtime, &mut send, &Answer::Unreadable, deadline).await;
+                if epoch.stale() {
+                    stream::abandon(send, recv, MESSAGE_STOP_CODE);
+                } else {
+                    return reply(&*self.runtime, &mut send, &Answer::Unreadable, deadline).await;
+                }
+                return Ok(());
             }
-            Err(stream::FrameFault::Lost | stream::FrameFault::NotReached) => return Ok(()),
+            Err(stream::FrameFault::Lost | stream::FrameFault::NotReached) => {
+                stream::abandon(send, recv, MESSAGE_STOP_CODE);
+                return Ok(());
+            }
         };
         // The right and the floor are settled before the budget, so a peer without the right the
         // product mapped to receiving a message gets the ordinary refusal whatever the budget
         // holds.
         let Some(allowed) = self
             .admit(
-                self.rights.may_take_message(&peer, &*self.floor, now),
+                self.rights.may_take_message(&epoch, &*self.floor, now),
                 &*self.runtime,
                 &mut send,
                 deadline,
+                &epoch,
             )
             .await?
         else {
+            if epoch.stale() {
+                stream::abandon(send, recv, MESSAGE_STOP_CODE);
+            }
             return Ok(());
         };
-        let Some(_charge) = self.budget.charge(&peer, Direction::Inbound, head.total) else {
-            return reply(
-                &*self.runtime,
-                &mut send,
-                &Answer::Throttled {
-                    retry_after: BUDGET_RETRY,
-                },
-                deadline,
-            )
-            .await;
+        let _charge = match self.budget.charge(Direction::Inbound, head.total, &epoch) {
+            Ok(Some(charge)) => charge,
+            Ok(None) => {
+                if epoch.stale() {
+                    stream::abandon(send, recv, MESSAGE_STOP_CODE);
+                    return Ok(());
+                }
+                return reply(
+                    &*self.runtime,
+                    &mut send,
+                    &Answer::Throttled {
+                        retry_after: BUDGET_RETRY,
+                    },
+                    deadline,
+                )
+                .await;
+            }
+            Err(Stale) => {
+                stream::abandon(send, recv, MESSAGE_STOP_CODE);
+                return Ok(());
+            }
         };
         let bytes = match stream::read_frame_body(
             &*self.runtime,
@@ -1743,22 +1913,40 @@ impl Messages {
         {
             Ok(bytes) => bytes,
             Err(stream::FrameFault::Malformed) => {
-                return reply(&*self.runtime, &mut send, &Answer::Unreadable, deadline).await;
+                if epoch.stale() {
+                    stream::abandon(send, recv, MESSAGE_STOP_CODE);
+                } else {
+                    return reply(&*self.runtime, &mut send, &Answer::Unreadable, deadline).await;
+                }
+                return Ok(());
             }
-            Err(stream::FrameFault::Lost | stream::FrameFault::NotReached) => return Ok(()),
+            Err(stream::FrameFault::Lost | stream::FrameFault::NotReached) => {
+                stream::abandon(send, recv, MESSAGE_STOP_CODE);
+                return Ok(());
+            }
         };
         let Ok((message, parsed)) = Message::decode(&bytes) else {
-            return reply(&*self.runtime, &mut send, &Answer::Unreadable, deadline).await;
+            if epoch.stale() {
+                stream::abandon(send, recv, MESSAGE_STOP_CODE);
+            } else {
+                return reply(&*self.runtime, &mut send, &Answer::Unreadable, deadline).await;
+            }
+            return Ok(());
         };
         drop(bytes);
         if message.attachments().is_empty() {
-            let handled = match self.handle(&peer, &message, parsed, allowed, now) {
+            let handled = match self.handle(&message, parsed, allowed, now, &epoch) {
                 Ok(handled) => handled,
                 // A damaged message record blocks this take only: answer nothing, so the sender
                 // keeps its copy and offers again once the record is repaired.
                 Err(MessageError::Malformed { .. }) => return Ok(()),
                 Err(error) => return Err(error),
             };
+            if epoch.stale() {
+                drop(handled.claim);
+                stream::abandon(send, recv, MESSAGE_STOP_CODE);
+                return Ok(());
+            }
             if let Some(answer) = handled.answer {
                 let _ = reply(&*self.runtime, &mut send, &answer, deadline).await;
             }
@@ -1769,14 +1957,25 @@ impl Messages {
         // operation is admitted: the id is the message's identity, and a later withdrawal of the
         // attachments right does not make a message the product already took new. Any hidden files
         // a crashed earlier attempt left for it are removed, leaving published files alone.
-        let claim = match self.store.begin(&peer, message.envelope().id()) {
+        let claim = match self.store.begin(message.envelope().id(), &epoch) {
             Ok(Begin::AlreadyTaken) => {
-                self.store.raise_count(&peer, message.envelope().count())?;
+                if epoch.stale() {
+                    stream::abandon(send, recv, MESSAGE_STOP_CODE);
+                    return Ok(());
+                }
+                self.store.raise_count(message.envelope().count(), &epoch)?;
                 self.clear_attachment_hidden(&peer, &message);
+                if epoch.stale() {
+                    stream::abandon(send, recv, MESSAGE_STOP_CODE);
+                    return Ok(());
+                }
                 return reply(&*self.runtime, &mut send, &Answer::AlreadyTaken, deadline).await;
             }
-            // A busy queue or a damaged taken or metadata record blocks the take alone.
-            Ok(Begin::Busy) | Err(MessageError::Malformed { .. }) => return Ok(()),
+            // A busy queue or a damaged taken or metadata record blocks the take alone; a forgotten peer
+            // takes nothing.
+            Ok(Begin::Busy | Begin::Forgotten) | Err(MessageError::Malformed { .. }) => {
+                return Ok(());
+            }
             Ok(Begin::Claimed(claim)) => claim,
             Err(error) => return Err(error),
         };
@@ -1784,10 +1983,11 @@ impl Messages {
         // attachment byte moves.
         if self
             .admit(
-                self.rights.may_take_attachments(&peer, &*self.floor, now),
+                self.rights.may_take_attachments(&epoch, &*self.floor, now),
                 &*self.runtime,
                 &mut send,
                 deadline,
+                &epoch,
             )
             .await?
             .is_none()
@@ -1795,9 +1995,58 @@ impl Messages {
             return Ok(());
         }
         self.receive_attachments(
-            &peer, &message, parsed, allowed, now, deadline, claim, send, recv,
+            &message, parsed, allowed, now, deadline, claim, send, recv, &epoch,
         )
         .await
+    }
+
+    /// Begin an attachment exchange and receive its files, or answer a failure and answer `None`.
+    async fn receive_attachment_files(
+        &self,
+        message: &Message,
+        send: &mut SendStream,
+        recv: &mut RecvStream,
+        deadline: std::time::Instant,
+        epoch: &Epoch,
+    ) -> Option<(
+        Vec<files::Partial>,
+        Vec<files::Published>,
+        Vec<DeliveredAttachment>,
+    )> {
+        let runtime = &*self.runtime;
+        let plan =
+            begin_attachments(runtime, send, recv, message.attachments(), deadline, epoch).await?;
+        // The supplies refuse an attachments take when no folder is configured.
+        let dir = self
+            .attachments_dir
+            .as_deref()
+            .expect("an attachments take has a directory");
+        match receive_files(
+            runtime,
+            dir,
+            epoch.peer(),
+            message,
+            &plan,
+            send,
+            recv,
+            deadline,
+        )
+        .await
+        {
+            FilesOutcome::Ready {
+                partials,
+                finals,
+                delivered,
+            } => Some((partials, finals, delivered)),
+            FilesOutcome::Lost => None,
+            FilesOutcome::Failed {
+                answer,
+                resume_slot,
+            } => {
+                answer_files_failure(runtime, send, &answer, resume_slot, deadline, epoch).await;
+                None
+            }
+        }
     }
 
     /// Remove the hidden files of a message the receiver already took, leaving any published file
@@ -1821,10 +2070,15 @@ impl Messages {
         runtime: &dyn Runtime,
         send: &mut SendStream,
         deadline: std::time::Instant,
+        epoch: &Epoch,
     ) -> Result<Option<(Pair, Right)>, MessageError> {
         match admission {
             Ok(Admission::Allowed { pair, right, .. }) => Ok(Some((pair, right))),
+            Ok(Admission::Stale | Admission::Unbound) => Ok(None),
             Ok(Admission::Refused(refusal)) => {
+                if epoch.stale() {
+                    return Ok(None);
+                }
                 reply(
                     runtime,
                     send,
@@ -1837,7 +2091,6 @@ impl Messages {
                 .await?;
                 Ok(None)
             }
-            Ok(Admission::Unbound) => Ok(None),
             Err(error) => Err(error.into()),
         }
     }
@@ -1850,62 +2103,29 @@ impl Messages {
     )]
     async fn receive_attachments(
         &self,
-        peer: &Fingerprint,
         message: &Message,
         parsed: Document,
         (pair, right): (Pair, Right),
         now: Timestamp,
         deadline: std::time::Instant,
-        claim: Claim,
+        _claim: Claim,
         mut send: SendStream,
         mut recv: RecvStream,
+        epoch: &Epoch,
     ) -> Result<(), MessageError> {
         let runtime = &*self.runtime;
         let envelope = *message.envelope();
-        let left = deadline.saturating_duration_since(runtime.now());
-        if !stream::write_whole(runtime, &mut send, &Answer::Ready.encode(), left).await {
+        let Some((partials, finals, delivered)) = self
+            .receive_attachment_files(message, &mut send, &mut recv, deadline, epoch)
+            .await
+        else {
             return Ok(());
-        }
-        let attachments = message.attachments();
-        let plan = match read_plan(runtime, &mut recv, attachments, deadline).await {
-            None => return Ok(()),
-            Some(Err(answer)) => {
-                resume_failure(runtime, &mut send, &answer, deadline).await;
-                return Ok(());
-            }
-            Some(Ok(plan)) => plan,
-        };
-        // The supplies refuse an attachments take when no folder is configured.
-        let dir = self
-            .attachments_dir
-            .as_deref()
-            .expect("an admitted attachments take has an attachments directory");
-        let (partials, finals, delivered) = match receive_files(
-            runtime, dir, peer, message, &plan, &mut send, &mut recv, deadline,
-        )
-        .await
-        {
-            FilesOutcome::Ready {
-                partials,
-                finals,
-                delivered,
-            } => (partials, finals, delivered),
-            FilesOutcome::Lost => return Ok(()),
-            FilesOutcome::Failed {
-                answer,
-                resume_slot,
-            } => {
-                if resume_slot {
-                    resume_failure(runtime, &mut send, &answer, deadline).await;
-                } else {
-                    let _ = final_answer(runtime, &mut send, &answer, deadline).await;
-                }
-                return Ok(());
-            }
         };
         let Some(text) = rewritten_text(&parsed, &delivered) else {
             discard(&partials, &finals);
-            let _ = final_answer(runtime, &mut send, &Answer::Unreadable, deadline).await;
+            if !epoch.stale() {
+                let _ = final_answer(runtime, &mut send, &Answer::Unreadable, deadline).await;
+            }
             return Ok(());
         };
         let delivered = Delivered {
@@ -1913,18 +2133,26 @@ impl Messages {
             attachments: delivered,
             metadata: parsed.metadata,
         };
-        let answer = match self.deliver_document(&claim, peer, envelope, delivered, now) {
-            Ok(Recorded::Accepted) => {
+        let answer = match self.deliver_document(envelope, delivered, now, epoch) {
+            Ok((Recorded::Accepted, _)) => {
                 remove_partials(&partials);
                 Answer::Taken
             }
-            Ok(Recorded::AlreadyTaken) => {
+            Ok((Recorded::AlreadyTaken, _)) => {
                 discard(&partials, &finals);
                 Answer::AlreadyTaken
             }
-            Ok(Recorded::Refused) => {
+            Ok((Recorded::Forgotten, took)) => {
+                if took {
+                    remove_partials(&partials);
+                } else {
+                    discard(&partials, &finals);
+                }
+                return Ok(());
+            }
+            Ok((Recorded::Refused, _)) => {
                 remove_created_finals(&finals);
-                match self.refuse_by_product(peer, &pair, &right, envelope.count())? {
+                match self.refuse_by_product(&pair, &right, envelope.count(), epoch)? {
                     Some(answer) => {
                         remove_partials(&partials);
                         answer
@@ -1951,14 +2179,19 @@ impl Messages {
                 return Err(error);
             }
         };
-        let _ = final_answer(runtime, &mut send, &answer, deadline).await;
+        if !epoch.stale() {
+            let _ = final_answer(runtime, &mut send, &answer, deadline).await;
+        }
         Ok(())
     }
 
     /// Offer one queued message: the plain offer frame, or the attachment exchange on the same
     /// stream. `None` on any lost connection; a local attachment failure is answered as
     /// [`Answer::AttachmentFailed`] without a wire answer.
-    async fn offer(&self, traffic: &Traffic, message: &Message) -> Option<Answer> {
+    async fn offer(&self, traffic: &Traffic, message: &Message, epoch: &Epoch) -> Option<Answer> {
+        if epoch.stale() {
+            return None;
+        }
         let runtime = &*self.runtime;
         let connection = traffic.connection();
         if message.attachments().is_empty() {
@@ -2168,6 +2401,55 @@ fn attachment_failure(index: usize) -> Answer {
 /// Read the sender's attachment plan and check it names the document's attachments: the same
 /// count, each recorded size, matching size and digest for entries naming one path, and a total at
 /// most one gibibyte. `None` when the stream was lost; `Err` is the plan-stage answer to send.
+/// Answer the sender after a failed attachment exchange, unless a forget overtook `epoch`.
+async fn answer_files_failure(
+    runtime: &dyn Runtime,
+    send: &mut SendStream,
+    answer: &Answer,
+    resume_slot: bool,
+    deadline: std::time::Instant,
+    epoch: &Epoch,
+) {
+    if !epoch.stale() {
+        if resume_slot {
+            resume_failure(runtime, send, answer, deadline).await;
+        } else {
+            let _ = final_answer(runtime, send, answer, deadline).await;
+        }
+    }
+}
+
+/// Answer Ready and read the sender's attachment plan; `None` when the exchange ends without a
+/// plan, or a forget overtook it.
+async fn begin_attachments(
+    runtime: &dyn Runtime,
+    send: &mut SendStream,
+    recv: &mut RecvStream,
+    attachments: &[Attachment],
+    deadline: std::time::Instant,
+    epoch: &Epoch,
+) -> Option<Vec<(Digest, u64)>> {
+    if epoch.stale() {
+        let _ = send.reset(VarInt::from_u32(MESSAGE_STOP_CODE));
+        let _ = recv.stop(VarInt::from_u32(MESSAGE_STOP_CODE));
+        return None;
+    }
+    let left = deadline.saturating_duration_since(runtime.now());
+    if !stream::write_whole(runtime, send, &Answer::Ready.encode(), left).await {
+        return None;
+    }
+    match read_plan(runtime, recv, attachments, deadline).await {
+        None => None,
+        Some(Err(answer)) => {
+            if !epoch.stale() {
+                resume_failure(runtime, send, &answer, deadline).await;
+            }
+            None
+        }
+        Some(Ok(plan)) => Some(plan),
+    }
+}
+
 async fn read_plan(
     runtime: &dyn Runtime,
     recv: &mut RecvStream,

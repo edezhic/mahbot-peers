@@ -150,7 +150,7 @@ pub(crate) fn registration_is_bound_to_its_handle() -> Result<(), String> {
             ));
         }
 
-        let found = within(&sim, BUDGET, victim_session.lookup(victim_handle))
+        let found = within(&sim, BUDGET, victim_session.lookup_open(victim_handle))
             .await?
             .str_err()?
             .ok_or("the victim's handle was not found")?;
@@ -183,9 +183,13 @@ pub(crate) fn handle_cap_evicts_oldest() -> Result<(), String> {
             .map(|i| test_peer_handle(&first.fingerprint(), base + i * HANDLE_EPOCH_SECS))
             .collect();
         for handle in &handles[..MAX_HANDLES_PER_CONNECTION] {
-            within(&sim, BUDGET, first_session.register(*handle, &test_key()))
-                .await?
-                .str_err()?;
+            within(
+                &sim,
+                BUDGET,
+                first_session.register_open(*handle, &test_key()),
+            )
+            .await?
+            .str_err()?;
             sim.clock().advance(Duration::from_millis(10)).await;
         }
         let held = |beacon: &TestBeacon| -> Vec<Handle> {
@@ -205,7 +209,7 @@ pub(crate) fn handle_cap_evicts_oldest() -> Result<(), String> {
         within(
             &sim,
             BUDGET,
-            first_session.register(handles[1], &test_key()),
+            first_session.register_open(handles[1], &test_key()),
         )
         .await?
         .str_err()?;
@@ -218,7 +222,7 @@ pub(crate) fn handle_cap_evicts_oldest() -> Result<(), String> {
         within(
             &sim,
             BUDGET,
-            first_session.register(handles[MAX_HANDLES_PER_CONNECTION], &test_key()),
+            first_session.register_open(handles[MAX_HANDLES_PER_CONNECTION], &test_key()),
         )
         .await?
         .str_err()?;
@@ -237,9 +241,13 @@ pub(crate) fn handle_cap_evicts_oldest() -> Result<(), String> {
             .map(|i| test_peer_handle(&second.fingerprint(), second_base + i * HANDLE_EPOCH_SECS))
             .collect();
         for handle in &second_handles {
-            within(&sim, BUDGET, second_session.register(*handle, &test_key()))
-                .await?
-                .str_err()?;
+            within(
+                &sim,
+                BUDGET,
+                second_session.register_open(*handle, &test_key()),
+            )
+            .await?
+            .str_err()?;
             sim.clock().advance(Duration::from_millis(10)).await;
         }
         let mut expected = handles[1..=MAX_HANDLES_PER_CONNECTION].to_vec();
@@ -256,7 +264,7 @@ pub(crate) fn handle_cap_evicts_oldest() -> Result<(), String> {
         within(
             &sim,
             BUDGET,
-            second_session.register(handles[1], &test_key()),
+            second_session.register_open(handles[1], &test_key()),
         )
         .await?
         .str_err()?;
@@ -275,9 +283,13 @@ pub(crate) fn handle_cap_evicts_oldest() -> Result<(), String> {
             &first.fingerprint(),
             base + (MAX_HANDLES_PER_CONNECTION as u64 + 1) * HANDLE_EPOCH_SECS,
         );
-        within(&sim, BUDGET, first_session.register(refill, &test_key()))
-            .await?
-            .str_err()?;
+        within(
+            &sim,
+            BUDGET,
+            first_session.register_open(refill, &test_key()),
+        )
+        .await?
+        .str_err()?;
         if held(&beacon).len() != 2 * MAX_HANDLES_PER_CONNECTION {
             return Err(format!(
                 "the refill grew the map to {} handles, past the {} two connections own",
@@ -579,7 +591,7 @@ pub(crate) fn a_frame_writes_version_one_and_its_placeholder_is_ignored() -> Res
             machine.identity.clone(),
         );
         let session = within(&sim, BUDGET, client.connect()).await?.str_err()?;
-        match within(&sim, BUDGET, session.register(handle, &test_key())).await? {
+        match within(&sim, BUDGET, session.register_open(handle, &test_key())).await? {
             Err(BeaconError::Malformed) => {}
             answered => {
                 return Err(format!(
@@ -659,7 +671,7 @@ pub(crate) fn impostor_beacon_gives_no_answers() -> Result<(), String> {
         let answered = match within(&sim, BUDGET, client.connect()).await? {
             Ok(session) => {
                 let handle = test_peer_handle(&machine.fingerprint(), moment_now(&sim));
-                within(&sim, BUDGET, session.register(handle, &test_key()))
+                within(&sim, BUDGET, session.register_open(handle, &test_key()))
                     .await?
                     .is_ok()
             }
@@ -882,7 +894,7 @@ pub(crate) fn tunnel_consent() -> Result<(), String> {
         let answer = within(
             &sim,
             BUDGET,
-            first_session.tunnel_within(first_handle, second_handle, BUDGET),
+            first_session.tunnel_within_open(first_handle, second_handle, BUDGET),
         )
         .await?;
         let spent = sim.clock().elapsed() - started;
@@ -927,7 +939,7 @@ pub(crate) fn abandoned_tunnel_wait_releases_at_once() -> Result<(), String> {
         let registry = beacon.registry();
         let asking = tokio::spawn(async move {
             let _ = session
-                .tunnel_within(first_handle, second_handle, BUDGET)
+                .tunnel_within_open(first_handle, second_handle, BUDGET)
                 .await;
         });
         let held = sim
@@ -964,7 +976,7 @@ pub(crate) fn abandoned_tunnel_wait_releases_at_once() -> Result<(), String> {
         let retry_session = super::support::open_session(&sim, &beacon, &first).await?;
         let retry = tokio::spawn(async move {
             let _ = retry_session
-                .tunnel_within(first_handle, second_handle, BUDGET)
+                .tunnel_within_open(first_handle, second_handle, BUDGET)
                 .await;
         });
         let held_again = sim
@@ -1905,7 +1917,7 @@ async fn lookup(
     id: &PeerId,
 ) -> Result<Option<std::net::SocketAddr>, String> {
     let handle = test_peer_handle(id, moment_now(sim));
-    if let Some(found) = within(sim, BUDGET, session.lookup(handle))
+    if let Some(found) = within(sim, BUDGET, session.lookup_open(handle))
         .await?
         .str_err()?
     {
@@ -1932,7 +1944,7 @@ async fn introduce(
         payload.to_vec(),
     )?;
     let handle = test_peer_handle(&to_fp, moment_now(sim));
-    match within(sim, BUDGET, session.introduce(handle, &blob)).await {
+    match within(sim, BUDGET, session.introduce_open(handle, &blob)).await {
         Ok(result) => result,
         Err(_) => Err(BeaconError::Transport(
             "no answer within the budget".to_owned(),

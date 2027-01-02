@@ -24,6 +24,7 @@ use crate::beacon::{
     Session, sleep, timeout,
 };
 use crate::identity::{Fingerprint, PeerId, PublicKey, seal};
+use crate::peer::forget::Epoch;
 use crate::peer::moment::Moment;
 use crate::peer::pair::{
     INVITATION_LIFETIME, Invitation, PAIR_FLIGHT_TIMEOUT, PairError, invitation_expired,
@@ -267,6 +268,7 @@ impl Presence {
         &self,
         id: &PeerId,
         now: u64,
+        epoch: &Epoch,
     ) -> Result<Option<Looked>, BeaconError> {
         self.bounded(async {
             let session = self.session_wait().await;
@@ -276,6 +278,7 @@ impl Presence {
                 &self.inner.beacon.me(),
                 id,
                 now,
+                epoch,
             )
             .await
         })
@@ -288,10 +291,11 @@ impl Presence {
         &self,
         invitation: &Invitation,
         now: u64,
+        epoch: &Epoch,
     ) -> Result<Option<Looked>, BeaconError> {
         self.bounded(async {
             let session = self.session_wait().await;
-            lookup_invitation_on(&session, invitation, now).await
+            lookup_invitation_on(&session, invitation, now, epoch).await
         })
         .await
     }
@@ -318,22 +322,22 @@ impl Presence {
     /// handles; the beacon sees only the handle and the blob.
     pub(crate) async fn introduce_to(
         &self,
-        to: PeerId,
         recipient: &PublicKey,
         payload: &[u8],
         now: u64,
+        epoch: &Epoch,
     ) -> Result<(), BeaconError> {
         self.bounded(async {
             let session = self.session_wait().await;
-            introduce_pair_on(
-                &session,
-                &self.inner.store,
-                &self.inner.beacon.me(),
-                to,
+            introduce_pair_on(PairIntroduction {
+                session: &session,
+                store: &self.inner.store,
+                me: &self.inner.beacon.me(),
                 recipient,
                 payload,
                 now,
-            )
+                epoch,
+            })
             .await
         })
         .await
@@ -345,15 +349,16 @@ impl Presence {
     pub(crate) async fn invitation_reply_registered(
         &self,
         invitation: &Invitation,
-        peer: &Fingerprint,
         now: u64,
+        epoch: &Epoch,
     ) -> Result<bool, BeaconError> {
+        let peer = epoch.peer();
         let key = rendezvous::invitation_key(invitation.secret());
         let keys = Zeroizing::new([*key; rendezvous::HANDLE_WINDOW]);
         let handles = rendezvous::invitation_reply_handles(invitation.secret(), peer, now);
         self.bounded(async {
             let session = self.session_wait().await;
-            lookup_through(&session, &handles, &keys, peer).await
+            lookup_through(&session, &handles, &keys, peer, epoch).await
         })
         .await
         .map(|found| found.is_some())
@@ -363,13 +368,17 @@ impl Presence {
     /// handles, the waiting machine addresses the joiner's reply handles.
     pub(crate) async fn introduce_invitation(
         &self,
-        invitation: &Invitation,
-        to: PeerId,
-        recipient: &PublicKey,
-        payload: &[u8],
-        waiter: bool,
-        now: u64,
+        flight: InvitationFlight<'_>,
     ) -> Result<(), BeaconError> {
+        let InvitationFlight {
+            invitation,
+            recipient,
+            payload,
+            waiter,
+            now,
+            epoch,
+        } = flight;
+        let to = *epoch.peer();
         let handles = if waiter {
             rendezvous::invitation_reply_handles(invitation.secret(), &to, now)
         } else {
@@ -378,8 +387,9 @@ impl Presence {
         self.bounded(async {
             let session = self.session_wait().await;
             session
-                .introduce_sealed_to(to, recipient, payload, &handles)
-                .await
+                .introduce_sealed_to(to, recipient, payload, &handles, epoch)
+                .await?;
+            Ok(())
         })
         .await
     }
@@ -546,14 +556,72 @@ impl Presence {
             .cloned()
     }
 
+    /// Drop this peer's presence bookkeeping: trouble, coordination, pending mail flights, held
+    /// openings and push-rate buckets; answers whether anything was held.
+    pub(crate) fn forget(&self, peer: &PeerId) -> bool {
+        let inner = &self.inner;
+        let mut found = false;
+        {
+            let mut trouble = inner
+                .peer_trouble
+                .lock()
+                .expect("the peer trouble is not poisoned");
+            if trouble.remove(peer).is_some() {
+                found = true;
+            }
+        }
+        {
+            let mut coord = inner
+                .coord
+                .lock()
+                .expect("the coordination map is not poisoned");
+            if coord.remove(peer).is_some() {
+                found = true;
+                drop(coord);
+                inner.coord_changed.open();
+            }
+        }
+        let wakers = {
+            let mut mail = inner.mail();
+            let held = mail.held_openings.len();
+            mail.held_openings
+                .retain(|held| held.introduction.from() != *peer);
+            if mail.held_openings.len() != held {
+                found = true;
+            }
+            match mail.waiting.remove(peer) {
+                Some(slot) => {
+                    found = true;
+                    slot.wakers
+                }
+                None => Vec::new(),
+            }
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+        {
+            let mut push = inner
+                .push_rate
+                .lock()
+                .expect("the push rate is not poisoned");
+            found |= push.known.remove(*peer);
+            found |= push.strangers.remove(*peer);
+        }
+        // Recompute the registered handle set even when only the record held a pair's handles:
+        // the next round sees the record gone and drops them.
+        inner.bump_handles();
+        found
+    }
+
     /// The handle is the ceremony's claim on that peer: dropping the last handle takes the claim
     /// and its waiting flight.
     #[must_use]
     pub fn flights(&self, peer: PeerId) -> Flights {
-        self.inner.mail().acquire(peer);
+        let slot = self.inner.mail().acquire(peer);
         Flights {
             inner: Arc::clone(&self.inner),
-            wait: Wait::Peer(peer),
+            wait: Wait::Peer { peer, slot },
         }
     }
 
@@ -669,11 +737,12 @@ pub(crate) async fn lookup_on(
     me: &Fingerprint,
     id: &PeerId,
     now: u64,
+    epoch: &Epoch,
 ) -> Result<Option<Looked>, BeaconError> {
     let looked = timeout(
         &**session.runtime(),
         BEACON_REQUEST_TIMEOUT,
-        lookup_handles(session, store, me, id, now),
+        lookup_handles(session, store, me, id, now, epoch),
     )
     .await;
     looked.unwrap_or(Err(BeaconError::Unavailable))
@@ -685,6 +754,7 @@ async fn lookup_handles(
     me: &Fingerprint,
     id: &PeerId,
     now: u64,
+    epoch: &Epoch,
 ) -> Result<Option<Looked>, BeaconError> {
     let stamp = Timestamp::from_unix_seconds(now);
     let Some(rendezvous) = store
@@ -693,7 +763,7 @@ async fn lookup_handles(
     else {
         return Ok(None);
     };
-    lookup_through(session, &rendezvous.peer, &rendezvous.keys, id).await
+    lookup_through(session, &rendezvous.peer, &rendezvous.keys, id, epoch).await
 }
 
 /// Walk `handles` with the blob key each step's registration was sealed under, opening the served
@@ -703,9 +773,10 @@ async fn lookup_through(
     handles: &[Handle; rendezvous::HANDLE_WINDOW],
     keys: &[[u8; rendezvous::SECRET_LEN]; rendezvous::HANDLE_WINDOW],
     expected: &Fingerprint,
+    epoch: &Epoch,
 ) -> Result<Option<Looked>, BeaconError> {
     for (handle, key) in handles.iter().zip(keys) {
-        let Some(found) = session.lookup(*handle).await? else {
+        let Some(found) = session.lookup(*handle, epoch).await? else {
             continue;
         };
         let Some(public_key) = seal::open_public(key, &found.key, expected) else {
@@ -719,17 +790,40 @@ async fn lookup_through(
     Ok(None)
 }
 
+/// One pairing invitation's supplies for a flight over a session.
+pub(crate) struct InvitationFlight<'a> {
+    pub invitation: &'a Invitation,
+    pub recipient: &'a PublicKey,
+    pub payload: &'a [u8],
+    pub waiter: bool,
+    pub now: u64,
+    pub epoch: &'a Epoch,
+}
+
+/// One paired introduction's supplies for a request on `session`.
+pub(crate) struct PairIntroduction<'a> {
+    pub session: &'a Session,
+    pub store: &'a RecordStore,
+    pub me: &'a Fingerprint,
+    pub recipient: &'a PublicKey,
+    pub payload: &'a [u8],
+    pub now: u64,
+    pub epoch: &'a Epoch,
+}
+
 /// Introduce a payload to a paired peer over `session`, addressing the peer's handles around
 /// `now` and sealing it to `recipient`.
-pub(crate) async fn introduce_pair_on(
-    session: &Session,
-    store: &RecordStore,
-    me: &Fingerprint,
-    to: PeerId,
-    recipient: &PublicKey,
-    payload: &[u8],
-    now: u64,
-) -> Result<(), BeaconError> {
+pub(crate) async fn introduce_pair_on(request: PairIntroduction<'_>) -> Result<(), BeaconError> {
+    let PairIntroduction {
+        session,
+        store,
+        me,
+        recipient,
+        payload,
+        now,
+        epoch,
+    } = request;
+    let to = *epoch.peer();
     let stamp = Timestamp::from_unix_seconds(now);
     let Some(rendezvous) = store
         .rendezvous(&to, me, stamp)
@@ -738,8 +832,9 @@ pub(crate) async fn introduce_pair_on(
         return Err(BeaconError::NoRegistration(to));
     };
     session
-        .introduce_sealed_to(to, recipient, payload, &rendezvous.peer)
-        .await
+        .introduce_sealed_to(to, recipient, payload, &rendezvous.peer, epoch)
+        .await?;
+    Ok(())
 }
 
 /// Look a waiting machine up by its invitation's rendezvous handles; the served key material is
@@ -748,6 +843,7 @@ pub(crate) async fn lookup_invitation_on(
     session: &Session,
     invitation: &Invitation,
     now: u64,
+    epoch: &Epoch,
 ) -> Result<Option<Looked>, BeaconError> {
     let key = rendezvous::invitation_key(invitation.secret());
     let keys = Zeroizing::new([*key; rendezvous::HANDLE_WINDOW]);
@@ -756,6 +852,7 @@ pub(crate) async fn lookup_invitation_on(
         &rendezvous::invitation_handles(invitation.secret(), now),
         &keys,
         invitation.host(),
+        epoch,
     )
     .await
 }
@@ -776,7 +873,7 @@ pub struct Flights {
 }
 
 enum Wait {
-    Peer(PeerId),
+    Peer { peer: PeerId, slot: u64 },
     Any(u64),
 }
 
@@ -784,7 +881,7 @@ impl fmt::Debug for Flights {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug = f.debug_struct("Flights");
         match self.wait {
-            Wait::Peer(peer) => debug.field("peer", &peer),
+            Wait::Peer { peer, .. } => debug.field("peer", &peer),
             Wait::Any(id) => debug.field("any", &id),
         };
         debug.finish_non_exhaustive()
@@ -792,29 +889,24 @@ impl fmt::Debug for Flights {
 }
 
 impl Flights {
-    /// One wait at a time: the handle files one waker for the flight it will take next.
+    /// One wait at a time: the handle files one waker for the flight it will take next. `None`
+    /// when a forget removed the peer's slot: this handle has nothing left to take.
     #[cfg_attr(not(feature = "internals"), allow(dead_code))]
-    pub async fn next(&self) -> Introduction {
-        std::future::poll_fn(|context| {
-            self.inner
-                .poll_next_held(self, context)
-                .map(|held| held.introduction)
-        })
-        .await
+    pub async fn next(&self) -> Option<Introduction> {
+        std::future::poll_fn(|context| self.inner.poll_next_held(self, context))
+            .await
+            .map(|held| held.introduction)
     }
 
     /// Like [`Self::next`], but keeps the opening's metadata so an unanswered one can go back to
-    /// the mail when the ceremony is dropped.
-    pub(crate) async fn next_opening(&self) -> TakenOpening {
-        std::future::poll_fn(|context| {
-            self.inner
-                .poll_next_held(self, context)
-                .map(|held| TakenOpening {
-                    inner: Arc::clone(&self.inner),
-                    held: Some(held),
-                })
-        })
-        .await
+    /// the mail when the ceremony is dropped. `None` when a forget removed the peer's slot.
+    pub(crate) async fn next_opening(&self) -> Option<TakenOpening> {
+        std::future::poll_fn(|context| self.inner.poll_next_held(self, context))
+            .await
+            .map(|held| TakenOpening {
+                inner: Arc::clone(&self.inner),
+                held: Some(held),
+            })
     }
 }
 
@@ -822,7 +914,7 @@ impl Drop for Flights {
     fn drop(&mut self) {
         let mut mail = self.inner.mail();
         match self.wait {
-            Wait::Peer(peer) => mail.release(peer),
+            Wait::Peer { peer, slot } => mail.release(peer, slot),
             Wait::Any(id) => mail.forget(id),
         }
     }
@@ -843,6 +935,15 @@ impl TakenOpening {
             .as_ref()
             .expect("an armed opening holds its introduction")
             .introduction
+    }
+
+    /// The epoch the opening was routed under; a forget after that makes it stale.
+    pub(crate) fn epoch(&self) -> Epoch {
+        self.held
+            .as_ref()
+            .expect("an armed opening holds its introduction")
+            .epoch
+            .clone()
     }
 
     /// Stops the drop from returning the opening to the mail: the answer flight was sent, or the
@@ -969,6 +1070,7 @@ struct RegistrationEntry {
     handle: Handle,
     key: [u8; rendezvous::SECRET_LEN],
     peer: Option<PeerId>,
+    epoch: Option<Epoch>,
 }
 
 impl Drop for RegistrationEntry {
@@ -1132,10 +1234,15 @@ struct Mail {
     /// One opening per peer no ceremony waits on, in arrival order, so the newest is at the back.
     held_openings: VecDeque<Held>,
     any_openings: HashMap<u64, Waker>,
+    /// The next slot identity, so a handle from a slot a forget removed can never touch a later
+    /// slot for the same peer.
+    next_slot: u64,
 }
 
 #[derive(Default)]
 struct Slot {
+    /// The slot's lifetime identity: a handle releases only the slot it acquired.
+    id: u64,
     /// The peer awaits each flight before sending the next, so arrival order is the order they were
     /// sent.
     flights: VecDeque<Held>,
@@ -1148,6 +1255,7 @@ struct Held {
     introduction: Introduction,
     at: Instant,
     known: bool,
+    epoch: Epoch,
 }
 
 impl Held {
@@ -1160,10 +1268,8 @@ impl Held {
 }
 
 impl Mail {
-    fn slot(&mut self, peer: PeerId) -> &mut Slot {
-        self.waiting
-            .get_mut(&peer)
-            .expect("a waiting handle holds its peer's slot")
+    fn slot(&mut self, peer: PeerId, id: u64) -> Option<&mut Slot> {
+        self.waiting.get_mut(&peer).filter(|slot| slot.id == id)
     }
 
     fn hold(&mut self, held: Held) {
@@ -1220,26 +1326,41 @@ impl Mail {
         true
     }
 
-    fn acquire(&mut self, peer: PeerId) {
+    fn acquire(&mut self, peer: PeerId) -> u64 {
         let held = self.take_held(peer);
-        let slot = self.waiting.entry(peer).or_default();
+        let id = if let Some(slot) = self.waiting.get(&peer) {
+            slot.id
+        } else {
+            self.next_slot = self.next_slot.wrapping_add(1);
+            let id = self.next_slot;
+            self.waiting.insert(
+                peer,
+                Slot {
+                    id,
+                    ..Slot::default()
+                },
+            );
+            id
+        };
+        let slot = self.slot(peer, id).expect("the just-acquired slot exists");
         if let Some(held) = held {
             slot.flights.push_front(held);
         }
         slot.waiters += 1;
+        id
     }
 
     fn forget(&mut self, id: u64) {
         self.any_openings.remove(&id);
     }
 
-    fn release(&mut self, peer: PeerId) {
-        let last = match self.waiting.get_mut(&peer) {
+    fn release(&mut self, peer: PeerId, id: u64) {
+        let last = match self.slot(peer, id) {
             Some(slot) => {
                 slot.waiters = slot.waiters.saturating_sub(1);
                 slot.waiters == 0
             }
-            None => false,
+            None => return,
         };
         if last {
             self.waiting.remove(&peer);
@@ -1319,27 +1440,32 @@ impl Inner {
     fn registration_entries(
         &self,
         now: Timestamp,
-    ) -> (Vec<RegistrationEntry>, BTreeMap<PeerId, Refusal>) {
+    ) -> (Vec<RegistrationEntry>, BTreeMap<PeerId, (Refusal, Epoch)>) {
         let me = self.beacon.me();
         let mut entries = Vec::new();
         let mut trouble = BTreeMap::new();
         for peer in self.store.paired_ids() {
+            let epoch = self.store.epoch(&peer);
             match self.store.rendezvous(&peer, &me, now) {
                 Ok(Some(rendezvous)) => {
                     entries.push(RegistrationEntry {
                         handle: rendezvous.own[0],
                         key: rendezvous.keys[0],
                         peer: Some(peer),
+                        epoch: Some(epoch.clone()),
                     });
                     entries.push(RegistrationEntry {
                         handle: rendezvous.own_tunnel[0],
                         key: rendezvous.keys[0],
                         peer: Some(peer),
+                        epoch: Some(epoch),
                     });
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    trouble.insert(peer, Refusal::from(error));
+                    if !epoch.stale() {
+                        trouble.insert(peer, (Refusal::from(error), epoch));
+                    }
                 }
             }
         }
@@ -1357,6 +1483,7 @@ impl Inner {
                     handle: rendezvous::invitation_handles(secret, unix)[0],
                     key: *rendezvous::invitation_key(secret),
                     peer: None,
+                    epoch: None,
                 });
             }
             for secret in joining {
@@ -1364,6 +1491,7 @@ impl Inner {
                     handle: rendezvous::invitation_reply_handles(secret, &me, unix)[0],
                     key: *rendezvous::invitation_key(secret),
                     peer: None,
+                    epoch: None,
                 });
             }
             entries
@@ -1385,6 +1513,10 @@ impl Inner {
         refresh: bool,
     ) -> Result<RegistrationRound, BeaconError> {
         let (entries, rendezvous_trouble) = self.registration_entries(now);
+        let entries: Vec<RegistrationEntry> = entries
+            .into_iter()
+            .filter(|entry| entry.epoch.as_ref().is_none_or(|epoch| !epoch.stale()))
+            .collect();
         let current: HashSet<Handle> = entries.iter().map(|entry| entry.handle).collect();
         let already: HashSet<Handle> = if refresh {
             HashSet::new()
@@ -1406,14 +1538,24 @@ impl Inner {
             .collect();
         let attempts: Vec<_> = selected
             .iter()
-            .map(|entry| Box::pin(session.register(entry.handle, &entry.key)))
+            .map(|entry| {
+                Box::pin(async move {
+                    match entry.epoch.as_ref() {
+                        Some(epoch) => session.register(entry.handle, &entry.key, epoch).await,
+                        None => session.register_open(entry.handle, &entry.key).await,
+                    }
+                })
+            })
             .collect();
         let outcomes = traverse::join_all(attempts).await;
         let mut lifetime: Option<Duration> = None;
         let mut retry_after: Option<Duration> = None;
         let mut successes: Vec<(Handle, Option<PeerId>)> = Vec::new();
-        let mut failures: Vec<(Handle, Option<PeerId>, BeaconError)> = Vec::new();
+        let mut failures: Vec<(Handle, Option<PeerId>, Option<Epoch>, BeaconError)> = Vec::new();
         for (entry, outcome) in selected.iter().zip(outcomes) {
+            if entry.epoch.as_ref().is_some_and(Epoch::stale) {
+                continue;
+            }
             match outcome {
                 Ok(answered) => {
                     lifetime = Some(lifetime.map_or(answered, |current| current.min(answered)));
@@ -1424,7 +1566,7 @@ impl Inner {
                         return Err(error);
                     }
                     retry_after = slow_retry(&error, retry_after);
-                    failures.push((entry.handle, entry.peer, error));
+                    failures.push((entry.handle, entry.peer, entry.epoch.clone(), error));
                 }
             }
         }
@@ -1436,7 +1578,7 @@ impl Inner {
                     for (handle, _) in &successes {
                         attempt.registered.insert(*handle);
                     }
-                    for (handle, _, _) in &failures {
+                    for (handle, _, _, _) in &failures {
                         attempt.registered.remove(handle);
                     }
                     (true, attempt.registered.is_empty())
@@ -1446,31 +1588,7 @@ impl Inner {
         };
         let stored = updated && (entries.is_empty() || !stored_nothing);
         let failed = !failures.is_empty();
-        {
-            let mut trouble = self
-                .peer_trouble
-                .lock()
-                .expect("the peer trouble is not poisoned");
-            trouble.retain(|peer, _| {
-                entries
-                    .iter()
-                    .any(|entry| entry.peer.as_ref() == Some(peer))
-                    || rendezvous_trouble.contains_key(peer)
-            });
-            for entry in &entries {
-                if let Some(peer) = entry.peer {
-                    trouble.remove(&peer);
-                }
-            }
-            for (peer, refusal) in rendezvous_trouble {
-                trouble.insert(peer, refusal);
-            }
-            for (_, peer, error) in failures {
-                if let Some(peer) = peer {
-                    trouble.insert(peer, Refusal::from(error));
-                }
-            }
-        }
+        self.apply_registration_trouble(&entries, rendezvous_trouble, failures);
         if updated {
             self.registered_changed.open();
         }
@@ -1485,6 +1603,42 @@ impl Inner {
         })
     }
 
+    /// Fold one registration round's per-peer trouble, skipping any peer a forget overtook.
+    fn apply_registration_trouble(
+        &self,
+        entries: &[RegistrationEntry],
+        rendezvous_trouble: BTreeMap<PeerId, (Refusal, Epoch)>,
+        failures: Vec<(Handle, Option<PeerId>, Option<Epoch>, BeaconError)>,
+    ) {
+        let mut trouble = self
+            .peer_trouble
+            .lock()
+            .expect("the peer trouble is not poisoned");
+        trouble.retain(|peer, _| {
+            entries
+                .iter()
+                .any(|entry| entry.peer.as_ref() == Some(peer))
+                || rendezvous_trouble.contains_key(peer)
+        });
+        for entry in entries {
+            if let Some(peer) = entry.peer {
+                trouble.remove(&peer);
+            }
+        }
+        for (peer, (refusal, epoch)) in rendezvous_trouble {
+            if !epoch.stale() {
+                trouble.insert(peer, refusal);
+            }
+        }
+        for (_, peer, epoch, error) in failures {
+            if let Some(peer) = peer
+                && epoch.as_ref().is_some_and(|epoch| !epoch.stale())
+            {
+                trouble.insert(peer, Refusal::from(error));
+            }
+        }
+    }
+
     fn coord(&self) -> MutexGuard<'_, HashMap<PeerId, Coordinated>> {
         self.coord
             .lock()
@@ -1493,18 +1647,23 @@ impl Inner {
 
     /// A sender with a trusted record is a known peer; every other key is a stranger. The record is
     /// read outside the rate lock so no storage I/O happens under it.
-    fn admit_push(&self, from: PeerId, now: Instant) -> Option<bool> {
+    fn admit_push(&self, now: Instant, epoch: &Epoch) -> Option<bool> {
+        let from = *epoch.peer();
         let known = self.store.trusted(&from);
         let mut rate = self
             .push_rate
             .lock()
             .expect("the push rate is not poisoned");
-        let admitted = if known {
-            rate.known.take(from, now)
-        } else {
-            rate.strangers.admit(from, now)
-        };
-        admitted.then_some(known)
+        epoch
+            .apply(|| {
+                if known {
+                    rate.known.take(from, now)
+                } else {
+                    rate.strangers.admit(from, now)
+                }
+            })
+            .ok()?
+            .then_some(known)
     }
 
     fn admit_read(&self, now: Instant) -> bool {
@@ -1699,22 +1858,24 @@ impl Inner {
     fn route(&self, introduction: Introduction) {
         let now = self.runtime().now();
         let from = introduction.from();
+        let epoch = self.store.epoch(&from);
         // An unknown payload is dropped before it can spend the sender's push budget.
         let Some(payload) = traverse::classify(introduction.payload()) else {
             return;
         };
-        let Some(known) = self.admit_push(from, now) else {
+        let Some(known) = self.admit_push(now, &epoch) else {
             return;
         };
         match payload {
             traverse::Payload::Coordination(candidates) => {
-                self.store_coordination(from, candidates, known, now);
+                self.store_coordination(candidates, known, now, &epoch);
             }
             traverse::Payload::Ceremony { opens } => {
                 let held = Held {
                     introduction,
                     at: now,
                     known,
+                    epoch,
                 };
                 self.deliver(from, held, opens);
             }
@@ -1724,34 +1885,43 @@ impl Inner {
     /// The generation is taken under the coordination lock before the entry is written, so writers
     /// cannot insert generations out of order and a waiter that read the old one sees the new
     /// entry. A stranger's entry lives in its own bounded pool and never evicts a known peer's.
-    fn store_coordination(&self, from: PeerId, candidates: Candidates, known: bool, at: Instant) {
+    fn store_coordination(&self, candidates: Candidates, known: bool, at: Instant, epoch: &Epoch) {
+        let from = *epoch.peer();
         let mut coord = self.coord();
-        let generation = self.next_coord.fetch_add(1, Ordering::Relaxed);
-        coord.remove(&from);
-        if let Some(oldest) = Pools::COORDINATED.displaced(
-            coord
-                .iter()
-                .map(|(peer, coordinated)| (*peer, coordinated.known, coordinated.at)),
-            known,
-        ) {
-            coord.remove(&oldest);
-        }
-        coord.insert(
-            from,
-            Coordinated {
-                candidates,
-                generation,
-                at,
+        let changed = epoch.apply(|| {
+            let generation = self.next_coord.fetch_add(1, Ordering::Relaxed);
+            coord.remove(&from);
+            if let Some(oldest) = Pools::COORDINATED.displaced(
+                coord
+                    .iter()
+                    .map(|(peer, coordinated)| (*peer, coordinated.known, coordinated.at)),
                 known,
-            },
-        );
+            ) {
+                coord.remove(&oldest);
+            }
+            coord.insert(
+                from,
+                Coordinated {
+                    candidates,
+                    generation,
+                    at,
+                    known,
+                },
+            );
+        });
         drop(coord);
+        if changed.is_err() {
+            return;
+        }
         self.coord_changed.open();
     }
 
     fn deliver(&self, from: PeerId, held: Held, opens: bool) {
         let wakers = {
             let mut mail = self.mail();
+            if held.epoch.apply(|| ()).is_err() {
+                return;
+            }
             if let Some(slot) = mail.waiting.get_mut(&from) {
                 // At the bound the oldest goes rather than the newest: a peer that keeps sending
                 // has moved on.
@@ -1774,10 +1944,10 @@ impl Inner {
         }
     }
 
-    fn poll_next_held(&self, flights: &Flights, context: &mut Context<'_>) -> Poll<Held> {
+    fn poll_next_held(&self, flights: &Flights, context: &mut Context<'_>) -> Poll<Option<Held>> {
         let now = self.runtime().now();
         let mut mail = self.mail();
-        let peer = match flights.wait {
+        let (peer, id) = match flights.wait {
             Wait::Any(id) => {
                 // The newest opening a person can still act on, preferring a known peer's so a
                 // stranger flood cannot take a person's attention from one.
@@ -1790,18 +1960,20 @@ impl Inner {
                 if let Some(index) = chosen
                     && let Some(held) = mail.held_openings.remove(index)
                 {
-                    return Poll::Ready(held);
+                    return Poll::Ready(Some(held));
                 }
                 mail.any_openings.insert(id, context.waker().clone());
                 return Poll::Pending;
             }
-            Wait::Peer(peer) => peer,
+            Wait::Peer { peer, slot } => (peer, slot),
         };
-        let slot = mail.slot(peer);
+        let Some(slot) = mail.slot(peer, id) else {
+            return Poll::Ready(None);
+        };
         // A flight whose sender has given up is dropped and the wait goes on.
         while let Some(held) = slot.flights.pop_front() {
             if held.fresh(now) {
-                return Poll::Ready(held);
+                return Poll::Ready(Some(held));
             }
         }
         record_waker(&mut slot.wakers, context.waker());
@@ -1815,6 +1987,9 @@ impl Inner {
         }
         let wakers = {
             let mut mail = self.mail();
+            if held.epoch.stale() {
+                return;
+            }
             if !mail.restore(held) {
                 return;
             }

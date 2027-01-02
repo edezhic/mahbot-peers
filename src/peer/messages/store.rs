@@ -35,9 +35,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::identity::PeerId;
+use crate::peer::forget::Epoch;
 use crate::peer::keys;
 use crate::peer::messages::{
     Delivered, Delivery, Envelope, EnvelopeId, FramingFault, Gap, MAX_QUEUE, MAX_REFERENCE_BYTES,
@@ -45,6 +47,7 @@ use crate::peer::messages::{
     TAKEN_RETENTION, Waiting,
 };
 use crate::peer::record::Timestamp;
+use crate::peer::refusal::Refusal;
 use crate::peer::storage::{MAX_RECORD_VALUE_BYTES, Storage, StorageError};
 use crate::peer::store::{self, Change, Damage, Fault, PeerLocks, PeerScope, ScanCache};
 use crate::retry::Retry;
@@ -86,6 +89,13 @@ pub(crate) enum Recorded {
     Accepted,
     AlreadyTaken,
     Refused,
+    Forgotten,
+}
+
+/// What recording one taken identifier did.
+pub(crate) enum RecordedMark {
+    Stored { already: bool },
+    Forgotten,
 }
 
 /// One valid queued message: its envelope, the product's reference and the terminal decision when
@@ -111,11 +121,12 @@ struct StoredQueue {
     decision: Option<MessageOutcomeReason>,
 }
 
-/// One queued record as a withdrawal sweep reads it: the product's reference when the record was
+/// One queued record as a queue sweep reads it: the product's reference when the record was
 /// readable, and `None` for a damaged record whose key still names its envelope.
 pub(crate) struct QueueReading {
     pub envelope: Envelope,
     pub reference: Option<String>,
+    pub decision: Option<MessageOutcomeReason>,
 }
 
 /// The receiver's place in one message's handover: claimed before any attachment moves, so a
@@ -124,12 +135,13 @@ pub(crate) enum Begin {
     Claimed(Claim),
     AlreadyTaken,
     Busy,
+    Forgotten,
 }
 
 /// One claimed in-flight message, given back when dropped.
 pub(crate) struct Claim {
-    inflight: Arc<Mutex<BTreeSet<(PeerId, EnvelopeId)>>>,
-    key: (PeerId, EnvelopeId),
+    inflight: Arc<Mutex<BTreeSet<(PeerId, EnvelopeId, u64)>>>,
+    key: (PeerId, EnvelopeId, u64),
 }
 
 impl Drop for Claim {
@@ -217,7 +229,8 @@ impl MessageDamage {
 pub(crate) struct MessageStore {
     storage: Arc<dyn Storage>,
     /// The messages being handed over right now in this process; a second offer gets nothing.
-    inflight: Arc<Mutex<BTreeSet<(PeerId, EnvelopeId)>>>,
+    inflight: Arc<Mutex<BTreeSet<(PeerId, EnvelopeId, u64)>>>,
+    next_claim: AtomicU64,
     /// The peers whose queue a mutating operation holds this instant; a second operation waits for
     /// the first.
     locks: PeerLocks,
@@ -239,6 +252,7 @@ impl MessageStore {
             locks: PeerLocks::new(Arc::clone(&storage)),
             storage,
             inflight: Arc::new(Mutex::new(BTreeSet::new())),
+            next_claim: AtomicU64::new(1),
             damage: ScanCache::new(),
         }
     }
@@ -251,12 +265,16 @@ impl MessageStore {
 
     pub(crate) fn enqueue(
         &self,
-        peer: &PeerId,
         id: EnvelopeId,
         at: Timestamp,
         reference: &str,
+        epoch: &Epoch,
     ) -> Result<Enqueue, MessageError> {
+        let peer = epoch.peer();
         let _held = self.lock(peer)?;
+        if epoch.stale() {
+            return Err(MessageError::Refused(Refusal::NotPaired));
+        }
         let queued = self.queue_keys(peer)?;
         if queued.iter().any(|entry| entry.id == *id.as_bytes()) {
             return Ok(Enqueue::Duplicate);
@@ -389,28 +407,32 @@ impl MessageStore {
         Ok(None)
     }
 
-    pub(crate) fn remove(&self, peer: &PeerId, id: &EnvelopeId) -> Result<(), MessageError> {
-        self.remove_matching(peer, id, None).map(|_| ())
+    pub(crate) fn remove(&self, id: &EnvelopeId, epoch: &Epoch) -> Result<(), MessageError> {
+        self.remove_matching(id, None, epoch).map(|_| ())
     }
 
     /// Remove the queued message `id` only when it still carries `count`, answering whether one was
     /// removed: a record with the same identifier and a newer count is kept.
     pub(crate) fn remove_offered(
         &self,
-        peer: &PeerId,
         id: &EnvelopeId,
         count: u64,
+        epoch: &Epoch,
     ) -> Result<bool, MessageError> {
-        self.remove_matching(peer, id, Some(count))
+        self.remove_matching(id, Some(count), epoch)
     }
 
     fn remove_matching(
         &self,
-        peer: &PeerId,
         id: &EnvelopeId,
         count: Option<u64>,
+        epoch: &Epoch,
     ) -> Result<bool, MessageError> {
+        let peer = epoch.peer();
         let _held = self.lock(peer)?;
+        if epoch.stale() {
+            return Ok(false);
+        }
         let Some(entry) = self.queue_keys(peer)?.into_iter().find(|entry| {
             entry.id == *id.as_bytes() && count.is_none_or(|expected| entry.count == expected)
         }) else {
@@ -422,7 +444,12 @@ impl MessageStore {
 
     /// Claim one offered message before any attachment moves, answering `AlreadyTaken` for a
     /// remembered identifier and `Busy` when another offer of it is in flight.
-    pub(crate) fn begin(&self, sender: &PeerId, id: EnvelopeId) -> Result<Begin, MessageError> {
+    pub(crate) fn begin(&self, id: EnvelopeId, epoch: &Epoch) -> Result<Begin, MessageError> {
+        let sender = epoch.peer();
+        let _held = self.lock(sender)?;
+        if epoch.stale() {
+            return Ok(Begin::Forgotten);
+        }
         // A damaged metadata or taken record blocks taking for this peer before any attachment
         // moves; the taken scan validates every bucket once, and a take records after delivery.
         let _meta = self.read_meta(sender)?;
@@ -439,22 +466,25 @@ impl MessageStore {
     /// Take one offered message: hand it to `deliver`, then remember it if the caller kept it. A
     /// product refusal is reported as [`Recorded::Refused`]; the caller emits its refusal event and
     /// then calls [`MessageStore::raise_count`] before answering. The delivery runs with no library
-    /// lock held, so a slow caller delays that peer's later messages only. The caller keeps `claim`
-    /// alive through the refusal record and the answer, so a concurrent offer of the same
+    /// lock held, so a slow caller delays that peer's later messages only. The caller keeps its
+    /// claim alive through the refusal record and the answer, so a concurrent offer of the same
     /// identifier cannot claim it in between.
     pub(crate) fn accept(
         &self,
-        _claim: &Claim,
-        sender: &PeerId,
         envelope: Envelope,
         delivered: Delivered,
         now: Timestamp,
+        epoch: &Epoch,
         deliver: impl FnOnce(Delivery) -> super::Acceptance,
     ) -> Result<Recorded, MessageError> {
+        let sender = epoch.peer();
         let id = envelope.id();
         let count = envelope.count();
         let gap = {
             let _held = self.lock(sender)?;
+            if epoch.stale() {
+                return Ok(Recorded::Forgotten);
+            }
             let meta = self.read_meta(sender)?;
             // A count that jumped forward names what is missing; one already used is a rewind.
             if count > meta.last_count.saturating_add(1) {
@@ -475,18 +505,16 @@ impl MessageStore {
             metadata: delivered.metadata,
             gap,
         };
-        // The claim stays with the caller, which releases it only after the take is recorded or
-        // the refusal is noted and answered, so a concurrent offer cannot claim the identifier in
-        // between.
-        let answer = deliver(delivery);
+        // A forget that overtook this take refuses to call the product at all.
+        let Some(answer) = epoch.call(|| deliver(delivery)) else {
+            return Ok(Recorded::Forgotten);
+        };
         match answer {
-            super::Acceptance::Taken => {
-                if self.record(sender, id, count, now)? {
-                    Ok(Recorded::AlreadyTaken)
-                } else {
-                    Ok(Recorded::Accepted)
-                }
-            }
+            super::Acceptance::Taken => match self.record(id, count, now, epoch)? {
+                RecordedMark::Stored { already: true } => Ok(Recorded::AlreadyTaken),
+                RecordedMark::Stored { already: false } => Ok(Recorded::Accepted),
+                RecordedMark::Forgotten => Ok(Recorded::Forgotten),
+            },
             super::Acceptance::Refused => Ok(Recorded::Refused),
         }
     }
@@ -494,8 +522,12 @@ impl MessageStore {
     /// Raise the receiver's high-water count to `count` when it is ahead of the stored one, under
     /// this peer's lock: the count of a message the product refused, or of an already-taken retry
     /// whose earlier attempt wrote the taken set but crashed before raising the mark.
-    pub(crate) fn raise_count(&self, sender: &PeerId, count: u64) -> Result<(), MessageError> {
+    pub(crate) fn raise_count(&self, count: u64, epoch: &Epoch) -> Result<(), MessageError> {
+        let sender = epoch.peer();
         let _held = self.lock(sender)?;
+        if epoch.stale() {
+            return Ok(());
+        }
         let meta = self.read_meta(sender)?;
         self.raise_last_count(sender, meta, count)
     }
@@ -526,12 +558,16 @@ impl MessageStore {
     /// general trim.
     pub(crate) fn record(
         &self,
-        sender: &PeerId,
         id: EnvelopeId,
         count: u64,
         now: Timestamp,
-    ) -> Result<bool, MessageError> {
+        epoch: &Epoch,
+    ) -> Result<RecordedMark, MessageError> {
+        let sender = epoch.peer();
         let _held = self.lock(sender)?;
+        if epoch.stale() {
+            return Ok(RecordedMark::Forgotten);
+        }
         let meta = self.read_meta(sender)?;
         let bucket = keys::bucket(id.as_bytes());
         let mut total = 0usize;
@@ -559,7 +595,7 @@ impl MessageStore {
             // A retry of a take whose previous attempt wrote the taken set but crashed before
             // raising the high-water mark still records the mark.
             self.raise_last_count(sender, meta, count)?;
-            return Ok(true);
+            return Ok(RecordedMark::Stored { already: true });
         }
         let target = keys::message_taken(sender, bucket);
         let fast_cap = !expired
@@ -590,7 +626,7 @@ impl MessageStore {
             self.save(changes, Some(&target))?;
         }
         self.raise_last_count(sender, meta, count)?;
-        Ok(false)
+        Ok(RecordedMark::Stored { already: false })
     }
 
     /// At the cap, drop the oldest identifier from its bucket before the new one replaces it: the
@@ -649,14 +685,18 @@ impl MessageStore {
     /// answering what was removed even when a later removal failed.
     pub(crate) fn prune(
         &self,
-        peer: &PeerId,
         now: Timestamp,
         older_than: std::time::Duration,
+        epoch: &Epoch,
     ) -> (Vec<EnvelopeId>, Result<(), MessageError>) {
+        let peer = epoch.peer();
         let _held = match self.lock(peer) {
             Ok(held) => held,
             Err(error) => return (Vec::new(), Err(error)),
         };
+        if epoch.stale() {
+            return (Vec::new(), Ok(()));
+        }
         let mut removed = Vec::new();
         let keys = match self.queue_keys(peer) {
             Ok(keys) => keys,
@@ -680,12 +720,16 @@ impl MessageStore {
     /// reports that outcome and removes it.
     pub(crate) fn record_outcome(
         &self,
-        peer: &PeerId,
         id: EnvelopeId,
         count: u64,
         reason: MessageOutcomeReason,
+        epoch: &Epoch,
     ) -> Result<Option<MessageOutcomeReason>, MessageError> {
+        let peer = epoch.peer();
         let _held = self.lock(peer)?;
+        if epoch.stale() {
+            return Ok(None);
+        }
         let Some(entry) = self
             .queue_keys(peer)?
             .into_iter()
@@ -702,7 +746,10 @@ impl MessageStore {
         if let Some(existing) = stored.decision {
             return Ok(Some(existing));
         }
-        let body = encode_queue(&stored.reference, Some(reason));
+        let Some(encoded) = StoredOutcome::new(reason) else {
+            return Ok(None);
+        };
+        let body = encode_queue(&stored.reference, Some(encoded));
         self.write(&entry.key, &body)?;
         Ok(Some(reason))
     }
@@ -718,29 +765,91 @@ impl MessageStore {
             Ok(keys) => keys,
             Err(error) => return (Vec::new(), Err(error)),
         };
+        self.readings(keys)
+    }
+
+    /// Read one reading per queue key, stopping at the first failed read with the records gathered
+    /// so far.
+    fn readings(&self, keys: Vec<QueueKey>) -> (Vec<QueueReading>, Result<(), MessageError>) {
         let mut readings = Vec::with_capacity(keys.len());
         for entry in keys {
-            let reference = match self.read(&entry.key) {
+            let (reference, decision) = match self.read(&entry.key) {
                 Ok(Some(bytes)) => decode_queue(&entry.key, &bytes)
-                    .ok()
-                    .map(|stored| stored.reference),
+                    .map_or((None, None), |stored| {
+                        (Some(stored.reference), stored.decision)
+                    }),
                 Ok(None) => continue,
                 Err(error) => return (readings, Err(error)),
             };
             readings.push(QueueReading {
                 envelope: entry.envelope(),
                 reference,
+                decision,
             });
         }
         (readings, Ok(()))
+    }
+
+    /// Survey every recognised message-family record of `peer` before a forget: whether any
+    /// recognised key existed and one reading per readable queue key, in queue order. A damaged
+    /// queue record keeps its key and reads with no reference.
+    pub(crate) fn forget_survey(
+        &self,
+        peer: &PeerId,
+    ) -> Result<(Vec<QueueReading>, bool), MessageError> {
+        let _held = self.lock(peer)?;
+        let listed = crate::peer::store::peer_keys(
+            self.storage.as_ref(),
+            &keys::message_peer_prefix(peer),
+            keys::message_peer,
+            peer,
+            MessageError::store,
+        )?;
+        let had_keys = !listed.is_empty();
+        let queued = listed
+            .into_iter()
+            .filter_map(|key| Self::parse_queue_key(key, peer))
+            .collect();
+        let (readings, done) = self.readings(queued);
+        done?;
+        Ok((readings, had_keys))
+    }
+
+    /// Erase every recognised message-family record of `peer`: its metadata, queue and taken
+    /// buckets. Answers whether any recognised key existed; a failed delete leaves the remaining
+    /// keys for a retry.
+    pub(crate) fn forget_erase(&self, peer: &PeerId) -> Result<bool, MessageError> {
+        let _held = self.lock(peer)?;
+        let had_keys = crate::peer::store::erase_peer_keys(
+            self.storage.as_ref(),
+            &keys::message_peer_prefix(peer),
+            keys::message_peer,
+            peer,
+            MessageError::store,
+            |key| self.damage.invalidate(key),
+        )?;
+        let had_inflight = {
+            let mut inflight = self
+                .inflight
+                .lock()
+                .expect("the in-flight take set is not poisoned");
+            let before = inflight.len();
+            inflight.retain(|(owner, _, _)| owner != peer);
+            inflight.len() != before
+        };
+        Ok(had_keys || had_inflight)
     }
 
     /// Forget taken identifiers past retention. A family over the cap is damaged and refused, not
     /// trimmed; the high-water count is not lowered: past the retention the same message is
     /// delivered again. Each bucket is validated and filtered as it is visited, and no change is
     /// written unless the whole family is sound, so an over-cap family is never rewritten.
-    pub(crate) fn expire(&self, peer: &PeerId, now: Timestamp) -> Result<(), MessageError> {
+    pub(crate) fn expire(&self, now: Timestamp, epoch: &Epoch) -> Result<(), MessageError> {
+        let peer = epoch.peer();
         let _held = self.lock(peer)?;
+        if epoch.stale() {
+            return Ok(());
+        }
         let mut total = 0usize;
         let mut changes = Vec::new();
         self.each_taken_bucket(peer, |key, _, original| {
@@ -816,12 +925,17 @@ impl MessageStore {
             .inflight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !inflight.insert((*peer, id)) {
+        if inflight
+            .iter()
+            .any(|(owner, held, _)| owner == peer && *held == id)
+        {
             return None;
         }
+        let token = self.next_claim.fetch_add(1, Ordering::Relaxed);
+        inflight.insert((*peer, id, token));
         Some(Claim {
             inflight: Arc::clone(&self.inflight),
-            key: (*peer, id),
+            key: (*peer, id, token),
         })
     }
 
@@ -867,24 +981,21 @@ impl MessageStore {
     fn queue_keys(&self, peer: &PeerId) -> Result<Vec<QueueKey>, MessageError> {
         let mut keys = self.list(&keys::message_queue_prefix(peer))?;
         keys.sort();
-        let mut queued = Vec::with_capacity(keys.len());
-        for key in keys {
-            let Some((owner, count, composed_at, queued_at, id)) = keys::parse_message_queue(&key)
-            else {
-                continue;
-            };
-            if owner != *peer {
-                continue;
-            }
-            queued.push(QueueKey {
-                key,
-                count,
-                composed_at,
-                queued_at,
-                id,
-            });
-        }
-        Ok(queued)
+        Ok(keys
+            .into_iter()
+            .filter_map(|key| Self::parse_queue_key(key, peer))
+            .collect())
+    }
+
+    fn parse_queue_key(key: String, peer: &PeerId) -> Option<QueueKey> {
+        let (owner, count, composed_at, queued_at, id) = keys::parse_message_queue(&key)?;
+        (owner == *peer).then_some(QueueKey {
+            key,
+            count,
+            composed_at,
+            queued_at,
+            id,
+        })
     }
 
     /// Visit every taken bucket of `peer` in key order, validating its bytes; the one loader shared by
@@ -1136,24 +1247,40 @@ pub(crate) fn codec_taken(entries: &[([u8; 16], u64)]) -> Vec<u8> {
 /// A queued record's bytes, for the rig planting a queued reference or a recorded decision.
 #[cfg_attr(not(feature = "internals"), allow(dead_code))]
 pub(crate) fn codec_queue(reference: &str, decision: Option<MessageOutcomeReason>) -> Vec<u8> {
-    encode_queue(reference, decision)
+    encode_queue(reference, decision.and_then(StoredOutcome::new))
+}
+
+/// A queued record's stored decision: the state and reason bytes of a reason a record may carry,
+/// never the in-process-only `forgotten`.
+#[derive(Clone, Copy)]
+struct StoredOutcome {
+    state: u8,
+    reason: u8,
+}
+
+impl StoredOutcome {
+    /// `None` for the in-process-only `forgotten` reason, which has no queued form.
+    fn new(reason: MessageOutcomeReason) -> Option<Self> {
+        let state = match reason.kind() {
+            MessageOutcomeKind::Refused => QUEUE_REFUSED,
+            MessageOutcomeKind::Dropped => QUEUE_DROPPED,
+        };
+        Some(Self {
+            state,
+            reason: reason.code()?,
+        })
+    }
 }
 
 /// One queued record's bytes: its magic, the version placeholder byte, the state and reason bytes
 /// of `decision`, and the reference text.
-fn encode_queue(reference: &str, decision: Option<MessageOutcomeReason>) -> Vec<u8> {
+fn encode_queue(reference: &str, decision: Option<StoredOutcome>) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(QUEUE_HEADER_LEN + reference.len());
     bytes.extend_from_slice(QUEUE_MAGIC);
     bytes.push(VERSION);
     let (state, reason) = match decision {
         None => (QUEUE_PENDING, 0),
-        Some(reason) => {
-            let state = match reason.kind() {
-                MessageOutcomeKind::Refused => QUEUE_REFUSED,
-                MessageOutcomeKind::Dropped => QUEUE_DROPPED,
-            };
-            (state, reason.code())
-        }
+        Some(decision) => (decision.state, decision.reason),
     };
     bytes.push(state);
     bytes.push(reason);

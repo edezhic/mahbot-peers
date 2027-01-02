@@ -604,7 +604,12 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
     let records = RecordStore::open(Arc::clone(&write_storage), Limits::default())
         .map_err(|error| format!("a record store for a staged write did not open: {error}"))?;
     records
-        .record_pairing(peer_key, Timestamp::from_unix_seconds(1), &PAIR_SECRET)
+        .record_pairing(
+            peer_key,
+            Timestamp::from_unix_seconds(1),
+            &PAIR_SECRET,
+            &records.epoch(&(peer_key).fingerprint()),
+        )
         .map_err(|error| format!("a record store did not write a pairing: {error}"))?;
     let binding =
         |label: &str| -> Result<Binding, String> { Ok(Binding::new(Label::new(label).str_err()?)) };

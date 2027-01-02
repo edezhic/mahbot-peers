@@ -639,7 +639,11 @@ pub(crate) fn direct_wins() -> Result<(), String> {
         // dials again, and a direct path is what it finds.
         pair.left
             .records()
-            .record_address(&pair.right.fingerprint(), pair.right.addr(), NOW)
+            .record_address(
+                pair.right.addr(),
+                NOW,
+                &pair.left.records().epoch(&pair.right.fingerprint()),
+            )
             .str_err()?;
         pair.left_managed
             .connections
@@ -927,7 +931,7 @@ pub(crate) fn no_beacon() -> Result<(), String> {
         let dead: SocketAddr = "198.51.100.77:1".parse().expect("a valid address");
         record_pair(&left.records(), &silent)?;
         left.records()
-            .record_address(&silent.fingerprint(), dead, NOW)
+            .record_address(dead, NOW, &left.records().epoch(&silent.fingerprint()))
             .str_err()?;
         let direct = within(
             &sim,
@@ -1962,7 +1966,9 @@ pub(crate) fn state_names_the_beacon() -> Result<(), String> {
                 scaffold.left.addr(),
             ),
         ] {
-            store.record_address(&peer, address, NOW).str_err()?;
+            store
+                .record_address(address, NOW, &store.epoch(&peer))
+                .str_err()?;
         }
         scaffold
             .sim

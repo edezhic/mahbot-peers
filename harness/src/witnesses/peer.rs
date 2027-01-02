@@ -287,7 +287,7 @@ async fn register_reply(
     let secret = invitation_secret(invitation);
     let reply = invitation_reply_handles(&secret, &joiner.fingerprint(), NOW.unix_seconds())[0];
     let key = invitation_key(&secret);
-    let _ = within(sim, BUDGET, session.register(reply, &key))
+    let _ = within(sim, BUDGET, session.register_open(reply, &key))
         .await?
         .str_err()?;
     Ok(())
@@ -384,7 +384,7 @@ pub(crate) fn peer_record_round_trips() -> Result<(), String> {
         let (sim, machine, peer, store) = recorded_pair()?;
         let address = std::net::SocketAddr::from(([10, 0, 0, 7], 4444));
         store
-            .record_address(&peer.fingerprint(), address, NOW)
+            .record_address(address, NOW, &store.epoch(&peer.fingerprint()))
             .str_err()?;
         let store = machine.reopen_records()?;
         let record = store
@@ -424,7 +424,7 @@ pub(crate) fn peer_record_round_trips() -> Result<(), String> {
             5555,
         ));
         store
-            .record_address(&peer.fingerprint(), v6, NOW)
+            .record_address(v6, NOW, &store.epoch(&peer.fingerprint()))
             .str_err()?;
         let store = machine.reopen_records()?;
         if store
@@ -443,7 +443,7 @@ pub(crate) fn peer_record_round_trips() -> Result<(), String> {
             9,
         ));
         store
-            .record_address(&peer.fingerprint(), link_local, NOW)
+            .record_address(link_local, NOW, &store.epoch(&peer.fingerprint()))
             .str_err()?;
         let store = machine.reopen_records()?;
         if store
@@ -684,14 +684,14 @@ pub(crate) fn a_record_store_failure_is_retryable_and_a_person_helps() -> Result
         let address = SocketAddr::from(([10, 0, 0, 31], 4331));
         let wrong = SocketAddr::from(([10, 0, 0, 32], 4332));
         first
-            .record_address(&peer.fingerprint(), wrong, NOW)
+            .record_address(wrong, NOW, &first.epoch(&peer.fingerprint()))
             .str_err()?;
         machine.storage().fail_writes(keys::peer_prefix());
         let key = machine
             .storage()
             .record_name(&peer.fingerprint())
             .map_err(io_error)?;
-        match second.record_address(&peer.fingerprint(), address, NOW) {
+        match second.record_address(address, NOW, &second.epoch(&peer.fingerprint())) {
             Ok(()) => return Err("a failing record store accepted a write".to_owned()),
             Err(error) => {
                 let RecordError::Store { key: refused, .. } = &error else {
@@ -718,7 +718,11 @@ pub(crate) fn a_record_store_failure_is_retryable_and_a_person_helps() -> Result
                 }
             }
         }
-        match second.forget_address(&peer.fingerprint(), wrong, NOW.plus(Duration::from_secs(1))) {
+        match second.forget_address(
+            wrong,
+            NOW.plus(Duration::from_secs(1)),
+            &second.epoch(&peer.fingerprint()),
+        ) {
             Err(error @ RecordError::Store { .. }) => {
                 if error.retry() != Retry::Now {
                     return Err(
@@ -745,7 +749,7 @@ pub(crate) fn a_record_store_failure_is_retryable_and_a_person_helps() -> Result
         }
         machine.storage().allow_all();
         second
-            .record_address(&peer.fingerprint(), address, NOW)
+            .record_address(address, NOW, &second.epoch(&peer.fingerprint()))
             .str_err()?;
         let record = second
             .reread(&peer.fingerprint())
@@ -772,12 +776,12 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         let (_sim, machine, peer, store) = recorded_pair()?;
         let worked = SocketAddr::from(([10, 0, 0, 51], 4_511));
         store
-            .record_address(&peer.fingerprint(), worked, NOW)
+            .record_address(worked, NOW, &store.epoch(&peer.fingerprint()))
             .str_err()?;
         let disproved_at = NOW.plus(Duration::from_secs(10));
         let proved_at = NOW.plus(Duration::from_secs(20));
         machine.storage().fail_writes(keys::peer_prefix());
-        match store.forget_address(&peer.fingerprint(), worked, disproved_at) {
+        match store.forget_address(worked, disproved_at, &store.epoch(&peer.fingerprint())) {
             Err(error @ RecordError::Store { .. }) => {
                 if error.retry() != Retry::Now {
                     return Err(
@@ -787,13 +791,13 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
             }
             other => return Err(format!("a failing record store answers {other:?}")),
         }
-        match store.record_address(&peer.fingerprint(), worked, proved_at) {
+        match store.record_address(worked, proved_at, &store.epoch(&peer.fingerprint())) {
             Err(RecordError::Store { .. }) => {}
             other => return Err(format!("a failing record store answers {other:?}")),
         }
         machine.storage().allow_all();
         store
-            .record_address(&peer.fingerprint(), worked, proved_at)
+            .record_address(worked, proved_at, &store.epoch(&peer.fingerprint()))
             .str_err()?;
         let record = store
             .reread(&peer.fingerprint())
@@ -809,7 +813,7 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
             return Err(format!("{worked} left the list a dial reads"));
         }
         store
-            .forget_address(&peer.fingerprint(), worked, disproved_at)
+            .forget_address(worked, disproved_at, &store.epoch(&peer.fingerprint()))
             .str_err()?;
         let cached = store
             .get(&peer.fingerprint())
@@ -831,16 +835,16 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         let carried = SocketAddr::from(([10, 0, 0, 56], 4_516));
         let carried_at = proved_at.plus(Duration::from_secs(5));
         store
-            .record_address(&peer.fingerprint(), carried, NOW)
+            .record_address(carried, NOW, &store.epoch(&peer.fingerprint()))
             .str_err()?;
         machine.storage().fail_writes(keys::peer_prefix());
-        match store.record_address(&peer.fingerprint(), carried, carried_at) {
+        match store.record_address(carried, carried_at, &store.epoch(&peer.fingerprint())) {
             Err(RecordError::Store { .. }) => {}
             other => return Err(format!("a failing record store answers {other:?}")),
         }
         machine.storage().allow_all();
         store
-            .forget_address(&peer.fingerprint(), worked, disproved_at)
+            .forget_address(worked, disproved_at, &store.epoch(&peer.fingerprint()))
             .str_err()?;
         let cached = store
             .get(&peer.fingerprint())
@@ -869,7 +873,7 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         }
         let newer = proved_at.plus(Duration::from_secs(10));
         store
-            .forget_address(&peer.fingerprint(), worked, newer)
+            .forget_address(worked, newer, &store.epoch(&peer.fingerprint()))
             .str_err()?;
         let record = store
             .reread(&peer.fingerprint())
@@ -881,7 +885,7 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
             ));
         }
         store
-            .record_address(&peer.fingerprint(), worked, disproved_at)
+            .record_address(worked, disproved_at, &store.epoch(&peer.fingerprint()))
             .str_err()?;
         let record = store
             .reread(&peer.fingerprint())
@@ -895,9 +899,9 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         }
         store
             .record_address(
-                &peer.fingerprint(),
                 worked,
                 newer.plus(Duration::from_secs(10)),
+                &store.epoch(&peer.fingerprint()),
             )
             .str_err()?;
         let record = store
@@ -911,21 +915,23 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         }
         let held_proof = SocketAddr::from(([10, 0, 0, 53], 4_513));
         store
-            .record_address(&peer.fingerprint(), held_proof, NOW)
+            .record_address(held_proof, NOW, &store.epoch(&peer.fingerprint()))
             .str_err()?;
         machine.storage().fail_writes(keys::peer_prefix());
         let proof_at = NOW.plus(Duration::from_secs(20));
         let disproof_at = NOW.plus(Duration::from_secs(10));
-        match store.record_address(&peer.fingerprint(), held_proof, proof_at) {
+        match store.record_address(held_proof, proof_at, &store.epoch(&peer.fingerprint())) {
             Err(RecordError::Store { .. }) => {}
             other => return Err(format!("a failing record store answers {other:?}")),
         }
-        match store.forget_address(&peer.fingerprint(), held_proof, disproof_at) {
+        match store.forget_address(held_proof, disproof_at, &store.epoch(&peer.fingerprint())) {
             Err(RecordError::Store { .. }) => {}
             other => return Err(format!("a failing record store answers {other:?}")),
         }
         machine.storage().allow_all();
-        store.record_failure(&peer.fingerprint()).str_err()?;
+        store
+            .record_failure(&store.epoch(&peer.fingerprint()))
+            .str_err()?;
         let record = store
             .reread(&peer.fingerprint())
             .str_err()?
@@ -960,13 +966,13 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         }
         let landed = SocketAddr::from(([10, 0, 0, 54], 4_514));
         store
-            .record_address(&peer.fingerprint(), landed, NOW)
+            .record_address(landed, NOW, &store.epoch(&peer.fingerprint()))
             .str_err()?;
         machine.storage().fail_writes(keys::peer_prefix());
         match store.record_address(
-            &peer.fingerprint(),
             landed,
             NOW.plus(Duration::from_secs(10)),
+            &store.epoch(&peer.fingerprint()),
         ) {
             Err(RecordError::Store { .. }) => {}
             other => return Err(format!("a failing record store answers {other:?}")),
@@ -974,9 +980,9 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         machine.storage().allow_all();
         store
             .forget_address(
-                &peer.fingerprint(),
                 landed,
                 NOW.plus(Duration::from_secs(20)),
+                &store.epoch(&peer.fingerprint()),
             )
             .str_err()?;
         let record = store
@@ -990,10 +996,10 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         }
         let tied = SocketAddr::from(([10, 0, 0, 52], 4_512));
         store
-            .record_address(&peer.fingerprint(), tied, NOW)
+            .record_address(tied, NOW, &store.epoch(&peer.fingerprint()))
             .str_err()?;
         store
-            .forget_address(&peer.fingerprint(), tied, NOW)
+            .forget_address(tied, NOW, &store.epoch(&peer.fingerprint()))
             .str_err()?;
         let record = store
             .reread(&peer.fingerprint())
@@ -1005,7 +1011,7 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
             ));
         }
         store
-            .record_address(&peer.fingerprint(), tied, NOW)
+            .record_address(tied, NOW, &store.epoch(&peer.fingerprint()))
             .str_err()?;
         let record = store
             .reread(&peer.fingerprint())
@@ -1020,13 +1026,13 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         let guarded_at = NOW.plus(Duration::from_secs(30));
         let older = NOW.plus(Duration::from_secs(25));
         machine.storage().fail_writes(keys::peer_prefix());
-        match store.record_address(&peer.fingerprint(), guarded, guarded_at) {
+        match store.record_address(guarded, guarded_at, &store.epoch(&peer.fingerprint())) {
             Err(RecordError::Store { .. }) => {}
             other => return Err(format!("a failing record store answers {other:?}")),
         }
         machine.storage().allow_all();
         store
-            .forget_address(&peer.fingerprint(), guarded, older)
+            .forget_address(guarded, older, &store.epoch(&peer.fingerprint()))
             .str_err()?;
         let record = store
             .reread(&peer.fingerprint())
@@ -1048,11 +1054,11 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         let later = SocketAddr::from(([10, 0, 0, 58], 4_518));
         let tied_at = NOW.plus(Duration::from_secs(40));
         machine.storage().fail_writes(keys::peer_prefix());
-        match store.record_address(&peer.fingerprint(), earlier, tied_at) {
+        match store.record_address(earlier, tied_at, &store.epoch(&peer.fingerprint())) {
             Err(RecordError::Store { .. }) => {}
             other => return Err(format!("a failing record store answers {other:?}")),
         }
-        match store.record_address(&peer.fingerprint(), later, tied_at) {
+        match store.record_address(later, tied_at, &store.epoch(&peer.fingerprint())) {
             Err(RecordError::Store { .. }) => {}
             other => return Err(format!("a failing record store answers {other:?}")),
         }
@@ -1068,7 +1074,9 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
             ));
         }
         machine.storage().allow_all();
-        store.record_failure(&peer.fingerprint()).str_err()?;
+        store
+            .record_failure(&store.epoch(&peer.fingerprint()))
+            .str_err()?;
         let record = store
             .reread(&peer.fingerprint())
             .str_err()?
@@ -1098,13 +1106,13 @@ pub(crate) fn a_record_keeps_which_address_answered_with_another_key() -> Result
         let (sim, machine, peer, store) = recorded_pair()?;
         let address = SocketAddr::from(([10, 0, 0, 21], 4221));
         store
-            .record_address(&peer.fingerprint(), address, NOW)
+            .record_address(address, NOW, &store.epoch(&peer.fingerprint()))
             .str_err()?;
         store
             .forget_address(
-                &peer.fingerprint(),
                 address,
                 NOW.plus(Duration::from_secs(1)),
+                &store.epoch(&peer.fingerprint()),
             )
             .str_err()?;
         let record = store
@@ -1124,7 +1132,7 @@ pub(crate) fn a_record_keeps_which_address_answered_with_another_key() -> Result
             return Err("the disproved address did not survive a reopen".to_owned());
         }
         store
-            .record_address(&peer.fingerprint(), address, NOW)
+            .record_address(address, NOW, &store.epoch(&peer.fingerprint()))
             .str_err()?;
         let record = store
             .get(&peer.fingerprint())
@@ -1137,10 +1145,10 @@ pub(crate) fn a_record_keeps_which_address_answered_with_another_key() -> Result
         }
         let stranger = sim.machine().map_err(io_error)?;
         store
-            .begin_attempt(&stranger.fingerprint(), NOW)
+            .begin_attempt(NOW, &store.epoch(&stranger.fingerprint()))
             .str_err()?;
         store
-            .forget_address(&stranger.fingerprint(), address, NOW)
+            .forget_address(address, NOW, &store.epoch(&stranger.fingerprint()))
             .str_err()?;
         store
             .prune_expired(NOW.plus(Duration::from_mins(15)))
@@ -1171,7 +1179,7 @@ pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
         let address = SocketAddr::from(([10, 0, 0, 11], 4111));
         let learned = NOW.plus(Duration::from_secs(30));
         store
-            .record_address(&peer.fingerprint(), address, learned)
+            .record_address(address, learned, &store.epoch(&peer.fingerprint()))
             .str_err()?;
         let store = machine.reopen_records()?;
         let record = store
@@ -1192,13 +1200,13 @@ pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
         let newer = SocketAddr::from(([10, 0, 0, 15], 4115));
         store
             .record_address(
-                &peer.fingerprint(),
                 newer,
                 learned.plus(Duration::from_secs(10)),
+                &store.epoch(&peer.fingerprint()),
             )
             .str_err()?;
         store
-            .record_address(&peer.fingerprint(), address, NOW)
+            .record_address(address, NOW, &store.epoch(&peer.fingerprint()))
             .str_err()?;
         let record = store
             .get(&peer.fingerprint())
@@ -1687,12 +1695,14 @@ pub(crate) fn peer_record_never_unpairs() -> Result<(), String> {
         let (_sim, _machine, peer, store) = recorded_pair()?;
         store
             .record_address(
-                &peer.fingerprint(),
                 std::net::SocketAddr::from(([10, 0, 0, 2], 2)),
                 NOW,
+                &store.epoch(&peer.fingerprint()),
             )
             .str_err()?;
-        store.record_failure(&peer.fingerprint()).str_err()?;
+        store
+            .record_failure(&store.epoch(&peer.fingerprint()))
+            .str_err()?;
         let record = store
             .get(&peer.fingerprint())
             .ok_or("the record a failure was counted in is gone")?;
@@ -1714,9 +1724,11 @@ pub(crate) fn peer_record_survives_restart() -> Result<(), String> {
         let (_sim, mut machine, peer, store) = recorded_pair()?;
         let fingerprint = machine.fingerprint();
         store
-            .record_address(&peer.fingerprint(), peer.addr(), NOW)
+            .record_address(peer.addr(), NOW, &store.epoch(&peer.fingerprint()))
             .str_err()?;
-        let attempt = store.begin_attempt(&peer.fingerprint(), NOW).str_err()?;
+        let attempt = store
+            .begin_attempt(NOW, &store.epoch(&peer.fingerprint()))
+            .str_err()?;
         drop(store);
         let leftover = "records/.record.a1B2c3";
         let held = machine.root.lock_record().str_err()?;
@@ -1768,7 +1780,10 @@ pub(crate) fn peer_record_survives_restart() -> Result<(), String> {
                 "the attempt reads {kept:?} after the restart, not {attempt:?}"
             ));
         }
-        match store.begin_attempt(&peer.fingerprint(), NOW.plus(Duration::from_secs(1))) {
+        match store.begin_attempt(
+            NOW.plus(Duration::from_secs(1)),
+            &store.epoch(&peer.fingerprint()),
+        ) {
             Err(RecordError::AttemptInProgress { .. }) => {}
             other => return Err(format!("the restart lost the attempt's guard: {other:?}")),
         }
@@ -2137,18 +2152,26 @@ pub(crate) fn pairing_attempt_expires() -> Result<(), String> {
         let peer = sim.machine().map_err(io_error)?;
         let store = machine.records();
         let limits = store.limits();
-        let first = store.begin_attempt(&peer.fingerprint(), NOW).str_err()?;
+        let first = store
+            .begin_attempt(NOW, &store.epoch(&peer.fingerprint()))
+            .str_err()?;
         if first.expires_at() <= NOW || first.lifetime() != limits.attempt_lifetime() {
             return Err(format!("the attempt reads {first:?}"));
         }
-        match store.begin_attempt(&peer.fingerprint(), NOW.plus(Duration::from_secs(1))) {
+        match store.begin_attempt(
+            NOW.plus(Duration::from_secs(1)),
+            &store.epoch(&peer.fingerprint()),
+        ) {
             Err(RecordError::AttemptInProgress { .. }) => {}
             other => return Err(format!("a live attempt was not refused: {other:?}")),
         }
         let later = NOW
             .plus(limits.attempt_lifetime())
             .plus(Duration::from_secs(1));
-        if store.begin_attempt(&peer.fingerprint(), later).is_err() {
+        if store
+            .begin_attempt(later, &store.epoch(&peer.fingerprint()))
+            .is_err()
+        {
             return Err("an expired attempt still blocked a new one".to_owned());
         }
         let huge = Limits::default().with_attempt_lifetime(Duration::MAX);
@@ -2509,7 +2532,7 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
         let opening = initiate_opening(&opener, &responder, None, NOW)?;
         let introduction = signed_introduction(&opener, &responder, opening)?;
         let live_claim = responder_store
-            .begin_attempt(&opener.fingerprint(), NOW)
+            .begin_attempt(NOW, &responder_store.epoch(&opener.fingerprint()))
             .str_err()?;
         let (outcome, pushed) = within(&sim, BUDGET, async {
             tokio::join!(
@@ -2540,7 +2563,9 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
                 "an opening whose attempt could not begin ended {outcome:?}"
             ));
         }
-        let restored = within(&sim, BUDGET, responder_presence.openings().next()).await?;
+        let restored = within(&sim, BUDGET, responder_presence.openings().next())
+            .await?
+            .ok_or("the opening whose attempt could not begin was not kept")?;
         if restored.from() != opener.fingerprint() {
             return Err(format!(
                 "the opening whose attempt could not begin was not kept: it came from {}",
@@ -2601,7 +2626,9 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
         {
             return Err("cancelling a responder left its attempt behind".to_owned());
         }
-        let restored = within(&sim, BUDGET, responder_presence.openings().next()).await?;
+        let restored = within(&sim, BUDGET, responder_presence.openings().next())
+            .await?
+            .ok_or("the cancelled responder's opening was not kept")?;
         if restored.from() != opener.fingerprint() {
             return Err(format!(
                 "the cancelled responder's opening was not kept: it came from {}",
@@ -2615,13 +2642,13 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
         let owner_store = owner_machine.records();
         record_pair(&owner_store, &owner_peer)?;
         let first = owner_store
-            .begin_attempt(&owner_peer.fingerprint(), NOW)
+            .begin_attempt(NOW, &owner_store.epoch(&owner_peer.fingerprint()))
             .str_err()?;
         owner_store
             .end_attempt(&owner_peer.fingerprint(), first)
             .str_err()?;
         let second = owner_store
-            .begin_attempt(&owner_peer.fingerprint(), NOW)
+            .begin_attempt(NOW, &owner_store.epoch(&owner_peer.fingerprint()))
             .str_err()?;
         owner_store
             .end_attempt(&owner_peer.fingerprint(), first)
@@ -2633,7 +2660,10 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
             return Err("a stale claim cleared a later ceremony's attempt".to_owned());
         }
         let restarted = owner_store
-            .restart_attempt(&owner_peer.fingerprint(), NOW.plus(Duration::from_secs(1)))
+            .restart_attempt(
+                NOW.plus(Duration::from_secs(1)),
+                &owner_store.epoch(&owner_peer.fingerprint()),
+            )
             .str_err()?;
         owner_store
             .end_attempt(&owner_peer.fingerprint(), second)
@@ -2789,9 +2819,9 @@ pub(crate) fn peer_record_refuses_an_oversized_write() -> Result<(), String> {
             .read_record(&peer.fingerprint())
             .map_err(io_error)?;
         match store.record_address(
-            &peer.fingerprint(),
             std::net::SocketAddr::from(([10, 0, 0, 1], 1)),
             NOW,
+            &store.epoch(&peer.fingerprint()),
         ) {
             Err(RecordError::TooLarge { .. }) => {}
             other => return Err(format!("an oversized write reads {other:?}")),
@@ -2931,7 +2961,7 @@ pub(crate) fn peer_record_drops_expired_attempts() -> Result<(), String> {
 
         // A stranger's attempt lives in memory and writes no file.
         short
-            .begin_attempt(&stranger.fingerprint(), NOW)
+            .begin_attempt(NOW, &short.epoch(&stranger.fingerprint()))
             .str_err()?;
         if machine
             .storage()
@@ -2940,7 +2970,7 @@ pub(crate) fn peer_record_drops_expired_attempts() -> Result<(), String> {
         {
             return Err("an unrecorded peer's attempt wrote a record file".to_owned());
         }
-        match short.begin_attempt(&stranger.fingerprint(), NOW) {
+        match short.begin_attempt(NOW, &short.epoch(&stranger.fingerprint())) {
             Err(RecordError::AttemptInProgress { .. }) => {}
             other => return Err(format!("a live attempt was not refused: {other:?}")),
         }
@@ -2948,7 +2978,10 @@ pub(crate) fn peer_record_drops_expired_attempts() -> Result<(), String> {
             .prune_expired(NOW.plus(Duration::from_secs(2)))
             .str_err()?;
         short
-            .begin_attempt(&stranger.fingerprint(), NOW.plus(Duration::from_secs(2)))
+            .begin_attempt(
+                NOW.plus(Duration::from_secs(2)),
+                &short.epoch(&stranger.fingerprint()),
+            )
             .str_err()?;
         if machine
             .storage()
@@ -2960,9 +2993,13 @@ pub(crate) fn peer_record_drops_expired_attempts() -> Result<(), String> {
 
         // A recorded peer's attempt is durable and survives an unexpired prune.
         record_pair(&store, &paired)?;
-        store.record_failure(&paired.fingerprint()).str_err()?;
+        store
+            .record_failure(&store.epoch(&paired.fingerprint()))
+            .str_err()?;
         record_pair(&store, &durable)?;
-        store.begin_attempt(&durable.fingerprint(), NOW).str_err()?;
+        store
+            .begin_attempt(NOW, &store.epoch(&durable.fingerprint()))
+            .str_err()?;
         record_pair(&store, &restarted)?;
         if !machine
             .storage()
@@ -2989,12 +3026,12 @@ pub(crate) fn peer_record_drops_expired_attempts() -> Result<(), String> {
         }
 
         short
-            .begin_attempt(&restarted.fingerprint(), NOW)
+            .begin_attempt(NOW, &short.epoch(&restarted.fingerprint()))
             .str_err()?;
         let other = machine.reopen_records()?;
         let later = NOW.plus(Duration::from_secs(5));
         other
-            .restart_attempt(&restarted.fingerprint(), later)
+            .restart_attempt(later, &other.epoch(&restarted.fingerprint()))
             .str_err()?;
         short.prune_expired(later).str_err()?;
         let fresh = machine
@@ -3015,10 +3052,12 @@ pub(crate) fn peer_record_drops_expired_attempts() -> Result<(), String> {
         };
         record_pair(&short, &unreadable)?;
         short
-            .begin_attempt(&unreadable.fingerprint(), NOW)
+            .begin_attempt(NOW, &short.epoch(&unreadable.fingerprint()))
             .str_err()?;
         record_pair(&short, &doomed)?;
-        short.begin_attempt(&doomed.fingerprint(), NOW).str_err()?;
+        short
+            .begin_attempt(NOW, &short.epoch(&doomed.fingerprint()))
+            .str_err()?;
         let storage = machine.storage();
         storage
             .write_record(&unreadable.fingerprint(), b"not a record")
@@ -3091,7 +3130,9 @@ pub(crate) fn a_stranger_cannot_evict_a_known_peer_at_the_beacon() -> Result<(),
         }
         let mut senders = Vec::new();
         for _ in 0..5 {
-            let introduction = within(&sim, BUDGET, presence.openings().next()).await?;
+            let introduction = within(&sim, BUDGET, presence.openings().next())
+                .await?
+                .ok_or("the held opening was not kept")?;
             senders.push(introduction.from());
         }
         if senders[0] != known.fingerprint() {
@@ -3700,7 +3741,9 @@ pub(crate) fn a_freshly_paired_sender_is_held_as_known() -> Result<(), String> {
                 signed_introduction(&stranger, &recipient, opening)?,
             );
         }
-        let first = within(&sim, BUDGET, presence.openings().next()).await?;
+        let first = within(&sim, BUDGET, presence.openings().next())
+            .await?
+            .ok_or("the held opening was not kept")?;
         if first.from() != sender.fingerprint() {
             return Err(format!(
                 "a freshly paired sender's opening was held as a stranger's: {}",
@@ -3721,7 +3764,12 @@ pub(crate) fn the_ratchet_never_rewinds_and_keeps_the_window() -> Result<(), Str
     let secret = pair_secret(&me.fingerprint(), &peer_machine.fingerprint());
     let anchor = NOW;
     store
-        .record_pairing(peer_machine.identity.public_key(), anchor, &secret)
+        .record_pairing(
+            peer_machine.identity.public_key(),
+            anchor,
+            &secret,
+            &store.epoch(&(peer_machine.identity.public_key()).fingerprint()),
+        )
         .str_err()?;
     let peer = peer_machine.fingerprint();
     let me_fp = me.fingerprint();
@@ -3886,7 +3934,12 @@ pub(crate) fn a_deferred_ratchet_write_keeps_the_advanced_handles() -> Result<()
     let secret = pair_secret(&me.fingerprint(), &peer_machine.fingerprint());
     let anchor = NOW;
     store
-        .record_pairing(peer_machine.identity.public_key(), anchor, &secret)
+        .record_pairing(
+            peer_machine.identity.public_key(),
+            anchor,
+            &secret,
+            &store.epoch(&(peer_machine.identity.public_key()).fingerprint()),
+        )
         .str_err()?;
     let peer = peer_machine.fingerprint();
     let me_fp = me.fingerprint();
@@ -4309,7 +4362,7 @@ pub(crate) fn an_unanswerable_simultaneous_opening_is_restored() -> Result<(), S
                 outcome = &mut right_pair => Err(format!(
                     "the larger initiator ended early: {outcome:?}"
                 )),
-                opening = openings.next() => Ok(opening),
+                opening = openings.next() => Ok(opening.ok_or("the slots closed before the restored opening")?),
             }
         })
         .await??;

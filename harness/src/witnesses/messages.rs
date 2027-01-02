@@ -1506,7 +1506,9 @@ pub(crate) fn a_message_for_a_closed_pair_is_refused() -> Result<(), String> {
         let (_sim, main, laptop, messaging) = messaging_pair()?;
         let store = laptop.records();
         for _ in 0..3 {
-            store.record_failure(&main.fingerprint()).str_err()?;
+            store
+                .record_failure(&store.epoch(&main.fingerprint()))
+                .str_err()?;
         }
         if !store.is_closed(&main.fingerprint()) {
             return Err("three failed comparisons did not close the pair".to_owned());
@@ -8017,6 +8019,12 @@ pub(crate) fn outcomes_reasons_and_optional_callback() -> Result<(), String> {
             (
                 MessageOutcomeReason::Attachment,
                 "attachment",
+                MessageOutcomeKind::Dropped,
+                true,
+            ),
+            (
+                MessageOutcomeReason::Forgotten,
+                "forgotten",
                 MessageOutcomeKind::Dropped,
                 true,
             ),

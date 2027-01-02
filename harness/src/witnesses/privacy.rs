@@ -79,7 +79,7 @@ pub(crate) fn beacon_serves_verified_key_material() -> Result<(), String> {
         let recipient_session = open_session(&sim, &beacon, &recipient).await?;
         let (handle, _) = register(&sim, &recipient_session, &recipient).await?;
         let session = open_session(&sim, &beacon, &sender).await?;
-        let found = within(&sim, BUDGET, session.lookup(handle))
+        let found = within(&sim, BUDGET, session.lookup_open(handle))
             .await?
             .str_err()?
             .ok_or("the beacon served no key material for the registration")?;
@@ -306,17 +306,17 @@ pub(crate) fn repeated_registrations_are_unlinkable() -> Result<(), String> {
         let machine = sim.machine().map_err(io_error)?;
         let session = open_session(&sim, &beacon, &machine).await?;
         let handle = test_peer_handle(&machine.fingerprint(), moment_now(&sim));
-        within(&sim, BUDGET, session.register(handle, &test_key()))
+        within(&sim, BUDGET, session.register_open(handle, &test_key()))
             .await?
             .str_err()?;
-        let found1 = within(&sim, BUDGET, session.lookup(handle))
+        let found1 = within(&sim, BUDGET, session.lookup_open(handle))
             .await?
             .str_err()?
             .ok_or("the beacon did not serve the first registration")?;
-        within(&sim, BUDGET, session.register(handle, &test_key()))
+        within(&sim, BUDGET, session.register_open(handle, &test_key()))
             .await?
             .str_err()?;
-        let found2 = within(&sim, BUDGET, session.lookup(handle))
+        let found2 = within(&sim, BUDGET, session.lookup_open(handle))
             .await?
             .str_err()?
             .ok_or("the beacon did not serve the second registration")?;
@@ -429,7 +429,7 @@ pub(crate) fn registrations_rotate_across_an_epoch() -> Result<(), String> {
                 .ok_or("a pair record vanished before the rotated lookup")?;
             let mut any_found = false;
             for (index, handle) in rendezvous.peer.iter().enumerate() {
-                if let Some(answer) = within(&sim, BUDGET, looker.lookup(*handle))
+                if let Some(answer) = within(&sim, BUDGET, looker.lookup_open(*handle))
                     .await?
                     .str_err()?
                 {
@@ -589,7 +589,7 @@ pub(crate) fn introduction_delivery_names_the_peer() -> Result<(), String> {
         let answer = within(
             &sim,
             BUDGET,
-            session.introduce_sealed_to(
+            session.introduce_sealed_to_open(
                 peer,
                 recipient.identity.public_key(),
                 b"an opening",
@@ -631,7 +631,7 @@ pub(crate) fn consecutive_registrations_share_no_handle() -> Result<(), String> 
         let session = open_session(&sim, &beacon, &machine).await?;
         let first_now = moment_now(&sim);
         let first = test_peer_handle(&machine.fingerprint(), first_now);
-        within(&sim, BUDGET, session.register(first, &test_key()))
+        within(&sim, BUDGET, session.register_open(first, &test_key()))
             .await?
             .str_err()?;
         let held = snapshot(&beacon);
@@ -640,7 +640,7 @@ pub(crate) fn consecutive_registrations_share_no_handle() -> Result<(), String> 
                 "one registration stored {held:?}, not only the current epoch's handle"
             ));
         }
-        let first_blob = within(&sim, BUDGET, session.lookup(first))
+        let first_blob = within(&sim, BUDGET, session.lookup_open(first))
             .await?
             .str_err()?
             .ok_or("the first registration was not served")?
@@ -653,7 +653,7 @@ pub(crate) fn consecutive_registrations_share_no_handle() -> Result<(), String> 
         if second == first {
             return Err("the next epoch kept the previous epoch's handle".to_owned());
         }
-        within(&sim, BUDGET, session.register(second, &test_key()))
+        within(&sim, BUDGET, session.register_open(second, &test_key()))
             .await?
             .str_err()?;
         let held = snapshot(&beacon);
@@ -663,7 +663,7 @@ pub(crate) fn consecutive_registrations_share_no_handle() -> Result<(), String> 
                 "the next epoch's registration stored {handles:?}, not only its own handle"
             ));
         }
-        let second_blob = within(&sim, BUDGET, session.lookup(second))
+        let second_blob = within(&sim, BUDGET, session.lookup_open(second))
             .await?
             .str_err()?
             .ok_or("the second registration was not served")?
@@ -699,7 +699,7 @@ pub(crate) fn lookup_meets_a_clock_one_epoch_apart() -> Result<(), String> {
         within(
             &sim,
             BUDGET,
-            peer_session.register(registered.own[0], &registered.keys[0]),
+            peer_session.register_open(registered.own[0], &registered.keys[0]),
         )
         .await?
         .str_err()?;
@@ -758,7 +758,7 @@ pub(crate) fn introduction_meets_a_clock_one_epoch_apart() -> Result<(), String>
         within(
             &sim,
             BUDGET,
-            recipient_session.register(registered.own[0], &registered.keys[0]),
+            recipient_session.register_open(registered.own[0], &registered.keys[0]),
         )
         .await?
         .str_err()?;
@@ -781,7 +781,7 @@ pub(crate) fn introduction_meets_a_clock_one_epoch_apart() -> Result<(), String>
             within(
                 &sim,
                 BUDGET,
-                sender_session.introduce_sealed_to(
+                sender_session.introduce_sealed_to_open(
                     recipient.fingerprint(),
                     recipient.identity.public_key(),
                     &payload,
@@ -888,7 +888,7 @@ pub(crate) fn a_leaked_fingerprint_yields_no_handle() -> Result<(), String> {
         within(
             &sim,
             BUDGET,
-            victim_session.register(victim_handle, &victim_key),
+            victim_session.register_open(victim_handle, &victim_key),
         )
         .await?
         .str_err()?;
@@ -898,7 +898,7 @@ pub(crate) fn a_leaked_fingerprint_yields_no_handle() -> Result<(), String> {
         if as_handle == victim_handle {
             return Err("a handle is the fingerprint itself".to_owned());
         }
-        if within(&sim, BUDGET, victim_session.lookup(as_handle))
+        if within(&sim, BUDGET, victim_session.lookup_open(as_handle))
             .await?
             .str_err()?
             .is_some()
@@ -914,18 +914,18 @@ pub(crate) fn a_leaked_fingerprint_yields_no_handle() -> Result<(), String> {
         within(
             &sim,
             BUDGET,
-            attacker_session.register(guessed_handle, &guessed_key),
+            attacker_session.register_open(guessed_handle, &guessed_key),
         )
         .await?
         .str_err()?;
         within(
             &sim,
             BUDGET,
-            attacker_session.register(as_handle, &guessed_key),
+            attacker_session.register_open(as_handle, &guessed_key),
         )
         .await?
         .str_err()?;
-        let found = within(&sim, BUDGET, victim_session.lookup(victim_handle))
+        let found = within(&sim, BUDGET, victim_session.lookup_open(victim_handle))
             .await?
             .str_err()?
             .ok_or("another secret's registration displaced the victim's handle")?;

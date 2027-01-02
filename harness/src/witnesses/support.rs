@@ -208,7 +208,12 @@ pub(super) fn record_pair_with_secret(
     secret: &[u8; SECRET_LEN],
 ) -> Result<(), String> {
     store
-        .record_pairing(peer.identity.public_key(), NOW, secret)
+        .record_pairing(
+            peer.identity.public_key(),
+            NOW,
+            secret,
+            &store.epoch(&(peer.identity.public_key()).fingerprint()),
+        )
         .str_err()
 }
 
@@ -253,10 +258,10 @@ pub(super) fn pair_both(left: &Machine, right: &Machine) -> Result<(), String> {
     let right_store = right.records();
     record_pair_both(left, right)?;
     left_store
-        .record_address(&right.fingerprint(), right.addr(), NOW)
+        .record_address(right.addr(), NOW, &left_store.epoch(&right.fingerprint()))
         .str_err()?;
     right_store
-        .record_address(&left.fingerprint(), left.addr(), NOW)
+        .record_address(left.addr(), NOW, &right_store.epoch(&left.fingerprint()))
         .str_err()?;
     Ok(())
 }
@@ -357,8 +362,8 @@ pub(super) async fn paired_tunnels(
 ) -> Result<(Tunnel, Tunnel), String> {
     let (first_tunnel, second_tunnel) = within(sim, BUDGET, async {
         tokio::join!(
-            first.tunnel_within(first_handle, second_handle, BUDGET),
-            second.tunnel_within(second_handle, first_handle, BUDGET),
+            first.tunnel_within_open(first_handle, second_handle, BUDGET),
+            second.tunnel_within_open(second_handle, first_handle, BUDGET),
         )
     })
     .await?;
@@ -379,7 +384,7 @@ pub(super) async fn register(
     machine: &Machine,
 ) -> Result<(Handle, Duration), String> {
     let handle = test_peer_handle(&machine.fingerprint(), moment_now(sim));
-    let lifetime = within(sim, BUDGET, session.register(handle, &test_key()))
+    let lifetime = within(sim, BUDGET, session.register_open(handle, &test_key()))
         .await?
         .str_err()?;
     Ok((handle, lifetime))
@@ -863,7 +868,7 @@ pub(crate) async fn send_via_beacon(
     within(
         sim,
         BUDGET,
-        session.introduce_sealed_to(
+        session.introduce_sealed_to_open(
             to.fingerprint(),
             to.identity.public_key(),
             payload,

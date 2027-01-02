@@ -135,6 +135,11 @@ pub(crate) fn attempt_lock_cleared(peer: &Fingerprint, by: PersonName) {
     peer_event!(info, "attempt_lock_cleared", peer, by = %by,);
 }
 
+/// A person forgot one pair: every record and in-memory trace of the peer was erased.
+pub(crate) fn forgotten(peer: &Fingerprint) {
+    peer_event!(info, "forgotten", peer,);
+}
+
 /// An offer of a queued message met a permanent refusal from the receiver, or an attachment could
 /// not be delivered; `reason` names the receiver's cause (`rights`, `not-supplied`, `floor`,
 /// `product` or `unreadable`) or `attachment`, and `file` names the attachment when one failed. A
@@ -160,9 +165,10 @@ pub(crate) fn message_refused(
 }
 
 /// A queued message was dropped without being taken: after the peer's trust was withdrawn
-/// (`trust_withdrawn`), because the product could no longer fill its reference (`unfillable`),
-/// because its fields failed validation (`invalid`), or because its attachment retries ran out
-/// (`attachment`); emitted once per message as its outcome is reported.
+/// (`trust_withdrawn`), because the pair was forgotten (`forgotten`), because the product could no
+/// longer fill its reference (`unfillable`), because its fields failed validation (`invalid`), or
+/// because its attachment retries ran out (`attachment`); emitted once per message as its outcome
+/// is reported.
 pub(crate) fn message_dropped(peer: &Fingerprint, id: EnvelopeId, count: u64, reason: &str) {
     peer_event!(
         warn,

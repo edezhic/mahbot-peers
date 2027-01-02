@@ -113,6 +113,11 @@ The other product callbacks — provider, outcomes, deliveries, floor, listings,
 handler, executor and pairing person — arrive without library locks held; the storage's exclusive
 section still lets the library's own reads, writes, deletes and listings through.
 
+A person's `Rights::forget` does not wait for a callback another thread already entered: work that
+had already passed its check before the forget may finish the step it was in, including its
+callback or outgoing frame, but writes nothing durable for the pair and does not disturb a pair
+paired again afterwards.
+
 Values never exceed `MAX_RECORD_VALUE_BYTES`, the 10 MiB ceiling a peer record already has
 (`MAX_RECORD_BYTES`, 10 * 1024 * 1024 bytes) — the largest bound any durable record can reach. The
 library's records stay smaller in practice: the identity record is about 5 KiB, a queued message
@@ -175,6 +180,38 @@ pair and not a stop to wait out. A network change re-evaluates a pair stopped wi
 and re-opens the stop only when the pair has somewhere to dial again (a beacon or a usable address
 in the record); otherwise the stop stays. The crate starts no keeper and dials nothing on its own.
 
+A person forgets a pair with `machine.rights().forget(&peer)`. The act needs only the fingerprint
+and works from an open machine whether or not the pair's keeper is running. It ends that pair's
+keeper with `Refusal::NotPaired`, closes the live connection and its streams with a neutral cause,
+dials nothing further for it and sends the other machine no message or rights notice; the other
+machine observes only the connection ending and a later approach from it is answered as from an
+unknown peer. It drops the pair's queued messages, reporting each through `Outcomes` when supplied
+— a record that already carries a recorded decision keeps and reports it, and the rest report
+reason `forgotten` — and erases every durable record the library keeps
+for that fingerprint — its peer record (label binding, rights, trust flags, claim, remembered and
+disproved addresses, rendezvous ratchet and failure counters), its message metadata, queue and
+taken-identifier buckets, and its action memory of executed and unknown identifiers. After a
+successful return the machine holds nothing for the pair — none of those record families, no
+cached peer view, recovery or connection state, pending attempt or held address fact, throttle or
+attachment-retry entry, held-rights projection, trouble entry or rate window — and behaves as if
+the peer had never been paired: pairing again with the same fingerprint starts fresh, while the
+machine's identity, every other pair and the machine's own bookkeeping stay. Damaged records are erased by their raw bytes
+without being read as records, orphan message and action records with no peer record are erased
+too, and unrecognised keys that merely look peer-shaped are left in place and stay reported as
+unknown-key trouble. A store failure is returned, not swallowed; the act is safe to repeat, so a
+retry finishes a partial erase, and once nothing is left — including a second call after success —
+it answers `RightsError::Refused(Refusal::NotPaired)`; a fingerprint the machine holds nothing for at
+all still advances its generation (so any step already in flight for that fingerprint is refused)
+and answers that same refusal. Once the act bumps the pair's generation,
+every later step of the library for that fingerprint — a new operation, keeper round, dial, wait,
+invitation or opening, address fact, queue or action write — is refused; work that had already
+passed its check before the bump may finish the step it was in, including a product callback or
+outgoing frame, but writes nothing durable for the pair and does not disturb a pair paired again
+afterwards; work for other peers is not blocked. The act does not wait for callbacks already
+entered and does not block on host work. A forget is not a rights change: no projection push is
+sent, and delivered attachment files and temporary files left in the attachments folder remain the
+product's cleanup. The act emits `forgotten` at `INFO`.
+
 `PeerId` is the fingerprint under its internal spelling, left in durable record keys and inside the
 sealed introduction's signed transcript, never on the beacon wire; name a peer with `Fingerprint`
 and only with it. What the crate closes is reached by the rig, the beacon and its server through the
@@ -183,7 +220,7 @@ non-default `internals` feature, which a consumer build must never enable.
 The verbs are `Machine::{send, request, stream, list_folders, list_folder, read_file, write_file,
 replace_file, delete_file, rename_file, fetch, claim, identity, state, network_changed}` and, on
 `machine.rights()`, the person's acts `grant`, `withdraw`, `withdraw_trust`, `restore_trust`,
-`clear_attempt_lock` and `bind`. `machine.invitation()` shows the machine's one-time invitation
+`clear_attempt_lock`, `bind` and `forget`. `machine.invitation()` shows the machine's one-time invitation
 while waiting to pair — the same one until it is consumed or expires — and
 `machine.pair(opening, person)` runs the ceremony with `Opening::Initiate(invitation)` or
 `Opening::Respond(invitation)`; it needs the runner running, because a ceremony rides the machine's
@@ -271,8 +308,11 @@ is likewise not live and not projected as held, and granting it is refused as
 A right belongs to a pair — the peer together with its label — so moving to another label inherits
 nothing. A person grants it, withdraws it and sets a term through `machine.rights()`; a person's
 grant records the person's name as its issuer. Trust can be withdrawn and restored; restoring trust
-grants nothing by itself. Every request is decided in one order: authenticate, supply, right, floor,
-recheck. The floor is the host's policy, asked with the pair and the right's name, and can only
+grants nothing by itself. A person's `forget(peer)` ends the pair instead of changing a right: it
+erases the peer's record, queue and action memory, ends its keeper and closes its connection without
+a wire message or a rights push, and keeps the identity and every other pair; a second call answers
+`RightsError::Refused(Refusal::NotPaired)`. Every request is decided in one order: authenticate,
+supply, right, floor, recheck. The floor is the host's policy, asked with the pair and the right's name, and can only
 narrow what a right already gives. A live byte stream re-reads its right and ends when the right is
 withdrawn, ended, rebound or the pair is gone.
 
@@ -289,7 +329,8 @@ chooses — UTF-8 text of at most `MAX_REFERENCE_BYTES` (1024) bytes that the li
 interprets — and the library reads the message's fields from the product's `MessageProvider` only
 when the message is about to be offered, and again on every attempt; no message text, attachment
 path or metadata is kept in the durable queue. `Machine::send(peer, reference)` reads the peer's
-record first and refuses a forgotten, untrusted or closed peer as `MessageError::Refused`; it
+record first and refuses a peer with no paired record, an untrusted or a closed peer as
+`MessageError::Refused`; it
 refuses an over-long reference as `MessageError::Reference`, a machine with no configured provider
 as `MessageError::NoProvider`, and a queue already holding `MAX_QUEUE` (1024) messages as
 `MessageError::Full`. The library mints the message's 128-bit wire id as a version-four UUID at
@@ -476,7 +517,9 @@ ordered-base64 fields that make key order the count order, and its value is the 
 pending, 1 refused, 2 dropped), a reason byte (0 while pending, otherwise the outcome reason's
 code: 1 `product`, 2 `rights`, 3 `not-supplied`, 4 `floor`, 5 `unreadable`, 6 `trust_withdrawn`,
 7 `unfillable`, 8 `invalid`, 9 `attachment`) and the product's reference as UTF-8 text. No document
-and no fields are stored in the queue. A queued value that is not a valid queued record — for
+and no fields are stored in the queue. A `Forgotten` outcome is in-process only and has no queue
+code: forgetting the pair reports it from the erased queue and never writes it to a record. A
+queued value that is not a valid queued record — for
 instance one written by an older build — is a damaged record, like any record this build cannot
 read as its own; its repair is deleting that record, and nothing in it is offered. Queue occupancy
 is key-only: a damaged queued record still occupies its queue slot, counts toward `MAX_QUEUE` and
@@ -496,7 +539,12 @@ and reason), then reported — through `Outcomes::outcome(MessageOutcome { peer,
 reason })` (its `id` is the envelope's `EnvelopeId`, and `id.uuid_text()` is its wire spelling)
 when the product supplied a callback, and always through the matching tracing event
 (`message_refused` for a refusal, `message_dropped` for a drop) — and then the record is removed.
-The outcome callback runs inline with no library lock held and must not block the runtime driving
+Forgetting a pair is the one exception: the queue is being erased, so each still-queued message is
+reported with the decision its record already carried when it had one, otherwise with `Forgotten`,
+and a `message_dropped` event with that reason without writing a new decision record; a crash or a
+retry after a partial erase may report the same drop again, and a damaged queued record whose
+reference cannot be read emits only the event. The outcome callback runs
+inline with no library lock held and must not block the runtime driving
 the machine (blocking on the host's own worker thread is fine); it may be called concurrently from
 several threads and must synchronize its own state. A panic in it stops the service leaving the
 record decided, while a panic in the provider or the delivery handler stops it leaving the message
@@ -504,8 +552,9 @@ queued. A crash after the decision is recorded and before the
 record is removed reports the same outcome again after restart and never offers or retries the
 message. `MessageOutcomeReason` is the shared vocabulary: `kind()` (`MessageOutcomeKind`) is `Refused` for
 `Product`, `Rights`, `NotSupplied`, `Floor` and `Unreadable` and `Dropped` for `TrustWithdrawn`,
-`Unfillable`, `Invalid` and `Attachment`; `person_can_help()` is false only for `Product` and
-`Unreadable`; `retry()` is always `Never`. There is no outcome for a message the receiver took: the product reads
+`Unfillable`, `Invalid`, `Attachment` and `Forgotten`; `person_can_help()` is false only for
+`Product` and `Unreadable`; `retry()` is always `Never`. There is no outcome for a message the
+receiver took: the product reads
 its own queue state and its `Deliveries` takes. A permanent refusal, an unfillable reference,
 invalid fields and exhausted attachment retries each conclude the message so the queue moves on; a
 refusal a retry may pass keeps the message queued and, when it names a wait, throttles the peer for
@@ -528,6 +577,10 @@ that never prunes eventually gets `MessageError::Full` for a full queue. Withdra
 the peer's queue, records each dropped message's `TrustWithdrawn` outcome (reported through
 `Outcomes` when supplied and a `message_dropped` event with reason `trust_withdrawn`); a damaged
 queued record removed in that sweep emits only the event, since its reference cannot be read.
+Forgetting the pair drops its queue the same way and then erases the queue, its metadata, the taken
+identifiers and the peer's record: a queued record that already carries a recorded decision keeps
+and reports that decision, the rest report `forgotten`, and a damaged queued record emits only the
+event because its reference cannot be read.
 
 ## What the product must obey
 
@@ -689,7 +742,11 @@ its own database's operations. The library's record keys are its own, short prin
 ordered-base64 fields that a host store treats as opaque text: `identity`, `peer/<token>`,
 `message/<peer>/meta`, `message/<peer>/q/<count>-<composed>-<queued>-<id>`,
 `message/<peer>/t/<bucket>` and `action/<peer>/x/<bucket>` or `action/<peer>/u/<bucket>`, where
-`<token>` is the 32-byte peer digest in ordered base64. `FileStorage` maps each record to
+`<token>` is the 32-byte peer digest in ordered base64. Forgetting a pair erases exactly the
+recognised keys of that fingerprint across these three families — its peer record, its message
+metadata, queue and taken buckets, and its action memory — through `Storage::delete`, leaving
+`identity`, every other peer's keys and any unrecognised key under the same textual prefix in
+place; a key that merely looks peer-shaped stays reported as unknown-key trouble. `FileStorage` maps each record to
 `records/<hex of key>.record` under the root, creates the `records/` directory privately on the
 first record write (a fresh empty root is left untouched until then; an existing `records/` is
 validated at open and its leftovers swept, while a root holding only inert leftovers leaves no
@@ -1027,7 +1084,9 @@ run that timed out or panicked emit no success event. A queued message's termina
 recorded on its queue record first, then reported once per message through the product's `Outcomes`
 callback when one is supplied and through the matching event (`message_refused` for a refusal,
 `message_dropped` for a drop), and then its record is removed; a crash between the report and the
-removal reports the same outcome again after restart rather than retrying the message. A missing or
+removal reports the same outcome again after restart rather than retrying the message. A forgotten
+pair's queued messages keep a decision their record already carried and otherwise report reason
+`forgotten`, without a new recorded decision, because the queue is being erased. A missing or
 unreadable attachment emits `message_refused` once for that message and file, not on every retry,
 and its bounded retries end with the message's `attachment` outcome plus a `message_dropped` event
 with reason `attachment`. Bodies and results are never carried: message text and metadata, action
@@ -1036,7 +1095,8 @@ only the sender file's path in its `file` field.
 
 Every event carries `peer`, the peer's fingerprint as 64 lowercase hex characters. Events about a
 pair also carry `label` (the pair's label) and `right` (the right's name, empty when the refusal
-came before a right was resolved); `refused` also carries `operation` (the guarded operation's
+came before a right was resolved), except `forgotten`, which names only the peer because nothing of
+the pair is left; `refused` also carries `operation` (the guarded operation's
 wording); events about a grant, an action, a stream or a folder operation also carry `issuer` (the
 person's name) and `expires_at` (unix seconds, absent when the right has no term). The table lists
 each event's own fields beyond those.
@@ -1050,8 +1110,9 @@ each event's own fields beyond those.
 | `trust_withdrawn` | `by`, `rights` (the count of rights cleared) |
 | `trust_restored` | `by` |
 | `attempt_lock_cleared` | `by` |
+| `forgotten` | — |
 | `message_refused` | `message_id` (32 hex), `count`, `reason` (`rights`, `not-supplied`, `floor`, `product`, `unreadable` or `attachment`), `file` (the sender's attachment path when one could not be delivered; absent for other refusals) |
-| `message_dropped` | `message_id` (32 hex), `count`, `reason` (`trust_withdrawn`, `unfillable`, `invalid` or `attachment`); one event per dropped message |
+| `message_dropped` | `message_id` (32 hex), `count`, `reason` (`trust_withdrawn`, `unfillable`, `invalid`, `attachment` or `forgotten`); one event per dropped message |
 | `action_executed` | `action_id` (32 hex) |
 | `stream_opened` | — |
 | `folder_listed` | `folder` (absent for a folder-name listing), `count` |
@@ -1070,8 +1131,8 @@ driving the machine (blocking on the host's own worker thread is fine; it may be
 and must synchronize its own state), and through the matching
 tracing event, which is always emitted: `message_refused` carries a receiver's refusal (`product`,
 `rights`, `not-supplied`, `floor` or `unreadable`) and `message_dropped` a drop (`trust_withdrawn`,
-`unfillable`, `invalid` or `attachment`), once per message. There is no outcome for a message the
-receiver took — the product reads its queue state and its `Deliveries` takes — and a per-file
+`unfillable`, `invalid`, `attachment` or `forgotten`), once per message. There is no outcome for a
+message the receiver took — the product reads its queue state and its `Deliveries` takes — and a per-file
 attachment failure before the message ends is reported by its `message_refused` event with reason
 `attachment`, and the message stays queued through its retry.
 

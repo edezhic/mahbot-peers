@@ -138,7 +138,7 @@ pub(crate) fn default_issues_write_to_me_and_nothing_else() -> Result<(), String
             .str_err()?;
         claimer
             .records()
-            .record_claim(&bound.fingerprint(), &fact)
+            .record_claim(&fact, &claimer.records().epoch(&bound.fingerprint()))
             .str_err()?;
         let claim_pair = super::support::pair(&bound, &guest);
         if !rights_on_file(&claimer.rights()?, &claim_pair)?.is_empty() {

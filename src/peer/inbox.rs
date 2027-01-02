@@ -18,8 +18,10 @@ use crate::identity::{Fingerprint, PeerId};
 use crate::peer::actions::{ACTION_MAGIC, ActionError, Actions};
 use crate::peer::connect::{Connections, Traffic, presented};
 use crate::peer::folder::{self, FolderError, Folders};
+use crate::peer::forget::Epoch;
 use crate::peer::held;
 use crate::peer::messages::{MessageError, Messages, Offering};
+use crate::peer::refusal::Refusal;
 use crate::peer::stream;
 use crate::peer::streams::{self, StreamError, Streams};
 use crate::peer::sweep::Due;
@@ -88,7 +90,7 @@ impl Inbox {
         self: Arc<Self>,
         connections: Arc<Connections>,
         endpoint: Endpoint,
-        peer: PeerId,
+        epoch: Epoch,
     ) -> Result<Infallible, InboxError> {
         // One cell for the whole service and not one per round: a decision a reader files after its
         // round ended must still end the service.
@@ -103,9 +105,12 @@ impl Inbox {
         let mut swept = Due::default();
         let mut queue = Offering::default();
         loop {
+            if epoch.stale() {
+                return Err(forgotten());
+            }
             let reader = Arc::clone(&self).read(
                 Arc::clone(&connections),
-                peer,
+                epoch.clone(),
                 Arc::clone(&running),
                 fault.clone(),
                 &mut watched,
@@ -113,7 +118,12 @@ impl Inbox {
             );
             let offer = async {
                 Arc::clone(&self.messages)
-                    .offer_loop(Arc::clone(&connections), &endpoint, peer, &mut queue)
+                    .offer_loop(
+                        Arc::clone(&connections),
+                        &endpoint,
+                        epoch.clone(),
+                        &mut queue,
+                    )
                     .await
                     .map_err(|error| InboxError::Messages(Box::new(error)))
             };
@@ -132,19 +142,23 @@ impl Inbox {
     async fn read(
         self: Arc<Self>,
         connections: Arc<Connections>,
-        peer: PeerId,
+        epoch: Epoch,
         running: Arc<AtomicBool>,
         fault: Fault,
         watched: &mut Option<Traffic>,
         swept: &mut Due,
     ) -> Result<Infallible, InboxError> {
+        let peer = *epoch.peer();
         loop {
+            if epoch.stale() {
+                return Err(forgotten());
+            }
             // A person's trust withdrawal is the way out of a full action memory, so the memory
             // goes with the trust. The sweep is here because the inbox is the one reading service a
             // peer's runner runs.
             let now = self.actions.now();
             if swept.due(now) {
-                match self.actions.sweep(&peer) {
+                match self.actions.sweep_at(&epoch) {
                     // A damaged action memory blocks actions for this peer alone; the reading
                     // service keeps running so messages and everything else still flow.
                     Ok(()) | Err(ActionError::Malformed { .. }) => {}
@@ -167,7 +181,7 @@ impl Inbox {
                 self.runtime.spawn(Box::pin(reader(
                     Arc::clone(&self),
                     Arc::clone(&connections),
-                    peer,
+                    epoch.clone(),
                     traffic,
                     Arc::clone(&running),
                     fault.clone(),
@@ -180,15 +194,19 @@ impl Inbox {
     async fn answer_stream(
         self: Arc<Self>,
         connections: Arc<Connections>,
-        peer: PeerId,
+        epoch: Epoch,
         traffic: Traffic,
         send: SendStream,
         mut recv: RecvStream,
         fault: Fault,
     ) {
+        let peer = *epoch.peer();
         // The connection this task belongs to, kept to tell a stale filing from the live pair's.
         let origin = traffic.clone();
         let prefix = stream::read_prefix(&*self.runtime, &mut recv).await;
+        if epoch.stale() {
+            return;
+        }
         let result = if prefix.starts_with(held::PUSH_MAGIC) {
             receive_push(
                 &connections,
@@ -203,13 +221,13 @@ impl Inbox {
             Ok(())
         } else if prefix.starts_with(ACTION_MAGIC) {
             self.actions
-                .receive(peer, send, recv, prefix)
+                .receive(epoch, send, recv, prefix)
                 .await
                 .map_err(|error| InboxError::Actions(Box::new(error)))
         } else if prefix.starts_with(folder::REQUEST_MAGIC) {
             match &self.folders {
                 Some(folders) => folders
-                    .receive(peer, send, recv, prefix)
+                    .receive(epoch, send, recv, prefix)
                     .await
                     .map_err(|error| InboxError::Folders(Box::new(error))),
                 None => Ok(()),
@@ -217,14 +235,14 @@ impl Inbox {
         } else if prefix.starts_with(streams::REQUEST_MAGIC) {
             match &self.streams {
                 Some(streams) => streams
-                    .receive(peer, traffic, send, recv, prefix)
+                    .receive(epoch, traffic, send, recv, prefix)
                     .await
                     .map_err(|error| InboxError::Streams(Box::new(error))),
                 None => Ok(()),
             }
         } else {
             self.messages
-                .receive(peer, send, recv, prefix)
+                .receive(epoch, send, recv, prefix)
                 .await
                 .map_err(|error| InboxError::Messages(Box::new(error)))
         };
@@ -265,11 +283,12 @@ async fn receive_push(
 async fn reader(
     inbox: Arc<Inbox>,
     connections: Arc<Connections>,
-    peer: PeerId,
+    epoch: Epoch,
     traffic: Traffic,
     running: Arc<AtomicBool>,
     fault: Fault,
 ) {
+    let peer = *epoch.peer();
     let connection = traffic.connection().clone();
     let presented = presented(&connection).map(|key| key.fingerprint());
     if presented != Some(peer) {
@@ -287,7 +306,7 @@ async fn reader(
         );
         return;
     }
-    while running.load(Ordering::SeqCst) {
+    while running.load(Ordering::SeqCst) && !epoch.stale() {
         let accepted = timeout(&*inbox.runtime, RECEIVER_IDLE, connection.accept_bi()).await;
         let (send, recv) = match accepted {
             None => continue,
@@ -299,7 +318,7 @@ async fn reader(
         }
         inbox.runtime.spawn(Box::pin(inbox.clone().answer_stream(
             Arc::clone(&connections),
-            peer,
+            epoch.clone(),
             traffic.clone(),
             send,
             recv,
@@ -370,6 +389,11 @@ fn deferrable(error: &InboxError) -> bool {
         InboxError::Streams(error) => error.deferrable(),
         InboxError::WrongPeer { .. } => false,
     }
+}
+
+/// The decision a stale runner answers once its pair was forgotten.
+fn forgotten() -> InboxError {
+    InboxError::Messages(Box::new(MessageError::Refused(Refusal::NotPaired)))
 }
 
 /// Every answer this type gives is a decision: a fault of the moment is retried inside `serve` and

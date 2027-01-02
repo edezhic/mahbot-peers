@@ -297,7 +297,6 @@ impl SeamPair {
             .ok_or("the right machine holds no binding for the left")?
             .str_err()?;
         self.left
-            .records()
             .record_claim(&self.right.fingerprint(), &fact)
             .str_err()?;
         self.left_runner.run_peer(&self.right)?;
@@ -828,7 +827,7 @@ pub(crate) fn a_claim_whose_write_failed_is_carried_by_the_next_connection() -> 
             .str_err()?;
         let prefix = format!("{}/", key.split('/').next().unwrap_or_default());
         pair.left.storage().fail_writes(&prefix);
-        match pair.left.records().record_claim(&peer, &fact) {
+        match pair.left.record_claim(&peer, &fact) {
             Err(RecordError::Store { key: named, .. }) if named == key => {}
             other => {
                 return Err(format!(

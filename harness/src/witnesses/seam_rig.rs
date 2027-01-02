@@ -28,7 +28,9 @@ pub(crate) fn startup_prunes_expired_attempts() -> Result<(), String> {
             .with_max_failures(3)
             .with_attempt_lifetime(Duration::from_secs(1));
         let store = machine.records_with(limits)?;
-        store.begin_attempt(&peer.fingerprint(), NOW).str_err()?;
+        store
+            .begin_attempt(NOW, &store.epoch(&peer.fingerprint()))
+            .str_err()?;
         sim.clock().advance(Duration::from_secs(10)).await;
         let _runner = Runner::bare(&sim, Some(&beacon), &machine, Some(binding(LEFT_LABEL)?))?;
         let store = machine.records_with(limits)?;
@@ -344,7 +346,9 @@ pub(crate) fn a_startup_prune_fault_is_reported() -> Result<(), String> {
             .with_attempt_lifetime(Duration::from_secs(1));
         let store = machine.records_with(limits)?;
         record_pair(&store, &peer)?;
-        store.begin_attempt(&peer.fingerprint(), NOW).str_err()?;
+        store
+            .begin_attempt(NOW, &store.epoch(&peer.fingerprint()))
+            .str_err()?;
         sim.clock().advance(Duration::from_secs(10)).await;
         machine.storage().fail_writes(keys::peer_prefix());
         let runner = Runner::bare(&sim, Some(&beacon), &machine, Some(binding(LEFT_LABEL)?))?;

@@ -25,6 +25,7 @@ use crate::identity::{FINGERPRINT_LEN, Fingerprint, PeerId, PublicKey};
 use crate::peer::access::{
     Binding, Claim, Fact, FactError, Label, Pair, Right, RightName, Standing,
 };
+use crate::peer::forget::{Epoch, ForgetToken, Forgotten};
 use crate::peer::keys;
 use crate::peer::rendezvous::{PairRendezvous, Ratchet, SECRET_LEN};
 use crate::peer::storage::{Storage, StorageError, StorageGuard};
@@ -641,6 +642,8 @@ struct Inner {
     next_attempt: AtomicU64,
     /// One change signal per peer, shared by every layer's `Rights` over this store.
     changes: Arc<crate::peer::held::Changes>,
+    /// The forgetting markers, shared by every handle over this store.
+    forgetting: Arc<Forgotten>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -676,6 +679,7 @@ impl RecordStore {
     /// record it can read and reports the rest where they are read.
     pub fn open(storage: Arc<dyn Storage>, limits: Limits) -> Result<Self, RecordError> {
         let records = load(storage.as_ref())?;
+        let forgetting = Arc::new(Forgotten::new());
         Ok(Self {
             inner: Arc::new(Inner {
                 storage,
@@ -688,12 +692,24 @@ impl RecordStore {
                 attempt_owners: Mutex::new(BTreeMap::new()),
                 next_attempt: AtomicU64::new(1),
                 changes: Arc::new(crate::peer::held::Changes::default()),
+                forgetting,
             }),
         })
     }
 
     pub(crate) fn changes(&self) -> Arc<crate::peer::held::Changes> {
         Arc::clone(&self.inner.changes)
+    }
+
+    /// Capture `peer`'s current epoch before work that may race a forget.
+    #[must_use]
+    pub fn epoch(&self, peer: &PeerId) -> Epoch {
+        self.inner.forgetting.capture(peer)
+    }
+
+    /// Begin one forget of `peer`; the returned token holds the pair's gate until it drops.
+    pub(crate) fn begin_forget(&self, peer: &PeerId) -> ForgetToken {
+        self.inner.forgetting.begin(peer)
     }
 
     /// Only an expired attempt goes, and each record is re-read so an attempt another writer
@@ -742,6 +758,31 @@ impl RecordStore {
     #[must_use]
     pub fn get(&self, peer: &PeerId) -> Option<PeerRecord> {
         self.records().get(peer).cloned()
+    }
+
+    /// Whether the storage holds a record for `peer`, readable or damaged, without decoding it.
+    /// A store that cannot answer is treated as holding one rather than as the peer being absent.
+    pub(crate) fn present(&self, peer: &PeerId) -> bool {
+        let cached = self.records().contains_key(peer);
+        if cached {
+            return true;
+        }
+        match self.inner.storage.read(&keys::peer(peer)) {
+            Ok(None) => false,
+            Ok(Some(_)) | Err(_) => true,
+        }
+    }
+
+    /// The peer is the key's own digest. A completed pairing replaces the moment and the
+    /// rendezvous chain together; called directly it applies no extra change.
+    pub fn record_pairing(
+        &self,
+        key: &PublicKey,
+        at: Timestamp,
+        secret: &[u8; SECRET_LEN],
+        epoch: &Epoch,
+    ) -> Result<(), RecordError> {
+        self.record_pairing_with(key, at, secret, epoch, |_, _| Ok(()))
     }
 
     /// A caller that reads each record on its own cannot be blinded by the first record it cannot
@@ -838,26 +879,60 @@ impl RecordStore {
         Ok(())
     }
 
-    /// The peer is the key's own digest. A completed pairing replaces the moment and the
-    /// rendezvous chain together: both sides anchor the same step on the opening moment and start
-    /// from the same secret derived from the transcript.
-    pub fn record_pairing(
-        &self,
-        key: &PublicKey,
-        at: Timestamp,
-        secret: &[u8; SECRET_LEN],
-    ) -> Result<(), RecordError> {
-        self.record_pairing_with(key, at, secret, |_, _| Ok(()))
+    /// Erase the peer's record and every in-memory record-store trace of it. The raw bytes are
+    /// deleted without decoding, so a damaged record is erased like any other; answers whether
+    /// anything existed.
+    pub(crate) fn erase_peer(&self, peer: &PeerId) -> Result<bool, RecordError> {
+        let _locked = self.locked(peer, Locking::Bounded)?;
+        let key = keys::peer(peer);
+        let storage = self.inner.storage.as_ref();
+        let existed = storage
+            .read(&key)
+            .map_err(|source| RecordError::Store {
+                key: key.clone(),
+                source,
+            })?
+            .is_some();
+        if existed {
+            storage.delete(&key).map_err(|source| RecordError::Store {
+                key: key.clone(),
+                source,
+            })?;
+        }
+        let mut found = existed;
+        {
+            let mut map = self.write_map();
+            if map.remove(peer).is_some() {
+                found = true;
+            }
+            if self.unpublished_map().remove(peer).is_some() {
+                found = true;
+            }
+        }
+        if self.pending().remove(peer).is_some() {
+            found = true;
+        }
+        if self.owners().remove(peer).is_some() {
+            found = true;
+        }
+        if self.inner.changes.forget(peer) {
+            found = true;
+        }
+        Ok(found)
     }
 
-    /// As `record_pairing`, with `extra` applied to the same record in the same write: a refusal
-    /// from `extra` leaves nothing written, so a pairing and a binding commit together or not at
-    /// all.
+    /// The peer is the key's own digest. A completed pairing replaces the moment and the
+    /// rendezvous chain together: both sides anchor the same step on the opening moment and start
+    /// from the same secret derived from the transcript. `extra` is applied to the same record in
+    /// the same write: a refusal from `extra` leaves nothing written, so a pairing and a binding
+    /// commit together or not at all. A pairing started before a forget (its captured `epoch` is
+    /// stale) is refused and writes nothing.
     pub(crate) fn record_pairing_with<E>(
         &self,
         key: &PublicKey,
         at: Timestamp,
         secret: &[u8; SECRET_LEN],
+        epoch: &Epoch,
         extra: impl FnOnce(&mut PeerRecord, Timestamp) -> Result<(), E>,
     ) -> Result<(), E>
     where
@@ -865,6 +940,12 @@ impl RecordStore {
     {
         let peer = key.fingerprint();
         let mut locked = self.locked(&peer, Locking::Bounded).map_err(E::from)?;
+        if epoch.stale() {
+            return Err(E::from(RecordError::Unpaired {
+                peer,
+                fact: "pairing",
+            }));
+        }
         let (carried, pending_attempt) = {
             let pending = self.pending();
             pending
@@ -989,46 +1070,54 @@ impl RecordStore {
     /// written; the address a successful pairing carried for the peer is written and is disproved
     /// like any other if it turns out wrong. A handshake at the address already at the head still
     /// writes when its moment is newer, because that moment is what tells a stale address from a
-    /// fresh one.
+    /// fresh one. Refused when the peer was forgotten after `epoch`.
     pub fn record_address(
         &self,
-        peer: &PeerId,
         address: SocketAddr,
         at: Timestamp,
+        epoch: &Epoch,
     ) -> Result<(), RecordError> {
         self.write_fact(
-            peer,
             AddressFact {
                 address,
                 at,
                 proved: true,
             },
+            epoch,
         )
     }
 
     /// Tried once and never waited on, because a dial must not stall behind another write to this
-    /// store. Nothing else about the pair changes: an address only saves a beacon trip.
+    /// store. Nothing else about the pair changes: an address only saves a beacon trip. Refused
+    /// when the peer was forgotten after `epoch`.
     pub fn forget_address(
         &self,
-        peer: &PeerId,
         address: SocketAddr,
         at: Timestamp,
+        epoch: &Epoch,
     ) -> Result<(), RecordError> {
         self.write_fact(
-            peer,
             AddressFact {
                 address,
                 at,
                 proved: false,
             },
+            epoch,
         )
     }
 
     /// A rejection counts against the key in memory even when this machine holds no record
     /// with it: a stranger's refusal writes no record, and a completed ceremony is what creates
-    /// one.
-    pub fn record_failure(&self, peer: &PeerId) -> Result<(), RecordError> {
+    /// one. Refused when the peer was forgotten after `epoch`.
+    pub fn record_failure(&self, epoch: &Epoch) -> Result<(), RecordError> {
+        let peer = epoch.peer();
         let mut locked = self.locked(peer, Locking::Bounded)?;
+        if epoch.stale() {
+            return Err(RecordError::Unpaired {
+                peer: *peer,
+                fact: "pairing",
+            });
+        }
         let mut cleared = None;
         let updated = locked.change(Absent::Skip, |record, limits| {
             cleared = record.attempt;
@@ -1055,14 +1144,21 @@ impl RecordStore {
 
     /// The refusal is still answered because the record does not have the fact yet. A disproof
     /// about a peer with no record writes nothing when the store holds nothing for that peer.
-    fn write_fact(&self, peer: &PeerId, fact: AddressFact) -> Result<(), RecordError> {
+    fn write_fact(&self, fact: AddressFact, epoch: &Epoch) -> Result<(), RecordError> {
+        let peer = epoch.peer();
         let written = self.locked(peer, Locking::Try).and_then(|mut locked| {
+            if epoch.stale() {
+                return Err(RecordError::Unpaired {
+                    peer: *peer,
+                    fact: "address",
+                });
+            }
             locked.commit(Absent::Create, Some(fact), |_, _| Ok(Change::Nothing))
         });
         match written {
             Ok(_) => Ok(()),
             Err(error) => {
-                self.hold(peer, fact);
+                self.hold(fact, epoch);
                 Err(error)
             }
         }
@@ -1088,8 +1184,12 @@ impl RecordStore {
     /// the strictly newer moment wins, and of one moment the one that arrives later. The
     /// record map's guard is taken first, so a writing update cannot snapshot a fact a newer
     /// one has replaced.
-    fn hold(&self, peer: &PeerId, fact: AddressFact) {
+    fn hold(&self, fact: AddressFact, epoch: &Epoch) {
+        let peer = epoch.peer();
         let _records = self.records();
+        if epoch.stale() {
+            return;
+        }
         let mut unpublished = self.unpublished_map();
         if !unpublished.contains_key(peer) && unpublished.len() >= MAX_HELD_PEERS {
             return;
@@ -1147,8 +1247,9 @@ impl RecordStore {
 
     /// The bytes are decoded and re-encoded, so a stored claim is always the fact this build
     /// writes. A fact older than the one kept is ignored, and an empty body is kept with
-    /// nothing written.
-    pub fn record_claim(&self, peer: &PeerId, fact: &[u8]) -> Result<(), RecordError> {
+    /// nothing written. Refused when the peer was forgotten after `epoch`.
+    pub fn record_claim(&self, fact: &[u8], epoch: &Epoch) -> Result<(), RecordError> {
+        let peer = epoch.peer();
         if fact.is_empty() {
             return Ok(());
         }
@@ -1162,6 +1263,12 @@ impl RecordStore {
             reason,
         })?;
         self.update_existing(peer, Locking::Try, |record, _| {
+            if epoch.stale() {
+                return Err(RecordError::Unpaired {
+                    peer: *peer,
+                    fact: "claim",
+                });
+            }
             // A claim is one side of a pair, and a record this machine holds as a pair is the only
             // one it can be filed on.
             if !record.is_paired() {
@@ -1182,12 +1289,14 @@ impl RecordStore {
 
     /// Refused while the pair is closed and while an unexpired attempt is recorded; an expired
     /// one is replaced. An unrecorded key's attempt is kept in memory and writes no record.
+    /// Refused when the peer was forgotten after `epoch`.
     pub fn begin_attempt(
         &self,
-        peer: &PeerId,
         now: Timestamp,
+        epoch: &Epoch,
     ) -> Result<AttemptClaim, RecordError> {
-        self.attempt(peer, now, |existing, now| match existing {
+        let peer = epoch.peer();
+        self.attempt(now, epoch, |existing, now| match existing {
             Some(live) if !live.expired(now) => Err(RecordError::AttemptInProgress {
                 peer: *peer,
                 retry_after: live.expires_at.remaining(now),
@@ -1197,13 +1306,13 @@ impl RecordStore {
     }
 
     /// This machine's own attempt yields to the other machine's opening flight, and the attempt
-    /// is restarted, not ended and begun.
+    /// is restarted, not ended and begun. Refused when the peer was forgotten after `epoch`.
     pub fn restart_attempt(
         &self,
-        peer: &PeerId,
         now: Timestamp,
+        epoch: &Epoch,
     ) -> Result<AttemptClaim, RecordError> {
-        self.attempt(peer, now, |_, _| Ok(()))
+        self.attempt(now, epoch, |_, _| Ok(()))
     }
 
     fn owners(&self) -> std::sync::MutexGuard<'_, BTreeMap<PeerId, AttemptClaim>> {
@@ -1227,13 +1336,14 @@ impl RecordStore {
 
     fn attempt<G>(
         &self,
-        peer: &PeerId,
         now: Timestamp,
+        epoch: &Epoch,
         guard: G,
     ) -> Result<AttemptClaim, RecordError>
     where
         G: Fn(Option<Attempt>, Timestamp) -> Result<(), RecordError>,
     {
+        let peer = epoch.peer();
         let lifetime = self.inner.limits.attempt_lifetime;
         let attempt = Attempt {
             expires_at: now.plus(lifetime),
@@ -1244,6 +1354,12 @@ impl RecordStore {
             owner: self.inner.next_attempt.fetch_add(1, Ordering::Relaxed),
         };
         let mut locked = self.locked(peer, Locking::Bounded)?;
+        if epoch.stale() {
+            return Err(RecordError::Unpaired {
+                peer: *peer,
+                fact: "pairing",
+            });
+        }
         let updated = locked.change(Absent::Skip, |record, limits| {
             if record.is_closed(limits) {
                 return Err(RecordError::Closed { peer: *peer });

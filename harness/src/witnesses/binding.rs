@@ -147,7 +147,9 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
         moment.shift(Duration::from_secs(1));
         let second_at_newer = decided(&second)?;
 
-        store.record_claim(&peer, &first_at_now).str_err()?;
+        store
+            .record_claim(&first_at_now, &store.epoch(&peer))
+            .str_err()?;
         let record = store.get(&peer).ok_or("the first fact left no record")?;
         let claim = record.claim().ok_or("the first fact left no claim")?;
         if claim.fact().label() != &first || claim.decided_at() != NOW {
@@ -159,7 +161,9 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
             ));
         }
 
-        store.record_claim(&peer, &second_at_older).str_err()?;
+        store
+            .record_claim(&second_at_older, &store.epoch(&peer))
+            .str_err()?;
         let record = store
             .get(&peer)
             .ok_or("the stale fact removed the record")?;
@@ -172,7 +176,9 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
             ));
         }
 
-        store.record_claim(&peer, &second_at_newer).str_err()?;
+        store
+            .record_claim(&second_at_newer, &store.epoch(&peer))
+            .str_err()?;
         let record = store.get(&peer).ok_or("the claim's record vanished")?;
         let claim = record.claim().ok_or("the newer fact left no claim")?;
         if claim.fact().label() != &second || claim.decided_at() != newer {
@@ -183,7 +189,7 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
                 second
             ));
         }
-        match store.record_claim(&peer, &old_shape_fact(newer)) {
+        match store.record_claim(&old_shape_fact(newer), &store.epoch(&peer)) {
             Err(RecordError::Claim { .. }) => {}
             Err(other) => {
                 return Err(format!(
@@ -203,12 +209,16 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
         }
 
         let stranger = sim.machine().map_err(io_error)?.fingerprint();
-        store.record_claim(&stranger, &first_at_now).str_err()?;
+        store
+            .record_claim(&first_at_now, &store.epoch(&stranger))
+            .str_err()?;
         if laptop.reopen_records()?.get(&stranger).is_some() {
             return Err("a claim for a peer with no record created one".to_owned());
         }
-        store.record_failure(&stranger).str_err()?;
-        store.record_claim(&stranger, &first_at_now).str_err()?;
+        store.record_failure(&store.epoch(&stranger)).str_err()?;
+        store
+            .record_claim(&first_at_now, &store.epoch(&stranger))
+            .str_err()?;
         if laptop.reopen_records()?.get(&stranger).is_some() {
             return Err("a failure or claim for a stranger wrote a record file".to_owned());
         }
@@ -356,13 +366,15 @@ pub(crate) fn a_malformed_fact_changes_nothing() -> Result<(), String> {
         let store = laptop.records();
         let peer = main.fingerprint();
         let admin = label("admin")?;
-        store.record_claim(&peer, &fact_at(&admin)?).str_err()?;
+        store
+            .record_claim(&fact_at(&admin)?, &store.epoch(&peer))
+            .str_err()?;
         let before = store
             .get(&peer)
             .and_then(|record| record.claim())
             .ok_or("the good fact left no claim")?;
 
-        match store.record_claim(&peer, b"not a fact") {
+        match store.record_claim(b"not a fact", &store.epoch(&peer)) {
             Err(RecordError::Claim { peer: named, .. }) => {
                 if named != peer {
                     return Err(format!(
@@ -670,7 +682,7 @@ pub(crate) fn a_copy_whose_exchange_is_unreadable_keeps_its_address() -> Result<
             let copy = sim.clone_of(&laptop).map_err(io_error)?;
             copy.trust(&main);
             main.records()
-                .record_address(&peer, copy.addr(), NOW)
+                .record_address(copy.addr(), NOW, &main.records().epoch(&peer))
                 .str_err()?;
             let at_copy = Arc::clone(&answered);
             let served = raw_side(&copy, move |connection| {
@@ -684,7 +696,7 @@ pub(crate) fn a_copy_whose_exchange_is_unreadable_keeps_its_address() -> Result<
             copies.push((copy, served));
         }
         main.records()
-            .record_address(&peer, laptop.addr(), NOW)
+            .record_address(laptop.addr(), NOW, &main.records().epoch(&peer))
             .str_err()?;
         let managed = Managed::start_without_beacon(&sim, &main, &main.records())?;
         let (state, failure) = within(

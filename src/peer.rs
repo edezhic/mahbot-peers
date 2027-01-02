@@ -19,6 +19,7 @@ pub(crate) mod connect;
 pub(crate) mod event;
 pub(crate) mod file;
 pub(crate) mod folder;
+pub(crate) mod forget;
 pub(crate) mod held;
 pub(crate) mod inbox;
 pub(crate) mod keys;
